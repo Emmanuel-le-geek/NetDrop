@@ -16,6 +16,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import urllib.error
@@ -53,11 +54,13 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "NetDrop"
 
 # ---------------------------------------------------------------------------
 # Thème & constantes visuelles
@@ -131,11 +134,20 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
     version = tag.lstrip("vV")
     html_url = str(data.get("html_url") or GITHUB_RELEASES_URL)
     download_url = html_url
+    asset_name = ""
+    asset_size = 0
+    has_exe_asset = False
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
         if name.lower().endswith(".exe") and url:
             download_url = url
+            asset_name = name
+            try:
+                asset_size = int(asset.get("size") or 0)
+            except (TypeError, ValueError):
+                asset_size = 0
+            has_exe_asset = True
             break
 
     return {
@@ -143,8 +155,173 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
         "version": version,
         "html_url": html_url,
         "download_url": download_url,
+        "asset_name": asset_name,
+        "asset_size": asset_size,
+        "has_exe_asset": has_exe_asset,
         "notes": str(data.get("body") or ""),
     }
+
+
+def download_update_exe(
+    download_url: str,
+    version: str,
+    expected_size: int = 0,
+    progress_cb: Optional[Any] = None,
+    timeout: float = 30.0,
+) -> Path:
+    """Télécharge le nouvel exécutable NetDrop.exe dans un fichier temporaire et vérifie son intégrité."""
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", version.strip()) or "latest"
+    tmp_dir = Path(tempfile.gettempdir())
+    part_path = tmp_dir / f"NetDrop_update_{safe_ver}.exe.part"
+    final_path = tmp_dir / f"NetDrop_update_{safe_ver}.exe"
+    part_path.unlink(missing_ok=True)
+    final_path.unlink(missing_ok=True)
+
+    req = urllib.request.Request(
+        download_url,
+        headers={"User-Agent": f"NetDrop/{APP_VERSION}"},
+    )
+    downloaded = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            header_len = 0
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                header_len = int(cl)
+            total = expected_size if expected_size > 0 else header_len
+
+            with part_path.open("wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
+
+        if downloaded <= 0:
+            raise ValueError("Le fichier téléchargé est vide.")
+        if expected_size > 0 and downloaded != expected_size:
+            raise ValueError(f"Téléchargement incomplet ({downloaded} / {expected_size} octets).")
+        if header_len > 0 and downloaded != header_len:
+            raise ValueError(f"Téléchargement incomplet ({downloaded} / {header_len} octets).")
+        with part_path.open("rb") as fh:
+            magic = fh.read(2)
+        if magic != b"MZ":
+            raise ValueError("Le fichier téléchargé n'est pas un exécutable Windows valide.")
+
+        part_path.replace(final_path)
+        return final_path
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        final_path.unlink(missing_ok=True)
+        raise
+
+
+def build_update_bat_script(
+    new_exe: Path,
+    current_exe: Path,
+    pid: int,
+    relaunch_args: Optional[list[str]] = None,
+) -> str:
+    """Construit le script batch temporaire attendant la fermeture, remplaçant l'exe et relançant NetDrop."""
+    args_str = " ".join(
+        f'"{a}"' if " " in a else a for a in (relaunch_args or []) if a
+    )
+    relaunch_cmd = f'start "" "{current_exe}" {args_str}'.rstrip()
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f'set "NEW_EXE={new_exe}"\r\n'
+        f'set "TARGET_EXE={current_exe}"\r\n'
+        f"set TARGET_PID={int(pid)}\r\n"
+        "set /a TRIES=0\r\n"
+        ":WAIT_LOOP\r\n"
+        "tasklist /FI \"PID eq %TARGET_PID%\" 2>NUL | find \"%TARGET_PID%\" >NUL\r\n"
+        "if errorlevel 1 goto REPLACE\r\n"
+        "set /a TRIES+=1\r\n"
+        "if %TRIES% GEQ 40 goto REPLACE\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "goto WAIT_LOOP\r\n"
+        ":REPLACE\r\n"
+        "set /a MTRIES=0\r\n"
+        ":MOVE_LOOP\r\n"
+        'move /Y "%NEW_EXE%" "%TARGET_EXE%" >NUL 2>&1\r\n'
+        "if not errorlevel 1 goto RELAUNCH\r\n"
+        "set /a MTRIES+=1\r\n"
+        "if %MTRIES% GEQ 15 goto CLEANUP\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "goto MOVE_LOOP\r\n"
+        ":RELAUNCH\r\n"
+        f"{relaunch_cmd}\r\n"
+        ":CLEANUP\r\n"
+        'del /F /Q "%~f0"\r\n'
+    )
+
+
+def launch_windows_self_update(
+    new_exe: Path,
+    relaunch_args: Optional[list[str]] = None,
+) -> Path:
+    """Lance le script batch détaché pour remplacer NetDrop.exe après fermeture."""
+    current_exe = Path(sys.executable).resolve()
+    bat_path = Path(tempfile.gettempdir()) / f"netdrop_updater_{os.getpid()}.bat"
+    script = build_update_bat_script(new_exe.resolve(), current_exe, os.getpid(), relaunch_args)
+    bat_path.write_text(script, encoding="utf-8")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        ["cmd.exe", "/C", str(bat_path)],
+        creationflags=flags,
+        close_fds=True,
+    )
+    return bat_path
+
+
+def get_autostart_command() -> str:
+    """Retourne la commande complète inscrite dans la clé Run de Windows."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" --minimized'
+    script = Path(__file__).resolve()
+    return f'"{Path(sys.executable).resolve()}" "{script}" --minimized'
+
+
+def is_windows_autostart_enabled() -> bool:
+    """Vérifie si l'entrée de démarrage automatique NetDrop existe dans HKCU\\...\\Run."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(str(val).strip())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
+    """Crée ou supprime l'entrée HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\NetDrop."""
+    if sys.platform != "win32":
+        return False, "Le démarrage automatique Windows n'est disponible que sous Windows."
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, get_autostart_command())
+                return True, "Démarrage automatique activé (lancement réduit près de l'horloge)."
+            try:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "Démarrage automatique désactivé."
+    except Exception as exc:
+        return False, f"Impossible de modifier le registre Windows : {exc}"
 
 
 def load_config() -> dict[str, Any]:
@@ -160,6 +337,8 @@ def load_config() -> dict[str, Any]:
         "minimize_to_tray": True,
         "notifications_enabled": True,
         "auto_disable_vpn": False,
+        "auto_update": True,
+        "launch_at_startup": is_windows_autostart_enabled(),
         "stun_servers": list(DEFAULT_STUN_SERVERS),
         "peers": [],
     }
@@ -173,6 +352,7 @@ def load_config() -> dict[str, Any]:
         for k, v in defaults.items():
             if k not in loaded:
                 loaded[k] = v
+        loaded["launch_at_startup"] = is_windows_autostart_enabled()
         if not loaded.get("device_id"):
             loaded["device_id"] = generate_device_id()
         if not isinstance(loaded.get("peers"), list):
@@ -274,6 +454,7 @@ class TransferCard(ctk.CTkFrame):
         master: Any,
         transfer_id: str,
         direction: str,
+        peer_id: str,
         peer_name: str,
         item_name: str,
         total_bytes: int,
@@ -289,6 +470,9 @@ class TransferCard(ctk.CTkFrame):
         )
         self.transfer_id = transfer_id
         self.direction = direction
+        self.peer_id = peer_id
+        self.peer_name = peer_name
+        self.item_name = item_name
         self.saved_path = ""
         self._on_cancel = on_cancel
         self._on_dismiss = on_dismiss
@@ -380,7 +564,11 @@ class TransferCard(ctk.CTkFrame):
         self.progress.set(max(0.0, min(1.0, progress)))
         pct = int(round(progress * 100))
 
-        if status == "connecting":
+        if status == "queued":
+            self.lbl_status.configure(text="En file d'attente", text_color=TEXT_SECONDARY)
+            self.progress.configure(progress_color=GRAY)
+            self.lbl_meta.configure(text=f"En attente d'envoi  •  {format_bytes(total)}")
+        elif status == "connecting":
             self.lbl_status.configure(text="Connexion P2P...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text=f"0%  •  0 o / {format_bytes(total)}")
@@ -433,6 +621,12 @@ class TransferCard(ctk.CTkFrame):
             )
 
 
+    def set_peer_name(self, new_name: str) -> None:
+        self.peer_name = new_name
+        arrow = "↑ Vers" if self.direction == "send" else "↓ De"
+        self.lbl_title.configure(text=f"{arrow} {new_name}  •  {self.item_name}")
+
+
 class NetDropApp(_BaseWindow):
     """Fenêtre principale CustomTkinter de NetDrop."""
 
@@ -443,6 +637,11 @@ class NetDropApp(_BaseWindow):
         ctk.set_default_color_theme("blue")
 
         self.config_data = load_config()
+        self._start_hidden = bool(start_minimized_cli or self.config_data.get("start_minimized", False))
+        if self._start_hidden:
+            # Masquer immédiatement avant la construction pour éviter tout flash de fenêtre au démarrage
+            self.withdraw()
+
         self.selected_paths: list[str] = []
         self.peer_online: dict[str, bool] = {}
         self.peer_checkbox_vars: dict[str, tk.BooleanVar] = {}
@@ -453,7 +652,9 @@ class NetDropApp(_BaseWindow):
         self._tray_icon: Any = None
         self._quitting = False
         self._checking_update = False
+        self._downloading_update = False
         self._latest_release: Optional[dict[str, Any]] = None
+        self._downloaded_update_path: Optional[Path] = None
         self._checking_vpn = False
         self._configuring_firewall = False
         self._active_vpns: list[dict[str, str]] = []
@@ -495,7 +696,7 @@ class NetDropApp(_BaseWindow):
         self.after(1200, self._check_vpn_async)
         self.after(2000, lambda: self._check_for_updates(manual=False))
 
-        if start_minimized_cli or self.config_data.get("start_minimized", False):
+        if self._start_hidden:
             self.after(50, self._hide_to_tray)
 
     # ------------------------------------------------------------------
@@ -535,6 +736,22 @@ class NetDropApp(_BaseWindow):
             text_color=TEXT_SECONDARY,
         ).grid(row=1, column=0, sticky="w")
 
+        self.btn_header_update = ctk.CTkButton(
+            header,
+            text=f"v{APP_VERSION} • MAJ",
+            height=30,
+            corner_radius=15,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            width=112,
+            command=self._on_header_update_clicked,
+        )
+        self.btn_header_update.grid(row=0, column=2, padx=(0, 8), pady=14, sticky="e")
+
         status_pill = ctk.CTkFrame(
             header,
             fg_color=CARD_BG,
@@ -542,7 +759,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        status_pill.grid(row=0, column=2, padx=20, pady=14, sticky="e")
+        status_pill.grid(row=0, column=3, padx=(0, 20), pady=14, sticky="e")
 
         self.sig_dot = ctk.CTkLabel(
             status_pill,
@@ -579,17 +796,18 @@ class NetDropApp(_BaseWindow):
         )
         self.lbl_banner_text.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
 
-        ctk.CTkButton(
+        self.btn_banner_install = ctk.CTkButton(
             self.update_banner,
-            text="Télécharger",
+            text="Installer",
             width=108,
             height=28,
             fg_color=GREEN,
             hover_color="#16a34a",
             text_color="#052e16",
             font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._open_update_download,
-        ).grid(row=0, column=1, padx=4, pady=6)
+            command=self._start_or_open_update,
+        )
+        self.btn_banner_install.grid(row=0, column=1, padx=4, pady=6)
 
         ctk.CTkButton(
             self.update_banner,
@@ -615,6 +833,15 @@ class NetDropApp(_BaseWindow):
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self.update_banner.grid_forget,
         ).grid(row=0, column=3, padx=(2, 8), pady=6)
+
+        self.banner_progress = ctk.CTkProgressBar(
+            self.update_banner,
+            height=6,
+            corner_radius=3,
+            fg_color="#172554",
+            progress_color=GREEN,
+        )
+        self.banner_progress.set(0.0)
 
         # Onglets principaux
         self.tabs = ctk.CTkTabview(
@@ -698,38 +925,47 @@ class NetDropApp(_BaseWindow):
         )
         drop_card.grid(row=1, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
         drop_card.grid_columnconfigure(0, weight=1)
+        drop_card.grid_rowconfigure(2, weight=1)
 
         dnd_hint = (
-            "Glissez-déposez un fichier ou dossier ici"
+            "Glissez-déposez un ou plusieurs fichiers / dossiers ici"
             if self.dnd_enabled
-            else "Sélectionnez un fichier ou un dossier à envoyer"
+            else "Ajoutez un ou plusieurs fichiers ou dossiers"
         )
         self.lbl_drop_title = ctk.CTkLabel(
             drop_card,
             text=dnd_hint,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(size=13, weight="bold"),
             text_color=TEXT_PRIMARY,
         )
-        self.lbl_drop_title.grid(row=0, column=0, padx=16, pady=(18, 4))
+        self.lbl_drop_title.grid(row=0, column=0, padx=14, pady=(12, 2))
 
         self.lbl_drop_summary = ctk.CTkLabel(
             drop_card,
             text="Aucun élément sélectionné",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
             text_color=TEXT_SECONDARY,
-            wraplength=340,
-            justify="center",
+            anchor="w",
         )
-        self.lbl_drop_summary.grid(row=1, column=0, padx=16, pady=(0, 12))
+        self.lbl_drop_summary.grid(row=1, column=0, padx=14, pady=(0, 4))
+
+        self.selected_files_scroll = ctk.CTkScrollableFrame(
+            drop_card,
+            fg_color=SURFACE,
+            corner_radius=8,
+            height=84,
+        )
+        self.selected_files_scroll.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        self.selected_files_scroll.grid_columnconfigure(0, weight=1)
 
         btn_row = ctk.CTkFrame(drop_card, fg_color="transparent")
-        btn_row.grid(row=2, column=0, pady=(0, 16))
+        btn_row.grid(row=3, column=0, pady=(0, 12))
 
         ctk.CTkButton(
             btn_row,
             text="Choisir fichier(s)",
             width=128,
-            height=34,
+            height=32,
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             command=self._choose_files,
@@ -739,7 +975,7 @@ class NetDropApp(_BaseWindow):
             btn_row,
             text="Choisir dossier",
             width=118,
-            height=34,
+            height=32,
             fg_color=CARD_ALT,
             hover_color="#25344f",
             border_width=1,
@@ -751,7 +987,7 @@ class NetDropApp(_BaseWindow):
             btn_row,
             text="Effacer",
             width=74,
-            height=34,
+            height=32,
             fg_color="transparent",
             hover_color="#25344f",
             border_width=1,
@@ -761,13 +997,14 @@ class NetDropApp(_BaseWindow):
         ).grid(row=0, column=2, padx=4)
 
         if self.dnd_enabled and DND_FILES is not None:
-            try:
-                drop_card.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
-                drop_card.dnd_bind("<<Drop>>", self._on_drop_files)  # type: ignore[attr-defined]
-                self.lbl_drop_title.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
-                self.lbl_drop_title.dnd_bind("<<Drop>>", self._on_drop_files)  # type: ignore[attr-defined]
-            except Exception as exc:
-                logger.warning("Enregistrement DnD échoué: %s", exc)
+            for dnd_widget in (drop_card, self.lbl_drop_title, self.selected_files_scroll):
+                try:
+                    dnd_widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                    dnd_widget.dnd_bind("<<Drop>>", self._on_drop_files)  # type: ignore[attr-defined]
+                except Exception as exc:
+                    logger.warning("Enregistrement DnD échoué: %s", exc)
+
+        self._refresh_selected_files_ui()
 
         # Zone droite : PC appairés multi-destinataires
         peers_card = ctk.CTkFrame(
@@ -992,6 +1229,83 @@ class NetDropApp(_BaseWindow):
         self.settings_scroll.grid(row=0, column=0, sticky="nsew")
         self.settings_scroll.grid_columnconfigure(0, weight=1)
 
+        # Carte Mises à jour & Version (en haut de l'onglet Paramètres)
+        update_card = ctk.CTkFrame(
+            self.settings_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        update_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 8))
+        update_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            update_card,
+            text="Mises à jour & Version",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
+
+        self.lbl_update_status = ctk.CTkLabel(
+            update_card,
+            text=f"Version installée : NetDrop v{APP_VERSION}",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_update_status.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 6))
+
+        update_btns = ctk.CTkFrame(update_card, fg_color="transparent")
+        update_btns.grid(row=0, column=1, rowspan=2, padx=18, pady=12, sticky="e")
+
+        self.btn_install_update = ctk.CTkButton(
+            update_btns,
+            text="Installer",
+            width=124,
+            height=34,
+            fg_color=GREEN,
+            hover_color="#16a34a",
+            text_color="#052e16",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._start_or_open_update,
+        )
+
+        self.btn_check_update = ctk.CTkButton(
+            update_btns,
+            text="Vérifier les mises à jour",
+            width=185,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._check_for_updates(manual=True),
+        )
+        self.btn_check_update.grid(row=0, column=1, padx=(6, 0))
+
+        self.update_progress_bar = ctk.CTkProgressBar(
+            update_card,
+            height=8,
+            corner_radius=4,
+            fg_color="#0f172a",
+            progress_color=GREEN,
+        )
+        self.update_progress_bar.set(0.0)
+
+        self.var_auto_update = tk.BooleanVar(
+            value=bool(self.config_data.get("auto_update", True))
+        )
+        ctk.CTkSwitch(
+            update_card,
+            text="Télécharger et installer les mises à jour automatiquement",
+            variable=self.var_auto_update,
+            progress_color=ACCENT,
+            command=self._on_auto_update_toggled,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(2, 14))
+
+        # Carte Paramètres généraux
         card = ctk.CTkFrame(
             self.settings_scroll,
             fg_color=CARD_BG,
@@ -999,7 +1313,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 8))
+        card.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 8))
         card.grid_columnconfigure(0, weight=1)
 
         # Dossier de réception
@@ -1079,13 +1393,24 @@ class NetDropApp(_BaseWindow):
         self.entry_signaling_url.grid(row=5, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 16))
 
         # Options System Tray & Notifications
+        self.var_launch_startup = tk.BooleanVar(
+            value=bool(self.config_data.get("launch_at_startup", False))
+        )
+        ctk.CTkSwitch(
+            card,
+            text="Lancer automatiquement au démarrage de Windows (réduit près de l'horloge)",
+            variable=self.var_launch_startup,
+            progress_color=ACCENT,
+            command=self._on_autostart_toggled,
+        ).grid(row=6, column=0, columnspan=3, sticky="w", padx=18, pady=6)
+
         self.var_start_min = tk.BooleanVar(value=bool(self.config_data.get("start_minimized", False)))
         ctk.CTkSwitch(
             card,
             text="Lancer réduit dans la barre des tâches (System Tray)",
             variable=self.var_start_min,
             progress_color=ACCENT,
-        ).grid(row=6, column=0, columnspan=3, sticky="w", padx=18, pady=6)
+        ).grid(row=7, column=0, columnspan=3, sticky="w", padx=18, pady=6)
 
         self.var_min_to_tray = tk.BooleanVar(value=bool(self.config_data.get("minimize_to_tray", True)))
         ctk.CTkSwitch(
@@ -1093,7 +1418,7 @@ class NetDropApp(_BaseWindow):
             text="Réduire dans le System Tray lors de la fermeture de la fenêtre",
             variable=self.var_min_to_tray,
             progress_color=ACCENT,
-        ).grid(row=7, column=0, columnspan=3, sticky="w", padx=18, pady=6)
+        ).grid(row=8, column=0, columnspan=3, sticky="w", padx=18, pady=6)
 
         self.var_notifications = tk.BooleanVar(value=bool(self.config_data.get("notifications_enabled", True)))
         ctk.CTkSwitch(
@@ -1101,11 +1426,11 @@ class NetDropApp(_BaseWindow):
             text="Afficher une notification Windows à la fin d'une réception",
             variable=self.var_notifications,
             progress_color=ACCENT,
-        ).grid(row=8, column=0, columnspan=3, sticky="w", padx=18, pady=(6, 16))
+        ).grid(row=9, column=0, columnspan=3, sticky="w", padx=18, pady=(6, 16))
 
         # Enregistrer
         save_row = ctk.CTkFrame(card, fg_color="transparent")
-        save_row.grid(row=9, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 18))
+        save_row.grid(row=10, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 18))
         save_row.grid_columnconfigure(0, weight=1)
 
         self.lbl_settings_feedback = ctk.CTkLabel(
@@ -1136,7 +1461,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        net_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 8))
+        net_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 8))
         net_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -1208,88 +1533,122 @@ class NetDropApp(_BaseWindow):
         )
         self.lbl_network_status.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
 
-        # Carte Mises à jour & Version
-        update_card = ctk.CTkFrame(
-            self.settings_scroll,
-            fg_color=CARD_BG,
-            corner_radius=12,
-            border_width=1,
-            border_color=BORDER,
-        )
-        update_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 6))
-        update_card.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkLabel(
-            update_card,
-            text="Mises à jour & Version",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
-
-        self.lbl_update_status = ctk.CTkLabel(
-            update_card,
-            text=f"Version installée : NetDrop v{APP_VERSION}",
-            font=ctk.CTkFont(size=12),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        )
-        self.lbl_update_status.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 14))
-
-        self.btn_check_update = ctk.CTkButton(
-            update_card,
-            text="Vérifier les mises à jour",
-            width=190,
-            height=36,
-            fg_color=CARD_ALT,
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=lambda: self._check_for_updates(manual=True),
-        )
-        self.btn_check_update.grid(row=0, column=1, rowspan=2, padx=18, pady=14, sticky="e")
-
     # ------------------------------------------------------------------
-    # Sélection / glisser-déposer
+    # Sélection / glisser-déposer (multi-fichiers additif)
     # ------------------------------------------------------------------
 
-    def _update_selection_summary(self) -> None:
+    @staticmethod
+    def _item_size_bytes(path: Path) -> int:
+        try:
+            if path.is_file():
+                return path.stat().st_size
+            total = 0
+            for root, _, files in os.walk(path):
+                for fname in files:
+                    try:
+                        total += (Path(root) / fname).stat().st_size
+                    except OSError:
+                        pass
+            return total
+        except OSError:
+            return 0
+
+    def _add_selected_paths(self, new_paths: list[str]) -> None:
+        existing = {str(Path(p).resolve()) for p in self.selected_paths}
+        for raw in new_paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            if not p.exists():
+                continue
+            resolved = str(p.resolve())
+            if resolved not in existing:
+                self.selected_paths.append(resolved)
+                existing.add(resolved)
+        self._refresh_selected_files_ui()
+
+    def _remove_selected_path(self, path_to_remove: str) -> None:
+        self.selected_paths = [p for p in self.selected_paths if p != path_to_remove]
+        self._refresh_selected_files_ui()
+
+    def _refresh_selected_files_ui(self) -> None:
+        for w in self.selected_files_scroll.winfo_children():
+            w.destroy()
+
         if not self.selected_paths:
             self.lbl_drop_summary.configure(text="Aucun élément sélectionné", text_color=TEXT_SECONDARY)
+            ctk.CTkLabel(
+                self.selected_files_scroll,
+                text="La liste des fichiers sélectionnés apparaîtra ici.",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, pady=18)
             return
-        if len(self.selected_paths) == 1:
-            p = Path(self.selected_paths[0])
-            if p.is_dir():
-                self.lbl_drop_summary.configure(text=f"Dossier : {p.name}", text_color=CYAN)
-            else:
-                try:
-                    size_txt = format_bytes(p.stat().st_size)
-                except OSError:
-                    size_txt = "?"
-                self.lbl_drop_summary.configure(text=f"Fichier : {p.name} ({size_txt})", text_color=CYAN)
-        else:
-            names = ", ".join(Path(p).name for p in self.selected_paths[:3])
-            extra = f" (+{len(self.selected_paths) - 3})" if len(self.selected_paths) > 3 else ""
-            self.lbl_drop_summary.configure(
-                text=f"{len(self.selected_paths)} éléments : {names}{extra}",
-                text_color=CYAN,
+
+        total_size = 0
+        for idx, item_str in enumerate(self.selected_paths):
+            p = Path(item_str)
+            size_b = self._item_size_bytes(p)
+            total_size += size_b
+            icon = "📁" if p.is_dir() else "📄"
+
+            frow = ctk.CTkFrame(
+                self.selected_files_scroll,
+                fg_color=CARD_ALT,
+                corner_radius=6,
+                border_width=1,
+                border_color=BORDER,
             )
+            frow.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
+            frow.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                frow,
+                text=f"{icon}  {p.name}",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
+
+            ctk.CTkLabel(
+                frow,
+                text=format_bytes(size_b),
+                font=ctk.CTkFont(size=10),
+                text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=1, padx=4, pady=4)
+
+            ctk.CTkButton(
+                frow,
+                text="×",
+                width=22,
+                height=22,
+                fg_color="transparent",
+                hover_color="#7f1d1d",
+                text_color=TEXT_SECONDARY,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=lambda sp=item_str: self._remove_selected_path(sp),
+            ).grid(row=0, column=2, padx=(2, 6), pady=3)
+
+        count = len(self.selected_paths)
+        label = "élément" if count == 1 else "éléments"
+        self.lbl_drop_summary.configure(
+            text=f"{count} {label} sélectionné(s)  •  Taille totale : {format_bytes(total_size)}",
+            text_color=CYAN,
+        )
 
     def _choose_files(self) -> None:
         paths = filedialog.askopenfilenames(title="Choisir un ou plusieurs fichiers")
         if paths:
-            self.selected_paths = list(paths)
-            self._update_selection_summary()
+            self._add_selected_paths(list(paths))
 
     def _choose_folder(self) -> None:
         folder = filedialog.askdirectory(title="Choisir un dossier à envoyer")
         if folder:
-            self.selected_paths = [folder]
-            self._update_selection_summary()
+            self._add_selected_paths([folder])
 
     def _clear_selection(self) -> None:
         self.selected_paths = []
-        self._update_selection_summary()
+        self._refresh_selected_files_ui()
 
     def _on_drop_files(self, event: Any) -> None:
         try:
@@ -1298,8 +1657,7 @@ class NetDropApp(_BaseWindow):
             items = [event.data]
         valid = [str(Path(i)) for i in items if i and Path(i).exists()]
         if valid:
-            self.selected_paths = valid
-            self._update_selection_summary()
+            self._add_selected_paths(valid)
 
     # ------------------------------------------------------------------
     # Gestion des appareils appairés
@@ -1331,6 +1689,90 @@ class NetDropApp(_BaseWindow):
         self.entry_new_name.delete(0, tk.END)
         self._refresh_peer_lists()
         self._sync_peers_with_engine()
+
+    def _apply_peer_rename(self, peer_id: str, new_name: str) -> bool:
+        clean_name = new_name.strip()
+        if not clean_name:
+            return False
+        updated = False
+        for peer in self.config_data.get("peers", []):
+            if peer.get("id") == peer_id:
+                peer["name"] = clean_name
+                updated = True
+                break
+        if not updated:
+            return False
+        save_config(self.config_data)
+        self._refresh_peer_lists()
+        self._sync_peers_with_engine()
+        for card in self.transfer_cards.values():
+            if card.peer_id == peer_id:
+                card.set_peer_name(clean_name)
+        return True
+
+    def _rename_peer(self, peer_id: str, current_name: str) -> None:
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Renommer l'appareil")
+        dialog.geometry("400x185")
+        dialog.resizable(False, False)
+        dialog.configure(fg_color=SURFACE)
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            dialog,
+            text=f"Nouveau nom pour {peer_id}",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(18, 6))
+
+        entry = ctk.CTkEntry(
+            dialog,
+            height=38,
+            fg_color=CARD_BG,
+            border_color=BORDER,
+        )
+        entry.insert(0, current_name)
+        entry.select_range(0, tk.END)
+        entry.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 14))
+        entry.focus_set()
+
+        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        btn_frame.grid(row=2, column=0, sticky="e", padx=20, pady=(0, 16))
+
+        def _confirm(event: Any = None) -> None:
+            new_name = entry.get().strip()
+            if not new_name:
+                messagebox.showwarning("Nom requis", "Veuillez saisir un nom pour cet appareil.", parent=dialog)
+                return
+            self._apply_peer_rename(peer_id, new_name)
+            dialog.destroy()
+
+        ctk.CTkButton(
+            btn_frame,
+            text="Annuler",
+            width=90,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            command=dialog.destroy,
+        ).grid(row=0, column=0, padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_frame,
+            text="Enregistrer",
+            width=110,
+            height=34,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=_confirm,
+        ).grid(row=0, column=1)
+
+        entry.bind("<Return>", _confirm)
 
     def _remove_peer(self, peer_id: str) -> None:
         self.config_data["peers"] = [
@@ -1449,6 +1891,19 @@ class NetDropApp(_BaseWindow):
 
             ctk.CTkButton(
                 drow,
+                text="Renommer",
+                width=82,
+                height=28,
+                fg_color=CARD_BG,
+                hover_color="#25344f",
+                border_width=1,
+                border_color=BORDER,
+                font=ctk.CTkFont(size=11),
+                command=lambda p=pid, n=pname: self._rename_peer(p, n),
+            ).grid(row=0, column=3, padx=(0, 6))
+
+            ctk.CTkButton(
+                drow,
                 text="Supprimer",
                 width=84,
                 height=28,
@@ -1456,7 +1911,7 @@ class NetDropApp(_BaseWindow):
                 hover_color="#991b1b",
                 font=ctk.CTkFont(size=11),
                 command=lambda p=pid: self._remove_peer(p),
-            ).grid(row=0, column=3, padx=(0, 10))
+            ).grid(row=0, column=4, padx=(0, 10))
 
     def _update_peer_status_ui(self, peer_id: str, online: bool) -> None:
         dot_color = GREEN if online else GRAY
@@ -1528,6 +1983,21 @@ class NetDropApp(_BaseWindow):
             self.entry_receive_dir.delete(0, tk.END)
             self.entry_receive_dir.insert(0, folder)
 
+    def _on_autostart_toggled(self) -> None:
+        desired = bool(self.var_launch_startup.get())
+        ok, msg = set_windows_autostart(desired)
+        if not ok:
+            self.var_launch_startup.set(is_windows_autostart_enabled())
+            self.lbl_settings_feedback.configure(text=msg, text_color=ORANGE)
+        else:
+            self.config_data["launch_at_startup"] = desired
+            save_config(self.config_data)
+            self.lbl_settings_feedback.configure(text=msg, text_color=GREEN)
+
+    def _on_auto_update_toggled(self) -> None:
+        self.config_data["auto_update"] = bool(self.var_auto_update.get())
+        save_config(self.config_data)
+
     def _save_settings(self) -> None:
         receive_dir = self.entry_receive_dir.get().strip()
         device_name = self.entry_device_name.get().strip() or socket.gethostname()
@@ -1551,7 +2021,11 @@ class NetDropApp(_BaseWindow):
         self.config_data["minimize_to_tray"] = bool(self.var_min_to_tray.get())
         self.config_data["notifications_enabled"] = bool(self.var_notifications.get())
         self.config_data["auto_disable_vpn"] = bool(self.var_auto_disable_vpn.get())
+        self.config_data["auto_update"] = bool(self.var_auto_update.get())
+        self.config_data["launch_at_startup"] = bool(self.var_launch_startup.get())
         save_config(self.config_data)
+
+        set_windows_autostart(bool(self.var_launch_startup.get()))
 
         self.engine.update_config(
             device_name=device_name,
@@ -1632,6 +2106,7 @@ class NetDropApp(_BaseWindow):
                     self.transfers_scroll,
                     transfer_id=tid,
                     direction=str(event.get("direction") or "send"),
+                    peer_id=str(event.get("peer_id") or ""),
                     peer_name=str(event.get("peer_name") or event.get("peer_id") or "PC"),
                     item_name=str(event.get("item_name") or "Fichier"),
                     total_bytes=int(event.get("total_bytes") or 0),
@@ -1656,6 +2131,14 @@ class NetDropApp(_BaseWindow):
 
         if etype == "update_check_result":
             self._handle_update_check_result(event)
+            return
+
+        if etype == "update_download_progress":
+            self._handle_update_download_progress(event)
+            return
+
+        if etype == "update_download_done":
+            self._handle_update_download_done(event)
             return
 
         if etype == "vpn_check_result":
@@ -1781,11 +2264,28 @@ class NetDropApp(_BaseWindow):
             self.vpn_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 4))
 
     # ------------------------------------------------------------------
-    # Vérificateur de mise à jour (GitHub Releases)
+    # Vérificateur & installateur de mise à jour (GitHub Releases)
     # ------------------------------------------------------------------
 
+    def _on_header_update_clicked(self) -> None:
+        if self._downloading_update:
+            return
+        if self._latest_release is not None:
+            self._start_or_open_update()
+        else:
+            self._check_for_updates(manual=True)
+
+    def _start_or_open_update(self) -> None:
+        if self._downloaded_update_path is not None and self._downloaded_update_path.exists():
+            self._apply_downloaded_update(self._downloaded_update_path, prompt_if_busy=True)
+            return
+        if self._latest_release is not None and self._latest_release.get("has_exe_asset"):
+            self._start_update_download(self._latest_release, auto=False)
+        else:
+            self._open_update_download()
+
     def _check_for_updates(self, manual: bool = False) -> None:
-        if self._checking_update:
+        if self._checking_update or self._downloading_update:
             return
         self._checking_update = True
         if manual:
@@ -1835,7 +2335,6 @@ class NetDropApp(_BaseWindow):
         self.btn_check_update.configure(state="normal", text="Vérifier les mises à jour")
 
         if not event.get("ok"):
-            # Hors ligne ou aucune release encore publiée : aucun blocage ni popup en vérification auto.
             if manual:
                 code = event.get("status_code")
                 if code == 404:
@@ -1849,6 +2348,17 @@ class NetDropApp(_BaseWindow):
         latest_ver = str(release.get("version") or "").strip()
         if latest_ver and is_newer_version(latest_ver, APP_VERSION):
             self._latest_release = release
+            self.btn_header_update.configure(
+                text=f"MAJ disponible : v{latest_ver}",
+                fg_color=GREEN,
+                hover_color="#16a34a",
+                border_color=GREEN,
+                text_color="#052e16",
+                width=165,
+            )
+            self.btn_install_update.configure(text=f"Installer v{latest_ver}")
+            self.btn_install_update.grid(row=0, column=0)
+            self.btn_banner_install.configure(text=f"Installer v{latest_ver}")
             self.lbl_banner_text.configure(
                 text=f"Nouvelle version disponible : NetDrop v{latest_ver} (installée : v{APP_VERSION})"
             )
@@ -1862,20 +2372,184 @@ class NetDropApp(_BaseWindow):
                     title="NetDrop — Mise à jour disponible",
                     message=f"La version v{latest_ver} est disponible sur GitHub.",
                 )
-            if manual:
+
+            if self.config_data.get("auto_update", True) and release.get("has_exe_asset"):
+                self._start_update_download(release, auto=not manual)
+            elif manual:
                 open_now = messagebox.askyesno(
                     "Mise à jour disponible",
                     f"NetDrop v{latest_ver} est disponible (version actuelle : v{APP_VERSION}).\n\n"
-                    "Voulez-vous ouvrir la page de téléchargement ?",
+                    "Voulez-vous télécharger et installer la mise à jour ?",
                 )
                 if open_now:
-                    self._open_update_download()
+                    self._start_or_open_update()
         else:
+            self._latest_release = None
+            self.btn_header_update.configure(
+                text=f"v{APP_VERSION} • MAJ",
+                fg_color=CARD_BG,
+                hover_color="#25344f",
+                border_color=BORDER,
+                text_color=TEXT_SECONDARY,
+                width=112,
+            )
+            self.btn_install_update.grid_forget()
             if manual:
                 self.lbl_update_status.configure(
                     text=f"NetDrop est à jour (v{APP_VERSION}) ✓",
                     text_color=GREEN,
                 )
+
+    def _start_update_download(self, release: dict[str, Any], auto: bool = False) -> None:
+        if self._downloading_update:
+            return
+        url = str(release.get("download_url") or "")
+        version = str(release.get("version") or "").strip()
+        expected_size = int(release.get("asset_size") or 0)
+        if not url or not version:
+            self._open_update_page()
+            return
+
+        self._downloading_update = True
+        self.btn_check_update.configure(state="disabled")
+        self.btn_install_update.configure(state="disabled", text="Téléchargement...")
+        self.btn_banner_install.configure(state="disabled", text="Téléchargement...")
+        self.btn_header_update.configure(text="MAJ : 0%")
+        self.update_progress_bar.set(0.0)
+        self.update_progress_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 8))
+        self.banner_progress.set(0.0)
+        self.banner_progress.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14, pady=(0, 8))
+        self.lbl_update_status.configure(
+            text=f"Téléchargement de NetDrop v{version}...",
+            text_color=CYAN,
+        )
+
+        last_pct = [-1]
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            pct = int(downloaded * 100 / total) if total > 0 else 0
+            if pct != last_pct[0] or downloaded == total:
+                last_pct[0] = pct
+                self.event_queue.put(
+                    {
+                        "type": "update_download_progress",
+                        "downloaded": downloaded,
+                        "total": total,
+                        "pct": pct,
+                        "version": version,
+                    }
+                )
+
+        def _worker() -> None:
+            try:
+                path = download_update_exe(
+                    download_url=url,
+                    version=version,
+                    expected_size=expected_size,
+                    progress_cb=_on_progress,
+                )
+                self.event_queue.put(
+                    {
+                        "type": "update_download_done",
+                        "ok": True,
+                        "path": str(path),
+                        "version": version,
+                        "auto": auto,
+                    }
+                )
+            except Exception as exc:
+                self.event_queue.put(
+                    {
+                        "type": "update_download_done",
+                        "ok": False,
+                        "error": str(exc),
+                        "version": version,
+                        "auto": auto,
+                    }
+                )
+
+        threading.Thread(target=_worker, name="NetDropUpdateDL", daemon=True).start()
+
+    def _handle_update_download_progress(self, event: dict[str, Any]) -> None:
+        downloaded = int(event.get("downloaded") or 0)
+        total = int(event.get("total") or 0)
+        pct = max(0, min(100, int(event.get("pct") or 0)))
+        version = str(event.get("version") or "")
+        frac = (downloaded / total) if total > 0 else 0.0
+        self.update_progress_bar.set(frac)
+        self.banner_progress.set(frac)
+        self.btn_header_update.configure(text=f"MAJ : {pct}%")
+        if total > 0:
+            self.lbl_update_status.configure(
+                text=f"Téléchargement v{version} : {pct}% ({format_bytes(downloaded)} / {format_bytes(total)})",
+                text_color=CYAN,
+            )
+        else:
+            self.lbl_update_status.configure(
+                text=f"Téléchargement v{version} : {format_bytes(downloaded)}",
+                text_color=CYAN,
+            )
+
+    def _handle_update_download_done(self, event: dict[str, Any]) -> None:
+        self._downloading_update = False
+        version = str(event.get("version") or "")
+        self.btn_check_update.configure(state="normal")
+        self.btn_install_update.configure(state="normal", text=f"Installer v{version}")
+        self.btn_banner_install.configure(state="normal", text=f"Installer v{version}")
+
+        if not event.get("ok"):
+            self.update_progress_bar.grid_forget()
+            self.banner_progress.grid_forget()
+            self.btn_header_update.configure(text=f"MAJ disponible : v{version}")
+            err = str(event.get("error") or "Erreur réseau")
+            self.lbl_update_status.configure(
+                text=f"Échec du téléchargement v{version} : {err}",
+                text_color=ORANGE,
+            )
+            return
+
+        new_exe = Path(str(event.get("path")))
+        self._downloaded_update_path = new_exe
+        self.update_progress_bar.set(1.0)
+        self.banner_progress.set(1.0)
+        self.lbl_update_status.configure(
+            text=f"NetDrop v{version} téléchargé et vérifié. Prêt à installer !",
+            text_color=GREEN,
+        )
+        self.btn_header_update.configure(text=f"Installer v{version}")
+        self._apply_downloaded_update(new_exe, prompt_if_busy=True)
+
+    def _apply_downloaded_update(self, new_exe: Path, prompt_if_busy: bool = True) -> None:
+        if not getattr(sys, "frozen", False):
+            # En mode développement Python, on n'écrase jamais python.exe
+            self.lbl_update_status.configure(
+                text=f"Mode dev : exécutable prêt dans {new_exe}",
+                text_color=GREEN,
+            )
+            open_in_explorer(str(new_exe))
+            return
+
+        if self.engine.has_active_transfers():
+            self.lbl_update_status.configure(
+                text="Mise à jour prête — terminez vos transferts puis cliquez sur « Installer ».",
+                text_color=CYAN,
+            )
+            if prompt_if_busy and self.config_data.get("notifications_enabled", True):
+                self._notify(
+                    title="NetDrop — Mise à jour prête",
+                    message="Cliquez sur « Installer » une fois vos transferts terminés.",
+                )
+            return
+
+        try:
+            relaunch_args = [a for a in sys.argv[1:] if a]
+            launch_windows_self_update(new_exe, relaunch_args=relaunch_args)
+            self.shutdown()
+        except Exception as exc:
+            self.lbl_update_status.configure(
+                text=f"Impossible de lancer la mise à jour : {exc}",
+                text_color=RED,
+            )
 
     def _open_update_download(self) -> None:
         url = (
@@ -1931,9 +2605,15 @@ class NetDropApp(_BaseWindow):
 
     def _show_window(self) -> None:
         self.deiconify()
-        self.lift()
         try:
+            self.state("normal")
+        except Exception:
+            pass
+        try:
+            self.attributes("-topmost", True)
+            self.lift()
             self.focus_force()
+            self.after(150, lambda: self.attributes("-topmost", False))
         except Exception:
             pass
 

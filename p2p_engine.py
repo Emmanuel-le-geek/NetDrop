@@ -643,6 +643,8 @@ class P2PEngine:
         self._peer_names: dict[str, str] = {}
         self._outgoing: dict[str, _OutgoingTransfer] = {}
         self._incoming: dict[str, _IncomingTransfer] = {}
+        self._peer_send_queues: dict[str, asyncio.Queue[_OutgoingTransfer]] = {}
+        self._peer_send_workers: dict[str, asyncio.Task[None]] = {}
         self._signaling_task: Optional[asyncio.Task[None]] = None
 
     # ------------------------------------------------------------------
@@ -726,8 +728,20 @@ class P2PEngine:
         peer_ids: list[str],
         peer_names: Optional[dict[str, str]] = None,
     ) -> list[str]:
-        """Lance l'envoi simultané (1 vers N) d'un fichier, de fichiers ou d'un dossier."""
-        manifest = build_manifest(paths)
+        """Lance l'envoi simultané (1 vers N) avec file séquentielle par destinataire et ID unique par fichier/dossier."""
+        clean_paths: list[str] = []
+        seen_paths: set[str] = set()
+        for raw in paths:
+            if not raw:
+                continue
+            resolved = str(Path(raw).expanduser().resolve())
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                clean_paths.append(resolved)
+        if not clean_paths:
+            raise ValueError("Aucun fichier ou dossier sélectionné.")
+
+        manifests = [build_manifest([p]) for p in clean_paths]
         unique_peers = list(dict.fromkeys([p.strip() for p in peer_ids if p and p.strip() != self.device_id]))
         if not unique_peers:
             raise ValueError("Sélectionnez au moins un PC destinataire.")
@@ -736,17 +750,22 @@ class P2PEngine:
 
         transfer_ids: list[str] = []
         for pid in unique_peers:
-            tid = uuid.uuid4().hex
             display_name = (peer_names or {}).get(pid) or self._peer_names.get(pid) or pid
-            tx = _OutgoingTransfer(
-                transfer_id=tid,
-                peer_id=pid,
-                peer_name=display_name,
-                manifest=manifest,
-            )
-            transfer_ids.append(tid)
-            self._loop.call_soon_threadsafe(self._start_outgoing_task, tx)
+            for manifest in manifests:
+                tid = uuid.uuid4().hex
+                tx = _OutgoingTransfer(
+                    transfer_id=tid,
+                    peer_id=pid,
+                    peer_name=display_name,
+                    manifest=manifest,
+                )
+                transfer_ids.append(tid)
+                self._loop.call_soon_threadsafe(self._enqueue_outgoing_transfer, tx)
         return transfer_ids
+
+    def has_active_transfers(self) -> bool:
+        """Retourne True si au moins un transfert sortant ou entrant est en cours ou en attente."""
+        return bool(self._outgoing or self._incoming)
 
     def cancel_transfer(self, transfer_id: str) -> None:
         """Annule un transfert sortant ou entrant."""
@@ -809,6 +828,10 @@ class P2PEngine:
         try:
             for tid in list(self._outgoing.keys()):
                 await self._cancel_transfer_async(tid, notify_peer=False)
+            for worker in list(self._peer_send_workers.values()):
+                worker.cancel()
+            self._peer_send_workers.clear()
+            self._peer_send_queues.clear()
             for tid in list(self._incoming.keys()):
                 inc = self._incoming.pop(tid, None)
                 if inc is not None:
@@ -1173,8 +1196,18 @@ class P2PEngine:
     # Côté Expéditeur (1 vers N)
     # ------------------------------------------------------------------
 
-    def _start_outgoing_task(self, tx: _OutgoingTransfer) -> None:
+    def _enqueue_outgoing_transfer(self, tx: _OutgoingTransfer) -> None:
         self._outgoing[tx.transfer_id] = tx
+        queue = self._peer_send_queues.get(tx.peer_id)
+        worker = self._peer_send_workers.get(tx.peer_id)
+        worker_alive = worker is not None and not worker.done()
+        already_busy = worker_alive and (queue is not None and not queue.empty() or any(
+            other.peer_id == tx.peer_id and other.transfer_id != tx.transfer_id
+            for other in self._outgoing.values()
+        ))
+        initial_status = "queued" if already_busy else "connecting"
+        tx.status = initial_status
+
         self._emit_transfer_progress(
             transfer_id=tx.transfer_id,
             direction="send",
@@ -1186,9 +1219,68 @@ class P2PEngine:
             transferred_bytes=0,
             speed_mbps=0.0,
             eta_seconds=None,
-            status="connecting",
+            status=initial_status,
         )
-        tx.task = asyncio.create_task(self._run_outgoing_transfer(tx))
+
+        if queue is None:
+            queue = asyncio.Queue()
+            self._peer_send_queues[tx.peer_id] = queue
+        queue.put_nowait(tx)
+
+        if not worker_alive:
+            self._peer_send_workers[tx.peer_id] = asyncio.create_task(self._peer_send_worker(tx.peer_id))
+
+    async def _peer_send_worker(self, peer_id: str) -> None:
+        """Exécute les transferts d'un même destinataire séquentiellement avec isolation des erreurs."""
+        queue = self._peer_send_queues.get(peer_id)
+        if queue is None:
+            return
+        try:
+            while True:
+                try:
+                    tx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                if tx.cancel_event.is_set() or tx.transfer_id not in self._outgoing:
+                    continue
+
+                tx.status = "connecting"
+                self._emit_transfer_progress(
+                    transfer_id=tx.transfer_id,
+                    direction="send",
+                    peer_id=tx.peer_id,
+                    peer_name=tx.peer_name,
+                    item_name=tx.manifest["root_name"],
+                    is_folder=tx.manifest["is_folder"],
+                    total_bytes=int(tx.manifest["total_bytes"]),
+                    transferred_bytes=0,
+                    speed_mbps=0.0,
+                    eta_seconds=None,
+                    status="connecting",
+                )
+
+                task = asyncio.create_task(self._run_outgoing_transfer(tx))
+                tx.task = task
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    # Si l'arrêt global ferme le worker, propager ; si seul ce transfert est annulé, continuer la file.
+                    if self._stop_event is not None and self._stop_event.is_set():
+                        raise
+                    if not tx.cancel_event.is_set():
+                        raise
+                except Exception as exc:
+                    logger.warning("Transfert %s échoué (la file continue): %s", tx.transfer_id, exc)
+                finally:
+                    tx.task = None
+        finally:
+            self._peer_send_workers.pop(peer_id, None)
+            if queue.empty():
+                self._peer_send_queues.pop(peer_id, None)
+            elif self._stop_event is None or not self._stop_event.is_set():
+                # Si un élément est arrivé juste à la sortie du worker, relancer immédiatement.
+                self._peer_send_workers[peer_id] = asyncio.create_task(self._peer_send_worker(peer_id))
 
     async def _run_outgoing_transfer(self, tx: _OutgoingTransfer) -> None:
         total_bytes = int(tx.manifest["total_bytes"])
@@ -2128,14 +2220,31 @@ class P2PEngine:
         tx = self._outgoing.get(transfer_id)
         if tx is not None:
             tx.cancel_event.set()
+            if tx.task is None:
+                # Encore en file d'attente : annulation immédiate sans perturber les autres fichiers.
+                tx.status = "cancelled"
+                self._outgoing.pop(transfer_id, None)
+                self._emit_transfer_progress(
+                    transfer_id=tx.transfer_id,
+                    direction="send",
+                    peer_id=tx.peer_id,
+                    peer_name=tx.peer_name,
+                    item_name=tx.manifest["root_name"],
+                    is_folder=tx.manifest["is_folder"],
+                    total_bytes=int(tx.manifest["total_bytes"]),
+                    transferred_bytes=0,
+                    speed_mbps=0.0,
+                    eta_seconds=None,
+                    status="cancelled",
+                )
+                return
             if notify_peer:
                 if tx.channel is not None:
                     self._safe_dc_send(tx.channel, {"type": "cancel", "transfer_id": transfer_id})
                 await self._send_signaling(
                     {"type": "cancel", "to": tx.peer_id, "transfer_id": transfer_id}
                 )
-            if tx.task is not None:
-                tx.task.cancel()
+            tx.task.cancel()
             await self._close_pc(tx.pc)
             return
 
