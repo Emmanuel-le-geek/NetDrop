@@ -7,6 +7,7 @@ autres PC à travers Internet sans aucun stockage serveur.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 import os
@@ -21,7 +22,6 @@ import threading
 import tkinter as tk
 import urllib.error
 import urllib.request
-import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Optional
@@ -47,6 +47,7 @@ from p2p_engine import (
     P2PEngine,
     add_windows_firewall_rules,
     detect_active_vpn_adapters,
+    is_windows_admin,
 )
 
 logger = logging.getLogger("netdrop.app")
@@ -54,7 +55,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -162,6 +163,20 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
     }
 
 
+def is_dir_writable(directory: Path) -> bool:
+    """Vérifie les droits réels d'écriture NTFS dans `directory` (ex: Program Files)."""
+    try:
+        if not directory.exists() or not directory.is_dir():
+            return False
+        probe = directory / f".netdrop_write_probe_{os.getpid()}.tmp"
+        with probe.open("wb") as fh:
+            fh.write(b"ok")
+        probe.unlink(missing_ok=True)
+        return True
+    except (PermissionError, OSError):
+        return False
+
+
 def download_update_exe(
     download_url: str,
     version: str,
@@ -169,7 +184,7 @@ def download_update_exe(
     progress_cb: Optional[Any] = None,
     timeout: float = 30.0,
 ) -> Path:
-    """Télécharge le nouvel exécutable NetDrop.exe dans un fichier temporaire et vérifie son intégrité."""
+    """Télécharge le nouvel exécutable NetDrop.exe dans %TEMP% et vérifie son intégrité."""
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", version.strip()) or "latest"
     tmp_dir = Path(tempfile.gettempdir())
     part_path = tmp_dir / f"NetDrop_update_{safe_ver}.exe.part"
@@ -202,9 +217,9 @@ def download_update_exe(
 
         if downloaded <= 0:
             raise ValueError("Le fichier téléchargé est vide.")
-        if expected_size > 0 and downloaded != expected_size:
+        if expected_size > 0 and downloaded < expected_size:
             raise ValueError(f"Téléchargement incomplet ({downloaded} / {expected_size} octets).")
-        if header_len > 0 and downloaded != header_len:
+        if header_len > 0 and downloaded < header_len:
             raise ValueError(f"Téléchargement incomplet ({downloaded} / {header_len} octets).")
         with part_path.open("rb") as fh:
             magic = fh.read(2)
@@ -224,58 +239,95 @@ def build_update_bat_script(
     current_exe: Path,
     pid: int,
     relaunch_args: Optional[list[str]] = None,
+    relaunch: bool = True,
 ) -> str:
-    """Construit le script batch temporaire attendant la fermeture, remplaçant l'exe et relançant NetDrop."""
+    """Construit %TEMP%\\netdrop_updater.bat (support espaces/accents, 10 tentatives, auto-suppression)."""
     args_str = " ".join(
         f'"{a}"' if " " in a else a for a in (relaunch_args or []) if a
     )
-    relaunch_cmd = f'start "" "{current_exe}" {args_str}'.rstrip()
+    relaunch_line = (
+        f'start "" "%TARGET_EXE%" {args_str}'.rstrip()
+        if relaunch
+        else "REM relance désactivée (mode test)"
+    )
     return (
         "@echo off\r\n"
+        "chcp 65001 >NUL\r\n"
         "setlocal\r\n"
         f'set "NEW_EXE={new_exe}"\r\n'
         f'set "TARGET_EXE={current_exe}"\r\n'
         f"set TARGET_PID={int(pid)}\r\n"
-        "set /a TRIES=0\r\n"
+        "set /a WAIT_TRIES=0\r\n"
         ":WAIT_LOOP\r\n"
-        "tasklist /FI \"PID eq %TARGET_PID%\" 2>NUL | find \"%TARGET_PID%\" >NUL\r\n"
+        'tasklist /FI "PID eq %TARGET_PID%" 2>NUL | find "%TARGET_PID%" >NUL\r\n'
         "if errorlevel 1 goto REPLACE\r\n"
-        "set /a TRIES+=1\r\n"
-        "if %TRIES% GEQ 40 goto REPLACE\r\n"
-        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "set /a WAIT_TRIES+=1\r\n"
+        "if %WAIT_TRIES% GEQ 30 goto REPLACE\r\n"
+        "timeout /t 1 /nobreak >NUL 2>&1 || ping -n 2 127.0.0.1 >NUL\r\n"
         "goto WAIT_LOOP\r\n"
         ":REPLACE\r\n"
-        "set /a MTRIES=0\r\n"
+        "set /a MOVE_TRIES=0\r\n"
         ":MOVE_LOOP\r\n"
         'move /Y "%NEW_EXE%" "%TARGET_EXE%" >NUL 2>&1\r\n'
         "if not errorlevel 1 goto RELAUNCH\r\n"
-        "set /a MTRIES+=1\r\n"
-        "if %MTRIES% GEQ 15 goto CLEANUP\r\n"
-        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "set /a MOVE_TRIES+=1\r\n"
+        "if %MOVE_TRIES% GEQ 10 goto CLEANUP\r\n"
+        "timeout /t 1 /nobreak >NUL 2>&1 || ping -n 2 127.0.0.1 >NUL\r\n"
         "goto MOVE_LOOP\r\n"
         ":RELAUNCH\r\n"
-        f"{relaunch_cmd}\r\n"
+        f"{relaunch_line}\r\n"
         ":CLEANUP\r\n"
-        'del /F /Q "%~f0"\r\n'
+        'if exist "%NEW_EXE%" del /F /Q "%NEW_EXE%" >NUL 2>&1\r\n'
+        '(goto) 2>nul & del /F /Q "%~f0"\r\n'
     )
 
 
 def launch_windows_self_update(
     new_exe: Path,
     relaunch_args: Optional[list[str]] = None,
-) -> Path:
-    """Lance le script batch détaché pour remplacer NetDrop.exe après fermeture."""
+) -> tuple[bool, str, Path]:
+    """Lance %TEMP%\\netdrop_updater.bat détaché sans console (avec élévation UAC si dossier protégé)."""
     current_exe = Path(sys.executable).resolve()
-    bat_path = Path(tempfile.gettempdir()) / f"netdrop_updater_{os.getpid()}.bat"
-    script = build_update_bat_script(new_exe.resolve(), current_exe, os.getpid(), relaunch_args)
+    bat_path = Path(tempfile.gettempdir()) / "netdrop_updater.bat"
+    if not getattr(sys, "frozen", False):
+        return False, "Auto-remplacement actif uniquement dans la version compilée NetDrop.exe.", bat_path
+
+    script = build_update_bat_script(new_exe.resolve(), current_exe, os.getpid(), relaunch_args, relaunch=True)
     bat_path.write_text(script, encoding="utf-8")
+
+    needs_elevation = not is_dir_writable(current_exe.parent) and not is_windows_admin()
+    if needs_elevation:
+        if sys.platform != "win32":
+            bat_path.unlink(missing_ok=True)
+            return False, "Droits d'écriture insuffisants dans le dossier d'installation.", bat_path
+        try:
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                "cmd.exe",
+                f'/C "{bat_path}"',
+                None,
+                0,  # SW_HIDE
+            )
+            if int(ret) <= 32:
+                bat_path.unlink(missing_ok=True)
+                return (
+                    False,
+                    "Droits administrateur requis pour remplacer NetDrop.exe dans ce dossier (élévation annulée).",
+                    bat_path,
+                )
+            return True, "Élévation administrateur acceptée, mise à jour lancée.", bat_path
+        except Exception as exc:
+            bat_path.unlink(missing_ok=True)
+            return False, f"Impossible de demander l'élévation administrateur : {exc}", bat_path
+
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
         ["cmd.exe", "/C", str(bat_path)],
         creationflags=flags,
         close_fds=True,
     )
-    return bat_path
+    return True, "Script de mise à jour lancé.", bat_path
 
 
 def get_autostart_command() -> str:
@@ -627,6 +679,139 @@ class TransferCard(ctk.CTkFrame):
         self.lbl_title.configure(text=f"{arrow} {new_name}  •  {self.item_name}")
 
 
+class UpdateDialog(ctk.CTkToplevel):
+    """Fenêtre modale moderne intégrée pour afficher les notes de version et suivre la mise à jour."""
+
+    def __init__(
+        self,
+        master: Any,
+        release: dict[str, Any],
+        current_version: str,
+        on_update_now: Any,
+        on_close: Any,
+    ) -> None:
+        super().__init__(master)
+        self._on_update_now = on_update_now
+        self._on_close = on_close
+
+        version = str(release.get("version") or "?")
+        size_bytes = int(release.get("asset_size") or 0)
+        notes = str(release.get("notes") or "").strip() or "Aucune note de version fournie."
+        size_label = f"  •  {format_bytes(size_bytes)}" if size_bytes > 0 else ""
+
+        self.title(f"Mise à jour NetDrop v{version}")
+        self.geometry("520x420")
+        self.minsize(460, 360)
+        self.configure(fg_color=SURFACE)
+        self.transient(master)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            self,
+            text=f"Nouvelle version disponible : v{version}",
+            font=ctk.CTkFont(size=18, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=22, pady=(20, 2))
+
+        ctk.CTkLabel(
+            self,
+            text=f"Installée : v{current_version}  →  Nouvelle : v{version}{size_label}",
+            font=ctk.CTkFont(size=12),
+            text_color=CYAN,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=22, pady=(0, 12))
+
+        self.txt_notes = ctk.CTkTextbox(
+            self,
+            fg_color=CARD_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+            wrap="word",
+        )
+        self.txt_notes.insert("1.0", notes)
+        self.txt_notes.configure(state="disabled")
+        self.txt_notes.grid(row=2, column=0, sticky="nsew", padx=22, pady=(0, 12))
+
+        self.progress = ctk.CTkProgressBar(
+            self,
+            height=10,
+            corner_radius=5,
+            fg_color="#0f172a",
+            progress_color=GREEN,
+        )
+        self.progress.set(0.0)
+        self.progress.grid(row=3, column=0, sticky="ew", padx=22, pady=(0, 4))
+
+        self.lbl_status = ctk.CTkLabel(
+            self,
+            text="Prêt à télécharger et installer directement dans NetDrop.",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_status.grid(row=4, column=0, sticky="w", padx=22, pady=(0, 12))
+
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.grid(row=5, column=0, sticky="e", padx=22, pady=(0, 18))
+
+        self.btn_later = ctk.CTkButton(
+            btn_row,
+            text="Plus tard",
+            width=100,
+            height=36,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            command=self._handle_close,
+        )
+        self.btn_later.grid(row=0, column=0, padx=(0, 8))
+
+        self.btn_update = ctk.CTkButton(
+            btn_row,
+            text="Mettre à jour maintenant",
+            width=195,
+            height=36,
+            fg_color=GREEN,
+            hover_color="#16a34a",
+            text_color="#052e16",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_update_now,
+        )
+        self.btn_update.grid(row=0, column=1)
+
+        self.protocol("WM_DELETE_WINDOW", self._handle_close)
+
+    def _handle_close(self) -> None:
+        try:
+            self._on_close()
+        finally:
+            self.destroy()
+
+    def set_progress(self, downloaded: int, total: int, pct: int) -> None:
+        frac = (downloaded / total) if total > 0 else 0.0
+        self.progress.set(max(0.0, min(1.0, frac)))
+        if total > 0:
+            self.lbl_status.configure(
+                text=f"Téléchargement : {pct}%  ({format_bytes(downloaded)} / {format_bytes(total)})",
+                text_color=CYAN,
+            )
+        else:
+            self.lbl_status.configure(
+                text=f"Téléchargement : {format_bytes(downloaded)}",
+                text_color=CYAN,
+            )
+        self.btn_update.configure(state="disabled", text=f"Téléchargement {pct}%...")
+
+    def set_status(self, text: str, color: str = TEXT_SECONDARY, busy: bool = False, btn_text: str = "Mettre à jour maintenant") -> None:
+        self.lbl_status.configure(text=text, text_color=color)
+        self.btn_update.configure(state="disabled" if busy else "normal", text=btn_text)
+
+
 class NetDropApp(_BaseWindow):
     """Fenêtre principale CustomTkinter de NetDrop."""
 
@@ -655,6 +840,7 @@ class NetDropApp(_BaseWindow):
         self._downloading_update = False
         self._latest_release: Optional[dict[str, Any]] = None
         self._downloaded_update_path: Optional[Path] = None
+        self._update_dialog: Optional[UpdateDialog] = None
         self._checking_vpn = False
         self._configuring_firewall = False
         self._active_vpns: list[dict[str, str]] = []
@@ -798,8 +984,8 @@ class NetDropApp(_BaseWindow):
 
         self.btn_banner_install = ctk.CTkButton(
             self.update_banner,
-            text="Installer",
-            width=108,
+            text="Mettre à jour maintenant",
+            width=168,
             height=28,
             fg_color=GREEN,
             hover_color="#16a34a",
@@ -819,7 +1005,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
             font=ctk.CTkFont(size=11),
-            command=self._open_update_page,
+            command=self._open_update_dialog,
         ).grid(row=0, column=2, padx=4, pady=6)
 
         ctk.CTkButton(
@@ -2268,12 +2454,35 @@ class NetDropApp(_BaseWindow):
     # ------------------------------------------------------------------
 
     def _on_header_update_clicked(self) -> None:
-        if self._downloading_update:
-            return
         if self._latest_release is not None:
-            self._start_or_open_update()
-        else:
+            self._open_update_dialog()
+        elif not self._downloading_update:
             self._check_for_updates(manual=True)
+
+    def _open_update_dialog(self) -> None:
+        if self._latest_release is None:
+            self._check_for_updates(manual=True)
+            return
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.deiconify()
+            self._update_dialog.lift()
+            self._update_dialog.focus_force()
+            return
+        self._update_dialog = UpdateDialog(
+            self,
+            release=self._latest_release,
+            current_version=APP_VERSION,
+            on_update_now=self._start_or_open_update,
+            on_close=lambda: setattr(self, "_update_dialog", None),
+        )
+        if self._downloaded_update_path is not None and self._downloaded_update_path.exists():
+            self._update_dialog.progress.set(1.0)
+            self._update_dialog.set_status(
+                "Mise à jour téléchargée et vérifiée. Prête à être installée.",
+                color=GREEN,
+                busy=False,
+                btn_text="Mettre à jour maintenant",
+            )
 
     def _start_or_open_update(self) -> None:
         if self._downloaded_update_path is not None and self._downloaded_update_path.exists():
@@ -2282,7 +2491,10 @@ class NetDropApp(_BaseWindow):
         if self._latest_release is not None and self._latest_release.get("has_exe_asset"):
             self._start_update_download(self._latest_release, auto=False)
         else:
-            self._open_update_download()
+            self.lbl_update_status.configure(
+                text="Aucun exécutable NetDrop.exe disponible dans cette release.",
+                text_color=ORANGE,
+            )
 
     def _check_for_updates(self, manual: bool = False) -> None:
         if self._checking_update or self._downloading_update:
@@ -2346,7 +2558,7 @@ class NetDropApp(_BaseWindow):
 
         release = event.get("release") or {}
         latest_ver = str(release.get("version") or "").strip()
-        if latest_ver and is_newer_version(latest_ver, APP_VERSION):
+        if latest_ver and is_newer_version(latest_ver, APP_VERSION) and release.get("has_exe_asset"):
             self._latest_release = release
             self.btn_header_update.configure(
                 text=f"MAJ disponible : v{latest_ver}",
@@ -2358,7 +2570,7 @@ class NetDropApp(_BaseWindow):
             )
             self.btn_install_update.configure(text=f"Installer v{latest_ver}")
             self.btn_install_update.grid(row=0, column=0)
-            self.btn_banner_install.configure(text=f"Installer v{latest_ver}")
+            self.btn_banner_install.configure(text="Mettre à jour maintenant")
             self.lbl_banner_text.configure(
                 text=f"Nouvelle version disponible : NetDrop v{latest_ver} (installée : v{APP_VERSION})"
             )
@@ -2370,19 +2582,13 @@ class NetDropApp(_BaseWindow):
             if self.state() == "withdrawn" and self.config_data.get("notifications_enabled", True):
                 self._notify(
                     title="NetDrop — Mise à jour disponible",
-                    message=f"La version v{latest_ver} est disponible sur GitHub.",
+                    message=f"La version v{latest_ver} est disponible et prête à être installée.",
                 )
 
-            if self.config_data.get("auto_update", True) and release.get("has_exe_asset"):
+            if self.config_data.get("auto_update", True):
                 self._start_update_download(release, auto=not manual)
             elif manual:
-                open_now = messagebox.askyesno(
-                    "Mise à jour disponible",
-                    f"NetDrop v{latest_ver} est disponible (version actuelle : v{APP_VERSION}).\n\n"
-                    "Voulez-vous télécharger et installer la mise à jour ?",
-                )
-                if open_now:
-                    self._start_or_open_update()
+                self._open_update_dialog()
         else:
             self._latest_release = None
             self.btn_header_update.configure(
@@ -2407,7 +2613,10 @@ class NetDropApp(_BaseWindow):
         version = str(release.get("version") or "").strip()
         expected_size = int(release.get("asset_size") or 0)
         if not url or not version:
-            self._open_update_page()
+            self.lbl_update_status.configure(
+                text="URL de téléchargement introuvable dans la release GitHub.",
+                text_color=ORANGE,
+            )
             return
 
         self._downloading_update = True
@@ -2489,85 +2698,81 @@ class NetDropApp(_BaseWindow):
                 text=f"Téléchargement v{version} : {format_bytes(downloaded)}",
                 text_color=CYAN,
             )
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.set_progress(downloaded, total, pct)
 
     def _handle_update_download_done(self, event: dict[str, Any]) -> None:
         self._downloading_update = False
         version = str(event.get("version") or "")
         self.btn_check_update.configure(state="normal")
         self.btn_install_update.configure(state="normal", text=f"Installer v{version}")
-        self.btn_banner_install.configure(state="normal", text=f"Installer v{version}")
+        self.btn_banner_install.configure(state="normal", text="Mettre à jour maintenant")
 
         if not event.get("ok"):
             self.update_progress_bar.grid_forget()
             self.banner_progress.grid_forget()
             self.btn_header_update.configure(text=f"MAJ disponible : v{version}")
             err = str(event.get("error") or "Erreur réseau")
-            self.lbl_update_status.configure(
-                text=f"Échec du téléchargement v{version} : {err}",
-                text_color=ORANGE,
-            )
+            msg = f"Échec du téléchargement v{version} : {err}"
+            self.lbl_update_status.configure(text=msg, text_color=ORANGE)
+            if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                self._update_dialog.progress.set(0.0)
+                self._update_dialog.set_status(msg, color=ORANGE, busy=False, btn_text="Réessayer")
             return
 
         new_exe = Path(str(event.get("path")))
         self._downloaded_update_path = new_exe
         self.update_progress_bar.set(1.0)
         self.banner_progress.set(1.0)
-        self.lbl_update_status.configure(
-            text=f"NetDrop v{version} téléchargé et vérifié. Prêt à installer !",
-            text_color=GREEN,
-        )
+        msg = f"NetDrop v{version} téléchargé et vérifié. Prêt à installer !"
+        self.lbl_update_status.configure(text=msg, text_color=GREEN)
         self.btn_header_update.configure(text=f"Installer v{version}")
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.progress.set(1.0)
+            self._update_dialog.set_status(msg, color=GREEN, busy=False, btn_text="Mettre à jour maintenant")
         self._apply_downloaded_update(new_exe, prompt_if_busy=True)
 
     def _apply_downloaded_update(self, new_exe: Path, prompt_if_busy: bool = True) -> None:
         if not getattr(sys, "frozen", False):
             # En mode développement Python, on n'écrase jamais python.exe
-            self.lbl_update_status.configure(
-                text=f"Mode dev : exécutable prêt dans {new_exe}",
-                text_color=GREEN,
-            )
-            open_in_explorer(str(new_exe))
+            msg = f"Mode dev : exécutable vérifié prêt dans {new_exe}"
+            self.lbl_update_status.configure(text=msg, text_color=GREEN)
+            if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                self._update_dialog.set_status(msg, color=GREEN, busy=False, btn_text="Fermer")
             return
 
         if self.engine.has_active_transfers():
-            self.lbl_update_status.configure(
-                text="Mise à jour prête — terminez vos transferts puis cliquez sur « Installer ».",
-                text_color=CYAN,
-            )
+            msg = "Mise à jour prête — terminez vos transferts puis cliquez sur « Mettre à jour maintenant »."
+            self.lbl_update_status.configure(text=msg, text_color=CYAN)
+            if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                self._update_dialog.set_status(msg, color=CYAN, busy=False, btn_text="Mettre à jour maintenant")
             if prompt_if_busy and self.config_data.get("notifications_enabled", True):
                 self._notify(
                     title="NetDrop — Mise à jour prête",
-                    message="Cliquez sur « Installer » une fois vos transferts terminés.",
+                    message="Cliquez sur « Mettre à jour maintenant » une fois vos transferts terminés.",
                 )
             return
 
         try:
             relaunch_args = [a for a in sys.argv[1:] if a]
-            launch_windows_self_update(new_exe, relaunch_args=relaunch_args)
+            ok, msg, _ = launch_windows_self_update(new_exe, relaunch_args=relaunch_args)
+            if not ok:
+                self.lbl_update_status.configure(text=msg, text_color=ORANGE)
+                if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                    self._update_dialog.set_status(msg, color=ORANGE, busy=False, btn_text="Réessayer")
+                return
             self.shutdown()
         except Exception as exc:
-            self.lbl_update_status.configure(
-                text=f"Impossible de lancer la mise à jour : {exc}",
-                text_color=RED,
-            )
+            msg = f"Impossible de lancer la mise à jour : {exc}"
+            self.lbl_update_status.configure(text=msg, text_color=RED)
+            if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                self._update_dialog.set_status(msg, color=RED, busy=False, btn_text="Réessayer")
 
     def _open_update_download(self) -> None:
-        url = (
-            self._latest_release.get("download_url")
-            if self._latest_release
-            else GITHUB_RELEASES_URL
-        )
-        if url:
-            webbrowser.open(url)
+        self._open_update_dialog()
 
     def _open_update_page(self) -> None:
-        url = (
-            self._latest_release.get("html_url")
-            if self._latest_release
-            else GITHUB_RELEASES_URL
-        )
-        if url:
-            webbrowser.open(url)
+        self._open_update_dialog()
 
     # ------------------------------------------------------------------
     # System Tray (pystray) & Notifications Windows

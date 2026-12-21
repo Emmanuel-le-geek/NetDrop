@@ -87,7 +87,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.2.0"
+    assert app.APP_VERSION == "1.2.1"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -133,7 +133,7 @@ def test_version_and_autostart_registry() -> None:
         assert "--minimized" in fake_store["NetDrop"]
         ok, _ = app.set_windows_autostart(False)
         assert ok and app.is_windows_autostart_enabled() is False
-    print("[PASS] Version 1.2.0 & mocked Windows autostart registry verified")
+    print("[PASS] Version 1.2.1 & mocked Windows autostart registry verified")
 
 
 def test_update_downloader_and_bat_script() -> None:
@@ -182,7 +182,8 @@ def test_update_downloader_and_bat_script() -> None:
     )
     assert "12345" in bat
     assert 'move /Y "%NEW_EXE%" "%TARGET_EXE%"' in bat
-    assert 'del /F /Q "%~f0"' in bat
+    assert "GEQ 10" in bat
+    assert '(goto) 2>nul & del /F /Q "%~f0"' in bat
     assert "--minimized" in bat
     print("[PASS] Auto-update downloader (valid/corrupt) & self-replacing .bat verified")
 
@@ -221,6 +222,9 @@ def test_multi_file_queue_and_fault_isolation() -> None:
         # Test A: 3 fichiers -> 2 PC = 6 transfer_ids distincts, tous SHA-256 OK
         tids = sender.send_paths([str(f1), str(f2), str(f3)], ["ND-1", "ND-2"])
         assert len(tids) == 6 and len(set(tids)) == 6, tids
+        deadline_active = time.monotonic() + 2.0
+        while not sender.has_active_transfers() and time.monotonic() < deadline_active:
+            time.sleep(0.01)
         assert sender.has_active_transfers() is True
 
         for tid in tids[:3]:
@@ -269,7 +273,8 @@ def test_ui_v12_features() -> None:
         assert ui.state() == "withdrawn", f"Expected withdrawn on --minimized, got {ui.state()}"
 
         # Vérifier badge MAJ dans l'en-tête
-        assert "1.2.0" in ui.btn_header_update.cget("text")
+        ui.config_data["auto_update"] = False
+        assert "1.2.1" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,
@@ -278,8 +283,8 @@ def test_ui_v12_features() -> None:
                 "version": "1.3.0",
                 "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v1.3.0",
                 "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v1.3.0/NetDrop.exe",
-                "has_exe_asset": False,
-                "asset_size": 0,
+                "has_exe_asset": True,
+                "asset_size": 1000,
             },
         })
         assert "1.3.0" in ui.btn_header_update.cget("text")
