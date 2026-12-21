@@ -41,14 +41,19 @@ except Exception:
     TkinterDnD = None  # type: ignore[assignment]
     HAS_DND = False
 
-from p2p_engine import DEFAULT_STUN_SERVERS, P2PEngine
+from p2p_engine import (
+    DEFAULT_STUN_SERVERS,
+    P2PEngine,
+    add_windows_firewall_rules,
+    detect_active_vpn_adapters,
+)
 
 logger = logging.getLogger("netdrop.app")
 
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -154,6 +159,7 @@ def load_config() -> dict[str, Any]:
         "start_minimized": False,
         "minimize_to_tray": True,
         "notifications_enabled": True,
+        "auto_disable_vpn": False,
         "stun_servers": list(DEFAULT_STUN_SERVERS),
         "peers": [],
     }
@@ -448,6 +454,9 @@ class NetDropApp(_BaseWindow):
         self._quitting = False
         self._checking_update = False
         self._latest_release: Optional[dict[str, Any]] = None
+        self._checking_vpn = False
+        self._configuring_firewall = False
+        self._active_vpns: list[dict[str, str]] = []
 
         self.title(f"NetDrop v{APP_VERSION} — Transfert P2P Direct")
         self.geometry("920x700")
@@ -473,6 +482,7 @@ class NetDropApp(_BaseWindow):
             receive_dir=self.config_data["receive_dir"],
             peers=peer_ids,
             stun_servers=self.config_data.get("stun_servers", DEFAULT_STUN_SERVERS),
+            auto_disable_vpn=bool(self.config_data.get("auto_disable_vpn", False)),
             on_event=self.event_queue.put,
         )
         self.engine.start()
@@ -482,6 +492,7 @@ class NetDropApp(_BaseWindow):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
         self.after(50, self._poll_engine_events)
+        self.after(1200, self._check_vpn_async)
         self.after(2000, lambda: self._check_for_updates(manual=False))
 
         if start_minimized_cli or self.config_data.get("start_minimized", False):
@@ -629,7 +640,53 @@ class NetDropApp(_BaseWindow):
     def _build_send_tab(self) -> None:
         self.tab_send.grid_columnconfigure(0, weight=1)
         self.tab_send.grid_columnconfigure(1, weight=1)
-        self.tab_send.grid_rowconfigure(2, weight=1)
+        self.tab_send.grid_rowconfigure(3, weight=1)
+
+        # Bandeau d'avertissement VPN (affiché uniquement si un VPN actif est détecté)
+        self.vpn_banner = ctk.CTkFrame(
+            self.tab_send,
+            fg_color="#451a03",
+            corner_radius=10,
+            border_width=1,
+            border_color=ORANGE,
+        )
+        self.vpn_banner.grid_columnconfigure(0, weight=1)
+
+        self.lbl_vpn_banner = ctk.CTkLabel(
+            self.vpn_banner,
+            text="",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#fde68a",
+            anchor="w",
+            justify="left",
+            wraplength=610,
+        )
+        self.lbl_vpn_banner.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
+
+        ctk.CTkButton(
+            self.vpn_banner,
+            text="Revérifier",
+            width=86,
+            height=28,
+            fg_color="#78350f",
+            hover_color="#92400e",
+            border_width=1,
+            border_color=ORANGE,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._check_vpn_async,
+        ).grid(row=0, column=1, padx=4, pady=6)
+
+        ctk.CTkButton(
+            self.vpn_banner,
+            text="✕",
+            width=28,
+            height=28,
+            fg_color="transparent",
+            hover_color="#78350f",
+            text_color="#fde68a",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.vpn_banner.grid_forget,
+        ).grid(row=0, column=2, padx=(2, 8), pady=6)
 
         # Zone gauche : Sélection / Glisser-déposer
         drop_card = ctk.CTkFrame(
@@ -639,7 +696,7 @@ class NetDropApp(_BaseWindow):
             border_width=2,
             border_color=BORDER,
         )
-        drop_card.grid(row=0, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
+        drop_card.grid(row=1, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
         drop_card.grid_columnconfigure(0, weight=1)
 
         dnd_hint = (
@@ -720,7 +777,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        peers_card.grid(row=0, column=1, sticky="nsew", padx=(8, 4), pady=(6, 8))
+        peers_card.grid(row=1, column=1, sticky="nsew", padx=(8, 4), pady=(6, 8))
         peers_card.grid_columnconfigure(0, weight=1)
         peers_card.grid_rowconfigure(1, weight=1)
 
@@ -758,7 +815,7 @@ class NetDropApp(_BaseWindow):
 
         # Bouton principal Envoyer
         action_bar = ctk.CTkFrame(self.tab_send, fg_color="transparent")
-        action_bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 8))
+        action_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 8))
         action_bar.grid_columnconfigure(0, weight=1)
 
         self.btn_send = ctk.CTkButton(
@@ -781,7 +838,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        transfers_box.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=4, pady=(0, 4))
+        transfers_box.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=4, pady=(0, 4))
         transfers_box.grid_columnconfigure(0, weight=1)
         transfers_box.grid_rowconfigure(1, weight=1)
 
@@ -929,9 +986,14 @@ class NetDropApp(_BaseWindow):
 
     def _build_settings_tab(self) -> None:
         self.tab_settings.grid_columnconfigure(0, weight=1)
+        self.tab_settings.grid_rowconfigure(0, weight=1)
+
+        self.settings_scroll = ctk.CTkScrollableFrame(self.tab_settings, fg_color="transparent")
+        self.settings_scroll.grid(row=0, column=0, sticky="nsew")
+        self.settings_scroll.grid_columnconfigure(0, weight=1)
 
         card = ctk.CTkFrame(
-            self.tab_settings,
+            self.settings_scroll,
             fg_color=CARD_BG,
             corner_radius=12,
             border_width=1,
@@ -1066,15 +1128,95 @@ class NetDropApp(_BaseWindow):
             command=self._save_settings,
         ).grid(row=0, column=1, sticky="e")
 
-        # Carte Mises à jour & Version
-        update_card = ctk.CTkFrame(
-            self.tab_settings,
+        # Carte Réseau, Pare-feu & Anti-blocage P2P
+        net_card = ctk.CTkFrame(
+            self.settings_scroll,
             fg_color=CARD_BG,
             corner_radius=12,
             border_width=1,
             border_color=BORDER,
         )
-        update_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 6))
+        net_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 8))
+        net_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            net_card,
+            text="Réseau, Pare-feu & Anti-blocage P2P",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
+
+        ctk.CTkLabel(
+            net_card,
+            text="Autorisez NetDrop dans le pare-feu Windows (profils Privé et Public) pour éviter le blocage des connexions WebRTC directes.",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
+
+        self.btn_firewall = ctk.CTkButton(
+            net_card,
+            text="Autoriser NetDrop dans le pare-feu Windows",
+            width=290,
+            height=36,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_allow_firewall_clicked,
+        )
+        self.btn_firewall.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 12))
+
+        self.var_auto_disable_vpn = tk.BooleanVar(
+            value=bool(self.config_data.get("auto_disable_vpn", False))
+        )
+        ctk.CTkCheckBox(
+            net_card,
+            text="Désactiver temporairement le VPN pendant un transfert (avancé, droits admin requis)",
+            variable=self.var_auto_disable_vpn,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=3, column=0, sticky="w", padx=18, pady=(2, 2))
+
+        ctk.CTkLabel(
+            net_card,
+            text=(
+                "Désactivé par défaut. La carte virtuelle VPN est automatiquement réactivée à la fin, "
+                "en cas d'annulation ou d'erreur. Peut être bloqué par certains antivirus."
+            ),
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=760,
+        ).grid(row=4, column=0, sticky="w", padx=(42, 18), pady=(0, 8))
+
+        self.lbl_network_status = ctk.CTkLabel(
+            net_card,
+            text="État réseau : vérification VPN en cours...",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=760,
+        )
+        self.lbl_network_status.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
+
+        # Carte Mises à jour & Version
+        update_card = ctk.CTkFrame(
+            self.settings_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        update_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 6))
         update_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -1356,10 +1498,12 @@ class NetDropApp(_BaseWindow):
                 return
 
         peer_names = {p["id"]: p.get("name", p["id"]) for p in self.config_data.get("peers", [])}
-        try:
-            self.engine.send_paths(self.selected_paths, targets, peer_names=peer_names)
-        except Exception as exc:
-            messagebox.showerror("Erreur d'envoi", str(exc))
+        pending_send = {
+            "paths": list(self.selected_paths),
+            "targets": list(targets),
+            "peer_names": peer_names,
+        }
+        self._check_vpn_async(pending_send=pending_send)
 
     def _cancel_transfer(self, transfer_id: str) -> None:
         self.engine.cancel_transfer(transfer_id)
@@ -1406,12 +1550,14 @@ class NetDropApp(_BaseWindow):
         self.config_data["start_minimized"] = bool(self.var_start_min.get())
         self.config_data["minimize_to_tray"] = bool(self.var_min_to_tray.get())
         self.config_data["notifications_enabled"] = bool(self.var_notifications.get())
+        self.config_data["auto_disable_vpn"] = bool(self.var_auto_disable_vpn.get())
         save_config(self.config_data)
 
         self.engine.update_config(
             device_name=device_name,
             signaling_url=signaling_url,
             receive_dir=receive_dir,
+            auto_disable_vpn=bool(self.var_auto_disable_vpn.get()),
         )
         self.lbl_settings_feedback.configure(text="Paramètres enregistrés ✓", text_color=GREEN)
         self.after(
@@ -1511,6 +1657,128 @@ class NetDropApp(_BaseWindow):
         if etype == "update_check_result":
             self._handle_update_check_result(event)
             return
+
+        if etype == "vpn_check_result":
+            self._handle_vpn_check_result(event)
+            return
+
+        if etype == "firewall_result":
+            self._handle_firewall_result(event)
+            return
+
+        if etype == "vpn_notice":
+            self._handle_vpn_notice(event)
+            return
+
+    # ------------------------------------------------------------------
+    # Détection VPN & Pare-feu Windows (anti-blocage P2P)
+    # ------------------------------------------------------------------
+
+    def _check_vpn_async(self, pending_send: Optional[dict[str, Any]] = None) -> None:
+        if self._checking_vpn and pending_send is None:
+            return
+        self._checking_vpn = True
+
+        def _worker() -> None:
+            try:
+                adapters = detect_active_vpn_adapters()
+            except Exception as exc:
+                logger.debug("Erreur détection VPN: %s", exc)
+                adapters = []
+            self.event_queue.put(
+                {
+                    "type": "vpn_check_result",
+                    "adapters": adapters,
+                    "pending_send": pending_send,
+                }
+            )
+
+        threading.Thread(target=_worker, name="NetDropVpnCheck", daemon=True).start()
+
+    def _handle_vpn_check_result(self, event: dict[str, Any]) -> None:
+        self._checking_vpn = False
+        adapters = event.get("adapters") or []
+        self._active_vpns = list(adapters)
+
+        if adapters:
+            names = ", ".join(a.get("display_name") or a.get("name") or "VPN" for a in adapters)
+            self.lbl_vpn_banner.configure(
+                text=(
+                    f"VPN actif détecté : {names}. Les VPN peuvent bloquer les transferts P2P directs — "
+                    "ajoutez NetDrop.exe aux exclusions du VPN (Split Tunneling) ou mettez-le en pause."
+                )
+            )
+            self.vpn_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 4))
+            self.lbl_network_status.configure(
+                text=f"VPN actif détecté : {names}",
+                text_color=ORANGE,
+            )
+        else:
+            self.vpn_banner.grid_forget()
+            self.lbl_network_status.configure(
+                text="Aucun VPN actif détecté ✓",
+                text_color=GREEN,
+            )
+
+        pending = event.get("pending_send")
+        if isinstance(pending, dict):
+            try:
+                self.engine.send_paths(
+                    pending["paths"],
+                    pending["targets"],
+                    peer_names=pending.get("peer_names"),
+                )
+            except Exception as exc:
+                messagebox.showerror("Erreur d'envoi", str(exc))
+
+    def _on_allow_firewall_clicked(self) -> None:
+        if self._configuring_firewall:
+            return
+        self._configuring_firewall = True
+        self.btn_firewall.configure(state="disabled", text="Configuration en cours...")
+        self.lbl_network_status.configure(
+            text="Application des règles pare-feu Windows (validez la demande administrateur si affichée)...",
+            text_color=TEXT_SECONDARY,
+        )
+
+        def _worker() -> None:
+            try:
+                ok, message = add_windows_firewall_rules()
+            except Exception as exc:
+                ok, message = False, f"Erreur inattendue : {exc}"
+            self.event_queue.put(
+                {
+                    "type": "firewall_result",
+                    "ok": ok,
+                    "message": message,
+                }
+            )
+
+        threading.Thread(target=_worker, name="NetDropFirewall", daemon=True).start()
+
+    def _handle_firewall_result(self, event: dict[str, Any]) -> None:
+        self._configuring_firewall = False
+        self.btn_firewall.configure(
+            state="normal",
+            text="Autoriser NetDrop dans le pare-feu Windows",
+        )
+        ok = bool(event.get("ok", False))
+        message = str(event.get("message") or "")
+        self.lbl_network_status.configure(
+            text=message,
+            text_color=GREEN if ok else ORANGE,
+        )
+
+    def _handle_vpn_notice(self, event: dict[str, Any]) -> None:
+        level = str(event.get("level") or "info")
+        message = str(event.get("message") or "")
+        if not message:
+            return
+        color = GREEN if level == "success" else (RED if level == "error" else (ORANGE if level == "warning" else CYAN))
+        self.lbl_network_status.configure(text=message, text_color=color)
+        if level in ("warning", "error"):
+            self.lbl_vpn_banner.configure(text=message)
+            self.vpn_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 4))
 
     # ------------------------------------------------------------------
     # Vérificateur de mise à jour (GitHub Releases)

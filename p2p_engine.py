@@ -12,12 +12,15 @@ Fonctionnalités :
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import posixpath
+import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -54,6 +57,263 @@ DEFAULT_STUN_SERVERS = [
 ]
 
 EventCallback = Callable[[dict[str, Any]], None]
+
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+_VPN_EXCLUDE_KEYWORDS = (
+    "bluetooth",
+    "teredo",
+    "isatap",
+    "loopback",
+    "hyper-v",
+    "wsl",
+    "vmware",
+    "virtualbox",
+    "npcap",
+    "wi-fi direct",
+    "kernel debug",
+)
+
+_VPN_KEYWORDS = (
+    "vpn",
+    "wireguard",
+    "wintun",
+    "openvpn",
+    "nordlynx",
+    "nordvpn",
+    "planetvpn",
+    "planet vpn",
+    "kaspersky",
+    "proton",
+    "expressvpn",
+    "mullvad",
+    "surfshark",
+    "cyberghost",
+    "windscribe",
+    "tailscale",
+    "zerotier",
+    "hamachi",
+    "radmin",
+    "softether",
+    "anyconnect",
+    "fortinet",
+    "fortissl",
+    "pulse secure",
+    "globalprotect",
+    "ivanti",
+    "cloudflare warp",
+    "adguard",
+    "pritunl",
+)
+
+_VPN_REGEXES = (
+    re.compile(r"\btap\b", re.IGNORECASE),
+    re.compile(r"\btap-", re.IGNORECASE),
+    re.compile(r"\btun\d*\b", re.IGNORECASE),
+)
+
+_FW_RULE_IN = "NetDrop P2P (Entrant)"
+_FW_RULE_OUT = "NetDrop P2P (Sortant)"
+
+
+def is_vpn_adapter(name: str, description: str = "") -> bool:
+    """Retourne True si l'interface réseau correspond à un adaptateur VPN."""
+    combined = f"{name} {description}".lower()
+    if any(excl in combined for excl in _VPN_EXCLUDE_KEYWORDS):
+        return False
+    if any(kw in combined for kw in _VPN_KEYWORDS):
+        return True
+    return any(rx.search(combined) for rx in _VPN_REGEXES)
+
+
+def is_windows_admin() -> bool:
+    """Vérifie si le processus courant dispose des privilèges administrateur Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _format_vpn_adapter_entry(name: str, description: str) -> dict[str, str]:
+    clean_name = name.strip()
+    clean_desc = description.strip()
+    if clean_desc and clean_desc.lower() not in clean_name.lower():
+        display = f"{clean_name} ({clean_desc})"
+    else:
+        display = clean_name or clean_desc
+    return {
+        "name": clean_name,
+        "description": clean_desc,
+        "display_name": display,
+    }
+
+
+def detect_active_vpn_adapters() -> list[dict[str, str]]:
+    """Détecte les adaptateurs VPN actuellement actifs (Status == 'Up') sous Windows."""
+    if sys.platform != "win32":
+        return []
+
+    ps_cmd = (
+        "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
+        "Select-Object Name, InterfaceDescription, Status, Virtual | "
+        "ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if not raw:
+                return []
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            detected: list[dict[str, str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("Name") or "")
+                desc = str(item.get("InterfaceDescription") or "")
+                if is_vpn_adapter(name, desc):
+                    detected.append(_format_vpn_adapter_entry(name, desc))
+            return detected
+    except Exception as exc:
+        logger.debug("Détection VPN via PowerShell impossible: %s", exc)
+
+    # Repli optionnel sur psutil si installé et si PowerShell échoue
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        detected_fallback: list[dict[str, str]] = []
+        for iface_name, stats in psutil.net_if_stats().items():
+            if getattr(stats, "isup", False) and is_vpn_adapter(iface_name, ""):
+                detected_fallback.append(_format_vpn_adapter_entry(iface_name, ""))
+        return detected_fallback
+    except Exception:
+        return []
+
+
+def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, str]:
+    """Ajoute les règles entrante/sortante du pare-feu Windows pour NetDrop (Privé et Public)."""
+    if sys.platform != "win32":
+        return False, "La configuration du pare-feu Windows n'est disponible que sous Windows."
+
+    target = str(Path(exe_path or sys.executable).resolve())
+    if not Path(target).exists():
+        return False, f"Exécutable introuvable : {target}"
+
+    ps_target = target.replace("'", "''")
+    ps_script = (
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_IN}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_OUT}' | Out-Null; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_IN}' dir=in action=allow "
+        f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        "$c1 = $LASTEXITCODE; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_OUT}' dir=out action=allow "
+        f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        "$c2 = $LASTEXITCODE; "
+        "if ($c1 -ne 0 -or $c2 -ne 0) { exit 1 } else { exit 0 }"
+    )
+
+    try:
+        if is_windows_admin():
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            if proc.returncode == 0:
+                return True, f"Règles pare-feu Windows ajoutées (Privé & Public) pour {Path(target).name}."
+            detail = (proc.stderr or proc.stdout).strip()
+            return False, f"Échec de l'ajout des règles pare-feu : {detail or f'code {proc.returncode}'}"
+
+        # Élévation UAC sécurisée via PowerShell RunAs
+        escaped_inner = ps_script.replace("'", "''")
+        elevate_cmd = (
+            "try { "
+            "$p = Start-Process -FilePath 'powershell.exe' "
+            f"-ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command','{escaped_inner}' "
+            "-Verb RunAs -Wait -PassThru -WindowStyle Hidden; "
+            "exit $p.ExitCode "
+            "} catch { "
+            "Write-Error $_.Exception.Message; "
+            "if ($_.Exception.Message -match 'canceled|annul|1223') { exit 1223 } "
+            "exit 1 }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", elevate_cmd],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if proc.returncode == 0:
+            return True, f"Règles pare-feu Windows ajoutées (Privé & Public) pour {Path(target).name}."
+        if proc.returncode == 1223:
+            return False, "Autorisation administrateur annulée par l'utilisateur."
+        detail = (proc.stderr or proc.stdout).strip()
+        return False, f"Impossible d'ajouter les règles pare-feu : {detail or f'code {proc.returncode}'}"
+    except subprocess.TimeoutExpired:
+        return False, "Délai dépassé lors de la configuration du pare-feu Windows."
+    except Exception as exc:
+        return False, f"Erreur pare-feu Windows : {exc}"
+
+
+def _set_vpn_adapters_enabled(adapter_names: list[str], enable: bool) -> tuple[list[str], list[str]]:
+    """Active ou désactive une liste de cartes réseau virtuelles VPN sans jamais lever d'exception."""
+    if not adapter_names:
+        return [], []
+    if sys.platform != "win32":
+        return [], ["Action réservée à Windows."]
+    if not is_windows_admin():
+        action = "réactiver" if enable else "désactiver temporairement"
+        return [], [
+            f"Droits administrateur requis pour {action} la carte VPN "
+            "(relancez NetDrop en tant qu'administrateur)."
+        ]
+
+    cmdlet = "Enable-NetAdapter" if enable else "Disable-NetAdapter"
+    changed: list[str] = []
+    errors: list[str] = []
+
+    for name in adapter_names:
+        safe_name = name.replace("'", "''")
+        ps_cmd = f"{cmdlet} -Name '{safe_name}' -Confirm:$false -ErrorAction Stop"
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            if proc.returncode == 0:
+                changed.append(name)
+            else:
+                detail = (proc.stderr or proc.stdout).strip() or f"code {proc.returncode}"
+                errors.append(f"{name} : {detail}")
+        except Exception as exc:
+            errors.append(f"{name} : {exc}")
+
+    return changed, errors
+
+
+def disable_vpn_adapters(adapter_names: list[str]) -> tuple[list[str], list[str]]:
+    """Désactive temporairement les cartes VPN indiquées (gère les blocages antivirus)."""
+    return _set_vpn_adapters_enabled(adapter_names, enable=False)
+
+
+def enable_vpn_adapters(adapter_names: list[str]) -> tuple[list[str], list[str]]:
+    """Réactive les cartes VPN précédemment désactivées."""
+    return _set_vpn_adapters_enabled(adapter_names, enable=True)
 
 
 def sanitize_rel_path(rel_path: str) -> str:
@@ -354,6 +614,7 @@ class P2PEngine:
         receive_dir: str,
         peers: Optional[list[str]] = None,
         stun_servers: Optional[list[str]] = None,
+        auto_disable_vpn: bool = False,
         on_event: Optional[EventCallback] = None,
     ) -> None:
         self.device_id = device_id
@@ -362,6 +623,7 @@ class P2PEngine:
         self.receive_dir = Path(receive_dir).expanduser().resolve()
         self._watched_peers: set[str] = {p for p in (peers or []) if p and p != device_id}
         self._stun_servers: list[str] = list(stun_servers or DEFAULT_STUN_SERVERS)
+        self.auto_disable_vpn = bool(auto_disable_vpn)
         self._on_event = on_event
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -373,6 +635,9 @@ class P2PEngine:
         self._ws_reconnect_event: Optional[asyncio.Event] = None
         self._ws_send_lock: Optional[asyncio.Lock] = None
         self._last_pong_event: Optional[asyncio.Event] = None
+        self._vpn_lock: Optional[asyncio.Lock] = None
+        self._vpn_guard_transfers: set[str] = set()
+        self._temporarily_disabled_vpns: list[str] = []
 
         self._peer_online: dict[str, bool] = {}
         self._peer_names: dict[str, str] = {}
@@ -414,6 +679,7 @@ class P2PEngine:
         signaling_url: Optional[str] = None,
         receive_dir: Optional[str] = None,
         stun_servers: Optional[list[str]] = None,
+        auto_disable_vpn: Optional[bool] = None,
     ) -> None:
         """Met à jour dynamiquement la configuration du moteur."""
         if receive_dir is not None:
@@ -421,6 +687,8 @@ class P2PEngine:
             self.receive_dir.mkdir(parents=True, exist_ok=True)
         if stun_servers is not None:
             self._stun_servers = list(stun_servers) or list(DEFAULT_STUN_SERVERS)
+        if auto_disable_vpn is not None:
+            self.auto_disable_vpn = bool(auto_disable_vpn)
 
         url_changed = signaling_url is not None and signaling_url.strip() != self.signaling_url
         name_changed = device_name is not None and device_name.strip() != self.device_name
@@ -488,6 +756,10 @@ class P2PEngine:
     def is_peer_online(self, peer_id: str) -> bool:
         return bool(self._peer_online.get(peer_id, False))
 
+    def detect_active_vpn(self) -> list[dict[str, str]]:
+        """Inspecte les interfaces réseau actives et retourne les VPN détectés."""
+        return detect_active_vpn_adapters()
+
     # ------------------------------------------------------------------
     # Boucle événementielle & utilitaires internes
     # ------------------------------------------------------------------
@@ -518,6 +790,7 @@ class P2PEngine:
         self._ws_reconnect_event = asyncio.Event()
         self._ws_send_lock = asyncio.Lock()
         self._last_pong_event = asyncio.Event()
+        self._vpn_lock = asyncio.Lock()
         self._signaling_task = loop.create_task(self._signaling_loop())
         self._started_event.set()
 
@@ -533,29 +806,141 @@ class P2PEngine:
             loop.close()
 
     async def _shutdown(self) -> None:
-        for tid in list(self._outgoing.keys()):
-            await self._cancel_transfer_async(tid, notify_peer=False)
-        for tid in list(self._incoming.keys()):
-            inc = self._incoming.pop(tid, None)
-            if inc is not None:
-                inc.cancel_event.set()
-                inc.close_current_file()
-                await self._close_pc(inc.pc)
+        try:
+            for tid in list(self._outgoing.keys()):
+                await self._cancel_transfer_async(tid, notify_peer=False)
+            for tid in list(self._incoming.keys()):
+                inc = self._incoming.pop(tid, None)
+                if inc is not None:
+                    inc.cancel_event.set()
+                    inc.close_current_file()
+                    await self._close_pc(inc.pc)
 
-        if self._signaling_task is not None:
-            self._signaling_task.cancel()
+            if self._signaling_task is not None:
+                self._signaling_task.cancel()
+                try:
+                    await self._signaling_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if self._ws is not None:
+                try:
+                    await self._ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+        finally:
+            await self._restore_all_paused_vpns()
+            if self._stop_event is not None:
+                self._stop_event.set()
+
+    async def _acquire_vpn_pause(self, transfer_id: str) -> None:
+        """Désactive temporairement les cartes VPN actives si l'option avancée est activée."""
+        if not self.auto_disable_vpn:
+            return
+        if self._vpn_lock is None:
+            self._vpn_lock = asyncio.Lock()
+
+        async with self._vpn_lock:
+            if transfer_id in self._vpn_guard_transfers:
+                return
+            self._vpn_guard_transfers.add(transfer_id)
+            if self._temporarily_disabled_vpns:
+                return
+
             try:
-                await self._signaling_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
-        if self._stop_event is not None:
-            self._stop_event.set()
+                adapters = await asyncio.to_thread(detect_active_vpn_adapters)
+                names = [a["name"] for a in adapters if a.get("name")]
+                if not names:
+                    return
+
+                disabled, errors = await asyncio.to_thread(disable_vpn_adapters, names)
+                if disabled:
+                    for name in disabled:
+                        if name not in self._temporarily_disabled_vpns:
+                            self._temporarily_disabled_vpns.append(name)
+                    self._emit(
+                        {
+                            "type": "vpn_notice",
+                            "level": "info",
+                            "message": f"VPN temporairement mis en pause pendant le transfert : {', '.join(disabled)}.",
+                        }
+                    )
+                if errors:
+                    logger.warning("Impossible de désactiver le(s) VPN: %s", "; ".join(errors))
+                    self._emit(
+                        {
+                            "type": "vpn_notice",
+                            "level": "warning",
+                            "message": f"Désactivation VPN impossible (droits/antivirus) : {'; '.join(errors)}",
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Erreur lors de la mise en pause VPN: %s", exc)
+                self._emit(
+                    {
+                        "type": "vpn_notice",
+                        "level": "warning",
+                        "message": f"Erreur lors de la mise en pause VPN : {exc}",
+                    }
+                )
+
+    async def _release_vpn_pause(self, transfer_id: str) -> None:
+        """Réactive automatiquement les cartes VPN lorsque le dernier transfert protégé se termine."""
+        if self._vpn_lock is None:
+            return
+        async with self._vpn_lock:
+            self._vpn_guard_transfers.discard(transfer_id)
+            if self._vpn_guard_transfers or not self._temporarily_disabled_vpns:
+                return
+            to_restore = list(self._temporarily_disabled_vpns)
+            self._temporarily_disabled_vpns.clear()
+
+        await self._restore_vpn_list(to_restore)
+
+    async def _restore_all_paused_vpns(self) -> None:
+        """Réactive immédiatement toutes les cartes VPN mises en pause (ex: fermeture de l'app)."""
+        if self._vpn_lock is None:
+            to_restore = list(self._temporarily_disabled_vpns)
+            self._temporarily_disabled_vpns.clear()
+            self._vpn_guard_transfers.clear()
+        else:
+            async with self._vpn_lock:
+                to_restore = list(self._temporarily_disabled_vpns)
+                self._temporarily_disabled_vpns.clear()
+                self._vpn_guard_transfers.clear()
+
+        if to_restore:
+            await self._restore_vpn_list(to_restore)
+
+    async def _restore_vpn_list(self, adapter_names: list[str]) -> None:
+        try:
+            restored, errors = await asyncio.to_thread(enable_vpn_adapters, adapter_names)
+            if restored:
+                self._emit(
+                    {
+                        "type": "vpn_notice",
+                        "level": "success",
+                        "message": f"Carte(s) VPN réactivée(s) automatiquement : {', '.join(restored)}.",
+                    }
+                )
+            if errors:
+                logger.warning("Impossible de réactiver le(s) VPN: %s", "; ".join(errors))
+                self._emit(
+                    {
+                        "type": "vpn_notice",
+                        "level": "error",
+                        "message": f"Réactivation VPN impossible : {'; '.join(errors)}. Réactivez-le manuellement.",
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Erreur lors de la réactivation VPN: %s", exc)
+            self._emit(
+                {
+                    "type": "vpn_notice",
+                    "level": "error",
+                    "message": f"Erreur lors de la réactivation VPN : {exc}",
+                }
+            )
 
     def _build_rtc_config(self) -> RTCConfiguration:
         ice_servers = [RTCIceServer(urls=url) for url in self._stun_servers if url.strip()]
@@ -810,6 +1195,7 @@ class P2PEngine:
         attempt = 0
 
         try:
+            await self._acquire_vpn_pause(tx.transfer_id)
             while not tx.cancel_event.is_set():
                 attempt += 1
                 tx.attempt = attempt
@@ -955,6 +1341,7 @@ class P2PEngine:
             tx.pc = None
             tx.channel = None
             self._outgoing.pop(tx.transfer_id, None)
+            await self._release_vpn_pause(tx.transfer_id)
 
     async def _execute_outgoing_attempt(self, tx: _OutgoingTransfer) -> None:
         # Vider les files de la tentative précédente
