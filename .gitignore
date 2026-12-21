@@ -1,0 +1,31 @@
+# Environnement virtuel Python
+.venv/
+venv/
+env/
+
+# Fichiers de compilation PyInstaller
+build/
+dist/
+dist_release/
+*.spec
+
+# Caches Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Configuration locale & transferts temporaires NetDrop
+config.json
+.netdrop/
+.netdrop_partial/
+*.netdrop.part
+
+# Dépôt séparé du serveur de signalisation (publié dans Emmanuel-le-geek/netdrop-signaling)
+netdrop-signaling/
+
+# Divers système / IDE
+.env
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

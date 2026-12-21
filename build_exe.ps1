@@ -1,0 +1,41 @@
+﻿# Script de compilation PyInstaller pour NetDrop.exe
+param(
+    [string]$DistDir = (Join-Path $PSScriptRoot "dist")
+)
+
+$ErrorActionPreference = "Stop"
+
+$Python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$PyInstaller = Join-Path $PSScriptRoot ".venv\Scripts\pyinstaller.exe"
+
+if (-not (Test-Path $PyInstaller)) {
+    throw "PyInstaller introuvable dans .venv. Exécutez d'abord: pip install -r requirements.txt"
+}
+
+if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
+    & $Python (Join-Path $PSScriptRoot "generate_icon.py")
+}
+
+& $PyInstaller `
+    --noconfirm `
+    --onefile `
+    --windowed `
+    --name NetDrop `
+    --distpath $DistDir `
+    --icon assets/netdrop.ico `
+    --add-data "assets;assets" `
+    --collect-all customtkinter `
+    --collect-all tkinterdnd2 `
+    --collect-all pylibsrtp `
+    --collect-binaries av `
+    --collect-submodules aiortc `
+    --collect-submodules pystray `
+    --hidden-import websockets.asyncio.server `
+    --hidden-import websockets.asyncio.client `
+    app.py
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Échec de compilation PyInstaller (code $LASTEXITCODE)."
+}
+
+Write-Host "Build terminé : $(Join-Path $DistDir 'NetDrop.exe')" -ForegroundColor Green
