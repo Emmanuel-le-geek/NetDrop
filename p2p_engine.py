@@ -329,6 +329,107 @@ def sanitize_rel_path(rel_path: str) -> str:
     return posixpath.join(*parts)
 
 
+_WIN_FORBIDDEN_NAME_CHARS = frozenset('<>:"/\\|?*')
+
+
+def validate_single_name(name: str) -> str:
+    """Valide un nom de fichier ou de dossier simple (interdit séparateurs, '..' et caractères réservés)."""
+    raw = str(name or "")
+    if raw.endswith(".") or raw.endswith(" "):
+        raise ValueError("Le nom ne doit pas se terminer par un point ou un espace.")
+    cleaned = raw.strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("Nom invalide.")
+    if "\x00" in cleaned:
+        raise ValueError("Caractère nul interdit dans le nom.")
+    if any(ch in _WIN_FORBIDDEN_NAME_CHARS for ch in cleaned):
+        raise ValueError("Le nom contient des caractères interdits par Windows (< > : \" / \\ | ? *).")
+    return cleaned
+
+
+def _get_existing_roots(shared_roots: list[dict[str, str]]) -> list[tuple[str, Path]]:
+    roots: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for entry in shared_roots:
+        raw = str(entry.get("path") or "").strip()
+        if not raw:
+            continue
+        try:
+            rp = Path(raw).expanduser().resolve(strict=False)
+            if not rp.exists() or not rp.is_dir():
+                continue
+            key = os.path.normcase(str(rp))
+            if key in seen:
+                continue
+            seen.add(key)
+            label = str(entry.get("name") or "").strip() or str(rp)
+            roots.append((label, rp))
+        except Exception:
+            continue
+    return roots
+
+
+def resolve_shared_path(raw_path: str, shared_roots: list[dict[str, str]]) -> tuple[Path, Path]:
+    """Résout et confine un chemin distant dans l'une des racines partagées autorisées."""
+    text = str(raw_path or "").strip()
+    if not text or "\x00" in text:
+        raise PermissionError("Accès refusé : chemin invalide.")
+
+    # Bloquer explicitement tout segment '..' avant résolution
+    normalized_parts = text.replace("\\", "/").split("/")
+    if any(part == ".." for part in normalized_parts):
+        raise PermissionError("Accès refusé : traversée de répertoire ('..') interdite.")
+
+    roots = _get_existing_roots(shared_roots)
+    if not roots:
+        raise PermissionError("Aucun dossier partagé n'est configuré sur ce PC.")
+
+    candidate = Path(text).expanduser().resolve(strict=False)
+    for _, root_path in roots:
+        try:
+            # is_relative_to protège contre C:\Share2 vs C:\Share et contre les évasions symlink
+            if candidate.is_relative_to(root_path):
+                return candidate, root_path
+        except ValueError:
+            continue
+
+    raise PermissionError("Accès refusé : chemin en dehors des dossiers partagés autorisés.")
+
+
+def list_local_drives() -> list[dict[str, Any]]:
+    """Retourne les lecteurs locaux disponibles sous Windows avec leur espace libre/total."""
+    drives: list[dict[str, Any]] = []
+    if sys.platform == "win32":
+        for code in range(ord("A"), ord("Z") + 1):
+            drive_path = f"{chr(code)}:\\"
+            if os.path.exists(drive_path):
+                free_b, total_b = 0, 0
+                try:
+                    usage = shutil.disk_usage(drive_path)
+                    free_b, total_b = int(usage.free), int(usage.total)
+                except OSError:
+                    pass
+                drives.append(
+                    {
+                        "name": f"Disque ({chr(code)}:)",
+                        "path": drive_path,
+                        "free_bytes": free_b,
+                        "total_bytes": total_b,
+                    }
+                )
+    else:
+        usage = shutil.disk_usage("/")
+        drives.append(
+            {
+                "name": "Racine (/)",
+                "path": "/",
+                "free_bytes": int(usage.free),
+                "total_bytes": int(usage.total),
+            }
+        )
+    return drives
+
+
 def make_unique_path(dest_dir: Path, name: str) -> Path:
     """Retourne un chemin disponible dans dest_dir en ajoutant ' (1)', ' (2)', etc. si besoin."""
     candidate = dest_dir / name
@@ -519,6 +620,7 @@ class _OutgoingTransfer:
     peer_id: str
     peer_name: str
     manifest: dict[str, Any]
+    target_dir: Optional[str] = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     pc: Optional[RTCPeerConnection] = None
     channel: Optional[RTCDataChannel] = None
@@ -537,11 +639,41 @@ class _OutgoingTransfer:
 
 
 @dataclass
+class _FsSession:
+    """Session WebRTC persistante dédiée à l'explorateur de fichiers distant ('netdrop-fs')."""
+
+    transfer_id: str
+    peer_id: str
+    pc: Optional[RTCPeerConnection] = None
+    channel: Optional[RTCDataChannel] = None
+    open_event: asyncio.Event = field(default_factory=asyncio.Event)
+    closed_event: asyncio.Event = field(default_factory=asyncio.Event)
+    answer_queue: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+    ice_queue: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+    pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    ice_task: Optional[asyncio.Task[None]] = None
+
+    def is_open(self) -> bool:
+        return (
+            not self.closed_event.is_set()
+            and self.channel is not None
+            and self.channel.readyState == "open"
+        )
+
+    def fail_all_pending(self, error: Exception) -> None:
+        for fut in list(self.pending.values()):
+            if not fut.done():
+                fut.set_exception(error)
+        self.pending.clear()
+
+
+@dataclass
 class _IncomingTransfer:
     transfer_id: str
     peer_id: str
     peer_name: str
     partial_dir: Path
+    target_dir: Optional[str] = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     pc: Optional[RTCPeerConnection] = None
     channel: Optional[RTCDataChannel] = None
@@ -582,6 +714,7 @@ class _IncomingTransfer:
             "sender_name": self.peer_name,
             "manifest": self.manifest,
             "completed_indices": sorted(self.completed_indices),
+            "target_dir": self.target_dir,
         }
         tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         tmp_path.replace(state_path)
@@ -594,6 +727,7 @@ class _IncomingTransfer:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.manifest = state.get("manifest")
             self.completed_indices = {int(i) for i in state.get("completed_indices", [])}
+            self.target_dir = state.get("target_dir") or None
             self.completed_bytes = 0
             if self.manifest:
                 for f in self.manifest.get("files", []):
@@ -615,6 +749,11 @@ class P2PEngine:
         peers: Optional[list[str]] = None,
         stun_servers: Optional[list[str]] = None,
         auto_disable_vpn: bool = False,
+        remote_access_enabled: bool = False,
+        remote_allow_delete: bool = False,
+        remote_notify_access: bool = True,
+        shared_roots: Optional[list[dict[str, str]]] = None,
+        remote_allowed_peers: Optional[list[str]] = None,
         on_event: Optional[EventCallback] = None,
     ) -> None:
         self.device_id = device_id
@@ -624,6 +763,17 @@ class P2PEngine:
         self._watched_peers: set[str] = {p for p in (peers or []) if p and p != device_id}
         self._stun_servers: list[str] = list(stun_servers or DEFAULT_STUN_SERVERS)
         self.auto_disable_vpn = bool(auto_disable_vpn)
+        self.remote_access_enabled = bool(remote_access_enabled)
+        self.remote_allow_delete = bool(remote_allow_delete)
+        self.remote_notify_access = bool(remote_notify_access)
+        self._shared_roots: list[dict[str, str]] = (
+            [dict(r) for r in shared_roots if isinstance(r, dict) and r.get("path")]
+            if shared_roots is not None
+            else [{"name": "Dossier NetDrop", "path": str(self.receive_dir)}]
+        )
+        self._remote_allowed_peers: set[str] = {
+            p.strip() for p in (remote_allowed_peers or []) if isinstance(p, str) and p.strip()
+        }
         self._on_event = on_event
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -645,6 +795,9 @@ class P2PEngine:
         self._incoming: dict[str, _IncomingTransfer] = {}
         self._peer_send_queues: dict[str, asyncio.Queue[_OutgoingTransfer]] = {}
         self._peer_send_workers: dict[str, asyncio.Task[None]] = {}
+        self._fs_sessions: dict[str, _FsSession] = {}
+        self._fs_sessions_by_tid: dict[str, _FsSession] = {}
+        self._fs_incoming: dict[str, RTCPeerConnection] = {}
         self._signaling_task: Optional[asyncio.Task[None]] = None
 
     # ------------------------------------------------------------------
@@ -682,6 +835,11 @@ class P2PEngine:
         receive_dir: Optional[str] = None,
         stun_servers: Optional[list[str]] = None,
         auto_disable_vpn: Optional[bool] = None,
+        remote_access_enabled: Optional[bool] = None,
+        remote_allow_delete: Optional[bool] = None,
+        remote_notify_access: Optional[bool] = None,
+        shared_roots: Optional[list[dict[str, str]]] = None,
+        remote_allowed_peers: Optional[list[str]] = None,
     ) -> None:
         """Met à jour dynamiquement la configuration du moteur."""
         if receive_dir is not None:
@@ -691,6 +849,20 @@ class P2PEngine:
             self._stun_servers = list(stun_servers) or list(DEFAULT_STUN_SERVERS)
         if auto_disable_vpn is not None:
             self.auto_disable_vpn = bool(auto_disable_vpn)
+        if remote_access_enabled is not None:
+            self.remote_access_enabled = bool(remote_access_enabled)
+        if remote_allow_delete is not None:
+            self.remote_allow_delete = bool(remote_allow_delete)
+        if remote_notify_access is not None:
+            self.remote_notify_access = bool(remote_notify_access)
+        if shared_roots is not None:
+            self._shared_roots = [
+                dict(r) for r in shared_roots if isinstance(r, dict) and r.get("path")
+            ]
+        if remote_allowed_peers is not None:
+            self._remote_allowed_peers = {
+                p.strip() for p in remote_allowed_peers if isinstance(p, str) and p.strip()
+            }
 
         url_changed = signaling_url is not None and signaling_url.strip() != self.signaling_url
         name_changed = device_name is not None and device_name.strip() != self.device_name
@@ -727,6 +899,7 @@ class P2PEngine:
         paths: list[str],
         peer_ids: list[str],
         peer_names: Optional[dict[str, str]] = None,
+        target_dir: Optional[str] = None,
     ) -> list[str]:
         """Lance l'envoi simultané (1 vers N) avec file séquentielle par destinataire et ID unique par fichier/dossier."""
         clean_paths: list[str] = []
@@ -749,6 +922,7 @@ class P2PEngine:
             raise RuntimeError("Le moteur P2P n'est pas démarré.")
 
         transfer_ids: list[str] = []
+        clean_target = target_dir.strip() if isinstance(target_dir, str) and target_dir.strip() else None
         for pid in unique_peers:
             display_name = (peer_names or {}).get(pid) or self._peer_names.get(pid) or pid
             for manifest in manifests:
@@ -758,10 +932,30 @@ class P2PEngine:
                     peer_id=pid,
                     peer_name=display_name,
                     manifest=manifest,
+                    target_dir=clean_target,
                 )
                 transfer_ids.append(tid)
                 self._loop.call_soon_threadsafe(self._enqueue_outgoing_transfer, tx)
         return transfer_ids
+
+    def fs_request(
+        self,
+        peer_id: str,
+        action: str,
+        payload: Optional[dict[str, Any]] = None,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Exécute une requête JSON d'exploration distante 100% P2P via le DataChannel 'netdrop-fs'."""
+        if self._loop is None or self._loop.is_closed():
+            raise RuntimeError("Le moteur P2P n'est pas démarré.")
+        clean_peer = peer_id.strip()
+        if not clean_peer:
+            raise ValueError("Aucun PC distant sélectionné.")
+        fut = asyncio.run_coroutine_threadsafe(
+            self._fs_request_async(clean_peer, action, payload or {}, timeout),
+            self._loop,
+        )
+        return fut.result(timeout=timeout + 10.0)
 
     def has_active_transfers(self) -> bool:
         """Retourne True si au moins un transfert sortant ou entrant est en cours ou en attente."""
@@ -838,6 +1032,18 @@ class P2PEngine:
                     inc.cancel_event.set()
                     inc.close_current_file()
                     await self._close_pc(inc.pc)
+
+            for session in list(self._fs_sessions.values()):
+                session.fail_all_pending(ConnectionError("NetDrop fermé."))
+                if session.ice_task is not None:
+                    session.ice_task.cancel()
+                await self._close_pc(session.pc)
+            self._fs_sessions.clear()
+            self._fs_sessions_by_tid.clear()
+
+            for fs_tid in list(self._fs_incoming.keys()):
+                pc = self._fs_incoming.pop(fs_tid, None)
+                await self._close_pc(pc)
 
             if self._signaling_task is not None:
                 self._signaling_task.cancel()
@@ -1157,6 +1363,11 @@ class P2PEngine:
 
         if mtype == "answer":
             tid = str(msg.get("transfer_id") or "")
+            if tid.startswith("fs:"):
+                fs_session = self._fs_sessions_by_tid.get(tid)
+                if fs_session is not None:
+                    await fs_session.answer_queue.put(msg)
+                return
             tx = self._outgoing.get(tid)
             if tx is not None:
                 await tx.answer_queue.put(msg)
@@ -1165,6 +1376,20 @@ class P2PEngine:
         if mtype == "ice_candidate":
             tid = str(msg.get("transfer_id") or "")
             payload = msg.get("payload") or {}
+            if tid.startswith("fs:"):
+                fs_session = self._fs_sessions_by_tid.get(tid)
+                if fs_session is not None:
+                    await fs_session.ice_queue.put(payload)
+                    return
+                fs_pc = self._fs_incoming.get(tid)
+                if fs_pc is not None:
+                    cand = self._deserialize_candidate(payload)
+                    if cand is not None:
+                        try:
+                            await fs_pc.addIceCandidate(cand)
+                        except Exception:
+                            pass
+                return
             tx = self._outgoing.get(tid)
             if tx is not None:
                 await tx.ice_queue.put(payload)
@@ -1187,9 +1412,15 @@ class P2PEngine:
         if mtype == "error":
             code = msg.get("code")
             tid = str(msg.get("transfer_id") or "")
-            if code == "peer_offline" and tid in self._outgoing:
-                tx = self._outgoing[tid]
-                await tx.answer_queue.put({"error": msg.get("message") or "Destinataire hors ligne."})
+            if code == "peer_offline":
+                if tid.startswith("fs:"):
+                    fs_session = self._fs_sessions_by_tid.get(tid)
+                    if fs_session is not None:
+                        await fs_session.answer_queue.put({"error": msg.get("message") or "PC distant hors ligne."})
+                    return
+                if tid in self._outgoing:
+                    tx = self._outgoing[tid]
+                    await tx.answer_queue.put({"error": msg.get("message") or "Destinataire hors ligne."})
             return
 
     # ------------------------------------------------------------------
@@ -1565,13 +1796,15 @@ class P2PEngine:
                 await asyncio.sleep(0.05)
 
             # Étape 1 : envoyer l'en-tête du transfert (manifeste sans chemins absolus)
-            init_msg = {
+            init_msg: dict[str, Any] = {
                 "type": "transfer_init",
                 "transfer_id": tx.transfer_id,
                 "sender_id": self.device_id,
                 "sender_name": self.device_name,
                 "manifest": _strip_abs_paths(tx.manifest),
             }
+            if tx.target_dir:
+                init_msg["target_dir"] = tx.target_dir
             channel.send(json.dumps(init_msg, ensure_ascii=False))
 
             # Étape 2 : attendre transfer_ready (avec éventuel offset de reprise)
@@ -1783,6 +2016,9 @@ class P2PEngine:
 
     async def _handle_incoming_offer(self, msg: dict[str, Any]) -> None:
         transfer_id = str(msg.get("transfer_id") or "")
+        if transfer_id.startswith("fs:"):
+            await self._handle_incoming_fs_offer(msg)
+            return
         sender_id = str(msg.get("from") or "")
         sender_name = str(msg.get("from_name") or sender_id)
         payload = msg.get("payload") or {}
@@ -1930,6 +2166,24 @@ class P2PEngine:
             except Exception as exc:
                 self._safe_dc_send(channel, {"type": "error", "message": str(exc)})
                 return
+
+            # Si dépôt ciblé depuis l'Explorateur distant (fs_upload_here), vérifier droits & confinement
+            raw_target = msg.get("target_dir")
+            if raw_target:
+                deny = self._check_fs_authorized(inc.peer_id, require_delete=False)
+                if deny:
+                    self._safe_dc_send(channel, {"type": "error", "message": deny})
+                    inc.status = "failed"
+                    return
+                try:
+                    resolved_target, _ = resolve_shared_path(str(raw_target), self._shared_roots)
+                    if not resolved_target.exists() or not resolved_target.is_dir():
+                        self._safe_dc_send(channel, {"type": "error", "message": "Le dossier cible distant n'existe pas."})
+                        return
+                    inc.target_dir = str(resolved_target)
+                except PermissionError as exc:
+                    self._safe_dc_send(channel, {"type": "error", "message": str(exc)})
+                    return
 
             if inc.manifest is None:
                 inc.manifest = manifest
@@ -2115,19 +2369,26 @@ class P2PEngine:
         if inc.manifest is None:
             return
         try:
-            self.receive_dir.mkdir(parents=True, exist_ok=True)
+            dest_base = self.receive_dir
+            if inc.target_dir:
+                deny = self._check_fs_authorized(inc.peer_id, require_delete=False)
+                if deny:
+                    raise PermissionError(deny)
+                dest_base, _ = resolve_shared_path(inc.target_dir, self._shared_roots)
+
+            dest_base.mkdir(parents=True, exist_ok=True)
             files = inc.manifest["files"]
             is_folder = bool(inc.manifest.get("is_folder", False))
 
             if not is_folder and len(files) == 1:
                 f = files[0]
-                dest_path = make_unique_path(self.receive_dir, Path(f["rel_path"]).name)
+                dest_path = make_unique_path(dest_base, Path(f["rel_path"]).name)
                 src_path = inc.partial_dir / f"{int(f['index'])}.part"
                 shutil.move(str(src_path), str(dest_path))
                 saved_path = str(dest_path)
             else:
                 orig_root = sanitize_rel_path(str(inc.manifest["root_name"])).split("/", 1)[0]
-                dest_root = make_unique_path(self.receive_dir, orig_root)
+                dest_root = make_unique_path(dest_base, orig_root)
                 dest_root.mkdir(parents=True, exist_ok=True)
                 for f in files:
                     rel = sanitize_rel_path(str(f["rel_path"]))
@@ -2165,18 +2426,28 @@ class P2PEngine:
                 status="completed",
                 saved_path=saved_path,
             )
-            self._emit(
-                {
-                    "type": "transfer_completed",
-                    "transfer_id": inc.transfer_id,
-                    "direction": "receive",
-                    "peer_id": inc.peer_id,
-                    "peer_name": inc.peer_name,
-                    "item_name": inc.manifest["root_name"],
-                    "total_bytes": total_bytes,
-                    "saved_path": saved_path,
-                }
-            )
+            completed_ev: dict[str, Any] = {
+                "type": "transfer_completed",
+                "transfer_id": inc.transfer_id,
+                "direction": "receive",
+                "peer_id": inc.peer_id,
+                "peer_name": inc.peer_name,
+                "item_name": inc.manifest["root_name"],
+                "total_bytes": total_bytes,
+                "saved_path": saved_path,
+            }
+            if inc.target_dir:
+                completed_ev["target_dir"] = inc.target_dir
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": inc.peer_id,
+                        "peer_name": inc.peer_name,
+                        "action": "fs_upload_here",
+                        "path": saved_path,
+                    }
+                )
+            self._emit(completed_ev)
         except Exception as exc:
             logger.exception("Erreur de finalisation pour %s", inc.transfer_id)
             inc.status = "failed"
@@ -2309,6 +2580,452 @@ class P2PEngine:
             orphan = self.receive_dir / PARTIAL_DIR_NAME / transfer_id
             if orphan.exists():
                 shutil.rmtree(orphan, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Explorateur de fichiers distant 100% P2P ('netdrop-fs')
+    # ------------------------------------------------------------------
+
+    def _check_fs_authorized(self, peer_id: str, require_delete: bool = False) -> Optional[str]:
+        if not self.remote_access_enabled:
+            return "L'accès distant aux fichiers est désactivé sur ce PC."
+        if peer_id not in self._remote_allowed_peers:
+            return "Votre PC n'est pas autorisé à explorer les fichiers de cet appareil."
+        if require_delete and not self.remote_allow_delete:
+            return "La suppression à distance est désactivée sur ce PC."
+        return None
+
+    async def _ensure_fs_session(self, peer_id: str) -> _FsSession:
+        existing = self._fs_sessions.get(peer_id)
+        if existing is not None and existing.is_open():
+            return existing
+
+        if existing is not None:
+            self._fs_sessions.pop(peer_id, None)
+            self._fs_sessions_by_tid.pop(existing.transfer_id, None)
+            existing.fail_all_pending(ConnectionError("Session explorateur fermée."))
+            if existing.ice_task is not None:
+                existing.ice_task.cancel()
+            await self._close_pc(existing.pc)
+
+        wait_start = time.monotonic()
+        while not self._ws_connected:
+            if time.monotonic() - wait_start > 15.0:
+                raise ConnectionError("Serveur de signalisation déconnecté.")
+            await asyncio.sleep(0.2)
+
+        transfer_id = f"fs:{uuid.uuid4().hex}"
+        session = _FsSession(transfer_id=transfer_id, peer_id=peer_id)
+        self._fs_sessions[peer_id] = session
+        self._fs_sessions_by_tid[transfer_id] = session
+
+        pc = RTCPeerConnection(configuration=self._build_rtc_config())
+        session.pc = pc
+        channel = pc.createDataChannel("netdrop-fs", ordered=True)
+        session.channel = channel
+
+        @channel.on("open")
+        def on_open() -> None:
+            session.open_event.set()
+
+        @channel.on("close")
+        def on_close() -> None:
+            session.closed_event.set()
+            session.fail_all_pending(ConnectionError("Connexion explorateur fermée."))
+            if self._fs_sessions.get(peer_id) is session:
+                self._fs_sessions.pop(peer_id, None)
+            self._fs_sessions_by_tid.pop(transfer_id, None)
+
+        @channel.on("message")
+        def on_message(data: Any) -> None:
+            if not isinstance(data, str):
+                return
+            try:
+                msg = json.loads(data)
+            except json.JSONDecodeError:
+                return
+            if msg.get("type") == "fs_response":
+                req_id = str(msg.get("req_id") or "")
+                fut = session.pending.pop(req_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(msg)
+
+        @pc.on("iceconnectionstatechange")
+        def on_ice_state() -> None:
+            if pc.iceConnectionState in ("failed", "closed"):
+                session.closed_event.set()
+                session.fail_all_pending(ConnectionError("Connexion P2P interrompue."))
+
+        @pc.on("icecandidate")
+        def on_ice_candidate(candidate: Optional[RTCIceCandidate]) -> None:
+            if candidate is not None:
+                asyncio.create_task(
+                    self._send_signaling(
+                        {
+                            "type": "ice_candidate",
+                            "to": peer_id,
+                            "transfer_id": transfer_id,
+                            "payload": self._serialize_candidate(candidate),
+                        }
+                    )
+                )
+
+        try:
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            sent = await self._send_signaling(
+                {
+                    "type": "offer",
+                    "to": peer_id,
+                    "transfer_id": transfer_id,
+                    "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
+                }
+            )
+            if not sent:
+                raise ConnectionError("Impossible d'envoyer l'offre WebRTC vers le PC distant.")
+
+            answer_msg = await asyncio.wait_for(session.answer_queue.get(), timeout=20.0)
+            if "error" in answer_msg:
+                raise ConnectionError(str(answer_msg["error"]))
+            ans_payload = answer_msg.get("payload") or {}
+            await pc.setRemoteDescription(
+                RTCSessionDescription(sdp=ans_payload["sdp"], type=ans_payload["type"])
+            )
+
+            async def _consume_ice() -> None:
+                while not session.closed_event.is_set():
+                    try:
+                        payload = await asyncio.wait_for(session.ice_queue.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    cand = self._deserialize_candidate(payload)
+                    if cand is not None:
+                        try:
+                            await pc.addIceCandidate(cand)
+                        except Exception:
+                            pass
+
+            session.ice_task = asyncio.create_task(_consume_ice())
+
+            deadline = time.monotonic() + 25.0
+            while not session.open_event.is_set():
+                if session.closed_event.is_set():
+                    raise ConnectionError("Connexion P2P explorateur fermée avant ouverture.")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Délai dépassé lors de la connexion à l'explorateur distant.")
+                await asyncio.sleep(0.05)
+
+            return session
+        except Exception:
+            if session.ice_task is not None:
+                session.ice_task.cancel()
+            await self._close_pc(pc)
+            if self._fs_sessions.get(peer_id) is session:
+                self._fs_sessions.pop(peer_id, None)
+            self._fs_sessions_by_tid.pop(transfer_id, None)
+            raise
+
+    async def _fs_request_async(
+        self, peer_id: str, action: str, payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        session = await self._ensure_fs_session(peer_id)
+        if not session.is_open() or session.channel is None:
+            raise ConnectionError("Canal explorateur non disponible.")
+
+        req_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        session.pending[req_id] = fut
+
+        message = {"type": action, "req_id": req_id, **payload}
+        try:
+            session.channel.send(json.dumps(message, ensure_ascii=False))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            session.pending.pop(req_id, None)
+
+    async def _handle_incoming_fs_offer(self, msg: dict[str, Any]) -> None:
+        transfer_id = str(msg.get("transfer_id") or "")
+        sender_id = str(msg.get("from") or "")
+        sender_name = str(msg.get("from_name") or sender_id)
+        payload = msg.get("payload") or {}
+        if not transfer_id or not sender_id or "sdp" not in payload:
+            return
+
+        pc = RTCPeerConnection(configuration=self._build_rtc_config())
+        self._fs_incoming[transfer_id] = pc
+
+        @pc.on("icecandidate")
+        def on_ice_candidate(candidate: Optional[RTCIceCandidate]) -> None:
+            if candidate is not None:
+                asyncio.create_task(
+                    self._send_signaling(
+                        {
+                            "type": "ice_candidate",
+                            "to": sender_id,
+                            "transfer_id": transfer_id,
+                            "payload": self._serialize_candidate(candidate),
+                        }
+                    )
+                )
+
+        @pc.on("iceconnectionstatechange")
+        def on_ice_state() -> None:
+            if pc.iceConnectionState in ("failed", "closed"):
+                if self._fs_incoming.get(transfer_id) is pc:
+                    self._fs_incoming.pop(transfer_id, None)
+
+        @pc.on("datachannel")
+        def on_datachannel(channel: RTCDataChannel) -> None:
+            @channel.on("message")
+            def on_message(data: Any) -> None:
+                if not isinstance(data, str):
+                    return
+                asyncio.create_task(
+                    self._handle_fs_rpc(sender_id, self._peer_names.get(sender_id) or sender_name, channel, data)
+                )
+
+            @channel.on("close")
+            def on_close() -> None:
+                if self._fs_incoming.get(transfer_id) is pc:
+                    self._fs_incoming.pop(transfer_id, None)
+
+        try:
+            await pc.setRemoteDescription(
+                RTCSessionDescription(sdp=payload["sdp"], type=payload["type"])
+            )
+            answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+            await self._send_signaling(
+                {
+                    "type": "answer",
+                    "to": sender_id,
+                    "transfer_id": transfer_id,
+                    "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
+                }
+            )
+        except Exception as exc:
+            logger.warning("Erreur réponse WebRTC explorateur pour %s: %s", sender_id, exc)
+            await self._close_pc(pc)
+            if self._fs_incoming.get(transfer_id) is pc:
+                self._fs_incoming.pop(transfer_id, None)
+
+    async def _handle_fs_rpc(
+        self, sender_id: str, sender_name: str, channel: RTCDataChannel, raw: str
+    ) -> None:
+        try:
+            req = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+
+        req_id = str(req.get("req_id") or "")
+        action = str(req.get("type") or "")
+
+        def _reply(body: dict[str, Any]) -> None:
+            self._safe_dc_send(channel, {"type": "fs_response", "req_id": req_id, **body})
+
+        deny = self._check_fs_authorized(sender_id, require_delete=(action == "fs_delete"))
+        if deny:
+            _reply({"ok": False, "error": deny, "code": "denied"})
+            return
+
+        try:
+            if action == "fs_list_roots":
+                roots_data = await asyncio.to_thread(self._fs_list_roots_sync)
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_list_roots",
+                        "path": "",
+                    }
+                )
+                _reply({"ok": True, "roots": roots_data, "allow_delete": self.remote_allow_delete})
+                return
+
+            if action == "fs_list_dir":
+                raw_path = str(req.get("path") or "")
+                res = await asyncio.to_thread(self._fs_list_dir_sync, raw_path)
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_list_dir",
+                        "path": res["path"],
+                    }
+                )
+                _reply({"ok": True, "allow_delete": self.remote_allow_delete, **res})
+                return
+
+            if action == "fs_mkdir":
+                raw_path = str(req.get("path") or "")
+                name = str(req.get("name") or "")
+                created = await asyncio.to_thread(self._fs_mkdir_sync, raw_path, name)
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_mkdir",
+                        "path": created,
+                    }
+                )
+                _reply({"ok": True, "created_path": created})
+                return
+
+            if action == "fs_rename":
+                raw_path = str(req.get("path") or "")
+                new_name = str(req.get("new_name") or "")
+                new_path = await asyncio.to_thread(self._fs_rename_sync, raw_path, new_name)
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_rename",
+                        "path": new_path,
+                    }
+                )
+                _reply({"ok": True, "new_path": new_path})
+                return
+
+            if action == "fs_delete":
+                raw_path = str(req.get("path") or "")
+                deleted = await asyncio.to_thread(self._fs_delete_sync, raw_path)
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_delete",
+                        "path": deleted,
+                    }
+                )
+                _reply({"ok": True, "deleted_path": deleted})
+                return
+
+            if action == "fs_download":
+                raw_path = str(req.get("path") or "")
+                target, _ = resolve_shared_path(raw_path, self._shared_roots)
+                if not target.exists():
+                    raise FileNotFoundError("Fichier ou dossier introuvable sur le PC distant.")
+                tids = self.send_paths([str(target)], [sender_id], peer_names={sender_id: sender_name})
+                self._emit(
+                    {
+                        "type": "remote_fs_activity",
+                        "peer_id": sender_id,
+                        "peer_name": sender_name,
+                        "action": "fs_download",
+                        "path": str(target),
+                    }
+                )
+                _reply({"ok": True, "transfer_ids": tids, "name": target.name})
+                return
+
+            _reply({"ok": False, "error": f"Action inconnue : {action}"})
+        except PermissionError as exc:
+            _reply({"ok": False, "error": str(exc), "code": "denied"})
+        except FileNotFoundError as exc:
+            _reply({"ok": False, "error": str(exc), "code": "not_found"})
+        except FileExistsError as exc:
+            _reply({"ok": False, "error": str(exc), "code": "exists"})
+        except ValueError as exc:
+            _reply({"ok": False, "error": str(exc), "code": "invalid"})
+        except OSError as exc:
+            _reply({"ok": False, "error": f"Erreur d'accès : {exc.strerror or exc}", "code": "os_error"})
+        except Exception as exc:
+            _reply({"ok": False, "error": f"Erreur : {exc}", "code": "error"})
+
+    def _fs_list_roots_sync(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for label, rp in _get_existing_roots(self._shared_roots):
+            free_b, total_b = 0, 0
+            try:
+                usage = shutil.disk_usage(rp)
+                free_b, total_b = int(usage.free), int(usage.total)
+            except OSError:
+                pass
+            result.append(
+                {
+                    "name": label,
+                    "path": str(rp),
+                    "free_bytes": free_b,
+                    "total_bytes": total_b,
+                }
+            )
+        return result
+
+    def _fs_list_dir_sync(self, raw_path: str) -> dict[str, Any]:
+        target, root_path = resolve_shared_path(raw_path, self._shared_roots)
+        if not target.exists() or not target.is_dir():
+            raise FileNotFoundError("Ce dossier n'existe pas ou n'est pas accessible.")
+
+        entries: list[dict[str, Any]] = []
+        with os.scandir(target) as it:
+            for entry in it:
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    stat = entry.stat(follow_symlinks=False)
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "path": str(Path(entry.path).resolve(strict=False)),
+                            "is_dir": is_dir,
+                            "size": 0 if is_dir else int(stat.st_size),
+                            "mtime": float(stat.st_mtime),
+                        }
+                    )
+                except OSError:
+                    continue
+
+        entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+        parent_str = None if target == root_path else str(target.parent)
+        return {
+            "path": str(target),
+            "root": str(root_path),
+            "parent": parent_str,
+            "entries": entries,
+        }
+
+    def _fs_mkdir_sync(self, raw_parent: str, name: str) -> str:
+        clean_name = validate_single_name(name)
+        parent, _ = resolve_shared_path(raw_parent, self._shared_roots)
+        if not parent.exists() or not parent.is_dir():
+            raise FileNotFoundError("Le dossier parent n'existe pas.")
+        new_dir = (parent / clean_name).resolve(strict=False)
+        # Re-vérification stricte après jonction
+        resolve_shared_path(str(new_dir), self._shared_roots)
+        if new_dir.exists():
+            raise FileExistsError(f"« {clean_name} » existe déjà.")
+        new_dir.mkdir(parents=False, exist_ok=False)
+        return str(new_dir)
+
+    def _fs_rename_sync(self, raw_path: str, new_name: str) -> str:
+        clean_name = validate_single_name(new_name)
+        target, root_path = resolve_shared_path(raw_path, self._shared_roots)
+        if target == root_path:
+            raise PermissionError("Impossible de renommer un dossier racine partagé.")
+        if not target.exists():
+            raise FileNotFoundError("L'élément à renommer n'existe pas.")
+        dest = (target.parent / clean_name).resolve(strict=False)
+        resolve_shared_path(str(dest), self._shared_roots)
+        if dest.exists():
+            raise FileExistsError(f"« {clean_name} » existe déjà.")
+        target.rename(dest)
+        return str(dest)
+
+    def _fs_delete_sync(self, raw_path: str) -> str:
+        target, root_path = resolve_shared_path(raw_path, self._shared_roots)
+        if target == root_path:
+            raise PermissionError("Impossible de supprimer un dossier racine partagé.")
+        if not target.exists():
+            raise FileNotFoundError("L'élément à supprimer n'existe pas.")
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return str(target)
 
     def _emit_transfer_progress(
         self,

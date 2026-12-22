@@ -19,7 +19,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
+from datetime import datetime
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -48,6 +50,7 @@ from p2p_engine import (
     add_windows_firewall_rules,
     detect_active_vpn_adapters,
     is_windows_admin,
+    list_local_drives,
 )
 
 logger = logging.getLogger("netdrop.app")
@@ -55,7 +58,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
@@ -317,6 +320,10 @@ def load_config() -> dict[str, Any]:
         "auto_disable_vpn": False,
         "auto_update": True,
         "launch_at_startup": is_windows_autostart_enabled(),
+        "remote_access_enabled": False,
+        "remote_allow_delete": False,
+        "remote_notify_access": True,
+        "shared_roots": [{"name": "Dossier NetDrop", "path": default_receive}],
         "stun_servers": list(DEFAULT_STUN_SERVERS),
         "peers": [],
     }
@@ -770,6 +777,19 @@ class NetDropApp(_BaseWindow):
         self._checking_vpn = False
         self._configuring_firewall = False
         self._active_vpns: list[dict[str, str]] = []
+        self._peer_allow_vars: dict[str, tk.BooleanVar] = {}
+        self._explorer_peer_id: str = ""
+        self._explorer_peer_label_map: dict[str, str] = {}
+        self._explorer_current_path: Optional[str] = None
+        self._explorer_parent_path: Optional[str] = None
+        self._explorer_allow_delete: bool = False
+        self._explorer_entries: list[dict[str, Any]] = []
+        self._explorer_selected: Optional[dict[str, Any]] = None
+        self._explorer_row_frames: dict[str, ctk.CTkFrame] = {}
+        self._explorer_busy: bool = False
+        self._explorer_tracked_transfers: set[str] = set()
+        self._explorer_upload_target: dict[str, tuple[str, str]] = {}
+        self._last_fs_notify_at: float = 0.0
 
         self.title(f"NetDrop v{APP_VERSION} — Transfert P2P Direct")
         self.geometry("920x700")
@@ -788,6 +808,11 @@ class NetDropApp(_BaseWindow):
 
         # Démarrage du moteur P2P WebRTC
         peer_ids = [p["id"] for p in self.config_data.get("peers", []) if isinstance(p, dict) and p.get("id")]
+        allowed_peers = [
+            p["id"]
+            for p in self.config_data.get("peers", [])
+            if isinstance(p, dict) and p.get("id") and p.get("allow_explore", False)
+        ]
         self.engine = P2PEngine(
             device_id=self.config_data["device_id"],
             device_name=self.config_data["device_name"],
@@ -796,6 +821,11 @@ class NetDropApp(_BaseWindow):
             peers=peer_ids,
             stun_servers=self.config_data.get("stun_servers", DEFAULT_STUN_SERVERS),
             auto_disable_vpn=bool(self.config_data.get("auto_disable_vpn", False)),
+            remote_access_enabled=bool(self.config_data.get("remote_access_enabled", False)),
+            remote_allow_delete=bool(self.config_data.get("remote_allow_delete", False)),
+            remote_notify_access=bool(self.config_data.get("remote_notify_access", True)),
+            shared_roots=list(self.config_data.get("shared_roots", [])),
+            remote_allowed_peers=allowed_peers,
             on_event=self.event_queue.put,
         )
         self.engine.start()
@@ -969,10 +999,12 @@ class NetDropApp(_BaseWindow):
         self.tabs.grid(row=2, column=0, sticky="nsew", padx=16, pady=(12, 14))
 
         self.tab_send = self.tabs.add("Envoyer")
+        self.tab_explorer = self.tabs.add("Explorateur")
         self.tab_devices = self.tabs.add("Appareils")
         self.tab_settings = self.tabs.add("Paramètres")
 
         self._build_send_tab()
+        self._build_explorer_tab()
         self._build_devices_tab()
         self._build_settings_tab()
 
@@ -1645,6 +1677,336 @@ class NetDropApp(_BaseWindow):
         )
         self.lbl_network_status.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
 
+        # Carte Accès distant & Explorateur P2P
+        fs_card = ctk.CTkFrame(
+            self.settings_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        fs_card.grid(row=3, column=0, sticky="ew", padx=4, pady=(4, 8))
+        fs_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            fs_card,
+            text="Accès distant & Explorateur P2P",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
+
+        ctk.CTkLabel(
+            fs_card,
+            text="Désactivé par défaut. Autorisez individuellement les PC appairés dans l'onglet « Appareils ».",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
+
+        self.var_remote_access = tk.BooleanVar(
+            value=bool(self.config_data.get("remote_access_enabled", False))
+        )
+        ctk.CTkSwitch(
+            fs_card,
+            text="Autoriser l'accès distant à mes fichiers",
+            variable=self.var_remote_access,
+            progress_color=ACCENT,
+            command=self._on_remote_settings_toggled,
+        ).grid(row=2, column=0, sticky="w", padx=18, pady=4)
+
+        self.var_remote_delete = tk.BooleanVar(
+            value=bool(self.config_data.get("remote_allow_delete", False))
+        )
+        ctk.CTkSwitch(
+            fs_card,
+            text="Autoriser la suppression à distance",
+            variable=self.var_remote_delete,
+            progress_color=RED,
+            command=self._on_remote_settings_toggled,
+        ).grid(row=3, column=0, sticky="w", padx=18, pady=4)
+
+        self.var_remote_notify = tk.BooleanVar(
+            value=bool(self.config_data.get("remote_notify_access", True))
+        )
+        ctk.CTkSwitch(
+            fs_card,
+            text="Notifier lorsqu'un PC distant explore ou modifie mes fichiers",
+            variable=self.var_remote_notify,
+            progress_color=ACCENT,
+            command=self._on_remote_settings_toggled,
+        ).grid(row=4, column=0, sticky="w", padx=18, pady=(4, 10))
+
+        ctk.CTkLabel(
+            fs_card,
+            text="Racines partagées autorisées",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=5, column=0, sticky="w", padx=18, pady=(4, 4))
+
+        self.shared_roots_scroll = ctk.CTkScrollableFrame(
+            fs_card,
+            fg_color=SURFACE,
+            corner_radius=8,
+            height=96,
+        )
+        self.shared_roots_scroll.grid(row=6, column=0, sticky="ew", padx=18, pady=(0, 8))
+        self.shared_roots_scroll.grid_columnconfigure(0, weight=1)
+
+        roots_btn_row = ctk.CTkFrame(fs_card, fg_color="transparent")
+        roots_btn_row.grid(row=7, column=0, sticky="w", padx=18, pady=(0, 14))
+
+        ctk.CTkButton(
+            roots_btn_row,
+            text="+ Ajouter un dossier...",
+            width=160,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._add_shared_folder,
+        ).grid(row=0, column=0, padx=(0, 8))
+
+        drive_options = [d["path"] for d in list_local_drives()] or ["C:\\"]
+        self.var_drive_choice = tk.StringVar(value=drive_options[0])
+        self.menu_drive_choice = ctk.CTkOptionMenu(
+            roots_btn_row,
+            values=drive_options,
+            variable=self.var_drive_choice,
+            width=96,
+            height=32,
+            fg_color=SURFACE,
+            button_color=CARD_ALT,
+        )
+        self.menu_drive_choice.grid(row=0, column=1, padx=(0, 6))
+
+        ctk.CTkButton(
+            roots_btn_row,
+            text="+ Ajouter ce lecteur",
+            width=142,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._add_shared_drive,
+        ).grid(row=0, column=2)
+
+        self._refresh_shared_roots_ui()
+
+    # ------------------------------------------------------------------
+    # Onglet Explorateur de fichiers distant (100 % P2P)
+    # ------------------------------------------------------------------
+
+    def _build_explorer_tab(self) -> None:
+        self.tab_explorer.grid_columnconfigure(0, weight=1)
+        self.tab_explorer.grid_rowconfigure(2, weight=1)
+
+        # Barre supérieure : choix PC, Retour, Actualiser
+        top_bar = ctk.CTkFrame(
+            self.tab_explorer,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        top_bar.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 6))
+        top_bar.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            top_bar,
+            text="PC distant :",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, padx=(14, 6), pady=10)
+
+        self.var_explorer_peer = tk.StringVar(value="Aucun PC en ligne")
+        self.menu_explorer_peer = ctk.CTkOptionMenu(
+            top_bar,
+            values=["Aucun PC en ligne"],
+            variable=self.var_explorer_peer,
+            fg_color=SURFACE,
+            button_color=CARD_ALT,
+            height=32,
+            command=self._on_explorer_peer_selected,
+        )
+        self.menu_explorer_peer.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=10)
+
+        self.btn_exp_back = ctk.CTkButton(
+            top_bar,
+            text="← Retour",
+            width=88,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12),
+            command=self._explorer_go_back,
+        )
+        self.btn_exp_back.grid(row=0, column=2, padx=4, pady=10)
+
+        self.btn_exp_refresh = ctk.CTkButton(
+            top_bar,
+            text="Actualiser",
+            width=96,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._explorer_refresh,
+        )
+        self.btn_exp_refresh.grid(row=0, column=3, padx=(4, 14), pady=10)
+
+        # Barre de chemin (fil d'Ariane)
+        path_bar = ctk.CTkFrame(
+            self.tab_explorer,
+            fg_color=SURFACE,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER,
+        )
+        path_bar.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 6))
+        path_bar.grid_columnconfigure(0, weight=1)
+
+        self.lbl_explorer_path = ctk.CTkLabel(
+            path_bar,
+            text="Sélectionnez un PC en ligne et cliquez sur Actualiser.",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color=CYAN,
+            anchor="w",
+        )
+        self.lbl_explorer_path.grid(row=0, column=0, sticky="ew", padx=12, pady=7)
+
+        # Zone principale : liste des racines / dossiers / fichiers
+        list_card = ctk.CTkFrame(
+            self.tab_explorer,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        list_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 6))
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(1, weight=1)
+
+        hdr = ctk.CTkFrame(list_card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(8, 2))
+        hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(hdr, text="Nom", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(hdr, text="Taille", width=100, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="e").grid(row=0, column=1, padx=8)
+        ctk.CTkLabel(hdr, text="Modifié le", width=130, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="e").grid(row=0, column=2, padx=(8, 4))
+
+        self.explorer_scroll = ctk.CTkScrollableFrame(list_card, fg_color="transparent")
+        self.explorer_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.explorer_scroll.grid_columnconfigure(0, weight=1)
+
+        if self.dnd_enabled and DND_FILES is not None:
+            for dnd_w in (list_card, self.explorer_scroll):
+                try:
+                    dnd_w.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                    dnd_w.dnd_bind("<<Drop>>", self._on_explorer_drop_files)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+        # Barre d'actions
+        actions = ctk.CTkFrame(self.tab_explorer, fg_color="transparent")
+        actions.grid(row=3, column=0, sticky="ew", padx=4, pady=(0, 4))
+
+        self.btn_exp_mkdir = ctk.CTkButton(
+            actions,
+            text="Nouveau dossier",
+            width=128,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._explorer_mkdir,
+        )
+        self.btn_exp_mkdir.grid(row=0, column=0, padx=(0, 6))
+
+        self.btn_exp_upload = ctk.CTkButton(
+            actions,
+            text="Déposer ici...",
+            width=120,
+            height=34,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._explorer_upload_here,
+        )
+        self.btn_exp_upload.grid(row=0, column=1, padx=6)
+
+        self.btn_exp_download = ctk.CTkButton(
+            actions,
+            text="Télécharger",
+            width=116,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._explorer_download_selected,
+        )
+        self.btn_exp_download.grid(row=0, column=2, padx=6)
+
+        self.btn_exp_rename = ctk.CTkButton(
+            actions,
+            text="Renommer",
+            width=102,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12),
+            command=self._explorer_rename_selected,
+        )
+        self.btn_exp_rename.grid(row=0, column=3, padx=6)
+
+        self.btn_exp_delete = ctk.CTkButton(
+            actions,
+            text="Supprimer",
+            width=102,
+            height=34,
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._explorer_delete_selected,
+        )
+        # Masqué tant que le PC distant n'autorise pas la suppression
+
+        # Barre d'état & progression
+        status_row = ctk.CTkFrame(self.tab_explorer, fg_color="transparent")
+        status_row.grid(row=4, column=0, sticky="ew", padx=6, pady=(2, 4))
+        status_row.grid_columnconfigure(0, weight=1)
+
+        self.lbl_explorer_status = ctk.CTkLabel(
+            status_row,
+            text="Astuce : double-cliquez sur un dossier pour l'ouvrir, ou glissez des fichiers ici pour les déposer.",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_explorer_status.grid(row=0, column=0, sticky="w")
+
+        self.explorer_progress = ctk.CTkProgressBar(
+            status_row,
+            width=200,
+            height=8,
+            corner_radius=4,
+            fg_color="#0f172a",
+            progress_color=GREEN,
+        )
+        self.explorer_progress.set(0.0)
+
+        self._render_explorer_placeholder("Sélectionnez un PC en ligne et cliquez sur « Actualiser ».")
+
     # ------------------------------------------------------------------
     # Sélection / glisser-déposer (multi-fichiers additif)
     # ------------------------------------------------------------------
@@ -1899,7 +2261,22 @@ class NetDropApp(_BaseWindow):
         peers = self.config_data.get("peers", [])
         peer_ids = [p["id"] for p in peers if p.get("id")]
         peer_names = {p["id"]: p.get("name", p["id"]) for p in peers if p.get("id")}
+        allowed = [p["id"] for p in peers if p.get("id") and p.get("allow_explore", False)]
         self.engine.update_peers(peer_ids, peer_names)
+        self.engine.update_config(remote_allowed_peers=allowed)
+        self._refresh_explorer_peer_menu()
+
+    def _on_peer_allow_toggled(self, peer_id: str) -> None:
+        var = self._peer_allow_vars.get(peer_id)
+        if var is None:
+            return
+        allowed_flag = bool(var.get())
+        for p in self.config_data.get("peers", []):
+            if p.get("id") == peer_id:
+                p["allow_explore"] = allowed_flag
+                break
+        save_config(self.config_data)
+        self._sync_peers_with_engine()
 
     def _refresh_peer_lists(self) -> None:
         # Nettoyer les deux listes
@@ -1998,8 +2375,25 @@ class NetDropApp(_BaseWindow):
             dtext.grid(row=0, column=1, sticky="w")
 
             dst = ctk.CTkLabel(drow, text=status_text, font=ctk.CTkFont(size=11), text_color=dot_color)
-            dst.grid(row=0, column=2, padx=10)
+            dst.grid(row=0, column=2, padx=8)
             self.device_status_dots[pid] = (ddot, dst)
+
+            allow_var = self._peer_allow_vars.get(pid)
+            if allow_var is None:
+                allow_var = tk.BooleanVar(value=bool(peer.get("allow_explore", False)))
+                self._peer_allow_vars[pid] = allow_var
+            else:
+                allow_var.set(bool(peer.get("allow_explore", False)))
+
+            ctk.CTkCheckBox(
+                drow,
+                text="Autoriser accès",
+                variable=allow_var,
+                checkbox_width=16,
+                checkbox_height=16,
+                font=ctk.CTkFont(size=11),
+                command=lambda p=pid: self._on_peer_allow_toggled(p),
+            ).grid(row=0, column=3, padx=(4, 8))
 
             ctk.CTkButton(
                 drow,
@@ -2012,7 +2406,7 @@ class NetDropApp(_BaseWindow):
                 border_color=BORDER,
                 font=ctk.CTkFont(size=11),
                 command=lambda p=pid, n=pname: self._rename_peer(p, n),
-            ).grid(row=0, column=3, padx=(0, 6))
+            ).grid(row=0, column=4, padx=(0, 6))
 
             ctk.CTkButton(
                 drow,
@@ -2023,7 +2417,9 @@ class NetDropApp(_BaseWindow):
                 hover_color="#991b1b",
                 font=ctk.CTkFont(size=11),
                 command=lambda p=pid: self._remove_peer(p),
-            ).grid(row=0, column=4, padx=(0, 10))
+            ).grid(row=0, column=5, padx=(0, 10))
+
+        self._refresh_explorer_peer_menu()
 
     def _update_peer_status_ui(self, peer_id: str, online: bool) -> None:
         dot_color = GREEN if online else GRAY
@@ -2036,6 +2432,7 @@ class NetDropApp(_BaseWindow):
             ddot, dlbl = self.device_status_dots[peer_id]
             ddot.configure(text_color=dot_color)
             dlbl.configure(text=status_text, text_color=dot_color)
+        self._refresh_explorer_peer_menu()
 
     def _select_all_online(self) -> None:
         for pid, var in self.peer_checkbox_vars.items():
@@ -2135,6 +2532,9 @@ class NetDropApp(_BaseWindow):
         self.config_data["auto_disable_vpn"] = bool(self.var_auto_disable_vpn.get())
         self.config_data["auto_update"] = bool(self.var_auto_update.get())
         self.config_data["launch_at_startup"] = bool(self.var_launch_startup.get())
+        self.config_data["remote_access_enabled"] = bool(self.var_remote_access.get())
+        self.config_data["remote_allow_delete"] = bool(self.var_remote_delete.get())
+        self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
         save_config(self.config_data)
 
         set_windows_autostart(bool(self.var_launch_startup.get()))
@@ -2144,6 +2544,10 @@ class NetDropApp(_BaseWindow):
             signaling_url=signaling_url,
             receive_dir=receive_dir,
             auto_disable_vpn=bool(self.var_auto_disable_vpn.get()),
+            remote_access_enabled=bool(self.var_remote_access.get()),
+            remote_allow_delete=bool(self.var_remote_delete.get()),
+            remote_notify_access=bool(self.var_remote_notify.get()),
+            shared_roots=list(self.config_data.get("shared_roots", [])),
         )
         self.lbl_settings_feedback.configure(text="Paramètres enregistrés ✓", text_color=GREEN)
         self.after(
@@ -2228,9 +2632,31 @@ class NetDropApp(_BaseWindow):
                 card.pack(fill="x", padx=2, pady=4)
                 self.transfer_cards[tid] = card
             card.update_state(event)
+            if tid in self._explorer_tracked_transfers:
+                pct = int(round(float(event.get("progress") or 0.0) * 100))
+                self.explorer_progress.grid(row=0, column=1, padx=(8, 0))
+                self.explorer_progress.set(float(event.get("progress") or 0.0))
+                status = str(event.get("status") or "")
+                item = str(event.get("item_name") or "Fichier")
+                if status == "transferring":
+                    self.lbl_explorer_status.configure(text=f"Transfert {item} : {pct}%", text_color=CYAN)
+                elif status == "completed":
+                    self.lbl_explorer_status.configure(text=f"Transfert terminé ✓ : {item}", text_color=GREEN)
+                    self.explorer_progress.grid_forget()
+                elif status == "failed":
+                    self.lbl_explorer_status.configure(text=f"Échec transfert {item} : {event.get('error', '')}", text_color=RED)
+                    self.explorer_progress.grid_forget()
             return
 
         if etype == "transfer_completed":
+            tid = str(event.get("transfer_id") or "")
+            if tid in self._explorer_tracked_transfers:
+                self._explorer_tracked_transfers.discard(tid)
+                up_info = self._explorer_upload_target.pop(tid, None)
+                if up_info is not None:
+                    up_peer, up_dir = up_info
+                    if up_peer == self._explorer_peer_id and up_dir == self._explorer_current_path:
+                        self._explorer_refresh()
             if event.get("direction") == "receive" and self.config_data.get("notifications_enabled", True):
                 item_name = str(event.get("item_name") or "Fichier")
                 sender = str(event.get("peer_name") or "Un PC")
@@ -2239,6 +2665,14 @@ class NetDropApp(_BaseWindow):
                     title="NetDrop — Fichier reçu",
                     message=f"{item_name} ({size_txt}) reçu de {sender} (SHA-256 vérifié).",
                 )
+            return
+
+        if etype == "fs_rpc_result":
+            self._handle_fs_rpc_result(event)
+            return
+
+        if etype == "remote_fs_activity":
+            self._handle_remote_fs_activity(event)
             return
 
         if etype == "update_check_result":
@@ -2374,6 +2808,482 @@ class NetDropApp(_BaseWindow):
         if level in ("warning", "error"):
             self.lbl_vpn_banner.configure(text=message)
             self.vpn_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 4))
+
+    # ------------------------------------------------------------------
+    # Gestion des racines partagées & Explorateur distant (UI + RPC)
+    # ------------------------------------------------------------------
+
+    def _on_remote_settings_toggled(self) -> None:
+        self.config_data["remote_access_enabled"] = bool(self.var_remote_access.get())
+        self.config_data["remote_allow_delete"] = bool(self.var_remote_delete.get())
+        self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
+        save_config(self.config_data)
+        self.engine.update_config(
+            remote_access_enabled=bool(self.var_remote_access.get()),
+            remote_allow_delete=bool(self.var_remote_delete.get()),
+            remote_notify_access=bool(self.var_remote_notify.get()),
+        )
+
+    def _refresh_shared_roots_ui(self) -> None:
+        for w in self.shared_roots_scroll.winfo_children():
+            w.destroy()
+        roots: list[dict[str, str]] = self.config_data.get("shared_roots", [])
+        if not roots:
+            ctk.CTkLabel(
+                self.shared_roots_scroll,
+                text="Aucun dossier partagé. Ajoutez un dossier ou un lecteur ci-dessous.",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, pady=18)
+            return
+
+        for idx, entry in enumerate(roots):
+            label = str(entry.get("name") or entry.get("path") or "")
+            path_str = str(entry.get("path") or "")
+            rrow = ctk.CTkFrame(
+                self.shared_roots_scroll,
+                fg_color=CARD_ALT,
+                corner_radius=6,
+                border_width=1,
+                border_color=BORDER,
+            )
+            rrow.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
+            rrow.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                rrow,
+                text=f"📁  {label}   ({path_str})",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=10, pady=4)
+            ctk.CTkButton(
+                rrow,
+                text="×",
+                width=24,
+                height=24,
+                fg_color="transparent",
+                hover_color="#7f1d1d",
+                text_color=TEXT_SECONDARY,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=lambda p=path_str: self._remove_shared_root(p),
+            ).grid(row=0, column=1, padx=6, pady=2)
+
+    def _add_shared_root_entry(self, name: str, path_str: str) -> None:
+        clean_path = str(Path(path_str).expanduser().resolve())
+        roots: list[dict[str, str]] = self.config_data.setdefault("shared_roots", [])
+        if any(os.path.normcase(str(r.get("path", ""))) == os.path.normcase(clean_path) for r in roots):
+            return
+        roots.append({"name": name.strip() or clean_path, "path": clean_path})
+        save_config(self.config_data)
+        self._refresh_shared_roots_ui()
+        self.engine.update_config(shared_roots=list(roots))
+
+    def _add_shared_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Choisir un dossier à partager")
+        if folder:
+            self._add_shared_root_entry(Path(folder).name or folder, folder)
+
+    def _add_shared_drive(self) -> None:
+        drive = self.var_drive_choice.get().strip()
+        if drive:
+            self._add_shared_root_entry(f"Disque ({drive.rstrip(chr(92))})", drive)
+
+    def _remove_shared_root(self, path_str: str) -> None:
+        self.config_data["shared_roots"] = [
+            r for r in self.config_data.get("shared_roots", []) if r.get("path") != path_str
+        ]
+        save_config(self.config_data)
+        self._refresh_shared_roots_ui()
+        self.engine.update_config(shared_roots=list(self.config_data["shared_roots"]))
+
+    def _handle_remote_fs_activity(self, event: dict[str, Any]) -> None:
+        peer_name = str(event.get("peer_name") or event.get("peer_id") or "Un PC")
+        action = str(event.get("action") or "")
+        path_str = str(event.get("path") or "")
+        logger.info("Activité explorateur distant : %s -> %s (%s)", peer_name, action, path_str)
+        if not self.config_data.get("remote_notify_access", True):
+            return
+        labels = {
+            "fs_list_roots": "affiche vos dossiers partagés",
+            "fs_list_dir": f"explore {Path(path_str).name or path_str}",
+            "fs_mkdir": f"a créé le dossier {Path(path_str).name}",
+            "fs_rename": f"a renommé vers {Path(path_str).name}",
+            "fs_delete": f"a supprimé {Path(path_str).name}",
+            "fs_upload_here": f"a déposé {Path(path_str).name}",
+            "fs_download": f"télécharge {Path(path_str).name}",
+        }
+        desc = labels.get(action, action)
+        now = time.monotonic()
+        if action in ("fs_list_roots", "fs_list_dir"):
+            if now - self._last_fs_notify_at < 20.0:
+                return
+            self._last_fs_notify_at = now
+        self._notify(title="NetDrop — Accès distant", message=f"{peer_name} {desc}.")
+
+    def _refresh_explorer_peer_menu(self) -> None:
+        if not hasattr(self, "menu_explorer_peer"):
+            return
+        online_peers = [
+            p for p in self.config_data.get("peers", [])
+            if p.get("id") and self.peer_online.get(p["id"], False)
+        ]
+        self._explorer_peer_label_map.clear()
+        if not online_peers:
+            self.menu_explorer_peer.configure(values=["Aucun PC en ligne"])
+            self.var_explorer_peer.set("Aucun PC en ligne")
+            self._explorer_peer_id = ""
+            return
+
+        values = []
+        selected_label = ""
+        for p in online_peers:
+            pid = p["id"]
+            lbl = f"{p.get('name', pid)} ({pid})"
+            values.append(lbl)
+            self._explorer_peer_label_map[lbl] = pid
+            if pid == self._explorer_peer_id:
+                selected_label = lbl
+
+        self.menu_explorer_peer.configure(values=values)
+        if selected_label:
+            self.var_explorer_peer.set(selected_label)
+        else:
+            self.var_explorer_peer.set(values[0])
+            self._explorer_peer_id = online_peers[0]["id"]
+
+    def _on_explorer_peer_selected(self, label: str) -> None:
+        pid = self._explorer_peer_label_map.get(label, "")
+        self._explorer_peer_id = pid
+        self._explorer_current_path = None
+        self._explorer_parent_path = None
+        self._explorer_selected = None
+        if pid:
+            self._explorer_refresh()
+
+    def _explorer_peer_display_name(self) -> str:
+        for p in self.config_data.get("peers", []):
+            if p.get("id") == self._explorer_peer_id:
+                return str(p.get("name") or self._explorer_peer_id)
+        return self._explorer_peer_id or "PC distant"
+
+    def _update_explorer_breadcrumb(self) -> None:
+        pname = self._explorer_peer_display_name()
+        if not self._explorer_current_path:
+            self.lbl_explorer_path.configure(text=f"{pname}  >  Racines partagées")
+            return
+        parts = [seg for seg in self._explorer_current_path.replace("/", "\\").split("\\") if seg]
+        if len(parts) == 1 and parts[0].endswith(":"):
+            crumb = f"{pname}  >  {parts[0]}\\"
+        else:
+            crumb = f"{pname}  >  " + "  >  ".join(parts)
+        self.lbl_explorer_path.configure(text=crumb)
+
+    def _render_explorer_placeholder(self, text: str, color: str = TEXT_SECONDARY) -> None:
+        for w in self.explorer_scroll.winfo_children():
+            w.destroy()
+        self._explorer_row_frames.clear()
+        ctk.CTkLabel(
+            self.explorer_scroll,
+            text=text,
+            font=ctk.CTkFont(size=12),
+            text_color=color,
+            justify="center",
+            wraplength=640,
+        ).grid(row=0, column=0, pady=36, padx=20)
+
+    def _run_fs_async(self, action: str, payload: Optional[dict[str, Any]] = None) -> None:
+        pid = self._explorer_peer_id
+        if not pid:
+            self.lbl_explorer_status.configure(text="Aucun PC distant en ligne sélectionné.", text_color=ORANGE)
+            return
+        if self._explorer_busy:
+            return
+        self._explorer_busy = True
+        self.lbl_explorer_status.configure(text="Communication P2P en cours...", text_color=CYAN)
+
+        def _worker() -> None:
+            try:
+                res = self.engine.fs_request(pid, action, payload or {}, timeout=20.0)
+                self.event_queue.put({"type": "fs_rpc_result", "action": action, "peer_id": pid, "res": res})
+            except Exception as exc:
+                self.event_queue.put(
+                    {
+                        "type": "fs_rpc_result",
+                        "action": action,
+                        "peer_id": pid,
+                        "res": {"ok": False, "error": str(exc)},
+                    }
+                )
+
+        threading.Thread(target=_worker, name="NetDropFsRpc", daemon=True).start()
+
+    def _explorer_refresh(self) -> None:
+        if not self._explorer_peer_id:
+            self._render_explorer_placeholder("Aucun PC distant en ligne. Vérifiez que votre autre PC est connecté.")
+            self.lbl_explorer_status.configure(text="Aucun PC en ligne sélectionné.", text_color=ORANGE)
+            return
+        if self._explorer_current_path:
+            self._run_fs_async("fs_list_dir", {"path": self._explorer_current_path})
+        else:
+            self._run_fs_async("fs_list_roots", {})
+
+    def _explorer_go_back(self) -> None:
+        if not self._explorer_current_path:
+            return
+        if self._explorer_parent_path:
+            self._explorer_current_path = self._explorer_parent_path
+            self._run_fs_async("fs_list_dir", {"path": self._explorer_current_path})
+        else:
+            self._explorer_current_path = None
+            self._explorer_parent_path = None
+            self._run_fs_async("fs_list_roots", {})
+
+    def _handle_fs_rpc_result(self, event: dict[str, Any]) -> None:
+        self._explorer_busy = False
+        action = str(event.get("action") or "")
+        res = event.get("res") or {}
+        if not res.get("ok"):
+            err = str(res.get("error") or "Erreur d'accès au PC distant.")
+            self.lbl_explorer_status.configure(text=err, text_color=RED)
+            if action in ("fs_list_roots", "fs_list_dir"):
+                self._render_explorer_placeholder(err, color=ORANGE)
+            return
+
+        if "allow_delete" in res:
+            self._explorer_allow_delete = bool(res.get("allow_delete", False))
+            if self._explorer_allow_delete and self._explorer_current_path:
+                self.btn_exp_delete.grid(row=0, column=4, padx=6)
+            else:
+                self.btn_exp_delete.grid_forget()
+
+        if action == "fs_list_roots":
+            self._explorer_current_path = None
+            self._explorer_parent_path = None
+            self._explorer_selected = None
+            self.btn_exp_delete.grid_forget()
+            self._update_explorer_breadcrumb()
+            roots = res.get("roots") or []
+            self._explorer_entries = [
+                {
+                    "name": str(r.get("name") or r.get("path")),
+                    "path": str(r.get("path")),
+                    "is_dir": True,
+                    "is_root": True,
+                    "free_bytes": int(r.get("free_bytes") or 0),
+                    "total_bytes": int(r.get("total_bytes") or 0),
+                }
+                for r in roots
+            ]
+            self._render_explorer_entries()
+            self.lbl_explorer_status.configure(
+                text=f"{len(roots)} racine(s) partagée(s) disponible(s).",
+                text_color=GREEN,
+            )
+            return
+
+        if action == "fs_list_dir":
+            self._explorer_current_path = str(res.get("path") or "")
+            self._explorer_parent_path = res.get("parent")
+            self._explorer_selected = None
+            self._update_explorer_breadcrumb()
+            self._explorer_entries = list(res.get("entries") or [])
+            self._render_explorer_entries()
+            if self._explorer_allow_delete:
+                self.btn_exp_delete.grid(row=0, column=4, padx=6)
+            self.lbl_explorer_status.configure(
+                text=f"{len(self._explorer_entries)} élément(s).",
+                text_color=GREEN,
+            )
+            return
+
+        if action in ("fs_mkdir", "fs_rename", "fs_delete"):
+            msgs = {
+                "fs_mkdir": "Dossier créé ✓",
+                "fs_rename": "Élément renommé ✓",
+                "fs_delete": "Élément supprimé ✓",
+            }
+            self.lbl_explorer_status.configure(text=msgs[action], text_color=GREEN)
+            self._explorer_refresh()
+            return
+
+        if action == "fs_download":
+            tids = res.get("transfer_ids") or []
+            for t in tids:
+                self._explorer_tracked_transfers.add(str(t))
+            self.lbl_explorer_status.configure(
+                text=f"Téléchargement lancé : {res.get('name', 'Fichier')}...",
+                text_color=CYAN,
+            )
+            return
+
+    def _render_explorer_entries(self) -> None:
+        for w in self.explorer_scroll.winfo_children():
+            w.destroy()
+        self._explorer_row_frames.clear()
+
+        if not self._explorer_entries:
+            self._render_explorer_placeholder("Ce dossier est vide.")
+            return
+
+        for idx, item in enumerate(self._explorer_entries):
+            path_str = str(item.get("path") or "")
+            is_dir = bool(item.get("is_dir", False))
+            is_root = bool(item.get("is_root", False))
+            name = str(item.get("name") or path_str)
+
+            row = ctk.CTkFrame(
+                self.explorer_scroll,
+                fg_color=CARD_ALT,
+                corner_radius=6,
+                border_width=1,
+                border_color=BORDER,
+            )
+            row.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
+            row.grid_columnconfigure(0, weight=1)
+            self._explorer_row_frames[path_str] = row
+
+            icon = "🖴" if is_root else ("📁" if is_dir else "📄")
+            if is_root:
+                total_b = int(item.get("total_bytes") or 0)
+                free_b = int(item.get("free_bytes") or 0)
+                size_txt = f"{format_bytes(free_b)} libres" if total_b > 0 else "Dossier"
+                date_txt = f"/ {format_bytes(total_b)}" if total_b > 0 else ""
+            else:
+                size_txt = "—" if is_dir else format_bytes(int(item.get("size") or 0))
+                mtime = float(item.get("mtime") or 0.0)
+                date_txt = datetime.fromtimestamp(mtime).strftime("%d/%m/%Y %H:%M") if mtime > 0 else ""
+
+            lbl_name = ctk.CTkLabel(row, text=f"{icon}  {name}", font=ctk.CTkFont(size=12, weight="bold" if is_dir else "normal"), text_color=TEXT_PRIMARY, anchor="w")
+            lbl_name.grid(row=0, column=0, sticky="ew", padx=(10, 6), pady=6)
+            lbl_size = ctk.CTkLabel(row, text=size_txt, width=105, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="e")
+            lbl_size.grid(row=0, column=1, padx=6)
+            lbl_date = ctk.CTkLabel(row, text=date_txt, width=125, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="e")
+            lbl_date.grid(row=0, column=2, padx=(6, 10))
+
+            for widget in (row, lbl_name, lbl_size, lbl_date):
+                widget.bind("<Button-1>", lambda e, it=item: self._select_explorer_item(it))
+                if is_dir:
+                    widget.bind("<Double-Button-1>", lambda e, p=path_str: self._open_explorer_dir(p))
+
+    def _select_explorer_item(self, item: dict[str, Any]) -> None:
+        self._explorer_selected = item
+        selected_path = str(item.get("path") or "")
+        for p, frame in self._explorer_row_frames.items():
+            if p == selected_path:
+                frame.configure(fg_color="#1d4ed8", border_color=CYAN)
+            else:
+                frame.configure(fg_color=CARD_ALT, border_color=BORDER)
+
+    def _open_explorer_dir(self, path_str: str) -> None:
+        self._explorer_current_path = path_str
+        self._run_fs_async("fs_list_dir", {"path": path_str})
+
+    def _prompt_text_modal(self, title: str, label: str, initial: str = "") -> Optional[str]:
+        result: dict[str, Optional[str]] = {"value": None}
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(title)
+        dialog.geometry("400x180")
+        dialog.resizable(False, False)
+        dialog.configure(fg_color=SURFACE)
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(dialog, text=label, font=ctk.CTkFont(size=13, weight="bold"), text_color=TEXT_PRIMARY).grid(
+            row=0, column=0, sticky="w", padx=20, pady=(18, 6)
+        )
+        entry = ctk.CTkEntry(dialog, height=36, fg_color=CARD_BG, border_color=BORDER)
+        if initial:
+            entry.insert(0, initial)
+            entry.select_range(0, tk.END)
+        entry.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 14))
+        entry.focus_set()
+
+        btns = ctk.CTkFrame(dialog, fg_color="transparent")
+        btns.grid(row=2, column=0, sticky="e", padx=20, pady=(0, 14))
+
+        def _ok(event: Any = None) -> None:
+            val = entry.get().strip()
+            if not val:
+                return
+            result["value"] = val
+            dialog.destroy()
+
+        ctk.CTkButton(btns, text="Annuler", width=88, height=32, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=dialog.destroy).grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkButton(btns, text="Valider", width=96, height=32, fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(size=12, weight="bold"), command=_ok).grid(row=0, column=1)
+        entry.bind("<Return>", _ok)
+        self.wait_window(dialog)
+        return result["value"]
+
+    def _explorer_mkdir(self) -> None:
+        if not self._explorer_current_path:
+            self.lbl_explorer_status.configure(text="Ouvrez d'abord un dossier partagé.", text_color=ORANGE)
+            return
+        name = self._prompt_text_modal("Nouveau dossier", "Nom du nouveau dossier :")
+        if name:
+            self._run_fs_async("fs_mkdir", {"path": self._explorer_current_path, "name": name})
+
+    def _explorer_rename_selected(self) -> None:
+        item = self._explorer_selected
+        if not item or item.get("is_root"):
+            self.lbl_explorer_status.configure(text="Sélectionnez un fichier ou dossier à renommer.", text_color=ORANGE)
+            return
+        new_name = self._prompt_text_modal("Renommer", f"Nouveau nom pour « {item.get('name')} » :", initial=str(item.get("name") or ""))
+        if new_name:
+            self._run_fs_async("fs_rename", {"path": item["path"], "new_name": new_name})
+
+    def _explorer_delete_selected(self) -> None:
+        item = self._explorer_selected
+        if not item or item.get("is_root"):
+            self.lbl_explorer_status.configure(text="Sélectionnez un fichier ou dossier à supprimer.", text_color=ORANGE)
+            return
+        if not self._explorer_allow_delete:
+            self.lbl_explorer_status.configure(text="La suppression à distance est désactivée sur ce PC.", text_color=ORANGE)
+            return
+        if messagebox.askyesno("Confirmer la suppression", f"Supprimer définitivement « {item.get('name')} » sur le PC distant ?"):
+            self._run_fs_async("fs_delete", {"path": item["path"]})
+
+    def _explorer_download_selected(self) -> None:
+        item = self._explorer_selected
+        if not item or item.get("is_root"):
+            self.lbl_explorer_status.configure(text="Sélectionnez un fichier ou dossier à télécharger.", text_color=ORANGE)
+            return
+        self._run_fs_async("fs_download", {"path": item["path"]})
+
+    def _explorer_upload_paths(self, paths: list[str]) -> None:
+        if not self._explorer_peer_id:
+            self.lbl_explorer_status.configure(text="Aucun PC distant sélectionné.", text_color=ORANGE)
+            return
+        if not self._explorer_current_path:
+            self.lbl_explorer_status.configure(text="Ouvrez d'abord un dossier distant pour y déposer des fichiers.", text_color=ORANGE)
+            return
+        try:
+            tids = self.engine.send_paths(
+                paths,
+                [self._explorer_peer_id],
+                peer_names={self._explorer_peer_id: self._explorer_peer_display_name()},
+                target_dir=self._explorer_current_path,
+            )
+            for t in tids:
+                self._explorer_tracked_transfers.add(t)
+                self._explorer_upload_target[t] = (self._explorer_peer_id, self._explorer_current_path)
+            self.lbl_explorer_status.configure(text=f"Dépôt P2P lancé ({len(tids)} élément(s))...", text_color=CYAN)
+        except Exception as exc:
+            self.lbl_explorer_status.configure(text=f"Erreur d'envoi : {exc}", text_color=RED)
+
+    def _explorer_upload_here(self) -> None:
+        paths = filedialog.askopenfilenames(title="Déposer un ou plusieurs fichiers dans le dossier distant")
+        if paths:
+            self._explorer_upload_paths(list(paths))
+
+    def _on_explorer_drop_files(self, event: Any) -> None:
+        try:
+            items = list(self.tk.splitlist(event.data))
+        except Exception:
+            items = [event.data]
+        valid = [str(Path(i)) for i in items if i and Path(i).exists()]
+        if valid:
+            self._explorer_upload_paths(valid)
 
     # ------------------------------------------------------------------
     # Vérificateur & installateur de mise à jour (GitHub Releases)
