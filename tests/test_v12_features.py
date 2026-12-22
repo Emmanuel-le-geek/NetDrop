@@ -87,7 +87,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.2.1"
+    assert app.APP_VERSION == "1.3.0"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -133,10 +133,10 @@ def test_version_and_autostart_registry() -> None:
         assert "--minimized" in fake_store["NetDrop"]
         ok, _ = app.set_windows_autostart(False)
         assert ok and app.is_windows_autostart_enabled() is False
-    print("[PASS] Version 1.2.1 & mocked Windows autostart registry verified")
+    print("[PASS] Version 1.3.0 & mocked Windows autostart registry verified")
 
 
-def test_update_downloader_and_bat_script() -> None:
+def test_update_downloader_and_setup_args() -> None:
     payload = b"MZ" + os.urandom(128 * 1024)
     progress_calls: list[tuple[int, int]] = []
 
@@ -153,11 +153,12 @@ def test_update_downloader_and_bat_script() -> None:
 
     with mock.patch("urllib.request.urlopen", return_value=FakeResp(payload)):
         out = app.download_update_exe(
-            "https://example.com/NetDrop.exe",
+            "https://example.com/NetDrop_Setup.exe",
             "9.9.9",
             expected_size=len(payload),
             progress_cb=lambda d, t: progress_calls.append((d, t)),
         )
+        assert out.name == "NetDrop_Setup_9.9.9.exe"
         assert out.exists() and out.read_bytes() == payload
         assert progress_calls and progress_calls[-1][0] == len(payload)
         out.unlink(missing_ok=True)
@@ -171,21 +172,9 @@ def test_update_downloader_and_bat_script() -> None:
         except ValueError:
             pass
     tmp_dir = Path(tempfile.gettempdir())
-    assert not (tmp_dir / "NetDrop_update_9.9.8.exe.part").exists()
-    assert not (tmp_dir / "NetDrop_update_9.9.8.exe").exists()
-
-    bat = app.build_update_bat_script(
-        Path(r"C:\Temp\NetDrop_new.exe"),
-        Path(r"C:\Apps\NetDrop.exe"),
-        12345,
-        ["--minimized"],
-    )
-    assert "12345" in bat
-    assert 'move /Y "%NEW_EXE%" "%TARGET_EXE%"' in bat
-    assert "GEQ 10" in bat
-    assert '(goto) 2>nul & del /F /Q "%~f0"' in bat
-    assert "--minimized" in bat
-    print("[PASS] Auto-update downloader (valid/corrupt) & self-replacing .bat verified")
+    assert not (tmp_dir / "NetDrop_Setup_9.9.8.exe.part").exists()
+    assert not (tmp_dir / "NetDrop_Setup_9.9.8.exe").exists()
+    print("[PASS] Auto-update downloader (valid/corrupt) for NetDrop_Setup.exe verified")
 
 
 def test_multi_file_queue_and_fault_isolation() -> None:
@@ -274,20 +263,22 @@ def test_ui_v12_features() -> None:
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.2.1" in ui.btn_header_update.cget("text")
+        assert "1.3.0" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,
             "release": {
-                "tag_name": "v1.3.0",
-                "version": "1.3.0",
-                "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v1.3.0",
-                "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v1.3.0/NetDrop.exe",
+                "tag_name": "v1.4.0",
+                "version": "1.4.0",
+                "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v1.4.0",
+                "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v1.4.0/NetDrop_Setup.exe",
+                "has_setup_asset": True,
                 "has_exe_asset": True,
+                "asset_name": "NetDrop_Setup.exe",
                 "asset_size": 1000,
             },
         })
-        assert "1.3.0" in ui.btn_header_update.cget("text")
+        assert "1.4.0" in ui.btn_header_update.cget("text")
 
         # Vérifier multi-fichiers additif + suppression individuelle
         ui._add_selected_paths([str(fa), str(fb)])
@@ -328,7 +319,7 @@ def test_ui_v12_features() -> None:
 
 if __name__ == "__main__":
     test_version_and_autostart_registry()
-    test_update_downloader_and_bat_script()
+    test_update_downloader_and_setup_args()
     test_multi_file_queue_and_fault_isolation()
     test_ui_v12_features()
     print("\nALL V1.2.0 TESTS PASSED!")

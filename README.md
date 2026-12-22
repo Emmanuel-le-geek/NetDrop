@@ -18,11 +18,12 @@
 
 ## Installation rapide (Windows)
 
-1. Téléchargez la dernière version de **`NetDrop.exe`** depuis la page [**Releases**](https://github.com/Emmanuel-le-geek/NetDrop/releases/latest).
-2. Lancez `NetDrop.exe` directement (aucune installation ni Python requis).
-   - *Note Windows SmartScreen :* l'exécutable n'étant pas signé numériquement, Windows peut afficher un avertissement au premier lancement → cliquez sur **« Informations complémentaires »** puis **« Exécuter quand même »**.
+1. Téléchargez la dernière version de **`NetDrop_Setup.exe`** depuis la page [**Releases**](https://github.com/Emmanuel-le-geek/NetDrop/releases/latest).
+2. Lancez **`NetDrop_Setup.exe`** : NetDrop s'installe automatiquement dans `%LOCALAPPDATA%\Programs\NetDrop` (sans droits administrateur requis), crée les raccourcis Bureau / Menu Démarrer et se lance prêt à l'emploi.
+   - *Note Windows SmartScreen :* l'installeur n'étant pas signé numériquement, Windows peut afficher un avertissement au premier lancement → cliquez sur **« Informations complémentaires »** puis **« Exécuter quand même »**.
 3. NetDrop se connecte automatiquement au serveur de signalisation cloud par défaut :
    `wss://netdrop-signaling.onrender.com`
+4. Les futures mises à jour se téléchargent et s'installent automatiquement en silence via **`NetDrop_Setup.exe`** directement depuis NetDrop.
 
 *(Si le serveur gratuit Render était en veille, le premier démarrage peut prendre 15 à 25 secondes avant d'afficher la pastille verte « Serveur connecté ».)*
 
@@ -57,13 +58,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe tests\test_p2p.py
 ```
 
-### Compiler `NetDrop.exe`
+### Compiler `NetDrop.exe` et `NetDrop_Setup.exe`
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" NetDrop.iss
 ```
 
-L'exécutable autonome est généré dans `dist\NetDrop.exe`.
+L'exécutable autonome est généré dans `dist\NetDrop.exe` et l'installeur Windows dans `dist\NetDrop_Setup.exe`.
 
 ## Mises à jour
 

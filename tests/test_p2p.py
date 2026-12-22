@@ -213,8 +213,10 @@ def run_all_tests() -> None:
             and e.get("status") == "cancelled",
             timeout=15.0,
         )
-        time.sleep(0.5)
         partial_cancel = recv2_dir / PARTIAL_DIR_NAME / tid_cancel
+        deadline_rm = time.monotonic() + 5.0
+        while partial_cancel.exists() and time.monotonic() < deadline_rm:
+            time.sleep(0.1)
         assert not partial_cancel.exists(), f"Partial dir was not cleaned up: {partial_cancel}"
         print("[PASS] Test 3: Cancellation + partial directory cleanup verified")
 

@@ -55,7 +55,8 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
+SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -120,7 +121,7 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
-    """Interroge l'API GitHub Releases pour récupérer la dernière version publiée."""
+    """Interroge l'API GitHub Releases en recherchant prioritairement l'installeur NetDrop_Setup.exe."""
     req = urllib.request.Request(
         GITHUB_RELEASES_API,
         headers={
@@ -137,18 +138,20 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
     download_url = html_url
     asset_name = ""
     asset_size = 0
-    has_exe_asset = False
+    has_setup_asset = False
+
+    # Ignore strictement les anciens NetDrop.exe portables : seul NetDrop_Setup.exe est utilisé.
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if name.lower().endswith(".exe") and url:
+        if name.lower() == SETUP_ASSET_NAME.lower() and url:
             download_url = url
             asset_name = name
             try:
                 asset_size = int(asset.get("size") or 0)
             except (TypeError, ValueError):
                 asset_size = 0
-            has_exe_asset = True
+            has_setup_asset = True
             break
 
     return {
@@ -158,23 +161,10 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
         "download_url": download_url,
         "asset_name": asset_name,
         "asset_size": asset_size,
-        "has_exe_asset": has_exe_asset,
+        "has_setup_asset": has_setup_asset,
+        "has_exe_asset": has_setup_asset,
         "notes": str(data.get("body") or ""),
     }
-
-
-def is_dir_writable(directory: Path) -> bool:
-    """Vérifie les droits réels d'écriture NTFS dans `directory` (ex: Program Files)."""
-    try:
-        if not directory.exists() or not directory.is_dir():
-            return False
-        probe = directory / f".netdrop_write_probe_{os.getpid()}.tmp"
-        with probe.open("wb") as fh:
-            fh.write(b"ok")
-        probe.unlink(missing_ok=True)
-        return True
-    except (PermissionError, OSError):
-        return False
 
 
 def download_update_exe(
@@ -184,11 +174,11 @@ def download_update_exe(
     progress_cb: Optional[Any] = None,
     timeout: float = 30.0,
 ) -> Path:
-    """Télécharge le nouvel exécutable NetDrop.exe dans %TEMP% et vérifie son intégrité."""
+    """Télécharge NetDrop_Setup_<version>.exe dans %TEMP% et vérifie que la taille est exacte."""
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", version.strip()) or "latest"
     tmp_dir = Path(tempfile.gettempdir())
-    part_path = tmp_dir / f"NetDrop_update_{safe_ver}.exe.part"
-    final_path = tmp_dir / f"NetDrop_update_{safe_ver}.exe"
+    part_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe.part"
+    final_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe"
     part_path.unlink(missing_ok=True)
     final_path.unlink(missing_ok=True)
 
@@ -217,14 +207,14 @@ def download_update_exe(
 
         if downloaded <= 0:
             raise ValueError("Le fichier téléchargé est vide.")
-        if expected_size > 0 and downloaded < expected_size:
-            raise ValueError(f"Téléchargement incomplet ({downloaded} / {expected_size} octets).")
-        if header_len > 0 and downloaded < header_len:
+        if expected_size > 0 and downloaded != expected_size:
+            raise ValueError(f"Taille téléchargée invalide ({downloaded} / {expected_size} octets).")
+        if header_len > 0 and downloaded != header_len:
             raise ValueError(f"Téléchargement incomplet ({downloaded} / {header_len} octets).")
         with part_path.open("rb") as fh:
             magic = fh.read(2)
         if magic != b"MZ":
-            raise ValueError("Le fichier téléchargé n'est pas un exécutable Windows valide.")
+            raise ValueError("Le fichier téléchargé n'est pas un installeur Windows valide.")
 
         part_path.replace(final_path)
         return final_path
@@ -234,100 +224,36 @@ def download_update_exe(
         raise
 
 
-def build_update_bat_script(
-    new_exe: Path,
-    current_exe: Path,
-    pid: int,
-    relaunch_args: Optional[list[str]] = None,
-    relaunch: bool = True,
-) -> str:
-    """Construit %TEMP%\\netdrop_updater.bat (support espaces/accents, 10 tentatives, auto-suppression)."""
-    args_str = " ".join(
-        f'"{a}"' if " " in a else a for a in (relaunch_args or []) if a
-    )
-    relaunch_line = (
-        f'start "" "%TARGET_EXE%" {args_str}'.rstrip()
-        if relaunch
-        else "REM relance désactivée (mode test)"
-    )
-    return (
-        "@echo off\r\n"
-        "chcp 65001 >NUL\r\n"
-        "setlocal\r\n"
-        f'set "NEW_EXE={new_exe}"\r\n'
-        f'set "TARGET_EXE={current_exe}"\r\n'
-        f"set TARGET_PID={int(pid)}\r\n"
-        "set /a WAIT_TRIES=0\r\n"
-        ":WAIT_LOOP\r\n"
-        'tasklist /FI "PID eq %TARGET_PID%" 2>NUL | find "%TARGET_PID%" >NUL\r\n'
-        "if errorlevel 1 goto REPLACE\r\n"
-        "set /a WAIT_TRIES+=1\r\n"
-        "if %WAIT_TRIES% GEQ 30 goto REPLACE\r\n"
-        "timeout /t 1 /nobreak >NUL 2>&1 || ping -n 2 127.0.0.1 >NUL\r\n"
-        "goto WAIT_LOOP\r\n"
-        ":REPLACE\r\n"
-        "set /a MOVE_TRIES=0\r\n"
-        ":MOVE_LOOP\r\n"
-        'move /Y "%NEW_EXE%" "%TARGET_EXE%" >NUL 2>&1\r\n'
-        "if not errorlevel 1 goto RELAUNCH\r\n"
-        "set /a MOVE_TRIES+=1\r\n"
-        "if %MOVE_TRIES% GEQ 10 goto CLEANUP\r\n"
-        "timeout /t 1 /nobreak >NUL 2>&1 || ping -n 2 127.0.0.1 >NUL\r\n"
-        "goto MOVE_LOOP\r\n"
-        ":RELAUNCH\r\n"
-        f"{relaunch_line}\r\n"
-        ":CLEANUP\r\n"
-        'if exist "%NEW_EXE%" del /F /Q "%NEW_EXE%" >NUL 2>&1\r\n'
-        '(goto) 2>nul & del /F /Q "%~f0"\r\n'
-    )
+download_update_setup = download_update_exe
 
 
-def launch_windows_self_update(
-    new_exe: Path,
-    relaunch_args: Optional[list[str]] = None,
-) -> tuple[bool, str, Path]:
-    """Lance %TEMP%\\netdrop_updater.bat détaché sans console (avec élévation UAC si dossier protégé)."""
-    current_exe = Path(sys.executable).resolve()
-    bat_path = Path(tempfile.gettempdir()) / "netdrop_updater.bat"
+def launch_windows_setup_update(
+    setup_path: Path,
+    start_minimized: bool = False,
+) -> tuple[bool, str]:
+    """Lance l'installeur Inno Setup NetDrop_Setup.exe en mode silencieux avec relance automatique."""
     if not getattr(sys, "frozen", False):
-        return False, "Auto-remplacement actif uniquement dans la version compilée NetDrop.exe.", bat_path
+        return False, "Installation automatique active uniquement dans la version compilée NetDrop.exe."
+    resolved = setup_path.resolve()
+    if not resolved.exists():
+        return False, f"Installeur introuvable : {resolved}"
 
-    script = build_update_bat_script(new_exe.resolve(), current_exe, os.getpid(), relaunch_args, relaunch=True)
-    bat_path.write_text(script, encoding="utf-8")
+    cmd = [
+        str(resolved),
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/AUTOSTART",
+    ]
+    if start_minimized:
+        cmd.append("/MINIMIZED")
 
-    needs_elevation = not is_dir_writable(current_exe.parent) and not is_windows_admin()
-    if needs_elevation:
-        if sys.platform != "win32":
-            bat_path.unlink(missing_ok=True)
-            return False, "Droits d'écriture insuffisants dans le dossier d'installation.", bat_path
-        try:
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None,
-                "runas",
-                "cmd.exe",
-                f'/C "{bat_path}"',
-                None,
-                0,  # SW_HIDE
-            )
-            if int(ret) <= 32:
-                bat_path.unlink(missing_ok=True)
-                return (
-                    False,
-                    "Droits administrateur requis pour remplacer NetDrop.exe dans ce dossier (élévation annulée).",
-                    bat_path,
-                )
-            return True, "Élévation administrateur acceptée, mise à jour lancée.", bat_path
-        except Exception as exc:
-            bat_path.unlink(missing_ok=True)
-            return False, f"Impossible de demander l'élévation administrateur : {exc}", bat_path
-
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(
-        ["cmd.exe", "/C", str(bat_path)],
-        creationflags=flags,
-        close_fds=True,
-    )
-    return True, "Script de mise à jour lancé.", bat_path
+    try:
+        subprocess.Popen(cmd, close_fds=True)
+        return True, "Installation de la mise à jour..."
+    except Exception as exc:
+        return False, f"Impossible de lancer l'installeur : {exc}"
 
 
 def get_autostart_command() -> str:
@@ -2488,11 +2414,11 @@ class NetDropApp(_BaseWindow):
         if self._downloaded_update_path is not None and self._downloaded_update_path.exists():
             self._apply_downloaded_update(self._downloaded_update_path, prompt_if_busy=True)
             return
-        if self._latest_release is not None and self._latest_release.get("has_exe_asset"):
+        if self._latest_release is not None and self._latest_release.get("has_setup_asset"):
             self._start_update_download(self._latest_release, auto=False)
         else:
             self.lbl_update_status.configure(
-                text="Aucun exécutable NetDrop.exe disponible dans cette release.",
+                text=f"Aucun installeur {SETUP_ASSET_NAME} disponible dans cette release.",
                 text_color=ORANGE,
             )
 
@@ -2558,7 +2484,7 @@ class NetDropApp(_BaseWindow):
 
         release = event.get("release") or {}
         latest_ver = str(release.get("version") or "").strip()
-        if latest_ver and is_newer_version(latest_ver, APP_VERSION) and release.get("has_exe_asset"):
+        if latest_ver and is_newer_version(latest_ver, APP_VERSION) and release.get("has_setup_asset"):
             self._latest_release = release
             self.btn_header_update.configure(
                 text=f"MAJ disponible : v{latest_ver}",
@@ -2732,10 +2658,10 @@ class NetDropApp(_BaseWindow):
             self._update_dialog.set_status(msg, color=GREEN, busy=False, btn_text="Mettre à jour maintenant")
         self._apply_downloaded_update(new_exe, prompt_if_busy=True)
 
-    def _apply_downloaded_update(self, new_exe: Path, prompt_if_busy: bool = True) -> None:
+    def _apply_downloaded_update(self, setup_path: Path, prompt_if_busy: bool = True) -> None:
         if not getattr(sys, "frozen", False):
-            # En mode développement Python, on n'écrase jamais python.exe
-            msg = f"Mode dev : exécutable vérifié prêt dans {new_exe}"
+            # En mode développement Python, on ne lance pas l'installeur automatiquement
+            msg = f"Mode dev : installeur vérifié prêt dans {setup_path}"
             self.lbl_update_status.configure(text=msg, text_color=GREEN)
             if self._update_dialog is not None and self._update_dialog.winfo_exists():
                 self._update_dialog.set_status(msg, color=GREEN, busy=False, btn_text="Fermer")
@@ -2753,20 +2679,36 @@ class NetDropApp(_BaseWindow):
                 )
             return
 
+        installing_msg = "Installation de la mise à jour..."
+        self.lbl_update_status.configure(text=installing_msg, text_color=GREEN)
+        self.btn_header_update.configure(text="Installation...")
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.set_status(installing_msg, color=GREEN, busy=True, btn_text="Installation...")
         try:
-            relaunch_args = [a for a in sys.argv[1:] if a]
-            ok, msg, _ = launch_windows_self_update(new_exe, relaunch_args=relaunch_args)
-            if not ok:
-                self.lbl_update_status.configure(text=msg, text_color=ORANGE)
-                if self._update_dialog is not None and self._update_dialog.winfo_exists():
-                    self._update_dialog.set_status(msg, color=ORANGE, busy=False, btn_text="Réessayer")
-                return
-            self.shutdown()
-        except Exception as exc:
-            msg = f"Impossible de lancer la mise à jour : {exc}"
+            self.update_idletasks()
+        except Exception:
+            pass
+
+        start_minimized = (self.state() == "withdrawn")
+        ok, msg = launch_windows_setup_update(setup_path, start_minimized=start_minimized)
+        if not ok:
             self.lbl_update_status.configure(text=msg, text_color=RED)
             if self._update_dialog is not None and self._update_dialog.winfo_exists():
                 self._update_dialog.set_status(msg, color=RED, busy=False, btn_text="Réessayer")
+            return
+
+        # Libérer proprement System Tray et threads puis quitter immédiatement pour éviter tout verrou
+        self._quitting = True
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        try:
+            self.engine.stop()
+        except Exception:
+            pass
+        os._exit(0)
 
     def _open_update_download(self) -> None:
         self._open_update_dialog()

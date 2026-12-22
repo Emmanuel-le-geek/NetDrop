@@ -10,24 +10,65 @@ $ErrorActionPreference = "Stop"
 
 $Root = $PSScriptRoot
 $AppPy = Join-Path $Root "app.py"
+$IssPath = Join-Path $Root "NetDrop.iss"
 $ExePath = Join-Path $Root "dist\NetDrop.exe"
+$SetupPath = Join-Path $Root "dist\NetDrop_Setup.exe"
 $Tag = "v$Version"
+$Repo = "Emmanuel-le-geek/NetDrop"
 
-Write-Host "==> Mise à jour de APP_VERSION vers $Version dans app.py" -ForegroundColor Cyan
-$content = Get-Content -Path $AppPy -Raw -Encoding UTF8
-$updated = [regex]::Replace($content, 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$Version`"", 1)
-if ($updated -eq $content -and $content -notmatch "APP_VERSION = `"$Version`"") {
-    throw "Impossible de trouver APP_VERSION dans app.py"
+# Localiser Inno Setup (ISCC.exe)
+$IsccCandidates = @(
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe"
+)
+$IsccPath = $null
+$cmdIscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+if ($cmdIscc) {
+    $IsccPath = $cmdIscc.Source
+} else {
+    foreach ($candidate in $IsccCandidates) {
+        if (Test-Path $candidate) {
+            $IsccPath = $candidate
+            break
+        }
+    }
 }
-[System.IO.File]::WriteAllText($AppPy, $updated, [System.Text.UTF8Encoding]::new($false))
+if (-not $IsccPath) {
+    throw "ISCC.exe (Inno Setup 6) introuvable. Installez Inno Setup 6 avant de publier."
+}
 
-Write-Host "==> Compilation de NetDrop.exe..." -ForegroundColor Cyan
+Write-Host "==> 1/5 Mise à jour de APP_VERSION ($Version) dans app.py et NetDrop.iss" -ForegroundColor Cyan
+$appContent = Get-Content -Path $AppPy -Raw -Encoding UTF8
+$appUpdated = [regex]::Replace($appContent, 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$Version`"", 1)
+if ($appUpdated -notmatch "APP_VERSION\s*=\s*`"$Version`"") {
+    throw "Impossible de vérifier APP_VERSION = `"$Version`" dans app.py"
+}
+[System.IO.File]::WriteAllText($AppPy, $appUpdated, [System.Text.UTF8Encoding]::new($false))
+
+$issContent = Get-Content -Path $IssPath -Raw -Encoding UTF8
+$issUpdated = [regex]::Replace($issContent, '#define AppVersion\s+"[^"]+"', "#define AppVersion `"$Version`"", 1)
+[System.IO.File]::WriteAllText($IssPath, $issUpdated, [System.Text.UTF8Encoding]::new($false))
+
+# Vérification anti-boucle : le tag vX.Y.Z doit correspondre exactement à APP_VERSION
+$verifyApp = Get-Content -Path $AppPy -Raw -Encoding UTF8
+if ($verifyApp -notmatch "APP_VERSION\s*=\s*`"$([regex]::Escape($Version))`"") {
+    throw "Incohérence détectée : APP_VERSION ne correspond pas au tag $Tag !"
+}
+
+Write-Host "==> 2/5 Compilation de NetDrop.exe via PyInstaller..." -ForegroundColor Cyan
 & (Join-Path $Root "build_exe.ps1")
 if (-not (Test-Path $ExePath)) {
     throw "Échec : $ExePath introuvable après compilation."
 }
 
-Write-Host "==> Commit et push vers GitHub (main)..." -ForegroundColor Cyan
+Write-Host "==> 3/5 Compilation de NetDrop_Setup.exe via Inno Setup..." -ForegroundColor Cyan
+& $IsccPath "/DAppVersion=$Version" $IssPath
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SetupPath)) {
+    throw "Échec de compilation Inno Setup (code $LASTEXITCODE)."
+}
+
+Write-Host "==> 4/5 Commit et push vers GitHub (main)..." -ForegroundColor Cyan
 Push-Location $Root
 try {
     git add -A
@@ -35,17 +76,33 @@ try {
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Aucun changement supplémentaire à commiter (poursuite de la release)." -ForegroundColor Yellow
     }
+    gh auth setup-git | Out-Null
     git push origin main
-    if ($LASTEXITCODE -ne 0) { throw "Échec git push." }
+    if ($LASTEXITCODE -ne 0) {
+        $env:GH_TOKEN = (gh auth token)
+        git -c "credential.helper=!f() { echo username=x-access-token; echo password=$env:GH_TOKEN; }; f" push origin main
+        if ($LASTEXITCODE -ne 0) { throw "Échec git push." }
+    }
 
-    Write-Host "==> Création de la GitHub Release $Tag..." -ForegroundColor Cyan
-    gh release create $Tag "$ExePath#NetDrop.exe" `
-        --repo "Emmanuel-le-geek/NetDrop" `
-        --title "NetDrop $Tag" `
-        --notes $Notes
+    Write-Host "==> 5/5 Création de la GitHub Release $Tag et upload de NetDrop_Setup.exe..." -ForegroundColor Cyan
+    gh release create $Tag --repo $Repo --title "NetDrop $Tag" --notes $Notes
     if ($LASTEXITCODE -ne 0) { throw "Échec gh release create." }
+
+    $relJson = gh release view $Tag --repo $Repo --json uploadUrl | ConvertFrom-Json
+    $uploadBase = ($relJson.uploadUrl -replace "\{.*\}$", "")
+    $uploadUrl = "${uploadBase}?name=NetDrop_Setup.exe"
+    $token = gh auth token
+    $tmpResp = Join-Path $env:TEMP "gh_setup_upload_$Version.json"
+    curl.exe -sS -f --retry 3 --retry-delay 3 --http1.1 --max-time 600 -X POST `
+        -H "Authorization: Bearer $token" `
+        -H "Content-Type: application/octet-stream" `
+        --data-binary "@$SetupPath" `
+        "$uploadUrl" | Out-File -FilePath $tmpResp -Encoding utf8
+    if ($LASTEXITCODE -ne 0) { throw "Échec upload curl NetDrop_Setup.exe." }
+    Remove-Item $tmpResp -Force -ErrorAction SilentlyContinue
 } finally {
     Pop-Location
 }
 
-Write-Host "Release $Tag publiée avec succès !" -ForegroundColor Green
+Write-Host "Release $Tag (NetDrop_Setup.exe) publiée avec succès !" -ForegroundColor Green
+Write-Host "URL : https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
