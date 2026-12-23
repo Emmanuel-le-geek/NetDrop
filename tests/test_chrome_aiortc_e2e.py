@@ -154,8 +154,15 @@ client.start();
     pc_got_file = threading.Event()
     pc_sent_done = threading.Event()
     pc_errors: list[str] = []
+    pc_saw_mobile_type = threading.Event()
 
     def on_pc(ev: dict) -> None:
+        if ev.get("type") == "presence" and ev.get("peer_id") == "ND-MOBI-E2E1" and ev.get("device_type") == "mobile":
+            pc_saw_mobile_type.set()
+        elif ev.get("type") == "presence_snapshot":
+            info = (ev.get("statuses") or {}).get("ND-MOBI-E2E1") or {}
+            if info.get("device_type") == "mobile":
+                pc_saw_mobile_type.set()
         if ev.get("type") == "transfer_completed" and ev.get("direction") == "receive":
             pc_got_file.set()
         elif ev.get("type") == "transfer_completed" and ev.get("direction") == "send":
@@ -189,12 +196,21 @@ client.start();
 
     try:
         # 1) Mobile -> PC (250 Ko, chunks 16 Ko côté Chrome -> aiortc)
-        assert pc_got_file.wait(25.0), f"Mobile->PC failed. errors={chrome_errors}, pc_errors={pc_errors}, diag={chrome_diag}"
+        assert pc_got_file.wait(30.0), f"Mobile->PC failed. errors={chrome_errors}, pc_errors={pc_errors}, diag={chrome_diag}"
+        assert pc_saw_mobile_type.wait(5.0), "PC did not receive device_type='mobile' from SignalingServer!"
         expected_mobile = bytes((i * 37 + 13) & 255 for i in range(250 * 1024))
         got_path = recv_dir / "from_mobile.bin"
         assert got_path.exists(), f"Missing {got_path}"
         assert got_path.read_bytes() == expected_mobile, "Mobile->PC content mismatch!"
+        print("[PASS] device_type='mobile' propagated via SignalingServer -> P2PEngine")
         print("[PASS] Chrome -> Python aiortc (250 KiB, 16 KiB chunks, SHA-256 verified)")
+
+        # Vérifier aussi le parsing des candidats ICE bruts (str) et le rejet propre de end-of-candidates
+        raw_cand = P2PEngine._deserialize_candidate("candidate:123 1 udp 2122260223 192.168.1.20 50000 typ host")
+        assert raw_cand is not None and raw_cand.sdpMid == "0" and raw_cand.sdpMLineIndex == 0
+        assert P2PEngine._deserialize_candidate("") is None
+        assert P2PEngine._deserialize_candidate({"candidate": "", "endOfCandidates": True}) is None
+        print("[PASS] Raw string ICE candidate & empty end-of-candidates handling verified")
 
         # 2) PC -> Mobile (300 Ko, chunks 32 Ko côté aiortc -> Chrome)
         pc.send_paths([str(pc_file)], ["ND-MOBI-E2E1"], {"ND-MOBI-E2E1": "ChromeE2E"})

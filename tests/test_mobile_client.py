@@ -205,13 +205,22 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "1.5.1"' in app_js
+    assert 'APP_VERSION = "1.6.0"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
+    assert "copyText(" in app_js and "execCommand" in app_js
+    assert "saveToDownloads" in app_js
+    assert "downloadAndInstallApk" in app_js
+    manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert "REQUEST_INSTALL_PACKAGES" in manifest
+    plugin_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropStoragePlugin.java").read_text(encoding="utf-8")
+    for method in ("copyToClipboard", "saveToDownloads", "downloadAndInstallApk"):
+        assert method in plugin_java, f"Missing {method} in NetDropStoragePlugin.java"
     cap_cfg = json.loads((ROOT / "capacitor.config.json").read_text(encoding="utf-8"))
     assert cap_cfg["appId"] == "com.netdrop.app"
     assert cap_cfg["appName"] == "NetDrop"
     assert cap_cfg["webDir"] == "web-mobile"
-    print("[PASS] Mobile version (1.5.1) & Capacitor config verified")
+    assert cap_cfg["server"]["androidScheme"] == "https"
+    print("[PASS] Mobile v1.6.0, clipboard, saveToDownloads, in-app APK updater & manifest verified")
 
 
 if __name__ == "__main__":

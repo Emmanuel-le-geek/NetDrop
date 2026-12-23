@@ -60,7 +60,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -873,11 +873,16 @@ class NetDropApp(_BaseWindow):
             self.withdraw()
 
         self.selected_paths: list[str] = []
+        self.phone_selected_paths: list[str] = []
         self.peer_online: dict[str, bool] = {}
+        self.peer_types: dict[str, str] = {}
         self.peer_checkbox_vars: dict[str, tk.BooleanVar] = {}
+        self.phone_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.peer_status_widgets: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
+        self.phone_status_widgets: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         self.device_status_dots: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         self.transfer_cards: dict[str, TransferCard] = {}
+        self.phone_transfer_cards: dict[str, TransferCard] = {}
         self.event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._tray_icon: Any = None
         self._quitting = False
@@ -1112,11 +1117,13 @@ class NetDropApp(_BaseWindow):
         self.tabs.grid(row=2, column=0, sticky="nsew", padx=16, pady=(12, 14))
 
         self.tab_send = self.tabs.add("Envoyer")
+        self.tab_phone = self.tabs.add("Téléphone")
         self.tab_explorer = self.tabs.add("Explorateur")
         self.tab_devices = self.tabs.add("Appareils")
         self.tab_settings = self.tabs.add("Paramètres")
 
         self._build_send_tab()
+        self._build_phone_tab()
         self._build_explorer_tab()
         self._build_devices_tab()
         self._build_settings_tab()
@@ -1421,10 +1428,10 @@ class NetDropApp(_BaseWindow):
 
         ctk.CTkLabel(
             add_card,
-            text="Ajouter un PC distant",
+            text="Ajouter un PC ou téléphone distant",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(14, 8))
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(14, 8))
 
         self.entry_new_id = ctk.CTkEntry(
             add_card,
@@ -1444,16 +1451,27 @@ class NetDropApp(_BaseWindow):
         )
         self.entry_new_name.grid(row=1, column=1, sticky="ew", padx=6, pady=(0, 16))
 
+        self.var_new_device_type = tk.StringVar(value="PC")
+        ctk.CTkOptionMenu(
+            add_card,
+            values=["PC", "Téléphone"],
+            variable=self.var_new_device_type,
+            width=116,
+            height=38,
+            fg_color=SURFACE,
+            button_color=CARD_ALT,
+        ).grid(row=1, column=2, padx=6, pady=(0, 16))
+
         ctk.CTkButton(
             add_card,
             text="Ajouter",
-            width=110,
+            width=100,
             height=38,
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._add_peer,
-        ).grid(row=1, column=2, padx=(6, 16), pady=(0, 16))
+        ).grid(row=1, column=3, padx=(6, 16), pady=(0, 16))
 
         # Liste des appareils sauvegardés
         list_card = ctk.CTkFrame(
@@ -2306,21 +2324,369 @@ class NetDropApp(_BaseWindow):
         self.btn_copy_id.configure(text="Copié ✓")
         self.after(1500, lambda: self.btn_copy_id.configure(text="Copier"))
 
+    def _build_phone_tab(self) -> None:
+        self.tab_phone.grid_columnconfigure(0, weight=1)
+        self.tab_phone.grid_columnconfigure(1, weight=1)
+        self.tab_phone.grid_rowconfigure(2, weight=1)
+
+        # Zone gauche : Sélection fichiers / photos / vidéos
+        pdrop_card = ctk.CTkFrame(
+            self.tab_phone,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=2,
+            border_color=BORDER,
+        )
+        pdrop_card.grid(row=0, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
+        pdrop_card.grid_columnconfigure(0, weight=1)
+        pdrop_card.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            pdrop_card,
+            text="📱  Fichiers, photos ou vidéos pour le téléphone",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, padx=14, pady=(12, 2))
+
+        self.lbl_phone_drop_summary = ctk.CTkLabel(
+            pdrop_card,
+            text="Aucun élément sélectionné",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_phone_drop_summary.grid(row=1, column=0, padx=14, pady=(0, 4))
+
+        self.phone_files_scroll = ctk.CTkScrollableFrame(
+            pdrop_card,
+            fg_color=SURFACE,
+            corner_radius=8,
+            height=96,
+        )
+        self.phone_files_scroll.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        self.phone_files_scroll.grid_columnconfigure(0, weight=1)
+
+        pbtn_row = ctk.CTkFrame(pdrop_card, fg_color="transparent")
+        pbtn_row.grid(row=3, column=0, pady=(0, 12))
+
+        ctk.CTkButton(
+            pbtn_row,
+            text="Choisir fichiers / photos / vidéos",
+            width=210,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self._choose_phone_files,
+        ).grid(row=0, column=0, padx=4)
+
+        ctk.CTkButton(
+            pbtn_row,
+            text="Effacer",
+            width=74,
+            height=32,
+            fg_color="transparent",
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_SECONDARY,
+            command=self._clear_phone_selection,
+        ).grid(row=0, column=1, padx=4)
+
+        if self.dnd_enabled and DND_FILES is not None:
+            for dnd_widget in (pdrop_card, self.phone_files_scroll):
+                try:
+                    dnd_widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                    dnd_widget.dnd_bind("<<Drop>>", self._on_phone_drop_files)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+        self._refresh_phone_files_ui()
+
+        # Zone droite : Téléphones appairés + ajout rapide
+        phones_card = ctk.CTkFrame(
+            self.tab_phone,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        phones_card.grid(row=0, column=1, sticky="nsew", padx=(8, 4), pady=(6, 8))
+        phones_card.grid_columnconfigure(0, weight=1)
+        phones_card.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            phones_card,
+            text="Téléphones appairés",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+
+        self.phone_peers_scroll = ctk.CTkScrollableFrame(
+            phones_card,
+            fg_color="transparent",
+            height=110,
+        )
+        self.phone_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 6))
+        self.phone_peers_scroll.grid_columnconfigure(0, weight=1)
+
+        qadd_row = ctk.CTkFrame(phones_card, fg_color="transparent")
+        qadd_row.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 10))
+        qadd_row.grid_columnconfigure(0, weight=1)
+        qadd_row.grid_columnconfigure(1, weight=1)
+
+        self.entry_phone_id = ctk.CTkEntry(
+            qadd_row,
+            placeholder_text="ID téléphone (ND-XXXX-XXXX)",
+            height=30,
+            fg_color=SURFACE,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+        )
+        self.entry_phone_id.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        self.entry_phone_name = ctk.CTkEntry(
+            qadd_row,
+            placeholder_text="Nom (ex: Pixel / Galaxy)",
+            height=30,
+            fg_color=SURFACE,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+        )
+        self.entry_phone_name.grid(row=0, column=1, sticky="ew", padx=(0, 4))
+
+        ctk.CTkButton(
+            qadd_row,
+            text="+ Ajouter",
+            width=82,
+            height=30,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._add_phone_quick,
+        ).grid(row=0, column=2)
+
+        # Bouton principal Envoyer sur téléphone
+        paction = ctk.CTkFrame(self.tab_phone, fg_color="transparent")
+        paction.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 8))
+        paction.grid_columnconfigure(0, weight=1)
+
+        self.btn_send_phone = ctk.CTkButton(
+            paction,
+            text="Envoyer sur le(s) téléphone(s) sélectionné(s)",
+            height=42,
+            corner_radius=10,
+            fg_color=GREEN,
+            hover_color="#16a34a",
+            text_color="#052e16",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=self._on_send_phone_clicked,
+        )
+        self.btn_send_phone.grid(row=0, column=0, sticky="ew")
+
+        # Zone transferts téléphone
+        ptransfers_box = ctk.CTkFrame(
+            self.tab_phone,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        ptransfers_box.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=4, pady=(0, 4))
+        ptransfers_box.grid_columnconfigure(0, weight=1)
+        ptransfers_box.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            ptransfers_box,
+            text="Transferts PC ↔ Téléphone",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+
+        self.phone_transfers_scroll = ctk.CTkScrollableFrame(ptransfers_box, fg_color="transparent")
+        self.phone_transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        self.phone_transfers_scroll.grid_columnconfigure(0, weight=1)
+
+        self.lbl_no_phone_transfers = ctk.CTkLabel(
+            self.phone_transfers_scroll,
+            text="Aucun transfert mobile en cours.",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+        )
+        self.lbl_no_phone_transfers.grid(row=0, column=0, pady=24)
+
+    def _add_phone_selected_paths(self, new_paths: list[str]) -> None:
+        existing = {str(Path(p).resolve()) for p in self.phone_selected_paths}
+        for raw in new_paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            if not p.exists():
+                continue
+            resolved = str(p.resolve())
+            if resolved not in existing:
+                self.phone_selected_paths.append(resolved)
+                existing.add(resolved)
+        self._refresh_phone_files_ui()
+
+    def _remove_phone_selected_path(self, path_to_remove: str) -> None:
+        self.phone_selected_paths = [p for p in self.phone_selected_paths if p != path_to_remove]
+        self._refresh_phone_files_ui()
+
+    def _refresh_phone_files_ui(self) -> None:
+        for w in self.phone_files_scroll.winfo_children():
+            w.destroy()
+        if not self.phone_selected_paths:
+            self.lbl_phone_drop_summary.configure(text="Aucun élément sélectionné", text_color=TEXT_SECONDARY)
+            ctk.CTkLabel(
+                self.phone_files_scroll,
+                text="Glissez ou choisissez des photos, vidéos ou fichiers.",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+            ).grid(row=0, column=0, pady=18)
+            return
+        total_size = 0
+        for idx, item_str in enumerate(self.phone_selected_paths):
+            p = Path(item_str)
+            size_b = self._item_size_bytes(p)
+            total_size += size_b
+            frow = ctk.CTkFrame(
+                self.phone_files_scroll,
+                fg_color=CARD_ALT,
+                corner_radius=6,
+                border_width=1,
+                border_color=BORDER,
+            )
+            frow.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
+            frow.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                frow,
+                text=f"📄  {p.name}",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
+            ctk.CTkLabel(frow, text=format_bytes(size_b), font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY).grid(row=0, column=1, padx=4)
+            ctk.CTkButton(
+                frow,
+                text="×",
+                width=22,
+                height=22,
+                fg_color="transparent",
+                hover_color="#7f1d1d",
+                text_color=TEXT_SECONDARY,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=lambda sp=item_str: self._remove_phone_selected_path(sp),
+            ).grid(row=0, column=2, padx=(2, 6), pady=3)
+        count = len(self.phone_selected_paths)
+        self.lbl_phone_drop_summary.configure(
+            text=f"{count} élément(s)  •  Taille totale : {format_bytes(total_size)}",
+            text_color=CYAN,
+        )
+
+    def _choose_phone_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Choisir fichiers, photos ou vidéos pour le téléphone",
+            filetypes=[
+                ("Tous les fichiers", "*.*"),
+                ("Images & Vidéos", "*.jpg *.jpeg *.png *.webp *.gif *.mp4 *.mov *.mkv"),
+            ],
+        )
+        if paths:
+            self._add_phone_selected_paths(list(paths))
+
+    def _clear_phone_selection(self) -> None:
+        self.phone_selected_paths = []
+        self._refresh_phone_files_ui()
+
+    def _on_phone_drop_files(self, event: Any) -> None:
+        try:
+            items = list(self.tk.splitlist(event.data))
+        except Exception:
+            items = [event.data]
+        valid = [str(Path(i)) for i in items if i and Path(i).exists()]
+        if valid:
+            self._add_phone_selected_paths(valid)
+
+    def _add_phone_quick(self) -> None:
+        pid = self.entry_phone_id.get().strip().upper()
+        name = self.entry_phone_name.get().strip() or pid
+        if not pid:
+            messagebox.showwarning("ID requis", "Saisissez l'identifiant du téléphone (ND-XXXX-XXXX).")
+            return
+        if pid == self.config_data["device_id"].upper():
+            messagebox.showwarning("ID invalide", "Vous ne pouvez pas ajouter ce PC comme téléphone.")
+            return
+        peers: list[dict[str, Any]] = self.config_data.setdefault("peers", [])
+        existing = next((p for p in peers if str(p.get("id", "")).upper() == pid), None)
+        if existing is not None:
+            existing["device_type"] = "mobile"
+            if name and name != pid:
+                existing["name"] = name
+        else:
+            peers.append({"id": pid, "name": name, "device_type": "mobile"})
+        self.peer_types[pid] = "mobile"
+        save_config(self.config_data)
+        self.entry_phone_id.delete(0, tk.END)
+        self.entry_phone_name.delete(0, tk.END)
+        self._refresh_peer_lists()
+        self._sync_peers_with_engine()
+
+    def _on_send_phone_clicked(self) -> None:
+        if not self.phone_selected_paths:
+            messagebox.showwarning("Aucun fichier", "Choisissez au moins un fichier, photo ou vidéo.")
+            return
+        targets = [
+            p["id"]
+            for p in self.config_data.get("peers", [])
+            if p.get("device_type") == "mobile"
+            and p.get("id")
+            and self.phone_checkbox_vars.get(p["id"], tk.BooleanVar(value=False)).get()
+        ]
+        if not targets:
+            messagebox.showwarning("Aucun téléphone", "Cochez au moins un téléphone destinataire.")
+            return
+        peer_names = {p["id"]: p.get("name", p["id"]) for p in self.config_data.get("peers", [])}
+        pending_send = {
+            "paths": list(self.phone_selected_paths),
+            "targets": list(targets),
+            "peer_names": peer_names,
+        }
+        self._check_vpn_async(pending_send=pending_send)
+
+    def _dismiss_phone_card(self, transfer_id: str) -> None:
+        card = self.phone_transfer_cards.pop(transfer_id, None)
+        if card is not None:
+            card.destroy()
+        if not self.phone_transfer_cards:
+            self.lbl_no_phone_transfers.grid(row=0, column=0, pady=24)
+
+    def _is_mobile_peer(self, peer_id: str) -> bool:
+        if self.peer_types.get(peer_id) == "mobile":
+            return True
+        for p in self.config_data.get("peers", []):
+            if p.get("id") == peer_id and str(p.get("device_type") or "").lower() == "mobile":
+                return True
+        return False
+
     def _add_peer(self) -> None:
         pid = self.entry_new_id.get().strip().upper()
         name = self.entry_new_name.get().strip() or pid
+        dtype = "mobile" if self.var_new_device_type.get() == "Téléphone" else "pc"
         if not pid:
-            messagebox.showwarning("ID requis", "Veuillez saisir l'identifiant du PC distant.")
+            messagebox.showwarning("ID requis", "Veuillez saisir l'identifiant de l'appareil distant.")
             return
         if pid == self.config_data["device_id"].upper():
             messagebox.showwarning("ID invalide", "Vous ne pouvez pas ajouter votre propre PC.")
             return
         peers: list[dict[str, str]] = self.config_data.setdefault("peers", [])
         if any(str(p.get("id", "")).upper() == pid for p in peers):
-            messagebox.showinfo("Déjà présent", f"Le PC {pid} est déjà dans votre liste.")
+            messagebox.showinfo("Déjà présent", f"L'appareil {pid} est déjà dans votre liste.")
             return
 
-        peers.append({"id": pid, "name": name})
+        peers.append({"id": pid, "name": name, "device_type": dtype})
+        self.peer_types[pid] = dtype
         save_config(self.config_data)
         self.entry_new_id.delete(0, tk.END)
         self.entry_new_name.delete(0, tk.END)
@@ -2442,12 +2808,16 @@ class NetDropApp(_BaseWindow):
         self._sync_peers_with_engine()
 
     def _refresh_peer_lists(self) -> None:
-        # Nettoyer les deux listes
+        # Nettoyer les listes
         for w in self.send_peers_scroll.winfo_children():
             w.destroy()
         for w in self.devices_scroll.winfo_children():
             w.destroy()
+        if hasattr(self, "phone_peers_scroll"):
+            for w in self.phone_peers_scroll.winfo_children():
+                w.destroy()
         self.peer_status_widgets.clear()
+        self.phone_status_widgets.clear()
         self.device_status_dots.clear()
 
         peers: list[dict[str, str]] = self.config_data.get("peers", [])
@@ -2465,11 +2835,23 @@ class NetDropApp(_BaseWindow):
                 font=ctk.CTkFont(size=12),
                 text_color=TEXT_SECONDARY,
             ).grid(row=0, column=0, pady=24)
+            if hasattr(self, "phone_peers_scroll"):
+                ctk.CTkLabel(
+                    self.phone_peers_scroll,
+                    text="Aucun téléphone enregistré.\nAjoutez son ID ci-dessous.",
+                    font=ctk.CTkFont(size=12),
+                    text_color=TEXT_SECONDARY,
+                    justify="center",
+                ).grid(row=0, column=0, pady=20)
             return
 
+        phone_row_idx = 0
         for idx, peer in enumerate(peers):
             pid = peer.get("id", "")
             pname = peer.get("name", pid)
+            dtype = str(peer.get("device_type") or self.peer_types.get(pid) or "pc").lower()
+            is_mobile = dtype == "mobile"
+            badge_icon = "📱" if is_mobile else "💻"
             online = self.peer_online.get(pid, False)
             dot_color = GREEN if online else GRAY
             status_text = "En ligne" if online else "Hors ligne"
@@ -2498,7 +2880,7 @@ class NetDropApp(_BaseWindow):
 
             info = ctk.CTkLabel(
                 row,
-                text=f"{pname}  ({pid})",
+                text=f"{badge_icon} {pname}  ({pid})",
                 font=ctk.CTkFont(size=12, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
@@ -2513,6 +2895,40 @@ class NetDropApp(_BaseWindow):
             )
             st_lbl.grid(row=0, column=3, padx=(6, 10))
             self.peer_status_widgets[pid] = (dot, st_lbl)
+
+            # Ligne dans l'onglet Téléphone (uniquement appareils mobiles)
+            if is_mobile and hasattr(self, "phone_peers_scroll"):
+                prow = ctk.CTkFrame(
+                    self.phone_peers_scroll,
+                    fg_color=CARD_ALT,
+                    corner_radius=8,
+                    border_width=1,
+                    border_color=BORDER,
+                )
+                prow.grid(row=phone_row_idx, column=0, sticky="ew", pady=3, padx=2)
+                prow.grid_columnconfigure(2, weight=1)
+                phone_row_idx += 1
+
+                pvar = self.phone_checkbox_vars.get(pid)
+                if pvar is None:
+                    pvar = tk.BooleanVar(value=online)
+                    self.phone_checkbox_vars[pid] = pvar
+
+                ctk.CTkCheckBox(prow, text="", variable=pvar, width=22, checkbox_width=18, checkbox_height=18).grid(
+                    row=0, column=0, padx=(10, 4), pady=8
+                )
+                pdot = ctk.CTkLabel(prow, text="●", font=ctk.CTkFont(size=14), text_color=dot_color)
+                pdot.grid(row=0, column=1, padx=(0, 6))
+                ctk.CTkLabel(
+                    prow,
+                    text=f"📱 {pname}  ({pid})",
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=TEXT_PRIMARY,
+                    anchor="w",
+                ).grid(row=0, column=2, sticky="w")
+                pst = ctk.CTkLabel(prow, text=status_text, font=ctk.CTkFont(size=11), text_color=dot_color)
+                pst.grid(row=0, column=3, padx=(6, 10))
+                self.phone_status_widgets[pid] = (pdot, pst)
 
             # Ligne dans l'onglet Appareils
             drow = ctk.CTkFrame(
@@ -2530,7 +2946,7 @@ class NetDropApp(_BaseWindow):
 
             dtext = ctk.CTkLabel(
                 drow,
-                text=f"{pname}   —   {pid}",
+                text=f"{badge_icon} {pname}   —   {pid}",
                 font=ctk.CTkFont(size=13, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
@@ -2582,6 +2998,15 @@ class NetDropApp(_BaseWindow):
                 command=lambda p=pid: self._remove_peer(p),
             ).grid(row=0, column=5, padx=(0, 10))
 
+        if hasattr(self, "phone_peers_scroll") and phone_row_idx == 0:
+            ctk.CTkLabel(
+                self.phone_peers_scroll,
+                text="Aucun téléphone enregistré.\nAjoutez son ID ci-dessous.",
+                font=ctk.CTkFont(size=12),
+                text_color=TEXT_SECONDARY,
+                justify="center",
+            ).grid(row=0, column=0, pady=20)
+
         self._refresh_explorer_peer_menu()
 
     def _update_peer_status_ui(self, peer_id: str, online: bool) -> None:
@@ -2591,6 +3016,10 @@ class NetDropApp(_BaseWindow):
             dot, lbl = self.peer_status_widgets[peer_id]
             dot.configure(text_color=dot_color)
             lbl.configure(text=status_text, text_color=dot_color)
+        if peer_id in self.phone_status_widgets:
+            pdot, plbl = self.phone_status_widgets[peer_id]
+            pdot.configure(text_color=dot_color)
+            plbl.configure(text=status_text, text_color=dot_color)
         if peer_id in self.device_status_dots:
             ddot, dlbl = self.device_status_dots[peer_id]
             ddot.configure(text_color=dot_color)
@@ -2755,17 +3184,40 @@ class NetDropApp(_BaseWindow):
 
         if etype == "presence_snapshot":
             statuses = event.get("statuses") or {}
+            types_changed = False
             for pid, info in statuses.items():
                 online = bool(info.get("online", False))
+                dtype = str(info.get("device_type") or "").strip().lower()
                 self.peer_online[pid] = online
+                if dtype in ("pc", "mobile"):
+                    self.peer_types[pid] = dtype
+                    for p in self.config_data.get("peers", []):
+                        if p.get("id") == pid and p.get("device_type") != dtype:
+                            p["device_type"] = dtype
+                            types_changed = True
                 self._update_peer_status_ui(pid, online)
+            if types_changed:
+                save_config(self.config_data)
+                self._refresh_peer_lists()
             return
 
         if etype == "presence":
             pid = str(event.get("peer_id") or "")
             online = bool(event.get("online", False))
+            dtype = str(event.get("device_type") or "").strip().lower()
             self.peer_online[pid] = online
-            self._update_peer_status_ui(pid, online)
+            types_changed = False
+            if dtype in ("pc", "mobile"):
+                self.peer_types[pid] = dtype
+                for p in self.config_data.get("peers", []):
+                    if p.get("id") == pid and p.get("device_type") != dtype:
+                        p["device_type"] = dtype
+                        types_changed = True
+            if types_changed:
+                save_config(self.config_data)
+                self._refresh_peer_lists()
+            else:
+                self._update_peer_status_ui(pid, online)
             return
 
         if etype == "presence_reset":
@@ -2795,6 +3247,25 @@ class NetDropApp(_BaseWindow):
                 card.pack(fill="x", padx=2, pady=4)
                 self.transfer_cards[tid] = card
             card.update_state(event)
+            peer_id_ev = str(event.get("peer_id") or "")
+            if self._is_mobile_peer(peer_id_ev) and hasattr(self, "phone_transfers_scroll"):
+                pcard = self.phone_transfer_cards.get(tid)
+                if pcard is None:
+                    self.lbl_no_phone_transfers.grid_forget()
+                    pcard = TransferCard(
+                        self.phone_transfers_scroll,
+                        transfer_id=tid,
+                        direction=str(event.get("direction") or "send"),
+                        peer_id=peer_id_ev,
+                        peer_name=str(event.get("peer_name") or peer_id_ev or "Téléphone"),
+                        item_name=str(event.get("item_name") or "Fichier"),
+                        total_bytes=int(event.get("total_bytes") or 0),
+                        on_cancel=self._cancel_transfer,
+                        on_dismiss=self._dismiss_phone_card,
+                    )
+                    pcard.pack(fill="x", padx=2, pady=4)
+                    self.phone_transfer_cards[tid] = pcard
+                pcard.update_state(event)
             if tid in self._explorer_tracked_transfers:
                 pct = int(round(float(event.get("progress") or 0.0) * 100))
                 self.explorer_progress.grid(row=0, column=1, padx=(8, 0))

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.5.1";
+  var APP_VERSION = "1.6.0";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -130,8 +130,10 @@
   var transfers = new Map();
   var receivedItems = loadReceivedMeta();
   var blobUrlsById = new Map();
+  var blobsById = new Map();
   var renameTargetId = null;
   var latestApkRelease = null;
+  var updatingApk = false;
 
   // Éléments DOM
   var sigDot = document.getElementById("sig-dot");
@@ -140,7 +142,10 @@
   var lblVersion = document.getElementById("lbl-version");
   var updateBanner = document.getElementById("update-banner");
   var updateBannerText = document.getElementById("update-banner-text");
-  var updateDownloadLink = document.getElementById("update-download-link");
+  var btnUpdateApk = document.getElementById("btn-update-apk");
+  var updateProgressWrap = document.getElementById("update-progress-wrap");
+  var updateProgressFill = document.getElementById("update-progress-fill");
+  var updateProgressLabel = document.getElementById("update-progress-label");
 
   var fileInput = document.getElementById("file-input");
   var selectedSummary = document.getElementById("selected-summary");
@@ -160,6 +165,7 @@
 
   var myDeviceIdEl = document.getElementById("my-device-id");
   var btnCopyId = document.getElementById("btn-copy-id");
+  var btnCopyName = document.getElementById("btn-copy-name");
   var inputDeviceName = document.getElementById("input-device-name");
   var inputSignalingUrl = document.getElementById("input-signaling-url");
   var btnSaveIdentity = document.getElementById("btn-save-identity");
@@ -186,6 +192,93 @@
   myDeviceIdEl.textContent = config.deviceId;
   inputDeviceName.value = config.deviceName;
   inputSignalingUrl.value = config.signalingUrl;
+
+  function flashButtonCopied(btnEl, label) {
+    if (!btnEl) return;
+    var orig = btnEl.dataset.origText || btnEl.textContent;
+    btnEl.dataset.origText = orig;
+    btnEl.textContent = label || "Copié !";
+    setTimeout(function () {
+      btnEl.textContent = btnEl.dataset.origText;
+    }, 1500);
+  }
+
+  function legacyExecCopy(text) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = String(text || "");
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) resolve(true);
+        else reject(new Error("execCommand failed"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  // Copie robuste compatible Android WebView (natif ClipboardManager -> Capacitor Clipboard -> Clipboard API -> textarea)
+  function copyText(text, btnEl, toastMsg) {
+    var value = String(text || "");
+    var nativeStorage =
+      window.Capacitor &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
+    var capClipboard =
+      window.Capacitor &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.Clipboard;
+
+    function doneOk() {
+      flashButtonCopied(btnEl, "Copié !");
+      showToast(toastMsg || "Copié !");
+    }
+
+    function tryFallback() {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(value).catch(function () {
+          return legacyExecCopy(value);
+        });
+      }
+      return legacyExecCopy(value);
+    }
+
+    var attempt = nativeStorage && nativeStorage.copyToClipboard
+      ? nativeStorage.copyToClipboard({ text: value }).catch(function () {
+          return capClipboard && capClipboard.write
+            ? capClipboard.write({ string: value }).catch(tryFallback)
+            : tryFallback();
+        })
+      : (capClipboard && capClipboard.write
+          ? capClipboard.write({ string: value }).catch(tryFallback)
+          : tryFallback());
+
+    return attempt.then(doneOk).catch(function () {
+      showToast("Copie impossible sur cet appareil.");
+    });
+  }
+
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var dataUrl = String(reader.result || "");
+        var idx = dataUrl.indexOf(",");
+        resolve(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl);
+      };
+      reader.onerror = function () { reject(reader.error || new Error("Lecture Blob échouée")); };
+      reader.readAsDataURL(blob);
+    });
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -279,14 +372,7 @@
         showToast("Aucun log à copier.");
         return;
       }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(
-          function () { showToast("Logs copiés ✓"); },
-          function () { showToast("Copie impossible."); }
-        );
-      } else {
-        showToast("Copie non supportée.");
-      }
+      copyText(text, btnDiagCopy, "Diagnostic copié !");
     });
   }
 
@@ -343,6 +429,7 @@
     if (ev.type === "file_received") {
       var itemId = ev.transfer_id + "_" + ev.timestamp;
       if (ev.blob_url) blobUrlsById.set(itemId, ev.blob_url);
+      if (ev.blob) blobsById.set(itemId, ev.blob);
       receivedItems.unshift({
         id: itemId,
         name: ev.file_name,
@@ -593,9 +680,64 @@
         "</div>" +
         '<div class="file-chip-size" style="margin-top:4px">' + escapeHtml(item.savedPath || "") + "</div>" +
         '<div class="received-actions">' +
-          '<button type="button" class="btn btn-primary btn-sm btn-open">Ouvrir / Sauvegarder</button>' +
+          '<button type="button" class="btn btn-green btn-sm btn-save">Télécharger / Enregistrer</button>' +
+          '<button type="button" class="btn btn-primary btn-sm btn-open">Ouvrir</button>' +
         "</div>";
-      card.querySelector(".btn-open").addEventListener("click", function () {
+
+      var btnSave = card.querySelector(".btn-save");
+      var btnOpen = card.querySelector(".btn-open");
+      btnSave.disabled = false;
+      btnOpen.disabled = false;
+
+      btnSave.addEventListener("click", function () {
+        var nativeStorage =
+          window.Capacitor &&
+          window.Capacitor.Plugins &&
+          window.Capacitor.Plugins.NetDropStorage;
+        var memBlob = blobsById.get(item.id) || null;
+
+        if (nativeStorage && nativeStorage.saveToDownloads) {
+          var prep = memBlob
+            ? blobToBase64(memBlob).then(function (b64) { return b64; })
+            : Promise.resolve("");
+          prep
+            .then(function (base64) {
+              return nativeStorage.saveToDownloads({
+                fileName: item.name || "fichier",
+                mimeType: item.mimeType || "application/octet-stream",
+                contentUri: item.contentUri || "",
+                savedPath: item.savedPath || "",
+                base64: base64
+              });
+            })
+            .then(function (res) {
+              if (res && res.savedPath) item.savedPath = res.savedPath;
+              if (res && res.contentUri) item.contentUri = res.contentUri;
+              saveReceivedMeta(receivedItems);
+              showToast("Enregistré dans Téléchargements ✓");
+              flashButtonCopied(btnSave, "Enregistré ✓");
+            })
+            .catch(function (err) {
+              showToast("Erreur enregistrement : " + String((err && err.message) || err));
+            });
+          return;
+        }
+
+        if (blobUrl) {
+          var a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = item.name || "fichier";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("Enregistré dans Téléchargements ✓");
+          flashButtonCopied(btnSave, "Enregistré ✓");
+        } else {
+          showToast("Enregistré dans Téléchargements : " + (item.savedPath || item.name));
+        }
+      });
+
+      btnOpen.addEventListener("click", function () {
         var nativeStorage =
           window.Capacitor &&
           window.Capacitor.Plugins &&
@@ -619,7 +761,7 @@
           document.body.appendChild(a);
           a.click();
           a.remove();
-          showToast("Téléchargement lancé : " + item.name);
+          showToast("Ouverture : " + item.name);
         } else {
           showToast("Fichier enregistré : " + (item.savedPath || item.name));
         }
@@ -634,18 +776,17 @@
     renderReceived();
   });
 
-  // Appareils : copie ID, enregistrement, ajout, renommage
+  // Appareils : copie ID/nom, enregistrement, ajout, renommage
   btnCopyId.addEventListener("click", function () {
-    var text = config.deviceId;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function () { showToast("ID copié : " + text); },
-        function () { showToast(text); }
-      );
-    } else {
-      showToast(text);
-    }
+    copyText(config.deviceId, btnCopyId, "ID copié : " + config.deviceId);
   });
+
+  if (btnCopyName) {
+    btnCopyName.addEventListener("click", function () {
+      var nameVal = inputDeviceName.value.trim() || config.deviceName || "Android";
+      copyText(nameVal, btnCopyName, "Nom copié : " + nameVal);
+    });
+  }
 
   btnSaveIdentity.addEventListener("click", function () {
     var newName = inputDeviceName.value.trim() || "Android";
@@ -720,8 +861,80 @@
     renameTargetId = null;
   });
 
-  // Vérificateur de mise à jour APK (GitHub Releases)
+  // Vérificateur & installateur de mise à jour APK 100% intégré (in-app)
+  var nativeStorageForUpdates =
+    window.Capacitor &&
+    window.Capacitor.Plugins &&
+    window.Capacitor.Plugins.NetDropStorage;
+  if (nativeStorageForUpdates && nativeStorageForUpdates.addListener) {
+    nativeStorageForUpdates.addListener("apkDownloadProgress", function (ev) {
+      var pct = Math.max(0, Math.min(100, Number((ev && ev.percent) || 0)));
+      var dl = Number((ev && ev.downloaded) || 0);
+      var tot = Number((ev && ev.total) || 0);
+      updateProgressWrap.classList.remove("hidden");
+      updateProgressFill.style.width = pct + "%";
+      updateProgressLabel.textContent =
+        tot > 0
+          ? "Téléchargement APK : " + pct + "% (" + formatBytes(dl) + " / " + formatBytes(tot) + ")"
+          : "Téléchargement APK : " + formatBytes(dl);
+      btnUpdateApk.textContent = pct + "%";
+    });
+  }
+
+  function startInAppApkUpdate() {
+    if (!latestApkRelease || !latestApkRelease.url || updatingApk) return;
+    var nativeStorage =
+      window.Capacitor &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
+
+    if (!nativeStorage || !nativeStorage.downloadAndInstallApk) {
+      window.open(latestApkRelease.url, "_blank", "noopener");
+      return;
+    }
+
+    updatingApk = true;
+    btnUpdateApk.disabled = true;
+    btnUpdateApk.textContent = "0%";
+    updateProgressWrap.classList.remove("hidden");
+    updateProgressFill.style.width = "0%";
+    updateProgressLabel.textContent = "Téléchargement de NetDrop v" + latestApkRelease.version + "…";
+
+    nativeStorage
+      .downloadAndInstallApk({
+        url: latestApkRelease.url,
+        version: latestApkRelease.version,
+        expectedSize: latestApkRelease.size || 0
+      })
+      .then(function (res) {
+        updatingApk = false;
+        btnUpdateApk.disabled = false;
+        if (res && res.status === "permission_required") {
+          btnUpdateApk.textContent = "Mettre à jour";
+          updateProgressLabel.textContent = res.message || "Autorisez l’installation puis réessayez.";
+          showToast(res.message || "Autorisez l’installation depuis NetDrop.");
+          return;
+        }
+        btnUpdateApk.textContent = "Installateur ouvert ✓";
+        updateProgressFill.style.width = "100%";
+        updateProgressLabel.textContent = "Installation système lancée…";
+        showToast("Installation de NetDrop v" + latestApkRelease.version + " lancée !");
+      })
+      .catch(function (err) {
+        updatingApk = false;
+        btnUpdateApk.disabled = false;
+        btnUpdateApk.textContent = "Réessayer";
+        var msg = String((err && err.message) || err);
+        updateProgressLabel.textContent = "Erreur : " + msg;
+        pushDiagLog("error", "Échec mise à jour APK : " + msg);
+        showToast("Erreur mise à jour : " + msg);
+      });
+  }
+
+  btnUpdateApk.addEventListener("click", startInAppApkUpdate);
+
   function checkForUpdates(manual) {
+    if (updatingApk) return;
     if (manual) btnCheckUpdate.textContent = "Vérif…";
     fetch(GITHUB_RELEASES_API, {
       headers: { Accept: "application/vnd.github+json" }
@@ -737,15 +950,21 @@
           return String(a.name || "").toLowerCase() === APK_ASSET_NAME.toLowerCase();
         });
         if (ver && isNewerVersion(ver, APP_VERSION) && apkAsset && apkAsset.browser_download_url) {
-          latestApkRelease = { version: ver, url: apkAsset.browser_download_url };
+          latestApkRelease = {
+            version: ver,
+            url: apkAsset.browser_download_url,
+            size: Number(apkAsset.size || 0)
+          };
           btnCheckUpdate.textContent = "MAJ v" + ver;
           btnCheckUpdate.classList.add("update-ready");
           updateBannerText.textContent =
             "Nouvelle version NetDrop v" + ver + " disponible (installée : v" + APP_VERSION + ")";
-          updateDownloadLink.href = apkAsset.browser_download_url;
+          btnUpdateApk.textContent = "Mettre à jour";
+          btnUpdateApk.disabled = false;
           updateBanner.classList.remove("hidden");
           if (manual) showToast("Mise à jour v" + ver + " disponible !");
         } else {
+          latestApkRelease = null;
           btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
           btnCheckUpdate.classList.remove("update-ready");
           updateBanner.classList.add("hidden");
@@ -760,7 +979,7 @@
 
   btnCheckUpdate.addEventListener("click", function () {
     if (latestApkRelease && latestApkRelease.url) {
-      window.open(latestApkRelease.url, "_blank", "noopener");
+      startInAppApkUpdate();
     } else {
       checkForUpdates(true);
     }

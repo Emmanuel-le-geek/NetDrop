@@ -803,6 +803,7 @@ class P2PEngine:
     ) -> None:
         self.device_id = device_id
         self.device_name = device_name
+        self.device_type = "pc"
         self.signaling_url = signaling_url
         self.receive_dir = Path(receive_dir).expanduser().resolve()
         self._watched_peers: set[str] = {p for p in (peers or []) if p and p != device_id}
@@ -836,6 +837,7 @@ class P2PEngine:
 
         self._peer_online: dict[str, bool] = {}
         self._peer_names: dict[str, str] = {}
+        self._peer_types: dict[str, str] = {}
         self._outgoing: dict[str, _OutgoingTransfer] = {}
         self._incoming: dict[str, _IncomingTransfer] = {}
         self._early_ice: dict[str, list[dict[str, Any]]] = {}
@@ -1240,8 +1242,19 @@ class P2PEngine:
         }
 
     @staticmethod
-    def _deserialize_candidate(payload: dict[str, Any]) -> Optional[RTCIceCandidate]:
-        sdp_cand = payload.get("candidate")
+    def _deserialize_candidate(payload: Any) -> Optional[RTCIceCandidate]:
+        """Parse un candidat ICE reçu sous forme de dict JSON ou de chaîne SDP brute."""
+        sdp_cand: Any = None
+        sdp_mid: Any = None
+        sdp_mline_index: Any = None
+        if isinstance(payload, str):
+            sdp_cand = payload
+        elif isinstance(payload, dict):
+            sdp_cand = payload.get("candidate")
+            sdp_mid = payload.get("sdpMid")
+            sdp_mline_index = payload.get("sdpMLineIndex")
+        else:
+            return None
         if not sdp_cand:
             return None
         cleaned = re.sub(r"^candidate:\s*", "", str(sdp_cand).strip(), flags=re.IGNORECASE)
@@ -1249,21 +1262,27 @@ class P2PEngine:
             return None
         try:
             cand = candidate_from_sdp(cleaned)
-            cand.sdpMid = payload.get("sdpMid")
-            cand.sdpMLineIndex = payload.get("sdpMLineIndex")
+            if sdp_mid is None and sdp_mline_index is None:
+                cand.sdpMid = "0"
+                cand.sdpMLineIndex = 0
+            else:
+                cand.sdpMid = sdp_mid
+                cand.sdpMLineIndex = sdp_mline_index
             return cand
         except Exception as exc:
             logger.debug("Candidat ICE ignoré (%s): %s", sdp_cand, exc)
             return None
 
     @classmethod
-    async def _apply_ice_payload(cls, pc: RTCPeerConnection, payload: dict[str, Any]) -> None:
-        raw_cand = payload.get("candidate")
-        if raw_cand == "" and (payload.get("endOfCandidates") or "candidate" in payload):
-            try:
-                await pc.addIceCandidate(None)
-            except Exception:
-                pass
+    async def _apply_ice_payload(cls, pc: RTCPeerConnection, payload: Any) -> None:
+        # Ignorer proprement les candidats vides (end-of-candidates) pour ne pas faire échouer
+        # aioice prématurément avant l'arrivée des paquets STUN/prflx locaux sur Wi-Fi/LAN.
+        if isinstance(payload, dict):
+            raw_cand = payload.get("candidate")
+            if raw_cand == "" or (raw_cand is None and payload.get("endOfCandidates")):
+                logger.debug("Signal end-of-candidates ignoré pour préserver les vérifications prflx.")
+                return
+        elif isinstance(payload, str) and not payload.strip():
             return
         cand = cls._deserialize_candidate(payload)
         if cand is not None:
@@ -1346,6 +1365,7 @@ class P2PEngine:
                             "type": "register",
                             "peer_id": self.device_id,
                             "name": self.device_name,
+                            "device_type": self.device_type,
                             "peers": sorted(self._watched_peers),
                         }
                     )
@@ -1404,10 +1424,13 @@ class P2PEngine:
             for pid, info in statuses.items():
                 online = bool(info.get("online", False))
                 name = str(info.get("name") or "")
+                dtype = str(info.get("device_type") or "").strip().lower()
                 self._peer_online[pid] = online
                 if name:
                     self._peer_names[pid] = name
-                normalized[pid] = {"online": online, "name": name}
+                if dtype in ("pc", "mobile"):
+                    self._peer_types[pid] = dtype
+                normalized[pid] = {"online": online, "name": name, "device_type": dtype}
             self._emit({"type": "presence_snapshot", "statuses": normalized})
             return
 
@@ -1415,11 +1438,22 @@ class P2PEngine:
             pid = str(msg.get("peer_id") or "")
             online = bool(msg.get("online", False))
             name = str(msg.get("name") or "")
+            dtype = str(msg.get("device_type") or "").strip().lower()
             if pid:
                 self._peer_online[pid] = online
                 if name:
                     self._peer_names[pid] = name
-                self._emit({"type": "presence", "peer_id": pid, "name": name, "online": online})
+                if dtype in ("pc", "mobile"):
+                    self._peer_types[pid] = dtype
+                self._emit(
+                    {
+                        "type": "presence",
+                        "peer_id": pid,
+                        "name": name,
+                        "device_type": dtype,
+                        "online": online,
+                    }
+                )
             return
 
         if mtype == "offer":
@@ -1438,9 +1472,11 @@ class P2PEngine:
                 await tx.answer_queue.put(msg)
             return
 
-        if mtype == "ice_candidate":
+        if mtype in ("ice_candidate", "candidate"):
             tid = str(msg.get("transfer_id") or "")
-            payload = msg.get("payload") or {}
+            payload = msg.get("payload")
+            if payload is None:
+                payload = msg.get("candidate") if "candidate" in msg else {}
             if tid.startswith("fs:"):
                 fs_session = self._fs_sessions_by_tid.get(tid)
                 if fs_session is not None:
@@ -1842,8 +1878,8 @@ class P2PEngine:
         ice_task = asyncio.create_task(_consume_ice())
 
         try:
-            # Attente d'ouverture du DataChannel
-            deadline = time.monotonic() + 25.0
+            # Attente d'ouverture du DataChannel (35s pour LAN mDNS/prflx et réseaux mobiles)
+            deadline = time.monotonic() + 35.0
             while not open_event.is_set():
                 if tx.cancel_event.is_set():
                     return

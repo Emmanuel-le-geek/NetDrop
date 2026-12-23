@@ -128,15 +128,47 @@ html, body {
 /* Update banner */
 .update-banner {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
   margin: 10px 12px 0;
   padding: 10px 12px;
   background: #0f2e1f;
   border: 1px solid var(--green);
   border-radius: 10px;
   flex-shrink: 0;
+}
+
+.update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.update-progress-label {
+  font-size: 11px;
+  color: #bbf7d0;
+  font-weight: 600;
+}
+
+.input-with-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.input-with-btn .input {
+  flex: 1;
+  min-width: 0;
+}
+.input-with-btn .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .update-banner-text {

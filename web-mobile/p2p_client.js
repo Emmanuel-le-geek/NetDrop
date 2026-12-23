@@ -215,14 +215,14 @@
             return fsPlugin
               .writeFile({ path: relPath, data: b64, directory: "DOCUMENTS", recursive: true })
               .then(function (r) {
-                return { savedPath: "Documents/" + relPath, contentUri: r.uri || "", blobUrl: blobUrl };
+                return { savedPath: "Documents/" + relPath, contentUri: r.uri || "", blobUrl: blobUrl, blob: blob };
               })
               .catch(function () {
-                return { savedPath: safeName, contentUri: "", blobUrl: blobUrl };
+                return { savedPath: safeName, contentUri: "", blobUrl: blobUrl, blob: blob };
               });
           });
         }
-        return Promise.resolve({ savedPath: safeName, contentUri: "", blobUrl: blobUrl });
+        return Promise.resolve({ savedPath: safeName, contentUri: "", blobUrl: blobUrl, blob: blob });
       }
     };
   }
@@ -282,6 +282,7 @@
   function NetDropP2PClient(options) {
     this.deviceId = options.deviceId;
     this.deviceName = options.deviceName || this.deviceId;
+    this.deviceType = options.deviceType || "mobile";
     this.signalingUrl = options.signalingUrl || DEFAULT_SIGNALING_URL;
     this.watchedPeers = new Set((options.peers || []).filter(Boolean));
     this.stunServers = (options.stunServers && options.stunServers.length
@@ -447,6 +448,7 @@
         type: "register",
         peer_id: self.deviceId,
         name: self.deviceName,
+        device_type: self.deviceType,
         peers: Array.from(self.watchedPeers).sort()
       });
       self._emit({ type: "signaling_status", status: "connected", url: self.signalingUrl });
@@ -544,12 +546,12 @@
       return;
     }
 
-    if (type === "ice_candidate") {
+    if (type === "ice_candidate" || type === "candidate") {
       var iceTid = String(msg.transfer_id || "");
-      var payload = msg.payload || {};
+      var payload = msg.payload != null ? msg.payload : (msg.candidate != null ? { candidate: msg.candidate } : {});
       var txIce = this._outgoing.get(iceTid);
       if (txIce) {
-        if (payload.candidate) {
+        if (payload && payload.candidate) {
           txIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
         }
         this._addRemoteCandidate(txIce.pc, txIce.pendingCandidates, payload);
@@ -557,7 +559,7 @@
       }
       var incIce = this._incoming.get(iceTid);
       if (incIce) {
-        if (payload.candidate) {
+        if (payload && payload.candidate) {
           incIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
         }
         this._addRemoteCandidate(incIce.pc, incIce.pendingCandidates, payload);
@@ -586,7 +588,8 @@
     return new RTCPeerConnection({
       iceServers: this.stunServers.map(function (url) {
         return { urls: url };
-      })
+      }),
+      iceCandidatePoolSize: 2
     });
   };
 
@@ -621,25 +624,27 @@
   };
 
   NetDropP2PClient.prototype._addRemoteCandidate = function (pc, pendingList, payload) {
-    if (payload && payload.endOfCandidates && !payload.candidate) {
-      if (pc && pc.remoteDescription && typeof pc.addIceCandidate === "function") {
-        pc.addIceCandidate(null).catch(function () {});
-      }
+    // Ignorer proprement les candidats vides (end-of-candidates) pour éviter un échec ICE prématuré sur LAN/Wi-Fi.
+    if (typeof payload === "string") {
+      payload = { candidate: payload };
+    }
+    if (!payload || (payload.endOfCandidates && !payload.candidate)) {
       return;
     }
-    var candStr = ensureCandidatePrefix(payload && payload.candidate);
+    var candStr = ensureCandidatePrefix(payload.candidate);
     if (!candStr) return;
     var init = {
       candidate: candStr,
-      sdpMid: payload.sdpMid != null ? payload.sdpMid : null,
-      sdpMLineIndex: payload.sdpMLineIndex != null ? payload.sdpMLineIndex : null
+      sdpMid: payload.sdpMid != null ? payload.sdpMid : "0",
+      sdpMLineIndex: payload.sdpMLineIndex != null ? payload.sdpMLineIndex : 0
     };
     if (!pc || !pc.remoteDescription) {
       pendingList.push(init);
       return;
     }
     var self = this;
-    pc.addIceCandidate(init).catch(function (err) {
+    var iceObj = typeof RTCIceCandidate !== "undefined" ? new RTCIceCandidate(init) : init;
+    pc.addIceCandidate(iceObj).catch(function (err) {
       self._log("warn", "Candidat ICE distant ignoré : " + String((err && err.message) || err));
     });
   };
@@ -648,7 +653,8 @@
     var self = this;
     while (pendingList.length > 0) {
       var init = pendingList.shift();
-      pc.addIceCandidate(init).catch(function (err) {
+      var iceObj = typeof RTCIceCandidate !== "undefined" ? new RTCIceCandidate(init) : init;
+      pc.addIceCandidate(iceObj).catch(function (err) {
         self._log("warn", "Candidat ICE différé ignoré : " + String((err && err.message) || err));
       });
     }
@@ -917,7 +923,7 @@
               "])"
           )
         );
-      }, 25000);
+      }, 35000);
     });
     // Prevent unhandledRejection if answerPromise fails before openPromise is awaited
     openPromise.catch(function () {});
@@ -991,25 +997,19 @@
             transfer_id: tx.transferId,
             payload: {
               candidate: stripCandidatePrefix(ev.candidate.candidate),
-              sdpMid: ev.candidate.sdpMid,
-              sdpMLineIndex: ev.candidate.sdpMLineIndex
+              sdpMid: ev.candidate.sdpMid != null ? ev.candidate.sdpMid : "0",
+              sdpMLineIndex: ev.candidate.sdpMLineIndex != null ? ev.candidate.sdpMLineIndex : 0
             }
           });
         }
-      } else if (!ev.candidate && tx.sdpSent) {
-        self._sendSignaling({
-          type: "ice_candidate",
-          to: tx.peerId,
-          transfer_id: tx.transferId,
-          payload: { candidate: "", endOfCandidates: true }
-        });
       }
+      // Ne pas envoyer endOfCandidates prématuré afin de laisser aioice accepter les paquets prflx locaux
     };
 
     var answerPromise = new Promise(function (resolve, reject) {
       answerTimer = setTimeout(function () {
-        reject(new Error("Le PC distant ne répond pas à l'offre WebRTC (timeout 25s)."));
-      }, 25000);
+        reject(new Error("Le PC distant ne répond pas à l'offre WebRTC (timeout 35s)."));
+      }, 35000);
       tx.onAnswer = function (msg) {
         clearTimeout(answerTimer);
         tx.onAnswer = null;
@@ -1047,22 +1047,15 @@
         });
         if (!sent) throw new Error("Impossible d'envoyer l'offre WebRTC au serveur.");
         tx.sdpSent = true;
-        if (pc.iceGatheringState === "complete") {
-          self._sendSignaling({
-            type: "ice_candidate",
-            to: tx.peerId,
-            transfer_id: tx.transferId,
-            payload: { candidate: "", endOfCandidates: true }
-          });
-        }
         return answerPromise;
       })
       .then(function (answerMsg) {
         if (!answerMsg || tx.cancelled) return null;
         self._log("info", tag + "Réponse SDP reçue, attente du DataChannel…");
         var ans = answerMsg.payload || {};
+        var ansDesc = typeof RTCSessionDescription !== "undefined" ? new RTCSessionDescription({ sdp: ans.sdp, type: ans.type }) : { sdp: ans.sdp, type: ans.type };
         return pc
-          .setRemoteDescription({ sdp: ans.sdp, type: ans.type })
+          .setRemoteDescription(ansDesc)
           .then(function () {
             self._flushPendingCandidates(pc, tx.pendingCandidates);
             return openPromise;
@@ -1417,18 +1410,11 @@
             transfer_id: transferId,
             payload: {
               candidate: stripCandidatePrefix(ev.candidate.candidate),
-              sdpMid: ev.candidate.sdpMid,
-              sdpMLineIndex: ev.candidate.sdpMLineIndex
+              sdpMid: ev.candidate.sdpMid != null ? ev.candidate.sdpMid : "0",
+              sdpMLineIndex: ev.candidate.sdpMLineIndex != null ? ev.candidate.sdpMLineIndex : 0
             }
           });
         }
-      } else if (!ev.candidate && inc.sdpSent) {
-        self._sendSignaling({
-          type: "ice_candidate",
-          to: senderId,
-          transfer_id: transferId,
-          payload: { candidate: "", endOfCandidates: true }
-        });
       }
     };
 
@@ -1454,7 +1440,8 @@
       };
     };
 
-    pc.setRemoteDescription({ sdp: payload.sdp, type: payload.type })
+    var offerDesc = typeof RTCSessionDescription !== "undefined" ? new RTCSessionDescription({ sdp: payload.sdp, type: payload.type }) : { sdp: payload.sdp, type: payload.type };
+    pc.setRemoteDescription(offerDesc)
       .then(function () {
         self._flushPendingCandidates(pc, inc.pendingCandidates);
         return pc.createAnswer();
@@ -1478,14 +1465,6 @@
           }
         });
         inc.sdpSent = true;
-        if (pc.iceGatheringState === "complete") {
-          self._sendSignaling({
-            type: "ice_candidate",
-            to: senderId,
-            transfer_id: transferId,
-            payload: { candidate: "", endOfCandidates: true }
-          });
-        }
       })
       .catch(function (err) {
         failIncoming("Erreur négociation SDP : " + String((err && err.message) || err));
@@ -1685,6 +1664,7 @@
               saved_path: savedMeta.savedPath || savedName,
               content_uri: savedMeta.contentUri || "",
               blob_url: savedMeta.blobUrl || "",
+              blob: savedMeta.blob || null,
               timestamp: Date.now()
             });
 

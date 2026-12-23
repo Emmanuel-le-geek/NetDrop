@@ -24,16 +24,17 @@ from websockets.http11 import Request, Response
 
 logger = logging.getLogger("netdrop.signaling")
 
-RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "cancel"})
+RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "candidate", "cancel"})
 
 
 @dataclass
 class ClientSession:
-    """Session mémoire d'un PC actuellement connecté."""
+    """Session mémoire d'un appareil actuellement connecté."""
 
     peer_id: str
     name: str
     websocket: ServerConnection
+    device_type: str = "pc"
     watched_peers: set[str] = field(default_factory=set)
 
 
@@ -129,17 +130,22 @@ class SignalingServer:
         for pid in watched_peers:
             session = self._clients.get(pid)
             if session is not None:
-                statuses[pid] = {"online": True, "name": session.name}
+                statuses[pid] = {
+                    "online": True,
+                    "name": session.name,
+                    "device_type": session.device_type,
+                }
             else:
-                statuses[pid] = {"online": False, "name": ""}
+                statuses[pid] = {"online": False, "name": "", "device_type": ""}
         return statuses
 
-    async def _notify_watchers(self, peer_id: str, name: str, online: bool) -> None:
+    async def _notify_watchers(self, peer_id: str, name: str, online: bool, device_type: str = "pc") -> None:
         """Notifie tous les clients qui surveillent `peer_id` de son changement de statut."""
         event = {
             "type": "presence",
             "peer_id": peer_id,
             "name": name,
+            "device_type": device_type,
             "online": online,
         }
         tasks = []
@@ -181,6 +187,8 @@ class SignalingServer:
                 if msg_type == "register":
                     peer_id = str(data.get("peer_id") or "").strip()
                     name = str(data.get("name") or peer_id).strip()[:64]
+                    raw_type = str(data.get("device_type") or "pc").strip().lower()
+                    device_type = "mobile" if raw_type == "mobile" else "pc"
                     raw_peers = data.get("peers") or []
                     watched = {
                         str(p).strip()
@@ -202,6 +210,7 @@ class SignalingServer:
                         peer_id=peer_id,
                         name=name or peer_id,
                         websocket=websocket,
+                        device_type=device_type,
                         watched_peers=watched,
                     )
                     self._clients[peer_id] = new_session
@@ -213,11 +222,22 @@ class SignalingServer:
                         except Exception:
                             pass
 
-                    logger.info("Enregistré: %s (%s) — surveille %d pair(s)", peer_id, session.name, len(watched))
+                    logger.info(
+                        "Enregistré: %s (%s, type=%s) — surveille %d pair(s)",
+                        peer_id,
+                        session.name,
+                        session.device_type,
+                        len(watched),
+                    )
 
                     await self._safe_send(
                         websocket,
-                        {"type": "registered", "peer_id": peer_id, "name": session.name},
+                        {
+                            "type": "registered",
+                            "peer_id": peer_id,
+                            "name": session.name,
+                            "device_type": session.device_type,
+                        },
                     )
                     await self._safe_send(
                         websocket,
@@ -226,7 +246,7 @@ class SignalingServer:
                             "statuses": self._build_presence_snapshot(watched),
                         },
                     )
-                    await self._notify_watchers(peer_id, session.name, True)
+                    await self._notify_watchers(peer_id, session.name, True, session.device_type)
                     continue
 
                 # Les commandes suivantes nécessitent d'être enregistré.
@@ -257,7 +277,7 @@ class SignalingServer:
                     new_name = str(data.get("name") or session.peer_id).strip()[:64]
                     if new_name and new_name != session.name:
                         session.name = new_name
-                        await self._notify_watchers(session.peer_id, session.name, True)
+                        await self._notify_watchers(session.peer_id, session.name, True, session.device_type)
                     continue
 
                 if msg_type in RELAY_TYPES:
@@ -320,7 +340,7 @@ class SignalingServer:
                 if active is session:
                     del self._clients[session.peer_id]
                     logger.info("Déconnecté: %s (%s)", session.peer_id, session.name)
-                    await self._notify_watchers(session.peer_id, session.name, False)
+                    await self._notify_watchers(session.peer_id, session.name, False, session.device_type)
 
 
 def parse_args() -> argparse.Namespace:

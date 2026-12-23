@@ -14,11 +14,11 @@
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-text">
           <div class="brand-title">NetDrop</div>
-          <div class="brand-sub" id="lbl-version">v1.5.1 • P2P WebRTC</div>
+          <div class="brand-sub" id="lbl-version">v1.6.0 • P2P WebRTC</div>
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.5.1 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.6.0 • MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -26,10 +26,18 @@
       </div>
     </header>
 
-    <!-- Bandeau de mise à jour APK -->
+    <!-- Bandeau de mise à jour APK (téléchargement et installation 100% intégrés) -->
     <div class="update-banner hidden" id="update-banner">
-      <div class="update-banner-text" id="update-banner-text">Nouvelle version disponible</div>
-      <a id="update-download-link" class="btn btn-green btn-sm" href="#" target="_blank" rel="noopener">Télécharger APK</a>
+      <div class="update-banner-row">
+        <div class="update-banner-text" id="update-banner-text">Nouvelle version disponible</div>
+        <button id="btn-update-apk" class="btn btn-green btn-sm" type="button">Mettre à jour</button>
+      </div>
+      <div class="update-progress-wrap hidden" id="update-progress-wrap">
+        <div class="progress-track">
+          <div class="progress-fill done" id="update-progress-fill" style="width:0%"></div>
+        </div>
+        <div class="update-progress-label" id="update-progress-label">Préparation…</div>
+      </div>
     </div>
 
     <!-- Contenu principal -->
@@ -74,7 +82,7 @@
             <h2 class="card-title">Journal diagnostic WebRTC</h2>
             <div class="diag-actions">
               <button class="btn-link" id="btn-diag-toggle" type="button">Afficher</button>
-              <button class="btn-link" id="btn-diag-copy" type="button">Copier</button>
+              <button class="btn-link" id="btn-diag-copy" type="button">Copier le diagnostic</button>
               <button class="btn-link" id="btn-diag-clear" type="button">Effacer</button>
             </div>
           </div>
@@ -90,14 +98,17 @@
           <h2 class="card-title">Mon téléphone</h2>
           <div class="id-box">
             <div>
-              <div class="field-label">Identifiant unique (ID)</div>
+              <div class="field-label" style="margin-top:0">Identifiant unique (ID)</div>
               <div class="my-id" id="my-device-id">ND-XXXX-XXXX</div>
             </div>
-            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier</button>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier ID</button>
           </div>
 
           <label class="field-label" for="input-device-name">Nom du téléphone</label>
-          <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
+          <div class="input-with-btn">
+            <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
+            <button class="btn btn-secondary btn-sm" id="btn-copy-name" type="button">Copier nom</button>
+          </div>
 
           <label class="field-label" for="input-signaling-url">Serveur de signalisation (WSS)</label>
           <input type="url" id="input-signaling-url" class="input" placeholder="wss://netdrop-signaling.onrender.com" />
