@@ -1,11 +1,12 @@
 # NetDrop
 
-**NetDrop** est une application de bureau **Windows & macOS** **100 % P2P (WebRTC)** permettant d'envoyer des fichiers et des dossiers directement d'un ordinateur vers un ou plusieurs autres ordinateurs à travers Internet — **sans aucun stockage sur serveur**.
+**NetDrop** est une application **Windows, macOS & Android** **100 % P2P (WebRTC)** permettant d'envoyer des fichiers, photos, vidéos et dossiers directement entre vos appareils à travers Internet — **sans aucun stockage sur serveur**.
 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![WebRTC P2P](https://img.shields.io/badge/P2P-WebRTC%20%7C%20DTLS-22c55e)
 ![Windows](https://img.shields.io/badge/Plateforme-Windows-0078D6?logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/Plateforme-macOS%20(arm64%20%7C%20x86__64)-000000?logo=apple&logoColor=white)
+![Android](https://img.shields.io/badge/Plateforme-Android%20(APK)-3DDC84?logo=android&logoColor=white)
 
 ## Fonctionnalités
 
@@ -38,6 +39,14 @@
 3. La configuration et les appareils appairés sont stockés dans `~/Library/Application Support/NetDrop/config.json`, et les fichiers reçus dans `~/Downloads/NetDrop`.
 4. Lorsqu'une nouvelle version est disponible, NetDrop télécharge automatiquement le bon `.dmg` dans `~/Downloads` et l'ouvre pour que vous puissiez remplacer `NetDrop.app` dans `Applications`.
 5. *Pare-feu / VPN :* si un transfert direct est bloqué, autorisez NetDrop dans **Réglages Système → Réseau → Coupe-feu** (et excluez NetDrop de votre VPN si applicable).
+
+## Installation rapide (Android)
+
+1. Téléchargez **`NetDrop.apk`** depuis la page [**Releases**](https://github.com/Emmanuel-le-geek/NetDrop/releases/latest).
+2. Ouvrez `NetDrop.apk` sur votre téléphone Android (autorisez l'installation depuis cette source si demandé).
+3. L'application utilise le même protocole WebRTC P2P et le même serveur de signalisation (`wss://netdrop-signaling.onrender.com`) que Windows et macOS.
+4. Les fichiers reçus sont enregistrés automatiquement dans **`Téléchargements/NetDrop`** avec vérification SHA-256.
+5. L'application vérifie automatiquement les nouvelles versions sur GitHub Releases et propose le téléchargement direct de `NetDrop.apk`.
 
 ## Comment ajouter un PC et envoyer un fichier
 

@@ -20,8 +20,11 @@ Ce script effectue automatiquement :
 - Inno Setup 6 (`ISCC.exe`)
 - GitHub CLI (`gh`) authentifié sur le compte `Emmanuel-le-geek`
 
-Dès la publication terminée, le push du tag `vX.Y.Z` déclenche automatiquement le workflow GitHub Actions `.github/workflows/build-macos.yml`, qui compile et attache à la même Release :
-- `NetDrop-macOS-arm64.dmg` (Mac Apple Silicon M1/M2/M3/M4)
-- `NetDrop-macOS-x86_64.dmg` (Mac Intel)
+Dès la publication terminée, le push du tag `vX.Y.Z` déclenche automatiquement :
+- `.github/workflows/build-macos.yml`, qui compile et attache à la même Release :
+  - `NetDrop-macOS-arm64.dmg` (Mac Apple Silicon M1/M2/M3/M4)
+  - `NetDrop-macOS-x86_64.dmg` (Mac Intel)
+- `.github/workflows/build-android.yml`, qui compile, signe et attache à la même Release :
+  - `NetDrop.apk` (Android, client Capacitor + WebRTC)
 
-Les clients Windows existants détectent automatiquement `NetDrop_Setup.exe` via `https://api.github.com/repos/Emmanuel-le-geek/NetDrop/releases/latest` (installation silencieuse), et les clients macOS téléchargent et ouvrent automatiquement le `.dmg` adapté à leur architecture.
+Les clients Windows existants détectent automatiquement `NetDrop_Setup.exe` via `https://api.github.com/repos/Emmanuel-le-geek/NetDrop/releases/latest` (installation silencieuse), les clients macOS téléchargent et ouvrent automatiquement le `.dmg` adapté à leur architecture, et l'application Android affiche un bandeau de téléchargement direct pour `NetDrop.apk`.

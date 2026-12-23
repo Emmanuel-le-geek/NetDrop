@@ -1,0 +1,12 @@
+{
+  "appId": "com.netdrop.app",
+  "appName": "NetDrop",
+  "webDir": "web-mobile",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": ["*"]
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

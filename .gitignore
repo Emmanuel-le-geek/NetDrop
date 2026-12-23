@@ -29,3 +29,13 @@ netdrop-signaling/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Node / Capacitor / Android build artifacts
+node_modules/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+*.apk
+*.aab
+*.keystore

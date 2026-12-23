@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>NetDrop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- En-tête compact -->
+    <header class="app-header">
+      <div class="brand">
+        <img src="icon.png" alt="NetDrop" class="brand-icon" />
+        <div class="brand-text">
+          <div class="brand-title">NetDrop</div>
+          <div class="brand-sub" id="lbl-version">v1.5.0 • P2P WebRTC</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.5.0 • MAJ</button>
+        <div class="status-pill">
+          <span class="dot dot-connecting" id="sig-dot"></span>
+          <span id="sig-label">Connexion…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Bandeau de mise à jour APK -->
+    <div class="update-banner hidden" id="update-banner">
+      <div class="update-banner-text" id="update-banner-text">Nouvelle version disponible</div>
+      <a id="update-download-link" class="btn btn-green btn-sm" href="#" target="_blank" rel="noopener">Télécharger APK</a>
+    </div>
+
+    <!-- Contenu principal -->
+    <main class="tab-content">
+      <!-- ONGLET ENVOYER -->
+      <section class="tab-panel active" id="tab-send">
+        <div class="card">
+          <h2 class="card-title">Fichiers à envoyer</h2>
+          <label class="drop-zone" for="file-input">
+            <input type="file" id="file-input" multiple class="sr-only" />
+            <div class="drop-icon">📤</div>
+            <div class="drop-label">Toucher pour choisir fichiers, photos ou vidéos</div>
+            <div class="drop-sub">Sélection multiple • 100 % P2P direct (SHA-256)</div>
+          </label>
+          <div class="selected-summary hidden" id="selected-summary">
+            <span id="selected-summary-text">0 fichier</span>
+            <button class="btn-link" id="btn-clear-files" type="button">Tout retirer</button>
+          </div>
+          <div class="file-list" id="selected-files-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">PC destinataires</h2>
+            <button class="btn-link" id="btn-select-online" type="button">En ligne</button>
+          </div>
+          <div id="send-peers-list" class="peer-list"></div>
+          <button class="btn btn-primary btn-block" id="btn-send" type="button">
+            Envoyer aux PC sélectionnés
+          </button>
+        </div>
+
+        <div class="card">
+          <h2 class="card-title">Transferts en cours &amp; récents</h2>
+          <div id="transfers-list" class="transfers-list">
+            <div class="empty-state">Aucun transfert pour le moment.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ONGLET APPAREILS -->
+      <section class="tab-panel" id="tab-devices">
+        <div class="card">
+          <h2 class="card-title">Mon téléphone</h2>
+          <div class="id-box">
+            <div>
+              <div class="field-label">Identifiant unique (ID)</div>
+              <div class="my-id" id="my-device-id">ND-XXXX-XXXX</div>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier</button>
+          </div>
+
+          <label class="field-label" for="input-device-name">Nom du téléphone</label>
+          <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
+
+          <label class="field-label" for="input-signaling-url">Serveur de signalisation (WSS)</label>
+          <input type="url" id="input-signaling-url" class="input" placeholder="wss://netdrop-signaling.onrender.com" />
+
+          <button class="btn btn-primary btn-block" id="btn-save-identity" type="button">
+            Enregistrer &amp; reconnecter
+          </button>
+          <div class="feedback" id="identity-feedback"></div>
+        </div>
+
+        <div class="card">
+          <h2 class="card-title">Ajouter un PC distant</h2>
+          <label class="field-label" for="input-peer-id">ID du PC (ex. ND-AB12-CD34)</label>
+          <input type="text" id="input-peer-id" class="input" placeholder="ND-XXXX-XXXX" autocapitalize="characters" />
+
+          <label class="field-label" for="input-peer-name">Nom personnalisé</label>
+          <input type="text" id="input-peer-name" class="input" placeholder="Ex. PC Bureau" />
+
+          <button class="btn btn-primary btn-block" id="btn-add-peer" type="button">
+            Ajouter cet appareil
+          </button>
+          <div class="feedback" id="add-peer-feedback"></div>
+        </div>
+
+        <div class="card">
+          <h2 class="card-title">PC appairés</h2>
+          <div id="devices-peers-list" class="peer-list"></div>
+        </div>
+      </section>
+
+      <!-- ONGLET RÉCEPTION -->
+      <section class="tab-panel" id="tab-received">
+        <div class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Fichiers reçus</h2>
+            <button class="btn-link" id="btn-clear-received" type="button">Vider la liste</button>
+          </div>
+          <div class="hint-text">
+            Sous Android, les fichiers sont enregistrés automatiquement dans <strong>Téléchargements/NetDrop</strong> avec vérification SHA-256.
+          </div>
+          <div id="received-list" class="received-list">
+            <div class="empty-state">Aucun fichier reçu pour le moment.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Barre de navigation inférieure (3 onglets) -->
+    <nav class="tab-bar">
+      <button class="tab-btn active" data-tab="tab-send" type="button">
+        <span class="tab-icon">📤</span>
+        <span>Envoyer</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-devices" type="button">
+        <span class="tab-icon">💻</span>
+        <span>Appareils</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-received" type="button">
+        <span class="tab-icon">📥</span>
+        <span>Réception</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modale de renommage -->
+  <div class="modal-backdrop hidden" id="rename-modal">
+    <div class="modal">
+      <h3 class="card-title">Renommer l'appareil</h3>
+      <input type="text" id="rename-input" class="input" placeholder="Nouveau nom" />
+      <div class="modal-actions">
+        <button class="btn btn-secondary btn-sm" id="btn-rename-cancel" type="button">Annuler</button>
+        <button class="btn btn-primary btn-sm" id="btn-rename-save" type="button">Enregistrer</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="sha256.js"></script>
+  <script src="p2p_client.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

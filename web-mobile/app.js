@@ -1,0 +1,698 @@
+/* NetDrop Mobile — Interface & orchestration (Android / Capacitor) */
+(function () {
+  "use strict";
+
+  var APP_VERSION = "1.5.0";
+  var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
+  var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
+  var APK_ASSET_NAME = "NetDrop.apk";
+  var STORAGE_KEY = "netdrop_mobile_config_v1";
+  var RECEIVED_KEY = "netdrop_mobile_received_v1";
+  var DEFAULT_SIGNALING_URL = window.NetDropProtocol.DEFAULT_SIGNALING_URL;
+
+  function generateDeviceId() {
+    var alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    function part() {
+      var s = "";
+      for (var i = 0; i < 4; i++) {
+        s += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+      }
+      return s;
+    }
+    return "ND-" + part() + "-" + part();
+  }
+
+  function parseVersion(verStr) {
+    var cleaned = String(verStr || "").trim().replace(/^[vV]+/, "");
+    var nums = cleaned.match(/\d+/g);
+    return nums ? nums.map(function (n) { return parseInt(n, 10); }) : [0];
+  }
+
+  function isNewerVersion(latest, current) {
+    var lp = parseVersion(latest);
+    var cp = parseVersion(current);
+    var width = Math.max(lp.length, cp.length);
+    for (var i = 0; i < width; i++) {
+      var a = lp[i] || 0;
+      var b = cp[i] || 0;
+      if (a > b) return true;
+      if (a < b) return false;
+    }
+    return false;
+  }
+
+  function formatBytes(numBytes) {
+    var n = Number(numBytes || 0);
+    if (n < 1024) return n + " o";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " Ko";
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " Mo";
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + " Go";
+  }
+
+  function formatEta(seconds) {
+    if (seconds == null || seconds < 0 || !isFinite(seconds)) return "—";
+    var total = Math.round(seconds);
+    if (total < 60) return total + " s";
+    var m = Math.floor(total / 60);
+    var s = total % 60;
+    return m + "m " + ("0" + s).slice(-2) + "s";
+  }
+
+  function loadConfig() {
+    var fallback = {
+      deviceId: generateDeviceId(),
+      deviceName: "Android",
+      signalingUrl: DEFAULT_SIGNALING_URL,
+      peers: []
+    };
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) {
+        saveConfig(fallback);
+        return fallback;
+      }
+      var parsed = JSON.parse(raw);
+      return {
+        deviceId: parsed.deviceId || generateDeviceId(),
+        deviceName: parsed.deviceName || "Android",
+        signalingUrl: parsed.signalingUrl || DEFAULT_SIGNALING_URL,
+        peers: Array.isArray(parsed.peers) ? parsed.peers : []
+      };
+    } catch (_err) {
+      return fallback;
+    }
+  }
+
+  function saveConfig(cfg) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function loadReceivedMeta() {
+    try {
+      var raw = localStorage.getItem(RECEIVED_KEY);
+      var parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function saveReceivedMeta(items) {
+    try {
+      var clean = items.slice(0, 100).map(function (it) {
+        return {
+          id: it.id,
+          name: it.name,
+          size: it.size,
+          mimeType: it.mimeType,
+          senderName: it.senderName,
+          sha256: it.sha256,
+          savedPath: it.savedPath,
+          contentUri: it.contentUri,
+          timestamp: it.timestamp
+        };
+      });
+      localStorage.setItem(RECEIVED_KEY, JSON.stringify(clean));
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  // État applicatif
+  var config = loadConfig();
+  var peerOnline = new Map();
+  var selectedPeerIds = new Set();
+  var selectedFiles = [];
+  var transfers = new Map();
+  var receivedItems = loadReceivedMeta();
+  var blobUrlsById = new Map();
+  var renameTargetId = null;
+  var latestApkRelease = null;
+
+  // Éléments DOM
+  var sigDot = document.getElementById("sig-dot");
+  var sigLabel = document.getElementById("sig-label");
+  var btnCheckUpdate = document.getElementById("btn-check-update");
+  var lblVersion = document.getElementById("lbl-version");
+  var updateBanner = document.getElementById("update-banner");
+  var updateBannerText = document.getElementById("update-banner-text");
+  var updateDownloadLink = document.getElementById("update-download-link");
+
+  var fileInput = document.getElementById("file-input");
+  var selectedSummary = document.getElementById("selected-summary");
+  var selectedSummaryText = document.getElementById("selected-summary-text");
+  var selectedFilesList = document.getElementById("selected-files-list");
+  var btnClearFiles = document.getElementById("btn-clear-files");
+  var btnSelectOnline = document.getElementById("btn-select-online");
+  var sendPeersList = document.getElementById("send-peers-list");
+  var btnSend = document.getElementById("btn-send");
+  var transfersList = document.getElementById("transfers-list");
+
+  var myDeviceIdEl = document.getElementById("my-device-id");
+  var btnCopyId = document.getElementById("btn-copy-id");
+  var inputDeviceName = document.getElementById("input-device-name");
+  var inputSignalingUrl = document.getElementById("input-signaling-url");
+  var btnSaveIdentity = document.getElementById("btn-save-identity");
+  var identityFeedback = document.getElementById("identity-feedback");
+
+  var inputPeerId = document.getElementById("input-peer-id");
+  var inputPeerName = document.getElementById("input-peer-name");
+  var btnAddPeer = document.getElementById("btn-add-peer");
+  var addPeerFeedback = document.getElementById("add-peer-feedback");
+  var devicesPeersList = document.getElementById("devices-peers-list");
+
+  var receivedList = document.getElementById("received-list");
+  var btnClearReceived = document.getElementById("btn-clear-received");
+
+  var renameModal = document.getElementById("rename-modal");
+  var renameInput = document.getElementById("rename-input");
+  var btnRenameCancel = document.getElementById("btn-rename-cancel");
+  var btnRenameSave = document.getElementById("btn-rename-save");
+  var toastEl = document.getElementById("toast");
+  var toastTimer = null;
+
+  lblVersion.textContent = "v" + APP_VERSION + " • P2P WebRTC";
+  btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+  myDeviceIdEl.textContent = config.deviceId;
+  inputDeviceName.value = config.deviceName;
+  inputSignalingUrl.value = config.signalingUrl;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toastEl.classList.add("hidden");
+    }, 2600);
+  }
+
+  function escapeHtml(text) {
+    return String(text || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Navigation par onglets
+  Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (btn) {
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-tab");
+      Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      Array.prototype.forEach.call(document.querySelectorAll(".tab-panel"), function (p) {
+        p.classList.toggle("active", p.id === target);
+      });
+    });
+  });
+
+  // Initialisation du moteur P2P WebRTC
+  var client = new window.NetDropP2PClient({
+    deviceId: config.deviceId,
+    deviceName: config.deviceName,
+    signalingUrl: config.signalingUrl,
+    peers: config.peers.map(function (p) { return p.id; }),
+    onEvent: handleEngineEvent
+  });
+
+  function handleEngineEvent(ev) {
+    if (!ev) return;
+
+    if (ev.type === "signaling_status") {
+      sigDot.className = "dot";
+      if (ev.status === "connected") {
+        sigDot.classList.add("dot-online");
+        sigLabel.textContent = "Serveur connecté";
+      } else if (ev.status === "reconnecting" || ev.status === "connecting") {
+        sigDot.classList.add("dot-connecting");
+        sigLabel.textContent = ev.status === "reconnecting" ? "Reconnexion…" : "Connexion…";
+      } else {
+        sigDot.classList.add("dot-error");
+        sigLabel.textContent = "Déconnecté";
+      }
+      return;
+    }
+
+    if (ev.type === "presence_snapshot") {
+      var statuses = ev.statuses || {};
+      Object.keys(statuses).forEach(function (pid) {
+        peerOnline.set(pid, !!statuses[pid].online);
+      });
+      renderPeers();
+      return;
+    }
+
+    if (ev.type === "presence") {
+      peerOnline.set(ev.peer_id, !!ev.online);
+      renderPeers();
+      return;
+    }
+
+    if (ev.type === "presence_reset") {
+      peerOnline.forEach(function (_v, k) { peerOnline.set(k, false); });
+      renderPeers();
+      return;
+    }
+
+    if (ev.type === "transfer_progress") {
+      transfers.set(ev.transfer_id, ev);
+      renderTransfers();
+      return;
+    }
+
+    if (ev.type === "file_received") {
+      var itemId = ev.transfer_id + "_" + ev.timestamp;
+      if (ev.blob_url) blobUrlsById.set(itemId, ev.blob_url);
+      receivedItems.unshift({
+        id: itemId,
+        name: ev.file_name,
+        size: ev.size,
+        mimeType: ev.mime_type,
+        senderName: ev.peer_name,
+        sha256: ev.sha256,
+        savedPath: ev.saved_path,
+        contentUri: ev.content_uri || "",
+        timestamp: ev.timestamp
+      });
+      saveReceivedMeta(receivedItems);
+      renderReceived();
+      showToast("Fichier reçu : " + ev.file_name);
+    }
+  }
+
+  // Rendu fichiers sélectionnés
+  function renderSelectedFiles() {
+    selectedFilesList.innerHTML = "";
+    if (!selectedFiles.length) {
+      selectedSummary.classList.add("hidden");
+      return;
+    }
+    var total = selectedFiles.reduce(function (acc, f) { return acc + f.size; }, 0);
+    selectedSummaryText.textContent =
+      selectedFiles.length + " fichier(s) • " + formatBytes(total);
+    selectedSummary.classList.remove("hidden");
+
+    selectedFiles.forEach(function (file, idx) {
+      var chip = document.createElement("div");
+      chip.className = "file-chip";
+      chip.innerHTML =
+        '<div class="file-chip-info">' +
+          '<div class="file-chip-name">' + escapeHtml(file.name) + "</div>" +
+          '<div class="file-chip-size">' + formatBytes(file.size) + "</div>" +
+        "</div>" +
+        '<button type="button" class="icon-btn" title="Retirer">×</button>';
+      chip.querySelector("button").addEventListener("click", function () {
+        selectedFiles.splice(idx, 1);
+        renderSelectedFiles();
+      });
+      selectedFilesList.appendChild(chip);
+    });
+  }
+
+  fileInput.addEventListener("change", function () {
+    var added = Array.prototype.slice.call(fileInput.files || []);
+    added.forEach(function (f) {
+      var exists = selectedFiles.some(function (x) {
+        return x.name === f.name && x.size === f.size && x.lastModified === f.lastModified;
+      });
+      if (!exists) selectedFiles.push(f);
+    });
+    fileInput.value = "";
+    renderSelectedFiles();
+  });
+
+  btnClearFiles.addEventListener("click", function () {
+    selectedFiles = [];
+    renderSelectedFiles();
+  });
+
+  // Rendu des PC appairés (Envoyer + Appareils)
+  function renderPeers() {
+    // Onglet Envoyer
+    sendPeersList.innerHTML = "";
+    if (!config.peers.length) {
+      sendPeersList.innerHTML =
+        '<div class="empty-state">Aucun PC enregistré. Ajoutez-en un dans l’onglet « Appareils ».</div>';
+    } else {
+      config.peers.forEach(function (peer) {
+        var online = !!peerOnline.get(peer.id);
+        var row = document.createElement("label");
+        row.className = "peer-row";
+        row.innerHTML =
+          '<div class="peer-row-left">' +
+            '<input type="checkbox" class="peer-checkbox" ' +
+              (selectedPeerIds.has(peer.id) ? "checked" : "") + " />" +
+            '<span class="dot ' + (online ? "dot-online" : "dot-offline") + '"></span>' +
+            '<div class="peer-meta">' +
+              '<div class="peer-name">' + escapeHtml(peer.name || peer.id) + "</div>" +
+              '<div class="peer-id">' + escapeHtml(peer.id) + "</div>" +
+            "</div>" +
+          "</div>" +
+          '<span class="peer-status-text" style="color:' + (online ? "var(--green)" : "var(--gray)") + '">' +
+            (online ? "En ligne" : "Hors ligne") +
+          "</span>";
+        var cb = row.querySelector("input");
+        cb.addEventListener("change", function () {
+          if (cb.checked) selectedPeerIds.add(peer.id);
+          else selectedPeerIds.delete(peer.id);
+        });
+        sendPeersList.appendChild(row);
+      });
+    }
+
+    // Onglet Appareils
+    devicesPeersList.innerHTML = "";
+    if (!config.peers.length) {
+      devicesPeersList.innerHTML = '<div class="empty-state">Aucun PC appairé pour le moment.</div>';
+    } else {
+      config.peers.forEach(function (peer) {
+        var online = !!peerOnline.get(peer.id);
+        var row = document.createElement("div");
+        row.className = "peer-row";
+        row.innerHTML =
+          '<div class="peer-row-left">' +
+            '<span class="dot ' + (online ? "dot-online" : "dot-offline") + '"></span>' +
+            '<div class="peer-meta">' +
+              '<div class="peer-name">' + escapeHtml(peer.name || peer.id) + "</div>" +
+              '<div class="peer-id">' + escapeHtml(peer.id) + "</div>" +
+            "</div>" +
+          "</div>" +
+          '<div class="peer-actions">' +
+            '<button type="button" class="btn btn-secondary btn-sm btn-rename">Renommer</button>' +
+            '<button type="button" class="btn btn-danger btn-sm btn-del">×</button>' +
+          "</div>";
+        row.querySelector(".btn-rename").addEventListener("click", function () {
+          openRenameModal(peer.id, peer.name || peer.id);
+        });
+        row.querySelector(".btn-del").addEventListener("click", function () {
+          config.peers = config.peers.filter(function (p) { return p.id !== peer.id; });
+          selectedPeerIds.delete(peer.id);
+          saveConfig(config);
+          syncPeersToEngine();
+          renderPeers();
+          showToast("Appareil supprimé");
+        });
+        devicesPeersList.appendChild(row);
+      });
+    }
+  }
+
+  function syncPeersToEngine() {
+    var names = {};
+    config.peers.forEach(function (p) { names[p.id] = p.name || p.id; });
+    client.updatePeers(config.peers.map(function (p) { return p.id; }), names);
+  }
+
+  btnSelectOnline.addEventListener("click", function () {
+    config.peers.forEach(function (p) {
+      if (peerOnline.get(p.id)) selectedPeerIds.add(p.id);
+    });
+    renderPeers();
+  });
+
+  btnSend.addEventListener("click", function () {
+    if (!selectedFiles.length) {
+      showToast("Choisissez d’abord au moins un fichier.");
+      return;
+    }
+    var targets = Array.from(selectedPeerIds);
+    if (!targets.length) {
+      showToast("Cochez au moins un PC destinataire.");
+      return;
+    }
+    var names = {};
+    config.peers.forEach(function (p) { names[p.id] = p.name || p.id; });
+    try {
+      client.sendFiles(selectedFiles, targets, names);
+      showToast("Envoi P2P démarré (" + selectedFiles.length + " fichier(s))");
+      selectedFiles = [];
+      renderSelectedFiles();
+    } catch (err) {
+      showToast(String((err && err.message) || err));
+    }
+  });
+
+  // Rendu des transferts
+  function renderTransfers() {
+    var list = Array.from(transfers.values()).reverse();
+    transfersList.innerHTML = "";
+    if (!list.length) {
+      transfersList.innerHTML = '<div class="empty-state">Aucun transfert pour le moment.</div>';
+      return;
+    }
+
+    var statusLabels = {
+      queued: "En attente…",
+      connecting: "Connexion P2P…",
+      transferring: "Transfert",
+      completed: "Terminé ✓",
+      failed: "Échec",
+      cancelled: "Annulé"
+    };
+
+    list.forEach(function (t) {
+      var pct = Math.max(0, Math.min(100, Math.round((t.progress || 0) * 100)));
+      var arrow = t.direction === "receive" ? "↙" : "↗";
+      var speed = t.status === "transferring" ? " • " + (t.speed_mbps || 0).toFixed(2) + " Mo/s" : "";
+      var eta = t.status === "transferring" ? " • " + formatEta(t.eta_seconds) : "";
+      var fillCls = "progress-fill" + (t.status === "completed" ? " done" : t.status === "failed" ? " error" : "");
+      var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring";
+      var label = t.error ? t.error : (statusLabels[t.status] || t.status) + " (" + pct + "%)" + speed + eta;
+
+      var card = document.createElement("div");
+      card.className = "transfer-card";
+      card.innerHTML =
+        '<div class="transfer-top">' +
+          '<div class="transfer-title">' + arrow + " " + escapeHtml(t.item_name) + " → " + escapeHtml(t.peer_name) + "</div>" +
+          (active
+            ? '<button type="button" class="btn btn-secondary btn-sm btn-cancel">Annuler</button>'
+            : '<button type="button" class="icon-btn btn-dismiss" title="Masquer">×</button>') +
+        "</div>" +
+        '<div class="progress-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
+        '<div class="transfer-meta">' +
+          "<span>" + escapeHtml(label) + "</span>" +
+          "<span>" + formatBytes(t.transferred_bytes) + " / " + formatBytes(t.total_bytes) + "</span>" +
+        "</div>";
+
+      var cancelBtn = card.querySelector(".btn-cancel");
+      if (cancelBtn) {
+        cancelBtn.addEventListener("click", function () { client.cancelTransfer(t.transfer_id, true); });
+      }
+      var dismissBtn = card.querySelector(".btn-dismiss");
+      if (dismissBtn) {
+        dismissBtn.addEventListener("click", function () {
+          transfers.delete(t.transfer_id);
+          renderTransfers();
+        });
+      }
+      transfersList.appendChild(card);
+    });
+  }
+
+  // Rendu onglet Réception
+  function renderReceived() {
+    receivedList.innerHTML = "";
+    if (!receivedItems.length) {
+      receivedList.innerHTML = '<div class="empty-state">Aucun fichier reçu pour le moment.</div>';
+      return;
+    }
+    receivedItems.forEach(function (item) {
+      var card = document.createElement("div");
+      card.className = "received-card";
+      var dt = item.timestamp ? new Date(item.timestamp).toLocaleString("fr-FR") : "";
+      var blobUrl = blobUrlsById.get(item.id) || "";
+      card.innerHTML =
+        '<div class="transfer-top">' +
+          '<div class="transfer-title">📄 ' + escapeHtml(item.name) + "</div>" +
+          '<span class="badge-ok">SHA-256 ✓</span>' +
+        "</div>" +
+        '<div class="transfer-meta">' +
+          "<span>" + formatBytes(item.size) + " • de " + escapeHtml(item.senderName || "PC") + "</span>" +
+          "<span>" + escapeHtml(dt) + "</span>" +
+        "</div>" +
+        '<div class="file-chip-size" style="margin-top:4px">' + escapeHtml(item.savedPath || "") + "</div>" +
+        '<div class="received-actions">' +
+          '<button type="button" class="btn btn-primary btn-sm btn-open">Ouvrir / Sauvegarder</button>' +
+        "</div>";
+      card.querySelector(".btn-open").addEventListener("click", function () {
+        var nativeStorage =
+          window.Capacitor &&
+          window.Capacitor.Plugins &&
+          window.Capacitor.Plugins.NetDropStorage;
+        if (nativeStorage && (item.contentUri || item.savedPath)) {
+          nativeStorage
+            .openSavedFile({
+              contentUri: item.contentUri || "",
+              savedPath: item.savedPath || "",
+              mimeType: item.mimeType || "*/*"
+            })
+            .catch(function (err) {
+              showToast("Impossible d’ouvrir : " + String((err && err.message) || err));
+            });
+          return;
+        }
+        if (blobUrl) {
+          var a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = item.name || "fichier";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("Téléchargement lancé : " + item.name);
+        } else {
+          showToast("Fichier enregistré : " + (item.savedPath || item.name));
+        }
+      });
+      receivedList.appendChild(card);
+    });
+  }
+
+  btnClearReceived.addEventListener("click", function () {
+    receivedItems = [];
+    saveReceivedMeta(receivedItems);
+    renderReceived();
+  });
+
+  // Appareils : copie ID, enregistrement, ajout, renommage
+  btnCopyId.addEventListener("click", function () {
+    var text = config.deviceId;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { showToast("ID copié : " + text); },
+        function () { showToast(text); }
+      );
+    } else {
+      showToast(text);
+    }
+  });
+
+  btnSaveIdentity.addEventListener("click", function () {
+    var newName = inputDeviceName.value.trim() || "Android";
+    var newUrl = inputSignalingUrl.value.trim() || DEFAULT_SIGNALING_URL;
+    if (!/^wss?:\/\//i.test(newUrl)) {
+      identityFeedback.textContent = "L’URL doit commencer par ws:// ou wss://";
+      identityFeedback.style.color = "var(--orange)";
+      return;
+    }
+    config.deviceName = newName;
+    config.signalingUrl = newUrl;
+    saveConfig(config);
+    client.updateConfig({ deviceName: newName, signalingUrl: newUrl });
+    identityFeedback.textContent = "Enregistré ✓";
+    identityFeedback.style.color = "var(--green)";
+    setTimeout(function () { identityFeedback.textContent = ""; }, 2200);
+  });
+
+  btnAddPeer.addEventListener("click", function () {
+    var pid = inputPeerId.value.trim().toUpperCase();
+    var pName = inputPeerName.value.trim() || pid;
+    if (!pid) {
+      addPeerFeedback.textContent = "Saisissez l’ID du PC distant.";
+      addPeerFeedback.style.color = "var(--orange)";
+      return;
+    }
+    if (pid === config.deviceId) {
+      addPeerFeedback.textContent = "Vous ne pouvez pas ajouter votre propre téléphone.";
+      addPeerFeedback.style.color = "var(--orange)";
+      return;
+    }
+    var existing = config.peers.find(function (p) { return p.id === pid; });
+    if (existing) {
+      existing.name = pName;
+    } else {
+      config.peers.push({ id: pid, name: pName });
+    }
+    saveConfig(config);
+    syncPeersToEngine();
+    renderPeers();
+    inputPeerId.value = "";
+    inputPeerName.value = "";
+    addPeerFeedback.textContent = "Appareil ajouté ✓";
+    addPeerFeedback.style.color = "var(--green)";
+    setTimeout(function () { addPeerFeedback.textContent = ""; }, 2200);
+  });
+
+  function openRenameModal(peerId, currentName) {
+    renameTargetId = peerId;
+    renameInput.value = currentName;
+    renameModal.classList.remove("hidden");
+    setTimeout(function () { renameInput.focus(); }, 50);
+  }
+
+  btnRenameCancel.addEventListener("click", function () {
+    renameModal.classList.add("hidden");
+    renameTargetId = null;
+  });
+
+  btnRenameSave.addEventListener("click", function () {
+    var newName = renameInput.value.trim();
+    if (!renameTargetId || !newName) return;
+    var target = config.peers.find(function (p) { return p.id === renameTargetId; });
+    if (target) {
+      target.name = newName;
+      saveConfig(config);
+      syncPeersToEngine();
+      renderPeers();
+      showToast("Appareil renommé : " + newName);
+    }
+    renameModal.classList.add("hidden");
+    renameTargetId = null;
+  });
+
+  // Vérificateur de mise à jour APK (GitHub Releases)
+  function checkForUpdates(manual) {
+    if (manual) btnCheckUpdate.textContent = "Vérif…";
+    fetch(GITHUB_RELEASES_API, {
+      headers: { Accept: "application/vnd.github+json" }
+    })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        var tag = String(data.tag_name || "").trim();
+        var ver = tag.replace(/^[vV]+/, "");
+        var apkAsset = (data.assets || []).find(function (a) {
+          return String(a.name || "").toLowerCase() === APK_ASSET_NAME.toLowerCase();
+        });
+        if (ver && isNewerVersion(ver, APP_VERSION) && apkAsset && apkAsset.browser_download_url) {
+          latestApkRelease = { version: ver, url: apkAsset.browser_download_url };
+          btnCheckUpdate.textContent = "MAJ v" + ver;
+          btnCheckUpdate.classList.add("update-ready");
+          updateBannerText.textContent =
+            "Nouvelle version NetDrop v" + ver + " disponible (installée : v" + APP_VERSION + ")";
+          updateDownloadLink.href = apkAsset.browser_download_url;
+          updateBanner.classList.remove("hidden");
+          if (manual) showToast("Mise à jour v" + ver + " disponible !");
+        } else {
+          btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+          btnCheckUpdate.classList.remove("update-ready");
+          updateBanner.classList.add("hidden");
+          if (manual) showToast("NetDrop est à jour (v" + APP_VERSION + ") ✓");
+        }
+      })
+      .catch(function () {
+        btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+        if (manual) showToast("Impossible de joindre GitHub.");
+      });
+  }
+
+  btnCheckUpdate.addEventListener("click", function () {
+    if (latestApkRelease && latestApkRelease.url) {
+      window.open(latestApkRelease.url, "_blank", "noopener");
+    } else {
+      checkForUpdates(true);
+    }
+  });
+
+  // Démarrage
+  renderPeers();
+  renderReceived();
+  client.start();
+  setTimeout(function () { checkForUpdates(false); }, 1800);
+})();
