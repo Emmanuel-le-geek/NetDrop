@@ -741,7 +741,7 @@ public class NetDropStoragePlugin extends Plugin {
         int discoveryPort = call.getInt("discoveryPort", 47890);
         int timeoutMs = call.getInt("timeoutMs", 1600);
 
-        ioExecutor.execute(() -> {
+        executor.execute(() -> {
             WifiManager.MulticastLock lock = null;
             DatagramSocket socket = null;
             Map<String, JSONObject> found = new LinkedHashMap<>();
