@@ -98,17 +98,36 @@ jobs:
 
       - name: Package DMG
         run: |
+          set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
           cp -R dist/NetDrop.app "$STAGE_DIR/NetDrop.app"
           ln -s /Applications "$STAGE_DIR/Applications"
-          hdiutil create \
-            -volname "NetDrop" \
-            -srcfolder "$STAGE_DIR" \
-            -ov \
-            -format UDZO \
-            "${{ matrix.dmg_name }}"
+          sync
+          DMG_OUT="${{ matrix.dmg_name }}"
+          rm -f "$DMG_OUT"
+          SUCCESS=0
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "hdiutil create attempt $ATTEMPT/5..."
+            hdiutil detach "/Volumes/NetDrop" -force >/dev/null 2>&1 || true
+            if hdiutil create \
+              -volname "NetDrop" \
+              -srcfolder "$STAGE_DIR" \
+              -fs HFS+ \
+              -ov \
+              -format UDZO \
+              "$DMG_OUT"; then
+              SUCCESS=1
+              break
+            fi
+            echo "hdiutil busy (attempt $ATTEMPT); retrying in 10s..."
+            sleep 10
+          done
           rm -rf "$STAGE_DIR"
-          ls -lh "${{ matrix.dmg_name }}"
+          if [[ "$SUCCESS" -ne 1 ]]; then
+            echo "ERROR: hdiutil create failed after 5 attempts"
+            exit 1
+          fi
+          ls -lh "$DMG_OUT"
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
