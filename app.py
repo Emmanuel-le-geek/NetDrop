@@ -11,6 +11,8 @@ import ctypes
 import json
 import logging
 import os
+import platform
+import plistlib
 import queue
 import random
 import re
@@ -58,8 +60,11 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
+MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
+MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
+MACOS_LAUNCH_AGENT_LABEL = "com.netdrop.app"
 DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -93,6 +98,8 @@ def resource_path(relative_path: str) -> Path:
 
 
 def get_config_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "NetDrop" / "config.json"
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "NetDrop" / "config.json"
@@ -123,8 +130,16 @@ def is_newer_version(latest: str, current: str) -> bool:
     return tuple(l_parts) > tuple(c_parts)
 
 
+def get_expected_update_asset_name() -> str:
+    """Retourne le nom exact de l'asset de mise à jour attendu pour la plateforme/architecture courante."""
+    if sys.platform == "darwin":
+        arch = platform.machine().lower()
+        return MACOS_DMG_ARM64 if arch in ("arm64", "aarch64") else MACOS_DMG_X86_64
+    return SETUP_ASSET_NAME
+
+
 def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
-    """Interroge l'API GitHub Releases en recherchant prioritairement l'installeur NetDrop_Setup.exe."""
+    """Interroge l'API GitHub Releases en recherchant l'asset adapté à l'OS (Setup.exe ou .dmg)."""
     req = urllib.request.Request(
         GITHUB_RELEASES_API,
         headers={
@@ -142,12 +157,14 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
     asset_name = ""
     asset_size = 0
     has_setup_asset = False
+    expected_asset = get_expected_update_asset_name()
 
-    # Ignore strictement les anciens NetDrop.exe portables : seul NetDrop_Setup.exe est utilisé.
+    # Windows : seul NetDrop_Setup.exe est utilisé (ignore les anciens .exe portables).
+    # macOS : sélectionne le .dmg correspondant à l'architecture (arm64 ou x86_64).
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if name.lower() == SETUP_ASSET_NAME.lower() and url:
+        if name.lower() == expected_asset.lower() and url:
             download_url = url
             asset_name = name
             try:
@@ -166,6 +183,7 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
         "asset_size": asset_size,
         "has_setup_asset": has_setup_asset,
         "has_exe_asset": has_setup_asset,
+        "platform_asset_type": "dmg" if sys.platform == "darwin" else "setup_exe",
         "notes": str(data.get("body") or ""),
     }
 
@@ -176,12 +194,25 @@ def download_update_exe(
     expected_size: int = 0,
     progress_cb: Optional[Any] = None,
     timeout: float = 30.0,
+    asset_name: str = "",
 ) -> Path:
-    """Télécharge NetDrop_Setup_<version>.exe dans %TEMP% et vérifie que la taille est exacte."""
+    """Télécharge l'installeur Windows dans %TEMP% ou le .dmg macOS dans ~/Downloads et vérifie sa taille."""
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", version.strip()) or "latest"
-    tmp_dir = Path(tempfile.gettempdir())
-    part_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe.part"
-    final_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe"
+    is_dmg = (
+        sys.platform == "darwin"
+        or asset_name.lower().endswith(".dmg")
+        or download_url.lower().endswith(".dmg")
+    )
+    if is_dmg:
+        dl_dir = Path.home() / "Downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(asset_name or get_expected_update_asset_name()).stem
+        part_path = dl_dir / f"{stem}-v{safe_ver}.dmg.part"
+        final_path = dl_dir / f"{stem}-v{safe_ver}.dmg"
+    else:
+        tmp_dir = Path(tempfile.gettempdir())
+        part_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe.part"
+        final_path = tmp_dir / f"NetDrop_Setup_{safe_ver}.exe"
     part_path.unlink(missing_ok=True)
     final_path.unlink(missing_ok=True)
 
@@ -214,10 +245,11 @@ def download_update_exe(
             raise ValueError(f"Taille téléchargée invalide ({downloaded} / {expected_size} octets).")
         if header_len > 0 and downloaded != header_len:
             raise ValueError(f"Téléchargement incomplet ({downloaded} / {header_len} octets).")
-        with part_path.open("rb") as fh:
-            magic = fh.read(2)
-        if magic != b"MZ":
-            raise ValueError("Le fichier téléchargé n'est pas un installeur Windows valide.")
+        if not is_dmg:
+            with part_path.open("rb") as fh:
+                magic = fh.read(2)
+            if magic != b"MZ":
+                raise ValueError("Le fichier téléchargé n'est pas un installeur Windows valide.")
 
         part_path.replace(final_path)
         return final_path
@@ -228,6 +260,21 @@ def download_update_exe(
 
 
 download_update_setup = download_update_exe
+
+
+def launch_macos_dmg_update(dmg_path: Path) -> tuple[bool, str]:
+    """Ouvre l'image disque .dmg sous macOS pour permettre le glisser-déposer vers Applications."""
+    resolved = dmg_path.resolve()
+    if not resolved.exists():
+        return False, f"Image disque .dmg introuvable : {resolved}"
+    try:
+        subprocess.Popen(["open", str(resolved)], close_fds=True)
+        return (
+            True,
+            f"Image disque ouverte ({resolved.name}). Glissez NetDrop dans Applications pour terminer la mise à jour.",
+        )
+    except Exception as exc:
+        return False, f"Impossible d'ouvrir l'image disque .dmg : {exc}"
 
 
 def launch_windows_setup_update(
@@ -305,6 +352,66 @@ def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
         return False, f"Impossible de modifier le registre Windows : {exc}"
 
 
+def get_macos_launch_agent_path() -> Path:
+    """Retourne le chemin du fichier LaunchAgent macOS pour le démarrage automatique."""
+    return Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LAUNCH_AGENT_LABEL}.plist"
+
+
+def get_macos_autostart_args() -> list[str]:
+    """Retourne la liste ProgramArguments du LaunchAgent macOS avec --minimized."""
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).resolve()), "--minimized"]
+    return [str(Path(sys.executable).resolve()), str(Path(__file__).resolve()), "--minimized"]
+
+
+def is_macos_autostart_enabled() -> bool:
+    """Vérifie si le LaunchAgent macOS NetDrop est présent."""
+    if sys.platform != "darwin":
+        return False
+    return get_macos_launch_agent_path().exists()
+
+
+def set_macos_autostart(enabled: bool) -> tuple[bool, str]:
+    """Crée ou supprime ~/Library/LaunchAgents/com.netdrop.app.plist sous macOS."""
+    if sys.platform != "darwin":
+        return False, "Le LaunchAgent macOS n'est disponible que sous macOS."
+    plist_path = get_macos_launch_agent_path()
+    try:
+        if enabled:
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "Label": MACOS_LAUNCH_AGENT_LABEL,
+                "ProgramArguments": get_macos_autostart_args(),
+                "RunAtLoad": True,
+                "KeepAlive": False,
+            }
+            with plist_path.open("wb") as fh:
+                plistlib.dump(payload, fh)
+            return True, "Démarrage automatique macOS activé (LaunchAgent créé)."
+        plist_path.unlink(missing_ok=True)
+        return True, "Démarrage automatique macOS désactivé."
+    except Exception as exc:
+        return False, f"Impossible de modifier le LaunchAgent macOS : {exc}"
+
+
+def is_autostart_enabled() -> bool:
+    """Vérifie si le démarrage automatique est activé sur l'OS courant."""
+    if sys.platform == "win32":
+        return is_windows_autostart_enabled()
+    if sys.platform == "darwin":
+        return is_macos_autostart_enabled()
+    return False
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """Active ou désactive le démarrage automatique selon la plateforme."""
+    if sys.platform == "win32":
+        return set_windows_autostart(enabled)
+    if sys.platform == "darwin":
+        return set_macos_autostart(enabled)
+    return False, "Le démarrage automatique n'est pas supporté sur cet OS."
+
+
 def load_config() -> dict[str, Any]:
     path = get_config_path()
     default_receive = str(Path.home() / "Downloads" / "NetDrop")
@@ -319,7 +426,7 @@ def load_config() -> dict[str, Any]:
         "notifications_enabled": True,
         "auto_disable_vpn": False,
         "auto_update": True,
-        "launch_at_startup": is_windows_autostart_enabled(),
+        "launch_at_startup": is_autostart_enabled(),
         "remote_access_enabled": False,
         "remote_allow_delete": False,
         "remote_notify_access": True,
@@ -337,7 +444,7 @@ def load_config() -> dict[str, Any]:
         for k, v in defaults.items():
             if k not in loaded:
                 loaded[k] = v
-        loaded["launch_at_startup"] = is_windows_autostart_enabled()
+        loaded["launch_at_startup"] = is_autostart_enabled()
         if not loaded.get("device_id"):
             loaded["device_id"] = generate_device_id()
         if not isinstance(loaded.get("peers"), list):
@@ -679,9 +786,14 @@ class UpdateDialog(ctk.CTkToplevel):
         self.progress.set(0.0)
         self.progress.grid(row=3, column=0, sticky="ew", padx=22, pady=(0, 4))
 
+        init_status = (
+            "Prêt à télécharger l'image disque .dmg dans Téléchargements."
+            if sys.platform == "darwin"
+            else "Prêt à télécharger et installer directement dans NetDrop."
+        )
         self.lbl_status = ctk.CTkLabel(
             self,
-            text="Prêt à télécharger et installer directement dans NetDrop.",
+            text=init_status,
             font=ctk.CTkFont(size=11),
             text_color=TEXT_SECONDARY,
             anchor="w",
@@ -756,7 +868,7 @@ class NetDropApp(_BaseWindow):
 
         self.config_data = load_config()
         self._start_hidden = bool(start_minimized_cli or self.config_data.get("start_minimized", False))
-        if self._start_hidden:
+        if self._start_hidden and sys.platform == "win32":
             # Masquer immédiatement avant la construction pour éviter tout flash de fenêtre au démarrage
             self.withdraw()
 
@@ -796,12 +908,13 @@ class NetDropApp(_BaseWindow):
         self.minsize(780, 600)
         self.configure(fg_color=BG_DARK)
 
-        ico_path = resource_path("assets/netdrop.ico")
-        if ico_path.exists():
-            try:
-                self.iconbitmap(str(ico_path))
-            except Exception:
-                pass
+        if sys.platform == "win32":
+            ico_path = resource_path("assets/netdrop.ico")
+            if ico_path.exists():
+                try:
+                    self.iconbitmap(str(ico_path))
+                except Exception:
+                    pass
 
         self._build_ui()
         self._refresh_peer_lists()
@@ -1536,13 +1649,18 @@ class NetDropApp(_BaseWindow):
         self.entry_signaling_url.insert(0, self.config_data["signaling_url"])
         self.entry_signaling_url.grid(row=5, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 16))
 
-        # Options System Tray & Notifications
+        # Options démarrage automatique, réduction & notifications
+        is_mac = sys.platform == "darwin"
         self.var_launch_startup = tk.BooleanVar(
             value=bool(self.config_data.get("launch_at_startup", False))
         )
         ctk.CTkSwitch(
             card,
-            text="Lancer automatiquement au démarrage de Windows (réduit près de l'horloge)",
+            text=(
+                "Lancer automatiquement au démarrage de macOS (réduit dans le Dock)"
+                if is_mac
+                else "Lancer automatiquement au démarrage de Windows (réduit près de l'horloge)"
+            ),
             variable=self.var_launch_startup,
             progress_color=ACCENT,
             command=self._on_autostart_toggled,
@@ -1551,7 +1669,11 @@ class NetDropApp(_BaseWindow):
         self.var_start_min = tk.BooleanVar(value=bool(self.config_data.get("start_minimized", False)))
         ctk.CTkSwitch(
             card,
-            text="Lancer réduit dans la barre des tâches (System Tray)",
+            text=(
+                "Lancer réduit dans le Dock macOS"
+                if is_mac
+                else "Lancer réduit dans la barre des tâches (System Tray)"
+            ),
             variable=self.var_start_min,
             progress_color=ACCENT,
         ).grid(row=7, column=0, columnspan=3, sticky="w", padx=18, pady=6)
@@ -1559,7 +1681,11 @@ class NetDropApp(_BaseWindow):
         self.var_min_to_tray = tk.BooleanVar(value=bool(self.config_data.get("minimize_to_tray", True)))
         ctk.CTkSwitch(
             card,
-            text="Réduire dans le System Tray lors de la fermeture de la fenêtre",
+            text=(
+                "Réduire dans le Dock lors de la fermeture de la fenêtre"
+                if is_mac
+                else "Réduire dans le System Tray lors de la fermeture de la fenêtre"
+            ),
             variable=self.var_min_to_tray,
             progress_color=ACCENT,
         ).grid(row=8, column=0, columnspan=3, sticky="w", padx=18, pady=6)
@@ -1567,7 +1693,11 @@ class NetDropApp(_BaseWindow):
         self.var_notifications = tk.BooleanVar(value=bool(self.config_data.get("notifications_enabled", True)))
         ctk.CTkSwitch(
             card,
-            text="Afficher une notification Windows à la fin d'une réception",
+            text=(
+                "Afficher une notification macOS à la fin d'une réception"
+                if is_mac
+                else "Afficher une notification Windows à la fin d'une réception"
+            ),
             variable=self.var_notifications,
             progress_color=ACCENT,
         ).grid(row=9, column=0, columnspan=3, sticky="w", padx=18, pady=(6, 16))
@@ -1615,67 +1745,99 @@ class NetDropApp(_BaseWindow):
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
 
-        ctk.CTkLabel(
-            net_card,
-            text="Autorisez NetDrop dans le pare-feu Windows (profils Privé et Public) pour éviter le blocage des connexions WebRTC directes.",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-            justify="left",
-            wraplength=540,
-        ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
-
-        self.btn_firewall = ctk.CTkButton(
-            net_card,
-            text="Autoriser NetDrop dans le pare-feu Windows",
-            width=290,
-            height=36,
-            fg_color=CARD_ALT,
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._on_allow_firewall_clicked,
-        )
-        self.btn_firewall.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 12))
-
         self.var_auto_disable_vpn = tk.BooleanVar(
             value=bool(self.config_data.get("auto_disable_vpn", False))
         )
-        ctk.CTkCheckBox(
-            net_card,
-            text="Désactiver temporairement le VPN pendant un transfert (avancé, droits admin requis)",
-            variable=self.var_auto_disable_vpn,
-            checkbox_width=18,
-            checkbox_height=18,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            font=ctk.CTkFont(size=12),
-        ).grid(row=3, column=0, sticky="w", padx=18, pady=(2, 2))
 
-        ctk.CTkLabel(
-            net_card,
-            text=(
-                "Désactivé par défaut. La carte virtuelle VPN est automatiquement réactivée à la fin, "
-                "en cas d'annulation ou d'erreur. Peut être bloqué par certains antivirus."
-            ),
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-            justify="left",
-            wraplength=760,
-        ).grid(row=4, column=0, sticky="w", padx=(42, 18), pady=(0, 8))
+        if sys.platform == "win32":
+            ctk.CTkLabel(
+                net_card,
+                text="Autorisez NetDrop dans le pare-feu Windows (profils Privé et Public) pour éviter le blocage des connexions WebRTC directes.",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=540,
+            ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
 
-        self.lbl_network_status = ctk.CTkLabel(
-            net_card,
-            text="État réseau : vérification VPN en cours...",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-            justify="left",
-            wraplength=760,
-        )
-        self.lbl_network_status.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
+            self.btn_firewall = ctk.CTkButton(
+                net_card,
+                text="Autoriser NetDrop dans le pare-feu Windows",
+                width=290,
+                height=36,
+                fg_color=CARD_ALT,
+                hover_color="#25344f",
+                border_width=1,
+                border_color=BORDER,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                command=self._on_allow_firewall_clicked,
+            )
+            self.btn_firewall.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 12))
+
+            ctk.CTkCheckBox(
+                net_card,
+                text="Désactiver temporairement le VPN pendant un transfert (avancé, droits admin requis)",
+                variable=self.var_auto_disable_vpn,
+                checkbox_width=18,
+                checkbox_height=18,
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                font=ctk.CTkFont(size=12),
+            ).grid(row=3, column=0, sticky="w", padx=18, pady=(2, 2))
+
+            ctk.CTkLabel(
+                net_card,
+                text=(
+                    "Désactivé par défaut. La carte virtuelle VPN est automatiquement réactivée à la fin, "
+                    "en cas d'annulation ou d'erreur. Peut être bloqué par certains antivirus."
+                ),
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=760,
+            ).grid(row=4, column=0, sticky="w", padx=(42, 18), pady=(0, 8))
+
+            self.lbl_network_status = ctk.CTkLabel(
+                net_card,
+                text="État réseau : vérification VPN en cours...",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=760,
+            )
+            self.lbl_network_status.grid(row=5, column=0, sticky="w", padx=18, pady=(0, 14))
+        else:
+            self.btn_firewall = None
+            os_label = "macOS" if sys.platform == "darwin" else "cet OS"
+            note = (
+                "Sous macOS, si un transfert P2P est bloqué, autorisez NetDrop dans "
+                "Réglages Système → Réseau → Coupe-feu (et ajoutez NetDrop aux exclusions "
+                "de votre VPN / Split Tunneling si vous en utilisez un)."
+                if sys.platform == "darwin"
+                else "La configuration automatique du pare-feu et de la carte VPN est réservée à Windows."
+            )
+            ctk.CTkLabel(
+                net_card,
+                text=note,
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=760,
+            ).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
+
+            self.lbl_network_status = ctk.CTkLabel(
+                net_card,
+                text=f"Configuration pare-feu / VPN gérée manuellement sous {os_label}.",
+                font=ctk.CTkFont(size=11),
+                text_color=CYAN,
+                anchor="w",
+                justify="left",
+                wraplength=760,
+            )
+            self.lbl_network_status.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 14))
 
         # Carte Accès distant & Explorateur P2P
         fs_card = ctk.CTkFrame(
@@ -1768,7 +1930,8 @@ class NetDropApp(_BaseWindow):
             command=self._add_shared_folder,
         ).grid(row=0, column=0, padx=(0, 8))
 
-        drive_options = [d["path"] for d in list_local_drives()] or ["C:\\"]
+        default_drive = "/" if sys.platform != "win32" else "C:\\"
+        drive_options = [d["path"] for d in list_local_drives()] or [default_drive]
         self.var_drive_choice = tk.StringVar(value=drive_options[0])
         self.menu_drive_choice = ctk.CTkOptionMenu(
             roots_btn_row,
@@ -2494,9 +2657,9 @@ class NetDropApp(_BaseWindow):
 
     def _on_autostart_toggled(self) -> None:
         desired = bool(self.var_launch_startup.get())
-        ok, msg = set_windows_autostart(desired)
+        ok, msg = set_autostart(desired)
         if not ok:
-            self.var_launch_startup.set(is_windows_autostart_enabled())
+            self.var_launch_startup.set(is_autostart_enabled())
             self.lbl_settings_feedback.configure(text=msg, text_color=ORANGE)
         else:
             self.config_data["launch_at_startup"] = desired
@@ -2537,7 +2700,7 @@ class NetDropApp(_BaseWindow):
         self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
         save_config(self.config_data)
 
-        set_windows_autostart(bool(self.var_launch_startup.get()))
+        set_autostart(bool(self.var_launch_startup.get()))
 
         self.engine.update_config(
             device_name=device_name,
@@ -2744,10 +2907,11 @@ class NetDropApp(_BaseWindow):
             )
         else:
             self.vpn_banner.grid_forget()
-            self.lbl_network_status.configure(
-                text="Aucun VPN actif détecté ✓",
-                text_color=GREEN,
-            )
+            if sys.platform == "win32":
+                self.lbl_network_status.configure(
+                    text="Aucun VPN actif détecté ✓",
+                    text_color=GREEN,
+                )
 
         pending = event.get("pending_send")
         if isinstance(pending, dict):
@@ -2886,7 +3050,13 @@ class NetDropApp(_BaseWindow):
     def _add_shared_drive(self) -> None:
         drive = self.var_drive_choice.get().strip()
         if drive:
-            self._add_shared_root_entry(f"Disque ({drive.rstrip(chr(92))})", drive)
+            if drive == "/":
+                label = "Macintosh HD (/)" if sys.platform == "darwin" else "Racine (/)"
+            elif drive.startswith("/"):
+                label = Path(drive).name or drive
+            else:
+                label = f"Disque ({drive.rstrip(chr(92))})"
+            self._add_shared_root_entry(label, drive)
 
     def _remove_shared_root(self, path_str: str) -> None:
         self.config_data["shared_roots"] = [
@@ -2971,7 +3141,13 @@ class NetDropApp(_BaseWindow):
         if not self._explorer_current_path:
             self.lbl_explorer_path.configure(text=f"{pname}  >  Racines partagées")
             return
-        parts = [seg for seg in self._explorer_current_path.replace("/", "\\").split("\\") if seg]
+        raw_path = self._explorer_current_path
+        if raw_path.startswith("/"):
+            parts = [seg for seg in raw_path.split("/") if seg]
+            crumb = f"{pname}  >  /" if not parts else f"{pname}  >  /  >  " + "  >  ".join(parts)
+            self.lbl_explorer_path.configure(text=crumb)
+            return
+        parts = [seg for seg in raw_path.replace("/", "\\").split("\\") if seg]
         if len(parts) == 1 and parts[0].endswith(":"):
             crumb = f"{pname}  >  {parts[0]}\\"
         else:
@@ -3327,8 +3503,9 @@ class NetDropApp(_BaseWindow):
         if self._latest_release is not None and self._latest_release.get("has_setup_asset"):
             self._start_update_download(self._latest_release, auto=False)
         else:
+            expected = get_expected_update_asset_name()
             self.lbl_update_status.configure(
-                text=f"Aucun installeur {SETUP_ASSET_NAME} disponible dans cette release.",
+                text=f"Aucun installeur {expected} disponible dans cette release.",
                 text_color=ORANGE,
             )
 
@@ -3492,6 +3669,7 @@ class NetDropApp(_BaseWindow):
                     version=version,
                     expected_size=expected_size,
                     progress_cb=_on_progress,
+                    asset_name=str(release.get("asset_name") or ""),
                 )
                 self.event_queue.put(
                     {
@@ -3569,6 +3747,22 @@ class NetDropApp(_BaseWindow):
         self._apply_downloaded_update(new_exe, prompt_if_busy=True)
 
     def _apply_downloaded_update(self, setup_path: Path, prompt_if_busy: bool = True) -> None:
+        if sys.platform == "darwin":
+            ok, msg = launch_macos_dmg_update(setup_path)
+            color = GREEN if ok else RED
+            self.lbl_update_status.configure(text=msg, text_color=color)
+            self.btn_header_update.configure(text="DMG ouvert ✓" if ok else "Erreur MAJ")
+            if self._update_dialog is not None and self._update_dialog.winfo_exists():
+                self._update_dialog.set_status(
+                    msg,
+                    color=color,
+                    busy=False,
+                    btn_text="Ouvrir le .dmg" if ok else "Réessayer",
+                )
+            if ok and self.config_data.get("notifications_enabled", True):
+                self._notify(title="NetDrop — Mise à jour prête", message=msg)
+            return
+
         if not getattr(sys, "frozen", False):
             # En mode développement Python, on ne lance pas l'installeur automatiquement
             msg = f"Mode dev : installeur vérifié prêt dans {setup_path}"
@@ -3631,6 +3825,10 @@ class NetDropApp(_BaseWindow):
     # ------------------------------------------------------------------
 
     def _setup_tray(self) -> None:
+        # Sur macOS, AppKit interdit l'exécution de pystray sur un thread secondaire en parallèle de Tk.
+        if sys.platform == "darwin":
+            self._tray_icon = None
+            return
         if pystray is None:
             return
         try:
@@ -3653,6 +3851,17 @@ class NetDropApp(_BaseWindow):
                 self._tray_icon.notify(message, title)
             except Exception as exc:
                 logger.debug("Notification tray échouée: %s", exc)
+        elif sys.platform == "darwin":
+            try:
+                safe_title = str(title).replace("\\", "\\\\").replace('"', '\\"')
+                safe_msg = str(message).replace("\\", "\\\\").replace('"', '\\"')
+                subprocess.Popen(
+                    ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as exc:
+                logger.debug("Notification macOS échouée: %s", exc)
 
     def _hide_to_tray(self) -> None:
         if self._tray_icon is not None:
@@ -3684,7 +3893,9 @@ class NetDropApp(_BaseWindow):
         self.after(0, self.shutdown)
 
     def _on_close_requested(self) -> None:
-        if self.config_data.get("minimize_to_tray", True) and self._tray_icon is not None:
+        if self.config_data.get("minimize_to_tray", True) and (
+            self._tray_icon is not None or sys.platform == "darwin"
+        ):
             self._hide_to_tray()
         else:
             self.shutdown()

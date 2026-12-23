@@ -20,4 +20,8 @@ Ce script effectue automatiquement :
 - Inno Setup 6 (`ISCC.exe`)
 - GitHub CLI (`gh`) authentifié sur le compte `Emmanuel-le-geek`
 
-Dès la publication terminée, les clients NetDrop existants détectent automatiquement l'asset `NetDrop_Setup.exe` via `https://api.github.com/repos/Emmanuel-le-geek/NetDrop/releases/latest`, le téléchargent et l'installent silencieusement.
+Dès la publication terminée, le push du tag `vX.Y.Z` déclenche automatiquement le workflow GitHub Actions `.github/workflows/build-macos.yml`, qui compile et attache à la même Release :
+- `NetDrop-macOS-arm64.dmg` (Mac Apple Silicon M1/M2/M3/M4)
+- `NetDrop-macOS-x86_64.dmg` (Mac Intel)
+
+Les clients Windows existants détectent automatiquement `NetDrop_Setup.exe` via `https://api.github.com/repos/Emmanuel-le-geek/NetDrop/releases/latest` (installation silencieuse), et les clients macOS téléchargent et ouvrent automatiquement le `.dmg` adapté à leur architecture.

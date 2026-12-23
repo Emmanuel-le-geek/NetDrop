@@ -87,7 +87,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.4.0"
+    assert app.APP_VERSION == "1.5.0"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -263,22 +263,22 @@ def test_ui_v12_features() -> None:
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.4.0" in ui.btn_header_update.cget("text")
+        assert "1.5.0" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,
             "release": {
-                "tag_name": "v1.5.0",
-                "version": "1.5.0",
-                "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v1.5.0",
-                "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v1.5.0/NetDrop_Setup.exe",
+                "tag_name": "v1.6.0",
+                "version": "1.6.0",
+                "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v1.6.0",
+                "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v1.6.0/NetDrop_Setup.exe",
                 "has_setup_asset": True,
                 "has_exe_asset": True,
                 "asset_name": "NetDrop_Setup.exe",
                 "asset_size": 1000,
             },
         })
-        assert "1.5.0" in ui.btn_header_update.cget("text")
+        assert "1.6.0" in ui.btn_header_update.cget("text")
 
         # Vérifier multi-fichiers additif + suppression individuelle
         ui._add_selected_paths([str(fa), str(fb)])

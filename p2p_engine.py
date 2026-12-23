@@ -397,7 +397,7 @@ def resolve_shared_path(raw_path: str, shared_roots: list[dict[str, str]]) -> tu
 
 
 def list_local_drives() -> list[dict[str, Any]]:
-    """Retourne les lecteurs locaux disponibles sous Windows avec leur espace libre/total."""
+    """Retourne les lecteurs / volumes locaux disponibles (Windows & macOS) avec leur espace libre/total."""
     drives: list[dict[str, Any]] = []
     if sys.platform == "win32":
         for code in range(ord("A"), ord("Z") + 1):
@@ -417,6 +417,49 @@ def list_local_drives() -> list[dict[str, Any]]:
                         "total_bytes": total_b,
                     }
                 )
+    elif sys.platform == "darwin":
+        free_b, total_b = 0, 0
+        try:
+            usage = shutil.disk_usage("/")
+            free_b, total_b = int(usage.free), int(usage.total)
+        except OSError:
+            pass
+        drives.append(
+            {
+                "name": "Macintosh HD (/)",
+                "path": "/",
+                "free_bytes": free_b,
+                "total_bytes": total_b,
+            }
+        )
+        volumes_dir = Path("/Volumes")
+        if volumes_dir.exists() and volumes_dir.is_dir():
+            try:
+                entries = sorted(volumes_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                entries = []
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    if os.path.realpath(str(entry)) == "/":
+                        continue
+                    v_free, v_total = 0, 0
+                    try:
+                        v_usage = shutil.disk_usage(str(entry))
+                        v_free, v_total = int(v_usage.free), int(v_usage.total)
+                    except OSError:
+                        pass
+                    drives.append(
+                        {
+                            "name": entry.name,
+                            "path": str(entry),
+                            "free_bytes": v_free,
+                            "total_bytes": v_total,
+                        }
+                    )
+                except OSError:
+                    continue
     else:
         usage = shutil.disk_usage("/")
         drives.append(

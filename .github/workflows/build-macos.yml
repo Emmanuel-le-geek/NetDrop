@@ -1,0 +1,149 @@
+name: Build macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag de la Release cible (ex. v1.5.0). Vide = dernière Release."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build ${{ matrix.dmg_name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+            dmg_name: NetDrop-macOS-arm64.dmg
+          - runner: macos-15-intel
+            arch: x86_64
+            dmg_name: NetDrop-macOS-x86_64.dmg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -c "import tkinter, customtkinter, aiortc, websockets, PIL; print('Core imports OK')"
+
+      - name: Generate macOS .icns icon
+        run: |
+          mkdir -p build_icon.iconset
+          SRC="assets/netdrop.png"
+          sips -z 16 16     "$SRC" --out build_icon.iconset/icon_16x16.png
+          sips -z 32 32     "$SRC" --out build_icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     "$SRC" --out build_icon.iconset/icon_32x32.png
+          sips -z 64 64     "$SRC" --out build_icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   "$SRC" --out build_icon.iconset/icon_128x128.png
+          sips -z 256 256   "$SRC" --out build_icon.iconset/icon_128x128@2x.png
+          sips -z 256 256   "$SRC" --out build_icon.iconset/icon_256x256.png
+          sips -z 512 512   "$SRC" --out build_icon.iconset/icon_256x256@2x.png
+          sips -z 512 512   "$SRC" --out build_icon.iconset/icon_512x512.png
+          sips -z 1024 1024 "$SRC" --out build_icon.iconset/icon_512x512@2x.png
+          iconutil -c icns build_icon.iconset -o assets/netdrop.icns
+          rm -rf build_icon.iconset
+          ls -lh assets/netdrop.icns
+
+      - name: Build NetDrop.app with PyInstaller
+        run: |
+          EXTRA_ARGS=()
+          if python -c "import tkinterdnd2" 2>/dev/null; then
+            echo "tkinterdnd2 detected; collecting it"
+            EXTRA_ARGS+=(--collect-all tkinterdnd2)
+          else
+            echo "tkinterdnd2 not available on this runner; skipping"
+          fi
+          pyinstaller \
+            --noconfirm \
+            --windowed \
+            --onedir \
+            --name NetDrop \
+            --icon assets/netdrop.icns \
+            --osx-bundle-identifier com.netdrop.app \
+            --add-data "assets:assets" \
+            --collect-all customtkinter \
+            --collect-all pylibsrtp \
+            --collect-binaries av \
+            --collect-submodules aiortc \
+            --hidden-import websockets.asyncio.server \
+            --hidden-import websockets.asyncio.client \
+            "${EXTRA_ARGS[@]}" \
+            app.py
+
+      - name: Ad-hoc sign and verify NetDrop.app
+        run: |
+          codesign --force --deep --sign - dist/NetDrop.app
+          test -f dist/NetDrop.app/Contents/MacOS/NetDrop
+          file dist/NetDrop.app/Contents/MacOS/NetDrop
+          ls -lh dist/NetDrop.app/Contents/MacOS/NetDrop
+
+      - name: Package DMG
+        run: |
+          STAGE_DIR="$(mktemp -d)"
+          cp -R dist/NetDrop.app "$STAGE_DIR/NetDrop.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          hdiutil create \
+            -volname "NetDrop" \
+            -srcfolder "$STAGE_DIR" \
+            -ov \
+            -format UDZO \
+            "${{ matrix.dmg_name }}"
+          rm -rf "$STAGE_DIR"
+          ls -lh "${{ matrix.dmg_name }}"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: ${{ matrix.dmg_name }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach DMGs to GitHub Release
+    needs: build-macos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download DMG artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Attach DMGs to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets/*/*.dmg
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            RELEASE_TAG="$INPUT_TAG"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            RELEASE_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName -q '.[0].tagName')"
+          fi
+          echo "Target release tag: $RELEASE_TAG"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "NetDrop $RELEASE_TAG" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" release-assets/*/*.dmg --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[] | "\(.name) (\(.size) bytes)"'

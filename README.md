@@ -1,10 +1,11 @@
 # NetDrop
 
-**NetDrop** est une application Windows de bureau **100 % P2P (WebRTC)** permettant d'envoyer des fichiers et des dossiers directement d'un PC vers un ou plusieurs autres PC à travers Internet — **sans aucun stockage sur serveur**.
+**NetDrop** est une application de bureau **Windows & macOS** **100 % P2P (WebRTC)** permettant d'envoyer des fichiers et des dossiers directement d'un ordinateur vers un ou plusieurs autres ordinateurs à travers Internet — **sans aucun stockage sur serveur**.
 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![WebRTC P2P](https://img.shields.io/badge/P2P-WebRTC%20%7C%20DTLS-22c55e)
 ![Windows](https://img.shields.io/badge/Plateforme-Windows-0078D6?logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/Plateforme-macOS%20(arm64%20%7C%20x86__64)-000000?logo=apple&logoColor=white)
 
 ## Fonctionnalités
 
@@ -26,6 +27,17 @@
 4. Les futures mises à jour se téléchargent et s'installent automatiquement en silence via **`NetDrop_Setup.exe`** directement depuis NetDrop.
 
 *(Si le serveur gratuit Render était en veille, le premier démarrage peut prendre 15 à 25 secondes avant d'afficher la pastille verte « Serveur connecté ».)*
+
+## Installation rapide (macOS — Apple Silicon & Intel)
+
+1. Téléchargez le fichier `.dmg` correspondant à votre Mac depuis la page [**Releases**](https://github.com/Emmanuel-le-geek/NetDrop/releases/latest) :
+   - **Apple Silicon (M1 / M2 / M3 / M4)** : `NetDrop-macOS-arm64.dmg`
+   - **Intel (x86_64)** : `NetDrop-macOS-x86_64.dmg`
+2. Ouvrez le `.dmg` puis glissez **`NetDrop.app`** dans le dossier **`Applications`**.
+   - *Note macOS Gatekeeper :* l'application n'étant pas notariée Apple, au premier lancement faites **clic droit → Ouvrir** (ou **Réglages Système → Confidentialité et sécurité → Ouvrir quand même**).
+3. La configuration et les appareils appairés sont stockés dans `~/Library/Application Support/NetDrop/config.json`, et les fichiers reçus dans `~/Downloads/NetDrop`.
+4. Lorsqu'une nouvelle version est disponible, NetDrop télécharge automatiquement le bon `.dmg` dans `~/Downloads` et l'ouvre pour que vous puissiez remplacer `NetDrop.app` dans `Applications`.
+5. *Pare-feu / VPN :* si un transfert direct est bloqué, autorisez NetDrop dans **Réglages Système → Réseau → Coupe-feu** (et excluez NetDrop de votre VPN si applicable).
 
 ## Comment ajouter un PC et envoyer un fichier
 
