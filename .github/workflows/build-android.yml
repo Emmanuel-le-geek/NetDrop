@@ -70,6 +70,23 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
           ls -lh "$KS_PATH"
 
+      - name: Resolve APP_VERSION for Android build
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            RAW_VER="$INPUT_TAG"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RAW_VER="${{ github.ref_name }}"
+          else
+            RAW_VER="$(grep -oE 'APP_VERSION\s*=\s*"[^"]+"' web-mobile/app.js | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          CLEAN_VER="${RAW_VER#v}"
+          CLEAN_VER="${CLEAN_VER#V}"
+          echo "APP_VERSION=$CLEAN_VER" >> "$GITHUB_ENV"
+          echo "Resolved APP_VERSION=$CLEAN_VER"
+
       - name: Build permanently signed release APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -87,6 +104,7 @@ jobs:
           test -f "$APK_SRC"
           cp "$APK_SRC" NetDrop.apk
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs NetDrop.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging NetDrop.apk | head -n 3
           ls -lh NetDrop.apk
 
       - name: Upload APK artifact

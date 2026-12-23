@@ -341,6 +341,9 @@ client.start();
         joined = "\n".join(d["message"] for d in chrome_diag)
         assert "Erreur DataChannel" not in joined, f"Unexpected DataChannel error in diag: {joined}"
         assert "Stockage natif indisponible" not in joined, f"Unexpected storage fallback in diag: {joined}"
+        assert "onrender.com" not in joined, f"Signaling URL leaked in diag: {joined}"
+        assert "ws://" not in joined and "wss://" not in joined, f"WebSocket URL leaked in diag: {joined}"
+        assert "Connexion au relais établie" in joined, f"Expected neutral relay message in diag: {joined}"
         assert not chrome_errors, f"Unexpected Chrome errors: {chrome_errors}"
         assert not pc_errors, f"Unexpected PC errors: {pc_errors}"
         assert True in wakelock_events, f"WakeLock never acquired: {wakelock_events}"

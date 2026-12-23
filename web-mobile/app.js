@@ -2,13 +2,12 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.6.1";
+  var APP_VERSION = "1.6.2";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
   var STORAGE_KEY = "netdrop_mobile_config_v1";
   var RECEIVED_KEY = "netdrop_mobile_received_v1";
-  var DEFAULT_SIGNALING_URL = window.NetDropProtocol.DEFAULT_SIGNALING_URL;
 
   function generateDeviceId() {
     var alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -65,7 +64,6 @@
     return {
       deviceId: id,
       deviceName: parsed.deviceName || "Android",
-      signalingUrl: parsed.signalingUrl || DEFAULT_SIGNALING_URL,
       peers: Array.isArray(parsed.peers) ? parsed.peers : []
     };
   }
@@ -142,7 +140,6 @@
         var created = {
           deviceId: generateDeviceId(),
           deviceName: "Android",
-          signalingUrl: DEFAULT_SIGNALING_URL,
           peers: []
         };
         saveConfig(created);
@@ -186,7 +183,6 @@
   var config = loadConfigLocal() || {
     deviceId: "",
     deviceName: "Android",
-    signalingUrl: DEFAULT_SIGNALING_URL,
     peers: []
   };
   var peerOnline = new Map();
@@ -232,7 +228,6 @@
   var btnCopyId = document.getElementById("btn-copy-id");
   var btnCopyName = document.getElementById("btn-copy-name");
   var inputDeviceName = document.getElementById("input-device-name");
-  var inputSignalingUrl = document.getElementById("input-signaling-url");
   var btnSaveIdentity = document.getElementById("btn-save-identity");
   var identityFeedback = document.getElementById("identity-feedback");
 
@@ -256,7 +251,6 @@
   btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
   myDeviceIdEl.textContent = config.deviceId;
   inputDeviceName.value = config.deviceName;
-  inputSignalingUrl.value = config.signalingUrl;
 
   function flashButtonCopied(btnEl, label) {
     if (!btnEl) return;
@@ -379,7 +373,6 @@
   var client = new window.NetDropP2PClient({
     deviceId: config.deviceId,
     deviceName: config.deviceName,
-    signalingUrl: config.signalingUrl,
     peers: config.peers.map(function (p) { return p.id; }),
     onEvent: handleEngineEvent
   });
@@ -855,16 +848,9 @@
 
   btnSaveIdentity.addEventListener("click", function () {
     var newName = inputDeviceName.value.trim() || "Android";
-    var newUrl = inputSignalingUrl.value.trim() || DEFAULT_SIGNALING_URL;
-    if (!/^wss?:\/\//i.test(newUrl)) {
-      identityFeedback.textContent = "L’URL doit commencer par ws:// ou wss://";
-      identityFeedback.style.color = "var(--orange)";
-      return;
-    }
     config.deviceName = newName;
-    config.signalingUrl = newUrl;
     saveConfig(config);
-    client.updateConfig({ deviceName: newName, signalingUrl: newUrl });
+    client.updateConfig({ deviceName: newName });
     identityFeedback.textContent = "Enregistré ✓";
     identityFeedback.style.color = "var(--green)";
     setTimeout(function () { identityFeedback.textContent = ""; }, 2200);
@@ -1055,10 +1041,8 @@
     config = loaded;
     myDeviceIdEl.textContent = config.deviceId;
     inputDeviceName.value = config.deviceName;
-    inputSignalingUrl.value = config.signalingUrl;
     client.deviceId = config.deviceId;
     client.deviceName = config.deviceName;
-    client.signalingUrl = config.signalingUrl;
     syncPeersToEngine();
     renderPeers();
     renderReceived();

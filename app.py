@@ -60,12 +60,12 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
 MACOS_LAUNCH_AGENT_LABEL = "com.netdrop.app"
-DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
+_INTERNAL_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -419,7 +419,6 @@ def load_config() -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "device_id": generate_device_id(),
         "device_name": default_name,
-        "signaling_url": DEFAULT_SIGNALING_URL,
         "receive_dir": default_receive,
         "start_minimized": False,
         "minimize_to_tray": True,
@@ -441,6 +440,7 @@ def load_config() -> dict[str, Any]:
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             return defaults
+        loaded.pop("signaling_url", None)
         for k, v in defaults.items():
             if k not in loaded:
                 loaded[k] = v
@@ -458,8 +458,9 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> None:
     path = get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    clean_cfg = {k: v for k, v in cfg.items() if k != "signaling_url"}
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(clean_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -934,7 +935,7 @@ class NetDropApp(_BaseWindow):
         self.engine = P2PEngine(
             device_id=self.config_data["device_id"],
             device_name=self.config_data["device_name"],
-            signaling_url=self.config_data["signaling_url"],
+            signaling_url=_INTERNAL_SIGNALING_URL,
             receive_dir=self.config_data["receive_dir"],
             peers=peer_ids,
             stun_servers=self.config_data.get("stun_servers", DEFAULT_STUN_SERVERS),
@@ -1648,24 +1649,6 @@ class NetDropApp(_BaseWindow):
         )
         self.entry_device_name.insert(0, self.config_data["device_name"])
         self.entry_device_name.grid(row=3, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 12))
-
-        # URL serveur de signalisation
-        ctk.CTkLabel(
-            card,
-            text="URL du serveur de signalisation WebSocket",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).grid(row=4, column=0, columnspan=3, sticky="w", padx=18, pady=(4, 4))
-
-        self.entry_signaling_url = ctk.CTkEntry(
-            card,
-            placeholder_text="wss://netdrop-signaling.onrender.com",
-            height=36,
-            fg_color=SURFACE,
-            border_color=BORDER,
-        )
-        self.entry_signaling_url.insert(0, self.config_data["signaling_url"])
-        self.entry_signaling_url.grid(row=5, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 16))
 
         # Options démarrage automatique, réduction & notifications
         is_mac = sys.platform == "darwin"
@@ -3102,22 +3085,15 @@ class NetDropApp(_BaseWindow):
     def _save_settings(self) -> None:
         receive_dir = self.entry_receive_dir.get().strip()
         device_name = self.entry_device_name.get().strip() or socket.gethostname()
-        signaling_url = self.entry_signaling_url.get().strip()
 
         if not receive_dir:
             messagebox.showwarning("Champ requis", "Veuillez renseigner un dossier de réception.")
-            return
-        if not (signaling_url.startswith("ws://") or signaling_url.startswith("wss://")):
-            messagebox.showwarning(
-                "URL invalide",
-                "L'URL du serveur de signalisation doit commencer par ws:// ou wss://",
-            )
             return
 
         Path(receive_dir).mkdir(parents=True, exist_ok=True)
         self.config_data["receive_dir"] = receive_dir
         self.config_data["device_name"] = device_name
-        self.config_data["signaling_url"] = signaling_url
+        self.config_data.pop("signaling_url", None)
         self.config_data["start_minimized"] = bool(self.var_start_min.get())
         self.config_data["minimize_to_tray"] = bool(self.var_min_to_tray.get())
         self.config_data["notifications_enabled"] = bool(self.var_notifications.get())
@@ -3133,7 +3109,6 @@ class NetDropApp(_BaseWindow):
 
         self.engine.update_config(
             device_name=device_name,
-            signaling_url=signaling_url,
             receive_dir=receive_dir,
             auto_disable_vpn=bool(self.var_auto_disable_vpn.get()),
             remote_access_enabled=bool(self.var_remote_access.get()),

@@ -2,7 +2,7 @@
 (function (root) {
   "use strict";
 
-  var DEFAULT_SIGNALING_URL = "wss://netdrop-signaling.onrender.com";
+  var _INTERNAL_SIGNALING_URL = "wss://netdrop-signaling.onrender.com";
   var DEFAULT_STUN_SERVERS = [
     "stun:stun.l.google.com:19302",
     "stun:stun1.l.google.com:19302",
@@ -341,7 +341,7 @@
     this.deviceId = options.deviceId;
     this.deviceName = options.deviceName || this.deviceId;
     this.deviceType = options.deviceType || "mobile";
-    this.signalingUrl = options.signalingUrl || DEFAULT_SIGNALING_URL;
+    this.signalingUrl = options.signalingUrl || _INTERNAL_SIGNALING_URL;
     this.watchedPeers = new Set((options.peers || []).filter(Boolean));
     this.stunServers = (options.stunServers && options.stunServers.length
       ? options.stunServers
@@ -516,8 +516,7 @@
     this._clearTimers();
     this._emit({
       type: "signaling_status",
-      status: this._reconnecting ? "reconnecting" : "connecting",
-      url: this.signalingUrl
+      status: this._reconnecting ? "reconnecting" : "connecting"
     });
 
     var self = this;
@@ -536,7 +535,7 @@
       self._wsConnected = true;
       self._backoffMs = 1000;
       self._reconnecting = false;
-      self._log("info", "WebSocket connecté à " + self.signalingUrl);
+      self._log("info", "Connexion au relais établie");
       self._sendSignaling({
         type: "register",
         peer_id: self.deviceId,
@@ -544,7 +543,7 @@
         device_type: self.deviceType,
         peers: Array.from(self.watchedPeers).sort()
       });
-      self._emit({ type: "signaling_status", status: "connected", url: self.signalingUrl });
+      self._emit({ type: "signaling_status", status: "connected" });
       self._pingTimer = setInterval(function () {
         if (self._ws === ws && self._wsConnected) {
           self._sendSignaling({ type: "ping" });
@@ -572,7 +571,7 @@
         self._peerOnline.set(k, false);
       });
       self._log("warn", "WebSocket fermé (code=" + ((ev && ev.code) || "?") + ")");
-      self._emit({ type: "signaling_status", status: "disconnected", url: self.signalingUrl });
+      self._emit({ type: "signaling_status", status: "disconnected" });
       self._emit({ type: "presence_reset" });
       if (!self._stopped) {
         self._scheduleReconnect();
@@ -580,7 +579,7 @@
     };
 
     ws.onerror = function () {
-      self._log("warn", "Erreur WebSocket vers " + self.signalingUrl);
+      self._log("warn", "Erreur de connexion au relais");
     };
   };
 
@@ -589,7 +588,7 @@
     this._reconnecting = true;
     var delay = this._backoffMs;
     this._backoffMs = Math.min(Math.round(this._backoffMs * 1.6), 15000);
-    this._emit({ type: "signaling_status", status: "reconnecting", url: this.signalingUrl });
+    this._emit({ type: "signaling_status", status: "reconnecting" });
     this._reconnectTimer = setTimeout(function () {
       self._connectSignaling();
     }, delay);
@@ -1852,7 +1851,6 @@
   if (typeof root !== "undefined") {
     root.NetDropP2PClient = NetDropP2PClient;
     root.NetDropProtocol = {
-      DEFAULT_SIGNALING_URL: DEFAULT_SIGNALING_URL,
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
       stripCandidatePrefix: stripCandidatePrefix,
@@ -1864,7 +1862,6 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       NetDropP2PClient: NetDropP2PClient,
-      DEFAULT_SIGNALING_URL: DEFAULT_SIGNALING_URL,
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
       stripCandidatePrefix: stripCandidatePrefix,

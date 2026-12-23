@@ -1,5 +1,12 @@
 apply plugin: 'com.android.application'
 
+def resolvedVersionName = (System.getenv("APP_VERSION") ?: "1.6.2").replaceFirst(/^[vV]/, "")
+def verParts = resolvedVersionName.tokenize('.').collect { it.isInteger() ? it.toInteger() : 0 }
+def majorVer = verParts.size() > 0 ? verParts[0] : 1
+def minorVer = verParts.size() > 1 ? verParts[1] : 0
+def patchVer = verParts.size() > 2 ? verParts[2] : 0
+def resolvedVersionCode = (majorVer * 10000) + (minorVer * 100) + patchVer
+
 android {
     namespace "com.netdrop.app"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,8 +14,8 @@ android {
         applicationId "com.netdrop.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 161
-        versionName "1.6.1"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

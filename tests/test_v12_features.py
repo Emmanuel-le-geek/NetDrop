@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import os
 import shutil
 import sys
@@ -87,7 +88,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.6.1"
+    assert app.APP_VERSION == "1.6.2"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -255,15 +256,20 @@ def test_ui_v12_features() -> None:
     try:
         cfg = app.load_config()
         assert cfg["auto_update"] is True
+        assert "signaling_url" not in cfg
         cfg["peers"] = [{"id": "ND-PEER-1234", "name": "Ancien Nom"}]
+        cfg["signaling_url"] = "wss://should-be-stripped.example"
         app.save_config(cfg)
+        saved_json = json.loads(app.get_config_path().read_text(encoding="utf-8"))
+        assert "signaling_url" not in saved_json, saved_json
 
         ui = app.NetDropApp(start_minimized_cli=True)
         assert ui.state() == "withdrawn", f"Expected withdrawn on --minimized, got {ui.state()}"
+        assert not hasattr(ui, "entry_signaling_url")
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.6.1" in ui.btn_header_update.cget("text")
+        assert "1.6.2" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,

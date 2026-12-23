@@ -205,14 +205,25 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "1.6.1"' in app_js
+    assert 'APP_VERSION = "1.6.2"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
     assert "copyText(" in app_js and "execCommand" in app_js
     assert "saveToDownloads" in app_js
     assert "downloadAndInstallApk" in app_js
     assert "loadConfigAsync" in app_js and "Preferences" in app_js and "readIdentityFile" in app_js
+    assert "input-signaling-url" not in app_js and "signalingUrl" not in app_js
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert "input-signaling-url" not in index_html
+    assert "onrender.com" not in index_html
+    assert "v1.6.2" in index_html
     p2p_js = (WEB_DIR / "p2p_client.js").read_text(encoding="utf-8")
     assert "wakeLock" in p2p_js and "setKeepScreenOn" in p2p_js and "sctpCauseCode" in p2p_js
+    assert "WebSocket connecté à" not in p2p_js and "Erreur WebSocket vers" not in p2p_js
+    assert "DEFAULT_SIGNALING_URL" not in p2p_js
+    gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
+    assert 'applicationId "com.netdrop.app"' in gradle
+    assert "(majorVer * 10000) + (minorVer * 100) + patchVer" in gradle
+    assert "storeType \"PKCS12\"" in gradle
     manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert "REQUEST_INSTALL_PACKAGES" in manifest
     file_paths = (ROOT / "android" / "app" / "src" / "main" / "res" / "xml" / "file_paths.xml").read_text(encoding="utf-8")
@@ -227,7 +238,7 @@ def test_version_sync() -> None:
     assert cap_cfg["server"]["androidScheme"] == "https"
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     assert "@capacitor/preferences" in pkg["dependencies"]
-    print("[PASS] Mobile v1.6.1, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
+    print("[PASS] Mobile v1.6.2, hidden signaling URL, auto versionCode, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
 
 
 if __name__ == "__main__":

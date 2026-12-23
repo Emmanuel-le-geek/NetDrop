@@ -1343,7 +1343,7 @@ class P2PEngine:
         reconnecting = False
         while self._stop_event is not None and not self._stop_event.is_set():
             status = "reconnecting" if reconnecting else "connecting"
-            self._emit({"type": "signaling_status", "status": status, "url": self.signaling_url})
+            self._emit({"type": "signaling_status", "status": status})
             heartbeat_task: Optional[asyncio.Task[None]] = None
             try:
                 async with connect(
@@ -1369,7 +1369,7 @@ class P2PEngine:
                             "peers": sorted(self._watched_peers),
                         }
                     )
-                    self._emit({"type": "signaling_status", "status": "connected", "url": self.signaling_url})
+                    self._emit({"type": "signaling_status", "status": "connected"})
                     heartbeat_task = asyncio.create_task(self._signaling_heartbeat(ws))
 
                     async for raw in ws:
@@ -1383,7 +1383,7 @@ class P2PEngine:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Signalisation déconnectée (%s): %s", self.signaling_url, exc)
+                logger.warning("Connexion au relais interrompue: %s", exc)
             finally:
                 if heartbeat_task is not None:
                     heartbeat_task.cancel()
@@ -1395,7 +1395,7 @@ class P2PEngine:
                 self._ws_connected = False
                 for pid in list(self._peer_online.keys()):
                     self._peer_online[pid] = False
-                self._emit({"type": "signaling_status", "status": "disconnected", "url": self.signaling_url})
+                self._emit({"type": "signaling_status", "status": "disconnected"})
                 self._emit({"type": "presence_reset"})
 
             if self._stop_event.is_set():

@@ -60,10 +60,14 @@ if (Test-Path $MobileJs) {
 $GradlePath = Join-Path $Root "android\app\build.gradle"
 if (Test-Path $GradlePath) {
     $vParts = $Version.Split(".")
-    $vCode = ([int]$vParts[0] * 100) + ([int]$vParts[1] * 10) + [int]$vParts[2]
+    $vCode = ([int]$vParts[0] * 10000) + ([int]$vParts[1] * 100) + [int]$vParts[2]
     $grContent = Get-Content -Path $GradlePath -Raw -Encoding UTF8
-    $grContent = [regex]::Replace($grContent, 'versionCode\s+\d+', "versionCode $vCode", 1)
-    $grContent = [regex]::Replace($grContent, 'versionName\s+"[^"]+"', "versionName `"$Version`"", 1)
+    if ($grContent -match 'System\.getenv\("APP_VERSION"\)\s*\?:\s*"[^"]+"') {
+        $grContent = [regex]::Replace($grContent, 'System\.getenv\("APP_VERSION"\)\s*\?:\s*"[^"]+"', "System.getenv(`"APP_VERSION`") ?: `"$Version`"", 1)
+    } else {
+        $grContent = [regex]::Replace($grContent, 'versionCode\s+\d+', "versionCode $vCode", 1)
+        $grContent = [regex]::Replace($grContent, 'versionName\s+"[^"]+"', "versionName `"$Version`"", 1)
+    }
     [System.IO.File]::WriteAllText($GradlePath, $grContent, [System.Text.UTF8Encoding]::new($false))
 }
 $PkgJson = Join-Path $Root "package.json"
