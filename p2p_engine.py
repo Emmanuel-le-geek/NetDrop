@@ -37,12 +37,12 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
-from aiortc.sdp import candidate_from_sdp
+from aiortc.sdp import candidate_from_sdp, candidate_to_sdp
 from websockets.asyncio.client import ClientConnection, connect
 
 logger = logging.getLogger("netdrop.p2p")
 
-CHUNK_SIZE = 64 * 1024  # 64 Ko
+CHUNK_SIZE = 32 * 1024  # 32 Ko (compatible Android WebView SCTP)
 HIGH_WATER_MARK = 1024 * 1024  # 1 Mo
 LOW_WATER_MARK = 256 * 1024  # 256 Ko
 MAX_RECONNECT_ATTEMPTS = 5
@@ -731,6 +731,8 @@ class _IncomingTransfer:
     done: bool = False
     status: str = "connecting"
     tracker: Optional[_SpeedTracker] = None
+    remote_desc_set: bool = False
+    pending_ice: list[dict[str, Any]] = field(default_factory=list)
 
     def close_current_file(self) -> None:
         fh = self.current_file_handle
@@ -836,6 +838,7 @@ class P2PEngine:
         self._peer_names: dict[str, str] = {}
         self._outgoing: dict[str, _OutgoingTransfer] = {}
         self._incoming: dict[str, _IncomingTransfer] = {}
+        self._early_ice: dict[str, list[dict[str, Any]]] = {}
         self._peer_send_queues: dict[str, asyncio.Queue[_OutgoingTransfer]] = {}
         self._peer_send_workers: dict[str, asyncio.Task[None]] = {}
         self._fs_sessions: dict[str, _FsSession] = {}
@@ -1231,7 +1234,7 @@ class P2PEngine:
     @staticmethod
     def _serialize_candidate(candidate: RTCIceCandidate) -> dict[str, Any]:
         return {
-            "candidate": candidate.to_sdp(),
+            "candidate": candidate_to_sdp(candidate),
             "sdpMid": candidate.sdpMid,
             "sdpMLineIndex": candidate.sdpMLineIndex,
         }
@@ -1241,14 +1244,33 @@ class P2PEngine:
         sdp_cand = payload.get("candidate")
         if not sdp_cand:
             return None
+        cleaned = re.sub(r"^candidate:\s*", "", str(sdp_cand).strip(), flags=re.IGNORECASE)
+        if not cleaned:
+            return None
         try:
-            cand = candidate_from_sdp(sdp_cand)
+            cand = candidate_from_sdp(cleaned)
             cand.sdpMid = payload.get("sdpMid")
             cand.sdpMLineIndex = payload.get("sdpMLineIndex")
             return cand
         except Exception as exc:
             logger.debug("Candidat ICE ignoré (%s): %s", sdp_cand, exc)
             return None
+
+    @classmethod
+    async def _apply_ice_payload(cls, pc: RTCPeerConnection, payload: dict[str, Any]) -> None:
+        raw_cand = payload.get("candidate")
+        if raw_cand == "" and (payload.get("endOfCandidates") or "candidate" in payload):
+            try:
+                await pc.addIceCandidate(None)
+            except Exception:
+                pass
+            return
+        cand = cls._deserialize_candidate(payload)
+        if cand is not None:
+            try:
+                await pc.addIceCandidate(cand)
+            except Exception as exc:
+                logger.debug("Erreur addIceCandidate: %s", exc)
 
     # ------------------------------------------------------------------
     # Signalisation WebSocket
@@ -1426,25 +1448,23 @@ class P2PEngine:
                     return
                 fs_pc = self._fs_incoming.get(tid)
                 if fs_pc is not None:
-                    cand = self._deserialize_candidate(payload)
-                    if cand is not None:
-                        try:
-                            await fs_pc.addIceCandidate(cand)
-                        except Exception:
-                            pass
+                    await self._apply_ice_payload(fs_pc, payload)
                 return
             tx = self._outgoing.get(tid)
             if tx is not None:
                 await tx.ice_queue.put(payload)
                 return
             inc = self._incoming.get(tid)
-            if inc is not None and inc.pc is not None:
-                cand = self._deserialize_candidate(payload)
-                if cand is not None:
-                    try:
-                        await inc.pc.addIceCandidate(cand)
-                    except Exception:
-                        pass
+            if inc is not None:
+                if inc.pc is not None and inc.remote_desc_set:
+                    await self._apply_ice_payload(inc.pc, payload)
+                elif len(inc.pending_ice) < 64:
+                    inc.pending_ice.append(payload)
+                return
+            # Candidat trickle reçu juste avant l'offre SDP -> tampon temporaire
+            early = self._early_ice.setdefault(tid, [])
+            if len(early) < 64:
+                early.append(payload)
             return
 
         if mtype == "cancel":
@@ -1817,12 +1837,7 @@ class P2PEngine:
                     payload = await asyncio.wait_for(tx.ice_queue.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
-                cand = self._deserialize_candidate(payload)
-                if cand is not None:
-                    try:
-                        await pc.addIceCandidate(cand)
-                    except Exception:
-                        pass
+                await self._apply_ice_payload(pc, payload)
 
         ice_task = asyncio.create_task(_consume_ice())
 
@@ -1833,9 +1848,13 @@ class P2PEngine:
                 if tx.cancel_event.is_set():
                     return
                 if closed_event.is_set():
-                    raise ConnectionError("Connexion WebRTC fermée avant l'ouverture du canal.")
+                    raise ConnectionError(
+                        f"Connexion WebRTC fermée avant l'ouverture du canal (ice={pc.iceConnectionState})."
+                    )
                 if time.monotonic() > deadline:
-                    raise TimeoutError("Délai dépassé lors de la négociation P2P (vérifiez le réseau/NAT).")
+                    raise TimeoutError(
+                        f"Délai dépassé lors de la négociation P2P (ice={pc.iceConnectionState}, vérifiez le réseau/NAT)."
+                    )
                 await asyncio.sleep(0.05)
 
             # Étape 1 : envoyer l'en-tête du transfert (manifeste sans chemins absolus)
@@ -2153,9 +2172,18 @@ class P2PEngine:
                         )
 
         try:
+            early = self._early_ice.pop(transfer_id, [])
+            if early:
+                inc.pending_ice.extend(early)
             await pc.setRemoteDescription(
                 RTCSessionDescription(sdp=payload["sdp"], type=payload["type"])
             )
+            inc.remote_desc_set = True
+            if inc.pending_ice:
+                buffered = list(inc.pending_ice)
+                inc.pending_ice.clear()
+                for ice_item in buffered:
+                    await self._apply_ice_payload(pc, ice_item)
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
             await self._send_signaling(
@@ -2740,12 +2768,7 @@ class P2PEngine:
                         payload = await asyncio.wait_for(session.ice_queue.get(), timeout=0.5)
                     except asyncio.TimeoutError:
                         continue
-                    cand = self._deserialize_candidate(payload)
-                    if cand is not None:
-                        try:
-                            await pc.addIceCandidate(cand)
-                        except Exception:
-                            pass
+                    await self._apply_ice_payload(pc, payload)
 
             session.ice_task = asyncio.create_task(_consume_ice())
 

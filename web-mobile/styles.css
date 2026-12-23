@@ -509,12 +509,48 @@ html, body {
 
 .transfer-meta {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
   color: var(--text-sec);
+  flex-wrap: wrap;
 }
+
+.transfer-error {
+  color: #fca5a5;
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diag-console {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  max-height: 200px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.diag-line {
+  padding: 2px 0;
+  border-bottom: 1px solid rgba(38, 54, 83, 0.45);
+}
+.diag-line:last-child { border-bottom: none; }
+.diag-info { color: var(--text-sec); }
+.diag-warn { color: #fcd34d; }
+.diag-error { color: #fca5a5; font-weight: 700; }
 
 .received-actions {
   display: flex;

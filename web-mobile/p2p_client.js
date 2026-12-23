@@ -8,11 +8,12 @@
     "stun:stun1.l.google.com:19302",
     "stun:stun.cloudflare.com:3478"
   ];
-  var CHUNK_SIZE = 64 * 1024;          // 64 Ko
-  var HIGH_WATER_MARK = 1024 * 1024;   // 1 Mo
-  var LOW_WATER_MARK = 256 * 1024;     // 256 Ko
+  var CHUNK_SIZE = 16 * 1024;          // 16 Ko (sûr pour limite SCTP Android WebView)
+  var HIGH_WATER_MARK = 512 * 1024;    // 512 Ko
+  var LOW_WATER_MARK = 128 * 1024;     // 128 Ko
   var SIGNALING_PING_INTERVAL_MS = 25000;
-  var ICE_GATHER_WAIT_MS = 2500;
+  var ICE_GATHER_WAIT_MS = 4000;
+  var ICE_SRFLX_GRACE_MS = 500;
 
   var Sha256Ctor =
     (typeof root !== "undefined" && root.StreamingSha256) ||
@@ -36,13 +37,42 @@
   }
 
   function stripCandidatePrefix(candidateStr) {
-    return String(candidateStr || "").replace(/^candidate:/i, "").trim();
+    return String(candidateStr || "").replace(/^candidate:\s*/i, "").trim();
   }
 
   function ensureCandidatePrefix(candidateStr) {
     var trimmed = String(candidateStr || "").trim();
     if (!trimmed) return "";
     return /^candidate:/i.test(trimmed) ? trimmed : "candidate:" + trimmed;
+  }
+
+  function classifyCandidate(candidateStr) {
+    var s = String(candidateStr || "");
+    if (!s) return "empty";
+    if (/\.local\b/i.test(s)) return "mDNS";
+    var m = s.match(/\btyp\s+([a-z]+)/i);
+    return m ? m[1].toLowerCase() : "unknown";
+  }
+
+  function readBlobAsArrayBuffer(blob) {
+    if (blob && typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer();
+    }
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(reader.error || new Error("Lecture Blob échouée")); };
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+
+  function summarizeCandidateCounts(types) {
+    if (!types || !types.length) return "aucun";
+    var uniq = [];
+    types.forEach(function (t) {
+      if (uniq.indexOf(t) === -1) uniq.push(t);
+    });
+    return uniq.join(",") + " (" + types.length + ")";
   }
 
   function uint8ToBase64(bytes) {
@@ -155,46 +185,7 @@
     return null;
   }
 
-  function createReceiveSink(transferId, fileName, mimeType) {
-    var safeName = sanitizeFileName(fileName);
-    var nativePlugin = getNativeStoragePlugin();
-    if (nativePlugin) {
-      var handleId = null;
-      var savedPath = "";
-      var contentUri = "";
-      return {
-        mode: "native",
-        open: function () {
-          return nativePlugin
-            .openFile({ transferId: transferId, fileName: safeName, mimeType: mimeType })
-            .then(function (res) {
-              handleId = res.handleId;
-              savedPath = res.savedPath || "";
-              contentUri = res.contentUri || "";
-            });
-        },
-        write: function (uint8) {
-          var b64 = uint8ToBase64(uint8);
-          return nativePlugin.appendChunk({ handleId: handleId, base64: b64 });
-        },
-        close: function (abort) {
-          if (!handleId) return Promise.resolve({ savedPath: savedPath, contentUri: contentUri });
-          var id = handleId;
-          handleId = null;
-          return nativePlugin
-            .closeFile({ handleId: id, abort: !!abort })
-            .then(function (res) {
-              return {
-                savedPath: (res && res.savedPath) || savedPath,
-                contentUri: (res && res.contentUri) || contentUri,
-                blobUrl: ""
-              };
-            });
-        }
-      };
-    }
-
-    // Fallback navigateur / WebView sans plugin natif : accumulation en Blob (téléchargement manuel/auto)
+  function createBlobSink(safeName, mimeType) {
     var chunks = [];
     return {
       mode: "blob",
@@ -218,7 +209,7 @@
         var blobUrl = URL.createObjectURL(blob);
         var fsPlugin = getCapFilesystemPlugin();
         if (fsPlugin) {
-          return blob.arrayBuffer().then(function (buf) {
+          return readBlobAsArrayBuffer(blob).then(function (buf) {
             var b64 = uint8ToBase64(new Uint8Array(buf));
             var relPath = "NetDrop/" + safeName;
             return fsPlugin
@@ -232,6 +223,58 @@
           });
         }
         return Promise.resolve({ savedPath: safeName, contentUri: "", blobUrl: blobUrl });
+      }
+    };
+  }
+
+  function createReceiveSink(transferId, fileName, mimeType, logFn) {
+    var safeName = sanitizeFileName(fileName);
+    var nativePlugin = getNativeStoragePlugin();
+    if (!nativePlugin) {
+      return createBlobSink(safeName, mimeType);
+    }
+
+    var handleId = null;
+    var savedPath = "";
+    var contentUri = "";
+    var fallback = null;
+    return {
+      mode: "native",
+      open: function () {
+        return nativePlugin
+          .openFile({ transferId: transferId, fileName: safeName, mimeType: mimeType })
+          .then(function (res) {
+            handleId = res.handleId;
+            savedPath = res.savedPath || "";
+            contentUri = res.contentUri || "";
+          })
+          .catch(function (err) {
+            if (typeof logFn === "function") {
+              logFn("warn", "Stockage natif indisponible (" + String((err && err.message) || err) + "), repli vers Documents/Blob.");
+            }
+            fallback = createBlobSink(safeName, mimeType);
+            return fallback.open();
+          });
+      },
+      write: function (uint8) {
+        if (fallback) return fallback.write(uint8);
+        var b64 = uint8ToBase64(uint8);
+        return nativePlugin.appendChunk({ handleId: handleId, base64: b64 });
+      },
+      close: function (abort) {
+        if (fallback) return fallback.close(abort);
+        if (!handleId) return Promise.resolve({ savedPath: savedPath, contentUri: contentUri, blobUrl: "" });
+        var id = handleId;
+        handleId = null;
+        return nativePlugin
+          .closeFile({ handleId: id, abort: !!abort })
+          .then(function (res) {
+            return {
+              savedPath: (res && res.savedPath) || savedPath,
+              contentUri: (res && res.contentUri) || contentUri,
+              blobUrl: ""
+            };
+          });
       }
     };
   }
@@ -271,9 +314,19 @@
     }
   };
 
+  NetDropP2PClient.prototype._log = function (level, message) {
+    this._emit({
+      type: "diag_log",
+      level: level || "info",
+      message: String(message || ""),
+      timestamp: Date.now()
+    });
+  };
+
   NetDropP2PClient.prototype.start = function () {
     if (!this._stopped) return;
     this._stopped = false;
+    this._log("info", "Démarrage client P2P (chunks=" + (CHUNK_SIZE / 1024) + " Ko, sha256=JS pur)");
     this._connectSignaling();
   };
 
@@ -377,7 +430,8 @@
     var ws;
     try {
       ws = new WebSocket(this.signalingUrl);
-    } catch (_err) {
+    } catch (err) {
+      this._log("error", "Erreur création WebSocket : " + String((err && err.message) || err));
       this._scheduleReconnect();
       return;
     }
@@ -388,6 +442,7 @@
       self._wsConnected = true;
       self._backoffMs = 1000;
       self._reconnecting = false;
+      self._log("info", "WebSocket connecté à " + self.signalingUrl);
       self._sendSignaling({
         type: "register",
         peer_id: self.deviceId,
@@ -413,7 +468,7 @@
       self._handleSignalingMessage(msg);
     };
 
-    ws.onclose = function () {
+    ws.onclose = function (ev) {
       if (self._ws !== ws) return;
       self._clearTimers();
       self._ws = null;
@@ -421,6 +476,7 @@
       self._peerOnline.forEach(function (_v, k) {
         self._peerOnline.set(k, false);
       });
+      self._log("warn", "WebSocket fermé (code=" + ((ev && ev.code) || "?") + ")");
       self._emit({ type: "signaling_status", status: "disconnected", url: self.signalingUrl });
       self._emit({ type: "presence_reset" });
       if (!self._stopped) {
@@ -429,7 +485,7 @@
     };
 
     ws.onerror = function () {
-      // onclose gérera la reconnexion proprement
+      self._log("warn", "Erreur WebSocket vers " + self.signalingUrl);
     };
   };
 
@@ -493,11 +549,17 @@
       var payload = msg.payload || {};
       var txIce = this._outgoing.get(iceTid);
       if (txIce) {
+        if (payload.candidate) {
+          txIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
+        }
         this._addRemoteCandidate(txIce.pc, txIce.pendingCandidates, payload);
         return;
       }
       var incIce = this._incoming.get(iceTid);
       if (incIce) {
+        if (payload.candidate) {
+          incIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
+        }
         this._addRemoteCandidate(incIce.pc, incIce.pendingCandidates, payload);
       }
       return;
@@ -508,11 +570,14 @@
       return;
     }
 
-    if (type === "error" && msg.code === "peer_offline") {
+    if (type === "error") {
       var errTid = String(msg.transfer_id || "");
-      var txErr = this._outgoing.get(errTid);
-      if (txErr && txErr.onAnswer) {
-        txErr.onAnswer({ error: msg.message || "Le PC distant est hors ligne." });
+      this._log("error", "Erreur serveur [" + (msg.code || "?") + "] : " + (msg.message || ""));
+      if (msg.code === "peer_offline") {
+        var txErr = this._outgoing.get(errTid);
+        if (txErr && txErr.onAnswer) {
+          txErr.onAnswer({ error: msg.message || "Le PC distant est hors ligne." });
+        }
       }
     }
   };
@@ -525,14 +590,18 @@
     });
   };
 
-  NetDropP2PClient.prototype._waitIceGathering = function (pc, timeoutMs) {
+  NetDropP2PClient.prototype._waitIceGathering = function (pc, timeoutMs, localCandTypes) {
     if (pc.iceGatheringState === "complete") return Promise.resolve();
     return new Promise(function (resolve) {
       var done = false;
+      var srflxTimer = null;
+      var checkTimer = null;
       function finish() {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (srflxTimer) clearTimeout(srflxTimer);
+        if (checkTimer) clearInterval(checkTimer);
         pc.removeEventListener("icegatheringstatechange", onState);
         resolve();
       }
@@ -541,10 +610,23 @@
       }
       var timer = setTimeout(finish, timeoutMs || ICE_GATHER_WAIT_MS);
       pc.addEventListener("icegatheringstatechange", onState);
+      if (localCandTypes) {
+        checkTimer = setInterval(function () {
+          if (!srflxTimer && localCandTypes.indexOf("srflx") !== -1) {
+            srflxTimer = setTimeout(finish, ICE_SRFLX_GRACE_MS);
+          }
+        }, 100);
+      }
     });
   };
 
   NetDropP2PClient.prototype._addRemoteCandidate = function (pc, pendingList, payload) {
+    if (payload && payload.endOfCandidates && !payload.candidate) {
+      if (pc && pc.remoteDescription && typeof pc.addIceCandidate === "function") {
+        pc.addIceCandidate(null).catch(function () {});
+      }
+      return;
+    }
     var candStr = ensureCandidatePrefix(payload && payload.candidate);
     if (!candStr) return;
     var init = {
@@ -556,16 +638,18 @@
       pendingList.push(init);
       return;
     }
-    pc.addIceCandidate(init).catch(function () {
-      // ignore late/duplicate ICE candidate
+    var self = this;
+    pc.addIceCandidate(init).catch(function (err) {
+      self._log("warn", "Candidat ICE distant ignoré : " + String((err && err.message) || err));
     });
   };
 
   NetDropP2PClient.prototype._flushPendingCandidates = function (pc, pendingList) {
+    var self = this;
     while (pendingList.length > 0) {
       var init = pendingList.shift();
-      pc.addIceCandidate(init).catch(function () {
-        // ignore
+      pc.addIceCandidate(init).catch(function (err) {
+        self._log("warn", "Candidat ICE différé ignoré : " + String((err && err.message) || err));
       });
     }
   };
@@ -610,7 +694,11 @@
           pc: null,
           channel: null,
           pendingCandidates: [],
+          localCandTypes: [],
+          remoteCandTypes: [],
+          sdpSent: false,
           onAnswer: null,
+          onIceFail: null,
           controlWaiters: [],
           controlQueue: []
         };
@@ -660,6 +748,8 @@
       self._runOutgoingTransfer(tx)
         .catch(function (err) {
           if (tx.cancelled) return;
+          var errMsg = String((err && err.message) || err || "Erreur d'envoi");
+          self._log("error", "[TX " + tx.transferId.slice(0, 6) + "] " + errMsg);
           self._emit({
             type: "transfer_progress",
             transfer_id: tx.transferId,
@@ -673,7 +763,7 @@
             speed_mbps: 0,
             eta_seconds: null,
             status: "failed",
-            error: String((err && err.message) || err || "Erreur d'envoi")
+            error: errMsg
           });
         })
         .finally(function () {
@@ -696,7 +786,6 @@
   };
 
   NetDropP2PClient.prototype._waitControl = function (tx, expectedType, timeoutMs) {
-    var self = this;
     function takeFromQueue() {
       while (tx.controlQueue.length > 0) {
         var msg = tx.controlQueue.shift();
@@ -747,7 +836,6 @@
           resolve(msg);
           return;
         }
-        // Pas le bon type : réarmer l'attente
         tx.controlWaiters.push({ resolve: handleMsg, reject: handleErr });
       }
       function handleErr(err) {
@@ -757,7 +845,6 @@
         reject(err);
       }
       tx.controlWaiters.push({ resolve: handleMsg, reject: handleErr });
-      void self;
     });
   };
 
@@ -771,11 +858,13 @@
     var self = this;
     var file = tx.file;
     var totalBytes = file.size;
+    var tag = "[TX " + tx.transferId.slice(0, 6) + "] ";
 
     if (!this._wsConnected) {
-      throw new Error("Serveur de signalisation non connecté.");
+      return Promise.reject(new Error("Serveur de signalisation non connecté."));
     }
 
+    this._log("info", tag + "Envoi " + file.name + " (" + totalBytes + " o) -> " + tx.peerName);
     this._emit({
       type: "transfer_progress",
       transfer_id: tx.transferId,
@@ -798,25 +887,89 @@
     channel.bufferedAmountLowThreshold = LOW_WATER_MARK;
     tx.channel = channel;
 
+    var openTimer = null;
+    var answerTimer = null;
+    var openSettled = false;
+    var openResolve = null;
+    var openReject = null;
     var openPromise = new Promise(function (resolve, reject) {
-      var timer = setTimeout(function () {
-        reject(new Error("Délai dépassé lors de la négociation P2P."));
-      }, 25000);
-      channel.onopen = function () {
-        clearTimeout(timer);
+      openResolve = function () {
+        if (openSettled) return;
+        openSettled = true;
+        clearTimeout(openTimer);
         resolve();
       };
-      channel.onerror = function () {
-        clearTimeout(timer);
-        reject(new Error("Erreur du canal DataChannel WebRTC."));
+      openReject = function (err) {
+        if (openSettled) return;
+        openSettled = true;
+        clearTimeout(openTimer);
+        reject(err);
       };
-      channel.onclose = function () {
-        clearTimeout(timer);
-        self._failControlWaiters(tx, new Error("Canal WebRTC fermé."));
-        reject(new Error("Canal WebRTC fermé."));
-      };
+      openTimer = setTimeout(function () {
+        openReject(
+          new Error(
+            "Timeout DataChannel (ice=" +
+              pc.iceConnectionState +
+              ", local=[" +
+              summarizeCandidateCounts(tx.localCandTypes) +
+              "], remote=[" +
+              summarizeCandidateCounts(tx.remoteCandTypes) +
+              "])"
+          )
+        );
+      }, 25000);
     });
+    // Prevent unhandledRejection if answerPromise fails before openPromise is awaited
+    openPromise.catch(function () {});
 
+    function buildIceFailMessage(reason) {
+      return (
+        reason +
+        " (ice=" +
+        pc.iceConnectionState +
+        ", conn=" +
+        (pc.connectionState || "?") +
+        ", local=[" +
+        summarizeCandidateCounts(tx.localCandTypes) +
+        "], remote=[" +
+        summarizeCandidateCounts(tx.remoteCandTypes) +
+        "]) — vérifiez le pare-feu Windows ou le réseau Wi-Fi/4G."
+      );
+    }
+
+    pc.oniceconnectionstatechange = function () {
+      self._log("info", tag + "iceConnectionState=" + pc.iceConnectionState);
+      if (pc.iceConnectionState === "failed") {
+        var msg = buildIceFailMessage("Échec connexion ICE");
+        openReject(new Error(msg));
+        self._failControlWaiters(tx, new Error(msg));
+      }
+    };
+
+    pc.onconnectionstatechange = function () {
+      if (!pc.connectionState) return;
+      self._log("info", tag + "connectionState=" + pc.connectionState);
+      if (pc.connectionState === "failed") {
+        var msg = buildIceFailMessage("Échec connexion WebRTC");
+        openReject(new Error(msg));
+        self._failControlWaiters(tx, new Error(msg));
+      }
+    };
+
+    channel.onopen = function () {
+      self._log("info", tag + "DataChannel 'netdrop' ouvert (maxSctp=" + ((pc.sctp && pc.sctp.maxMessageSize) || "?") + ")");
+      openResolve();
+    };
+    channel.onerror = function (ev) {
+      var detail = (ev && ev.error && ev.error.message) || (ev && ev.message) || "erreur DataChannel";
+      self._log("error", tag + "DataChannel error: " + detail);
+      openReject(new Error("Erreur DataChannel : " + detail));
+    };
+    channel.onclose = function () {
+      self._log("warn", tag + "DataChannel fermé (ice=" + pc.iceConnectionState + ")");
+      self._failControlWaiters(tx, new Error("Canal WebRTC fermé (ice=" + pc.iceConnectionState + ")."));
+      openReject(new Error("Canal WebRTC fermé (ice=" + pc.iceConnectionState + ")."));
+    };
     channel.onmessage = function (ev) {
       if (typeof ev.data !== "string") return;
       try {
@@ -828,25 +981,37 @@
 
     pc.onicecandidate = function (ev) {
       if (ev.candidate && ev.candidate.candidate) {
+        var cType = classifyCandidate(ev.candidate.candidate);
+        tx.localCandTypes.push(cType);
+        // N'envoyer en trickle qu'APRÈS l'envoi de l'offre SDP (les premiers candidats sont déjà dans le SDP)
+        if (tx.sdpSent) {
+          self._sendSignaling({
+            type: "ice_candidate",
+            to: tx.peerId,
+            transfer_id: tx.transferId,
+            payload: {
+              candidate: stripCandidatePrefix(ev.candidate.candidate),
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex
+            }
+          });
+        }
+      } else if (!ev.candidate && tx.sdpSent) {
         self._sendSignaling({
           type: "ice_candidate",
           to: tx.peerId,
           transfer_id: tx.transferId,
-          payload: {
-            candidate: stripCandidatePrefix(ev.candidate.candidate),
-            sdpMid: ev.candidate.sdpMid,
-            sdpMLineIndex: ev.candidate.sdpMLineIndex
-          }
+          payload: { candidate: "", endOfCandidates: true }
         });
       }
     };
 
     var answerPromise = new Promise(function (resolve, reject) {
-      var timer = setTimeout(function () {
-        reject(new Error("Le PC distant ne répond pas."));
+      answerTimer = setTimeout(function () {
+        reject(new Error("Le PC distant ne répond pas à l'offre WebRTC (timeout 25s)."));
       }, 25000);
       tx.onAnswer = function (msg) {
-        clearTimeout(timer);
+        clearTimeout(answerTimer);
         tx.onAnswer = null;
         if (msg.error) {
           reject(new Error(msg.error));
@@ -862,10 +1027,15 @@
         return pc.setLocalDescription(offer);
       })
       .then(function () {
-        return self._waitIceGathering(pc, ICE_GATHER_WAIT_MS);
+        return self._waitIceGathering(pc, ICE_GATHER_WAIT_MS, tx.localCandTypes);
       })
       .then(function () {
-        if (tx.cancelled) return null;
+        if (tx.cancelled) {
+          clearTimeout(answerTimer);
+          openResolve();
+          return null;
+        }
+        self._log("info", tag + "Offre SDP prête (candidats locaux: " + summarizeCandidateCounts(tx.localCandTypes) + ")");
         var sent = self._sendSignaling({
           type: "offer",
           to: tx.peerId,
@@ -875,11 +1045,21 @@
             type: pc.localDescription.type
           }
         });
-        if (!sent) throw new Error("Impossible d'envoyer l'offre WebRTC.");
+        if (!sent) throw new Error("Impossible d'envoyer l'offre WebRTC au serveur.");
+        tx.sdpSent = true;
+        if (pc.iceGatheringState === "complete") {
+          self._sendSignaling({
+            type: "ice_candidate",
+            to: tx.peerId,
+            transfer_id: tx.transferId,
+            payload: { candidate: "", endOfCandidates: true }
+          });
+        }
         return answerPromise;
       })
       .then(function (answerMsg) {
         if (!answerMsg || tx.cancelled) return null;
+        self._log("info", tag + "Réponse SDP reçue, attente du DataChannel…");
         var ans = answerMsg.payload || {};
         return pc
           .setRemoteDescription({ sdp: ans.sdp, type: ans.type })
@@ -966,14 +1146,11 @@
           function step() {
             if (pos >= offset) return Promise.resolve();
             var end = Math.min(pos + CHUNK_SIZE, offset);
-            return file
-              .slice(pos, end)
-              .arrayBuffer()
-              .then(function (buf) {
-                hasher.update(new Uint8Array(buf));
-                pos = end;
-                return step();
-              });
+            return readBlobAsArrayBuffer(file.slice(pos, end)).then(function (buf) {
+              hasher.update(new Uint8Array(buf));
+              pos = end;
+              return step();
+            });
           }
           return step();
         }
@@ -982,13 +1159,13 @@
         function pump() {
           if (tx.cancelled) return Promise.resolve(false);
           if (channel.readyState !== "open") {
-            return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi."));
+            return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ")."));
           }
           if (sentBytes >= totalBytes) return Promise.resolve(true);
           var end = Math.min(sentBytes + maxMsgSize, totalBytes);
           return waitBufferDrain()
             .then(function () {
-              return file.slice(sentBytes, end).arrayBuffer();
+              return readBlobAsArrayBuffer(file.slice(sentBytes, end));
             })
             .then(function (buf) {
               if (tx.cancelled) return false;
@@ -1036,6 +1213,7 @@
             if (!doneMsg.ok) {
               throw new Error(doneMsg.error || "Échec de finalisation côté destinataire.");
             }
+            self._log("info", tag + "Transfert terminé ✓ (" + file.name + ")");
             self._emit({
               type: "transfer_progress",
               transfer_id: tx.transferId,
@@ -1060,6 +1238,10 @@
               total_bytes: totalBytes
             });
           });
+      })
+      .finally(function () {
+        clearTimeout(answerTimer);
+        clearTimeout(openTimer);
       });
   };
 
@@ -1147,6 +1329,9 @@
       if (oldInc.sink) oldInc.sink.close(true).catch(function () {});
     }
 
+    var tag = "[RX " + transferId.slice(0, 6) + "] ";
+    this._log("info", tag + "Offre WebRTC reçue de " + senderName);
+
     var pc = this._createPc();
     var inc = {
       transferId: transferId,
@@ -1155,6 +1340,9 @@
       pc: pc,
       channel: null,
       pendingCandidates: [],
+      localCandTypes: [],
+      remoteCandTypes: [],
+      sdpSent: false,
       manifest: null,
       completedIndices: new Set(),
       completedBytes: 0,
@@ -1173,17 +1361,73 @@
     this._incoming.set(transferId, inc);
 
     var self = this;
+
+    function failIncoming(reason) {
+      if (inc.done || inc.cancelled || self._incoming.get(transferId) !== inc) return;
+      inc.cancelled = true;
+      self._log("error", tag + reason);
+      if (inc.sink) inc.sink.close(true).catch(function () {});
+      self._emit({
+        type: "transfer_progress",
+        transfer_id: inc.transferId,
+        direction: "receive",
+        peer_id: inc.peerId,
+        peer_name: inc.peerName,
+        item_name: (inc.manifest && inc.manifest.root_name) || "Réception entrante",
+        total_bytes: (inc.manifest && inc.manifest.total_bytes) || 0,
+        transferred_bytes: inc.completedBytes + inc.currentWritten,
+        progress: 0,
+        speed_mbps: 0,
+        eta_seconds: null,
+        status: "failed",
+        error: reason
+      });
+      self._closePc(pc);
+      self._incoming.delete(transferId);
+    }
+
+    pc.oniceconnectionstatechange = function () {
+      self._log("info", tag + "iceConnectionState=" + pc.iceConnectionState);
+      if (pc.iceConnectionState === "failed") {
+        failIncoming(
+          "Échec ICE en réception (ice=failed, local=[" +
+            summarizeCandidateCounts(inc.localCandTypes) +
+            "], remote=[" +
+            summarizeCandidateCounts(inc.remoteCandTypes) +
+            "])"
+        );
+      }
+    };
+
+    pc.onconnectionstatechange = function () {
+      if (!pc.connectionState) return;
+      self._log("info", tag + "connectionState=" + pc.connectionState);
+      if (pc.connectionState === "failed") {
+        failIncoming("Échec connexion WebRTC en réception (conn=failed, ice=" + pc.iceConnectionState + ")");
+      }
+    };
+
     pc.onicecandidate = function (ev) {
       if (ev.candidate && ev.candidate.candidate) {
+        inc.localCandTypes.push(classifyCandidate(ev.candidate.candidate));
+        if (inc.sdpSent) {
+          self._sendSignaling({
+            type: "ice_candidate",
+            to: senderId,
+            transfer_id: transferId,
+            payload: {
+              candidate: stripCandidatePrefix(ev.candidate.candidate),
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex
+            }
+          });
+        }
+      } else if (!ev.candidate && inc.sdpSent) {
         self._sendSignaling({
           type: "ice_candidate",
           to: senderId,
           transfer_id: transferId,
-          payload: {
-            candidate: stripCandidatePrefix(ev.candidate.candidate),
-            sdpMid: ev.candidate.sdpMid,
-            sdpMLineIndex: ev.candidate.sdpMLineIndex
-          }
+          payload: { candidate: "", endOfCandidates: true }
         });
       }
     };
@@ -1192,15 +1436,20 @@
       var channel = ev.channel;
       channel.binaryType = "arraybuffer";
       inc.channel = channel;
+      self._log("info", tag + "DataChannel reçu: '" + channel.label + "'");
 
       channel.onmessage = function (mev) {
         self._handleIncomingData(inc, channel, mev.data);
       };
 
+      channel.onerror = function (errEv) {
+        var detail = (errEv && errEv.error && errEv.error.message) || "erreur DataChannel";
+        failIncoming("Erreur DataChannel : " + detail);
+      };
+
       channel.onclose = function () {
         if (!inc.done && !inc.cancelled && self._incoming.get(transferId) === inc) {
-          if (inc.sink) inc.sink.close(true).catch(function () {});
-          self._incoming.delete(transferId);
+          failIncoming("Canal fermé prématurément (ice=" + pc.iceConnectionState + ").");
         }
       };
     };
@@ -1214,9 +1463,11 @@
         return pc.setLocalDescription(answer);
       })
       .then(function () {
-        return self._waitIceGathering(pc, ICE_GATHER_WAIT_MS);
+        return self._waitIceGathering(pc, ICE_GATHER_WAIT_MS, inc.localCandTypes);
       })
       .then(function () {
+        if (inc.cancelled) return;
+        self._log("info", tag + "Réponse SDP prête (candidats locaux: " + summarizeCandidateCounts(inc.localCandTypes) + ")");
         self._sendSignaling({
           type: "answer",
           to: senderId,
@@ -1226,10 +1477,18 @@
             type: pc.localDescription.type
           }
         });
+        inc.sdpSent = true;
+        if (pc.iceGatheringState === "complete") {
+          self._sendSignaling({
+            type: "ice_candidate",
+            to: senderId,
+            transfer_id: transferId,
+            payload: { candidate: "", endOfCandidates: true }
+          });
+        }
       })
-      .catch(function () {
-        self._closePc(pc);
-        self._incoming.delete(transferId);
+      .catch(function (err) {
+        failIncoming("Erreur négociation SDP : " + String((err && err.message) || err));
       });
   };
 
@@ -1248,34 +1507,49 @@
     var self = this;
 
     if (typeof data !== "string") {
-      var u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer || data);
-      inc.writeChain = inc.writeChain.then(function () {
-        if (inc.cancelled || !inc.sink || !inc.hasher) return;
-        inc.hasher.update(u8);
-        inc.currentWritten += u8.byteLength;
-        return inc.sink.write(u8).then(function () {
-          if (!inc.tracker || !inc.manifest) return;
-          var totalRec = inc.completedBytes + inc.currentWritten;
-          var m = inc.tracker.update(totalRec, false);
-          if (m) {
-            var totalBytes = Number(inc.manifest.total_bytes || 0);
-            self._emit({
-              type: "transfer_progress",
-              transfer_id: inc.transferId,
-              direction: "receive",
-              peer_id: inc.peerId,
-              peer_name: inc.peerName,
-              item_name: inc.manifest.root_name,
-              total_bytes: totalBytes,
-              transferred_bytes: totalRec,
-              progress: totalBytes > 0 ? totalRec / totalBytes : 1,
-              speed_mbps: m.speedMbps,
-              eta_seconds: m.etaSeconds,
-              status: "transferring"
-            });
-          }
+      var chunkPromise =
+        typeof Blob !== "undefined" && data instanceof Blob
+          ? readBlobAsArrayBuffer(data).then(function (buf) { return new Uint8Array(buf); })
+          : Promise.resolve(
+              data instanceof ArrayBuffer
+                ? new Uint8Array(data)
+                : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength)
+            );
+
+      inc.writeChain = inc.writeChain
+        .then(function () {
+          return chunkPromise;
+        })
+        .then(function (u8) {
+          if (inc.cancelled || !inc.sink || !inc.hasher) return;
+          inc.hasher.update(u8);
+          inc.currentWritten += u8.byteLength;
+          return inc.sink.write(u8).then(function () {
+            if (!inc.tracker || !inc.manifest) return;
+            var totalRec = inc.completedBytes + inc.currentWritten;
+            var m = inc.tracker.update(totalRec, false);
+            if (m) {
+              var totalBytes = Number(inc.manifest.total_bytes || 0);
+              self._emit({
+                type: "transfer_progress",
+                transfer_id: inc.transferId,
+                direction: "receive",
+                peer_id: inc.peerId,
+                peer_name: inc.peerName,
+                item_name: inc.manifest.root_name,
+                total_bytes: totalBytes,
+                transferred_bytes: totalRec,
+                progress: totalBytes > 0 ? totalRec / totalBytes : 1,
+                speed_mbps: m.speedMbps,
+                eta_seconds: m.etaSeconds,
+                status: "transferring"
+              });
+            }
+          });
+        })
+        .catch(function (err) {
+          self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur écriture chunk : " + String((err && err.message) || err));
         });
-      });
       return;
     }
 
@@ -1330,7 +1604,9 @@
       inc.currentName = baseName;
       inc.currentMime = mime;
       inc.hasher = new Sha256Ctor();
-      inc.sink = createReceiveSink(inc.transferId + "_" + idx, baseName, mime);
+      inc.sink = createReceiveSink(inc.transferId + "_" + idx, baseName, mime, function (lvl, m) {
+        self._log(lvl, "[RX " + inc.transferId.slice(0, 6) + "] " + m);
+      });
       inc.writeChain = inc.writeChain.then(function () {
         return inc.sink.open();
       });
@@ -1357,11 +1633,13 @@
             var badSink = inc.sink;
             inc.sink = null;
             return badSink.close(true).then(function () {
+              var errText = "Empreinte SHA-256 invalide (reçu " + inc.currentWritten + "/" + inc.currentExpected + " o).";
+              self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] " + errText);
               self._safeDcSend(channel, {
                 type: "file_ack",
                 index: endIdx,
                 ok: false,
-                error: "Empreinte SHA-256 invalide."
+                error: errText
               });
               self._emit({
                 type: "transfer_progress",
@@ -1376,7 +1654,7 @@
                 speed_mbps: 0,
                 eta_seconds: null,
                 status: "failed",
-                error: "Vérification SHA-256 échouée."
+                error: errText
               });
             });
           }
@@ -1416,6 +1694,7 @@
             if (allDone) {
               inc.done = true;
               var totalBytes = Number(inc.manifest.total_bytes || 0);
+              self._log("info", "[RX " + inc.transferId.slice(0, 6) + "] Réception terminée ✓ (" + savedName + ")");
               self._safeDcSend(channel, {
                 type: "transfer_done",
                 transfer_id: inc.transferId,
@@ -1455,6 +1734,7 @@
           });
         })
         .catch(function (err) {
+          self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur finalisation : " + String((err && err.message) || err));
           self._safeDcSend(channel, {
             type: "transfer_done",
             transfer_id: inc.transferId,
@@ -1473,6 +1753,7 @@
       CHUNK_SIZE: CHUNK_SIZE,
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,
+      classifyCandidate: classifyCandidate,
       guessMimeType: guessMimeType
     };
   }
@@ -1483,7 +1764,8 @@
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
       stripCandidatePrefix: stripCandidatePrefix,
-      ensureCandidatePrefix: ensureCandidatePrefix
+      ensureCandidatePrefix: ensureCandidatePrefix,
+      classifyCandidate: classifyCandidate
     };
   }
 })(typeof window !== "undefined" ? window : globalThis);

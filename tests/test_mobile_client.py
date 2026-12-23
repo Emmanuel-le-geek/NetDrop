@@ -205,13 +205,13 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "1.5.0"' in app_js
+    assert 'APP_VERSION = "1.5.1"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
     cap_cfg = json.loads((ROOT / "capacitor.config.json").read_text(encoding="utf-8"))
     assert cap_cfg["appId"] == "com.netdrop.app"
     assert cap_cfg["appName"] == "NetDrop"
     assert cap_cfg["webDir"] == "web-mobile"
-    print("[PASS] Mobile version (1.5.0) & Capacitor config verified")
+    print("[PASS] Mobile version (1.5.1) & Capacitor config verified")
 
 
 if __name__ == "__main__":

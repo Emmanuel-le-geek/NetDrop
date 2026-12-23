@@ -50,6 +50,29 @@ $issContent = Get-Content -Path $IssPath -Raw -Encoding UTF8
 $issUpdated = [regex]::Replace($issContent, '#define AppVersion\s+"[^"]+"', "#define AppVersion `"$Version`"", 1)
 [System.IO.File]::WriteAllText($IssPath, $issUpdated, [System.Text.UTF8Encoding]::new($false))
 
+# Synchroniser également la version mobile Android (web-mobile/app.js + android/app/build.gradle + package.json)
+$MobileJs = Join-Path $Root "web-mobile\app.js"
+if (Test-Path $MobileJs) {
+    $mjContent = Get-Content -Path $MobileJs -Raw -Encoding UTF8
+    $mjUpdated = [regex]::Replace($mjContent, 'var APP_VERSION\s*=\s*"[^"]+";', "var APP_VERSION = `"$Version`";", 1)
+    [System.IO.File]::WriteAllText($MobileJs, $mjUpdated, [System.Text.UTF8Encoding]::new($false))
+}
+$GradlePath = Join-Path $Root "android\app\build.gradle"
+if (Test-Path $GradlePath) {
+    $vParts = $Version.Split(".")
+    $vCode = ([int]$vParts[0] * 100) + ([int]$vParts[1] * 10) + [int]$vParts[2]
+    $grContent = Get-Content -Path $GradlePath -Raw -Encoding UTF8
+    $grContent = [regex]::Replace($grContent, 'versionCode\s+\d+', "versionCode $vCode", 1)
+    $grContent = [regex]::Replace($grContent, 'versionName\s+"[^"]+"', "versionName `"$Version`"", 1)
+    [System.IO.File]::WriteAllText($GradlePath, $grContent, [System.Text.UTF8Encoding]::new($false))
+}
+$PkgJson = Join-Path $Root "package.json"
+if (Test-Path $PkgJson) {
+    $pjContent = Get-Content -Path $PkgJson -Raw -Encoding UTF8
+    $pjUpdated = [regex]::Replace($pjContent, '"version"\s*:\s*"[^"]+"', "`"version`": `"$Version`"", 1)
+    [System.IO.File]::WriteAllText($PkgJson, $pjUpdated, [System.Text.UTF8Encoding]::new($false))
+}
+
 # Vérification anti-boucle : le tag vX.Y.Z doit correspondre exactement à APP_VERSION
 $verifyApp = Get-Content -Path $AppPy -Raw -Encoding UTF8
 if ($verifyApp -notmatch "APP_VERSION\s*=\s*`"$([regex]::Escape($Version))`"") {

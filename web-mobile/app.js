@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.5.0";
+  var APP_VERSION = "1.5.1";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -151,6 +151,12 @@
   var sendPeersList = document.getElementById("send-peers-list");
   var btnSend = document.getElementById("btn-send");
   var transfersList = document.getElementById("transfers-list");
+  var diagConsole = document.getElementById("diag-console");
+  var btnDiagToggle = document.getElementById("btn-diag-toggle");
+  var btnDiagCopy = document.getElementById("btn-diag-copy");
+  var btnDiagClear = document.getElementById("btn-diag-clear");
+  var diagLogs = [];
+  var diagExpanded = false;
 
   var myDeviceIdEl = document.getElementById("my-device-id");
   var btnCopyId = document.getElementById("btn-copy-id");
@@ -220,8 +226,77 @@
     onEvent: handleEngineEvent
   });
 
+  function formatClock(ts) {
+    var d = new Date(ts || Date.now());
+    return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2) + ":" + ("0" + d.getSeconds()).slice(-2);
+  }
+
+  function renderDiagLogs() {
+    if (!diagConsole) return;
+    if (!diagLogs.length) {
+      diagConsole.innerHTML = '<div class="empty-state">Aucun événement enregistré.</div>';
+      return;
+    }
+    diagConsole.innerHTML = diagLogs
+      .map(function (entry) {
+        var cls = "diag-line diag-" + (entry.level === "error" ? "error" : entry.level === "warn" ? "warn" : "info");
+        return '<div class="' + cls + '">[' + formatClock(entry.ts) + "] " + escapeHtml(entry.message) + "</div>";
+      })
+      .join("");
+    diagConsole.scrollTop = diagConsole.scrollHeight;
+  }
+
+  function pushDiagLog(level, message, ts) {
+    diagLogs.push({ level: level || "info", message: String(message || ""), ts: ts || Date.now() });
+    if (diagLogs.length > 150) diagLogs.shift();
+    renderDiagLogs();
+    if (level === "error" && !diagExpanded && diagConsole) {
+      diagExpanded = true;
+      diagConsole.classList.remove("hidden");
+      if (btnDiagToggle) btnDiagToggle.textContent = "Masquer";
+    }
+  }
+
+  if (btnDiagToggle) {
+    btnDiagToggle.addEventListener("click", function () {
+      diagExpanded = !diagExpanded;
+      diagConsole.classList.toggle("hidden", !diagExpanded);
+      btnDiagToggle.textContent = diagExpanded ? "Masquer" : "Afficher";
+    });
+  }
+  if (btnDiagClear) {
+    btnDiagClear.addEventListener("click", function () {
+      diagLogs = [];
+      renderDiagLogs();
+    });
+  }
+  if (btnDiagCopy) {
+    btnDiagCopy.addEventListener("click", function () {
+      var text = diagLogs
+        .map(function (e) { return "[" + formatClock(e.ts) + "] [" + e.level.toUpperCase() + "] " + e.message; })
+        .join("\n");
+      if (!text) {
+        showToast("Aucun log à copier.");
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          function () { showToast("Logs copiés ✓"); },
+          function () { showToast("Copie impossible."); }
+        );
+      } else {
+        showToast("Copie non supportée.");
+      }
+    });
+  }
+
   function handleEngineEvent(ev) {
     if (!ev) return;
+
+    if (ev.type === "diag_log") {
+      pushDiagLog(ev.level, ev.message, ev.timestamp);
+      return;
+    }
 
     if (ev.type === "signaling_status") {
       sigDot.className = "dot";
@@ -466,6 +541,7 @@
 
       var card = document.createElement("div");
       card.className = "transfer-card";
+      var metaCls = t.status === "failed" || t.error ? ' class="transfer-error"' : "";
       card.innerHTML =
         '<div class="transfer-top">' +
           '<div class="transfer-title">' + arrow + " " + escapeHtml(t.item_name) + " → " + escapeHtml(t.peer_name) + "</div>" +
@@ -475,7 +551,7 @@
         "</div>" +
         '<div class="progress-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
         '<div class="transfer-meta">' +
-          "<span>" + escapeHtml(label) + "</span>" +
+          "<span" + metaCls + ">" + escapeHtml(label) + "</span>" +
           "<span>" + formatBytes(t.transferred_bytes) + " / " + formatBytes(t.total_bytes) + "</span>" +
         "</div>";
 
