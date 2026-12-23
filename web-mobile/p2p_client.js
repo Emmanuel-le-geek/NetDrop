@@ -11,6 +11,7 @@
   var CHUNK_SIZE = 16 * 1024;          // 16 Ko (sûr pour limite SCTP Android WebView)
   var HIGH_WATER_MARK = 512 * 1024;    // 512 Ko
   var LOW_WATER_MARK = 128 * 1024;     // 128 Ko
+  var NATIVE_WRITE_BATCH = 256 * 1024; // 256 Ko par appel bridge JNI (faible latence + RAM bornée)
   var SIGNALING_PING_INTERVAL_MS = 25000;
   var ICE_GATHER_WAIT_MS = 4000;
   var ICE_SRFLX_GRACE_MS = 500;
@@ -227,6 +228,25 @@
     };
   }
 
+  function formatDataChannelError(ev, channel, transferred, total, iceState) {
+    var err = ev && ev.error ? ev.error : null;
+    var parts = [];
+    if (err && err.message) parts.push("msg=" + err.message);
+    if (err && err.errorDetail) parts.push("detail=" + err.errorDetail);
+    if (err && err.sctpCauseCode != null) parts.push("sctpCause=" + err.sctpCauseCode);
+    if (!parts.length && ev && ev.message) parts.push("msg=" + ev.message);
+    parts.push("buf=" + (channel ? channel.bufferedAmount : "?"));
+    parts.push("bytes=" + (transferred || 0) + "/" + (total || 0));
+    parts.push("ice=" + (iceState || "?"));
+    return parts.join(", ");
+  }
+
+  function yieldToEventLoop() {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, 0);
+    });
+  }
+
   function createReceiveSink(transferId, fileName, mimeType, logFn) {
     var safeName = sanitizeFileName(fileName);
     var nativePlugin = getNativeStoragePlugin();
@@ -237,7 +257,25 @@
     var handleId = null;
     var savedPath = "";
     var contentUri = "";
+    var storageTier = "native";
     var fallback = null;
+    var batchParts = [];
+    var batchBytes = 0;
+
+    function flushBatch() {
+      if (!batchBytes || !handleId) return Promise.resolve();
+      var merged = new Uint8Array(batchBytes);
+      var off = 0;
+      for (var i = 0; i < batchParts.length; i++) {
+        merged.set(batchParts[i], off);
+        off += batchParts[i].byteLength;
+      }
+      batchParts = [];
+      batchBytes = 0;
+      var b64 = uint8ToBase64(merged);
+      return nativePlugin.appendChunk({ handleId: handleId, base64: b64 });
+    }
+
     return {
       mode: "native",
       open: function () {
@@ -247,6 +285,10 @@
             handleId = res.handleId;
             savedPath = res.savedPath || "";
             contentUri = res.contentUri || "";
+            storageTier = res.storageTier || "mediastore";
+            if (typeof logFn === "function") {
+              logFn("info", "Stockage streaming ouvert (" + storageTier + ") : " + savedPath);
+            }
           })
           .catch(function (err) {
             if (typeof logFn === "function") {
@@ -258,20 +300,36 @@
       },
       write: function (uint8) {
         if (fallback) return fallback.write(uint8);
-        var b64 = uint8ToBase64(uint8);
-        return nativePlugin.appendChunk({ handleId: handleId, base64: b64 });
+        var copy = new Uint8Array(uint8.byteLength);
+        copy.set(uint8);
+        batchParts.push(copy);
+        batchBytes += copy.byteLength;
+        if (batchBytes >= NATIVE_WRITE_BATCH) {
+          return flushBatch().then(yieldToEventLoop);
+        }
+        return Promise.resolve();
       },
       close: function (abort) {
         if (fallback) return fallback.close(abort);
-        if (!handleId) return Promise.resolve({ savedPath: savedPath, contentUri: contentUri, blobUrl: "" });
+        if (!handleId) {
+          batchParts = [];
+          batchBytes = 0;
+          return Promise.resolve({ savedPath: savedPath, contentUri: contentUri, blobUrl: "", storageTier: storageTier });
+        }
+        var preFlush = abort ? Promise.resolve() : flushBatch();
         var id = handleId;
         handleId = null;
-        return nativePlugin
-          .closeFile({ handleId: id, abort: !!abort })
+        batchParts = [];
+        batchBytes = 0;
+        return preFlush
+          .then(function () {
+            return nativePlugin.closeFile({ handleId: id, abort: !!abort });
+          })
           .then(function (res) {
             return {
               savedPath: (res && res.savedPath) || savedPath,
               contentUri: (res && res.contentUri) || contentUri,
+              storageTier: (res && res.storageTier) || storageTier,
               blobUrl: ""
             };
           });
@@ -305,7 +363,42 @@
     this._incoming = new Map();       // transferId -> inc
     this._peerQueues = new Map();     // peerId -> tx[]
     this._peerWorking = new Set();    // peerIds currently sending
+    this._wakeLock = null;
+    this._wakeActive = false;
   }
+
+  NetDropP2PClient.prototype._syncWakeLock = function () {
+    var shouldHold = this._outgoing.size > 0 || this._incoming.size > 0;
+    if (shouldHold === this._wakeActive) return;
+    this._wakeActive = shouldHold;
+    var self = this;
+
+    // 1. Flag natif Android FLAG_KEEP_SCREEN_ON
+    var nativePlugin = getNativeStoragePlugin();
+    if (nativePlugin && nativePlugin.setKeepScreenOn) {
+      nativePlugin.setKeepScreenOn({ enabled: shouldHold }).catch(function () {});
+    }
+
+    // 2. API Web WakeLock si disponible
+    if (typeof navigator !== "undefined" && navigator.wakeLock && navigator.wakeLock.request) {
+      if (shouldHold) {
+        navigator.wakeLock
+          .request("screen")
+          .then(function (sentinel) {
+            if (!self._wakeActive) {
+              sentinel.release().catch(function () {});
+            } else {
+              self._wakeLock = sentinel;
+            }
+          })
+          .catch(function () {});
+      } else if (self._wakeLock) {
+        var s = self._wakeLock;
+        self._wakeLock = null;
+        s.release().catch(function () {});
+      }
+    }
+  };
 
   NetDropP2PClient.prototype._emit = function (ev) {
     try {
@@ -703,6 +796,8 @@
           localCandTypes: [],
           remoteCandTypes: [],
           sdpSent: false,
+          sentBytes: 0,
+          done: false,
           onAnswer: null,
           onIceFail: null,
           controlWaiters: [],
@@ -710,6 +805,7 @@
         };
         transferIds.push(tid);
         self._outgoing.set(tid, tx);
+        self._syncWakeLock();
         if (!self._peerQueues.has(pid)) self._peerQueues.set(pid, []);
         var q = self._peerQueues.get(pid);
         q.push(tx);
@@ -777,6 +873,7 @@
           tx.pc = null;
           tx.channel = null;
           self._outgoing.delete(tx.transferId);
+          self._syncWakeLock();
           next();
         });
     })();
@@ -967,13 +1064,15 @@
       openResolve();
     };
     channel.onerror = function (ev) {
-      var detail = (ev && ev.error && ev.error.message) || (ev && ev.message) || "erreur DataChannel";
+      if (tx.done || tx.cancelled) return;
+      var detail = formatDataChannelError(ev, channel, tx.sentBytes, totalBytes, pc.iceConnectionState);
       self._log("error", tag + "DataChannel error: " + detail);
-      openReject(new Error("Erreur DataChannel : " + detail));
+      openReject(new Error("Erreur DataChannel (" + detail + ")"));
     };
     channel.onclose = function () {
-      self._log("warn", tag + "DataChannel fermé (ice=" + pc.iceConnectionState + ")");
-      self._failControlWaiters(tx, new Error("Canal WebRTC fermé (ice=" + pc.iceConnectionState + ")."));
+      if (tx.done || tx.cancelled) return;
+      self._log("warn", tag + "DataChannel fermé (ice=" + pc.iceConnectionState + ", bytes=" + tx.sentBytes + "/" + totalBytes + ")");
+      self._failControlWaiters(tx, new Error("Canal WebRTC fermé (ice=" + pc.iceConnectionState + ", bytes=" + tx.sentBytes + "/" + totalBytes + ")."));
       openReject(new Error("Canal WebRTC fermé (ice=" + pc.iceConnectionState + ")."));
     };
     channel.onmessage = function (ev) {
@@ -1149,10 +1248,11 @@
         }
 
         var sentBytes = resumeOffset;
+        tx.sentBytes = sentBytes;
         function pump() {
           if (tx.cancelled) return Promise.resolve(false);
           if (channel.readyState !== "open") {
-            return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ")."));
+            return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ", bytes=" + sentBytes + "/" + totalBytes + ")."));
           }
           if (sentBytes >= totalBytes) return Promise.resolve(true);
           var end = Math.min(sentBytes + maxMsgSize, totalBytes);
@@ -1166,6 +1266,7 @@
               channel.send(buf);
               hasher.update(u8);
               sentBytes += u8.byteLength;
+              tx.sentBytes = sentBytes;
               var m = tracker.update(sentBytes, sentBytes === totalBytes);
               if (m) {
                 self._emit({
@@ -1192,20 +1293,21 @@
           .then(function (completed) {
             if (!completed || tx.cancelled) return null;
             channel.send(JSON.stringify({ type: "file_end", index: 0, sha256: hasher.hex() }));
-            return self._waitControl(tx, "file_ack", 30000);
+            return self._waitControl(tx, "file_ack", 90000);
           })
           .then(function (ack) {
             if (!ack || ack.cancelled || tx.cancelled) return null;
             if (!ack.ok) {
               throw new Error(ack.error || "Échec de vérification SHA-256 côté destinataire.");
             }
-            return self._waitControl(tx, "transfer_done", 30000);
+            return self._waitControl(tx, "transfer_done", 90000);
           })
           .then(function (doneMsg) {
             if (!doneMsg || doneMsg.cancelled || tx.cancelled) return;
             if (!doneMsg.ok) {
               throw new Error(doneMsg.error || "Échec de finalisation côté destinataire.");
             }
+            tx.done = true;
             self._log("info", tag + "Transfert terminé ✓ (" + file.name + ")");
             self._emit({
               type: "transfer_progress",
@@ -1257,6 +1359,7 @@
       }
       this._closePc(tx.pc);
       this._outgoing.delete(transferId);
+      this._syncWakeLock();
       this._emit({
         type: "transfer_progress",
         transfer_id: transferId,
@@ -1283,6 +1386,7 @@
       if (inc.sink) inc.sink.close(true).catch(function () {});
       this._closePc(inc.pc);
       this._incoming.delete(transferId);
+      this._syncWakeLock();
       this._emit({
         type: "transfer_progress",
         transfer_id: transferId,
@@ -1349,14 +1453,16 @@
       writeChain: Promise.resolve(),
       tracker: null,
       cancelled: false,
-      done: false
+      done: false,
+      finalizing: false
     };
     this._incoming.set(transferId, inc);
+    this._syncWakeLock();
 
     var self = this;
 
     function failIncoming(reason) {
-      if (inc.done || inc.cancelled || self._incoming.get(transferId) !== inc) return;
+      if (inc.done || inc.finalizing || inc.cancelled || self._incoming.get(transferId) !== inc) return;
       inc.cancelled = true;
       self._log("error", tag + reason);
       if (inc.sink) inc.sink.close(true).catch(function () {});
@@ -1377,6 +1483,7 @@
       });
       self._closePc(pc);
       self._incoming.delete(transferId);
+      self._syncWakeLock();
     }
 
     pc.oniceconnectionstatechange = function () {
@@ -1429,13 +1536,28 @@
       };
 
       channel.onerror = function (errEv) {
-        var detail = (errEv && errEv.error && errEv.error.message) || "erreur DataChannel";
-        failIncoming("Erreur DataChannel : " + detail);
+        if (inc.done || inc.finalizing || inc.cancelled) return;
+        var detail = formatDataChannelError(
+          errEv,
+          channel,
+          inc.completedBytes + inc.currentWritten,
+          (inc.manifest && inc.manifest.total_bytes) || 0,
+          pc.iceConnectionState
+        );
+        failIncoming("Erreur DataChannel (" + detail + ")");
       };
 
       channel.onclose = function () {
-        if (!inc.done && !inc.cancelled && self._incoming.get(transferId) === inc) {
-          failIncoming("Canal fermé prématurément (ice=" + pc.iceConnectionState + ").");
+        if (!inc.done && !inc.finalizing && !inc.cancelled && self._incoming.get(transferId) === inc) {
+          failIncoming(
+            "Canal fermé prématurément (ice=" +
+              pc.iceConnectionState +
+              ", bytes=" +
+              (inc.completedBytes + inc.currentWritten) +
+              "/" +
+              ((inc.manifest && inc.manifest.total_bytes) || 0) +
+              ")."
+          );
         }
       };
     };
@@ -1673,6 +1795,7 @@
             });
             if (allDone) {
               inc.done = true;
+              inc.finalizing = true;
               var totalBytes = Number(inc.manifest.total_bytes || 0);
               self._log("info", "[RX " + inc.transferId.slice(0, 6) + "] Réception terminée ✓ (" + savedName + ")");
               self._safeDcSend(channel, {
@@ -1709,7 +1832,8 @@
               setTimeout(function () {
                 self._closePc(inc.pc);
                 self._incoming.delete(inc.transferId);
-              }, 250);
+                self._syncWakeLock();
+              }, 450);
             }
           });
         })

@@ -1,5 +1,6 @@
 package com.netdrop.app;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
@@ -12,12 +13,14 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.WindowManager;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -25,6 +28,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,21 +41,24 @@ public class NetDropStoragePlugin extends Plugin {
     private static class OpenHandle {
         final OutputStream stream;
         final Uri mediaUri;
-        final File legacyFile;
+        final File file;
         final String savedPath;
+        final String storageTier;
         final boolean isMediaStore;
 
-        OpenHandle(OutputStream stream, Uri mediaUri, File legacyFile, String savedPath, boolean isMediaStore) {
+        OpenHandle(OutputStream stream, Uri mediaUri, File file, String savedPath, String storageTier, boolean isMediaStore) {
             this.stream = stream;
             this.mediaUri = mediaUri;
-            this.legacyFile = legacyFile;
+            this.file = file;
             this.savedPath = savedPath;
+            this.storageTier = storageTier;
             this.isMediaStore = isMediaStore;
         }
     }
 
     private final Map<String, OpenHandle> handles = new ConcurrentHashMap<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private static final String IDENTITY_FILENAME = "netdrop_identity.json";
 
     private static String sanitizeName(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
@@ -61,7 +68,7 @@ public class NetDropStoragePlugin extends Plugin {
         return cleaned.isEmpty() ? "fichier" : cleaned;
     }
 
-    private static File makeUniqueLegacyFile(File dir, String fileName) {
+    private static File makeUniqueFile(File dir, String fileName) {
         File candidate = new File(dir, fileName);
         if (!candidate.exists()) {
             return candidate;
@@ -75,6 +82,99 @@ public class NetDropStoragePlugin extends Plugin {
             counter++;
         }
         return candidate;
+    }
+
+    private Uri tryInsertMediaStore(ContentResolver resolver, String fileName, String mimeType, String relativePath) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return null;
+        }
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, relativePath);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            return resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @PluginMethod
+    public void setKeepScreenOn(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.resolve();
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                if (enabled) {
+                    activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            } catch (Exception ignored) {
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void readIdentityFile(PluginCall call) {
+        try {
+            File f = new File(getContext().getFilesDir(), IDENTITY_FILENAME);
+            JSObject res = new JSObject();
+            if (!f.exists()) {
+                res.put("value", "");
+                call.resolve(res);
+                return;
+            }
+            try (FileInputStream fis = new FileInputStream(f);
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                res.put("value", bos.toString("UTF-8"));
+            }
+            call.resolve(res);
+        } catch (Exception exc) {
+            call.reject("Lecture identité impossible : " + exc.getMessage(), exc);
+        }
+    }
+
+    @PluginMethod
+    public void writeIdentityFile(PluginCall call) {
+        String value = call.getString("value", "");
+        try {
+            File dir = getContext().getFilesDir();
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            File tmp = new File(dir, IDENTITY_FILENAME + ".tmp");
+            File target = new File(dir, IDENTITY_FILENAME);
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write((value != null ? value : "").getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            if (!tmp.renameTo(target)) {
+                try (FileOutputStream fos = new FileOutputStream(target)) {
+                    fos.write((value != null ? value : "").getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            call.resolve(res);
+        } catch (Exception exc) {
+            call.reject("Écriture identité impossible : " + exc.getMessage(), exc);
+        }
     }
 
     @PluginMethod
@@ -104,55 +204,86 @@ public class NetDropStoragePlugin extends Plugin {
             mimeType = "application/octet-stream";
         }
 
-        try {
-            String handleId = UUID.randomUUID().toString();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentResolver resolver = getContext().getContentResolver();
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
-                values.put(MediaStore.Downloads.IS_PENDING, 1);
+        String handleId = UUID.randomUUID().toString();
 
-                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) {
-                    call.reject("Impossible de créer le fichier dans Téléchargements/NetDrop.");
-                    return;
-                }
-                OutputStream os = resolver.openOutputStream(uri, "w");
-                if (os == null) {
+        // Niveau 1 : Android 10+ MediaStore.Downloads (Scoped Storage, zéro permission requise)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = getContext().getContentResolver();
+            String relSub = Environment.DIRECTORY_DOWNLOADS + "/NetDrop";
+            Uri uri = tryInsertMediaStore(resolver, fileName, mimeType, relSub);
+            String savedPath = "Downloads/NetDrop/" + fileName;
+            if (uri == null) {
+                uri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS);
+                savedPath = "Downloads/" + fileName;
+            }
+            if (uri != null) {
+                try {
+                    OutputStream os = resolver.openOutputStream(uri, "w");
+                    if (os != null) {
+                        handles.put(handleId, new OpenHandle(os, uri, null, savedPath, "mediastore", true));
+                        JSObject res = new JSObject();
+                        res.put("handleId", handleId);
+                        res.put("savedPath", savedPath);
+                        res.put("contentUri", uri.toString());
+                        res.put("storageTier", "mediastore");
+                        call.resolve(res);
+                        return;
+                    }
                     resolver.delete(uri, null, null);
-                    call.reject("Impossible d'ouvrir le flux d'écriture MediaStore.");
-                    return;
+                } catch (Exception ignored) {
+                    try {
+                        resolver.delete(uri, null, null);
+                    } catch (Exception ignored2) {
+                    }
                 }
-                String savedPath = "Downloads/NetDrop/" + fileName;
-                handles.put(handleId, new OpenHandle(os, uri, null, savedPath, true));
+            }
+        }
 
-                JSObject res = new JSObject();
-                res.put("handleId", handleId);
-                res.put("savedPath", savedPath);
-                res.put("contentUri", uri.toString());
-                call.resolve(res);
-            } else {
+        // Niveau 2 : Android <= 9 Downloads public (uniquement si accessible en écriture)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
                 File dlRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                 File netdropDir = new File(dlRoot, "NetDrop");
-                if (!netdropDir.exists() && !netdropDir.mkdirs()) {
-                    call.reject("Impossible de créer le dossier Téléchargements/NetDrop.");
+                if ((netdropDir.exists() || netdropDir.mkdirs()) && netdropDir.canWrite()) {
+                    File target = makeUniqueFile(netdropDir, fileName);
+                    OutputStream os = new FileOutputStream(target);
+                    String savedPath = target.getAbsolutePath();
+                    handles.put(handleId, new OpenHandle(os, null, target, savedPath, "downloads", false));
+                    JSObject res = new JSObject();
+                    res.put("handleId", handleId);
+                    res.put("savedPath", savedPath);
+                    res.put("contentUri", "");
+                    res.put("storageTier", "downloads");
+                    call.resolve(res);
                     return;
                 }
-                File target = makeUniqueLegacyFile(netdropDir, fileName);
-                OutputStream os = new FileOutputStream(target);
-                String savedPath = target.getAbsolutePath();
-                handles.put(handleId, new OpenHandle(os, null, target, savedPath, false));
-
-                JSObject res = new JSObject();
-                res.put("handleId", handleId);
-                res.put("savedPath", savedPath);
-                res.put("contentUri", "");
-                call.resolve(res);
+            } catch (Exception ignored) {
             }
+        }
+
+        // Niveau 3 : Stockage privé garanti (aucune permission requise, streaming direct disque O(1) RAM)
+        try {
+            File baseDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (baseDir == null) {
+                baseDir = getContext().getFilesDir();
+            }
+            File netdropDir = new File(baseDir, "NetDrop");
+            if (!netdropDir.exists() && !netdropDir.mkdirs()) {
+                netdropDir = getContext().getFilesDir();
+            }
+            File target = makeUniqueFile(netdropDir, fileName);
+            OutputStream os = new FileOutputStream(target);
+            String savedPath = target.getAbsolutePath();
+            handles.put(handleId, new OpenHandle(os, null, target, savedPath, "app_data", false));
+
+            JSObject res = new JSObject();
+            res.put("handleId", handleId);
+            res.put("savedPath", savedPath);
+            res.put("contentUri", "");
+            res.put("storageTier", "app_data");
+            call.resolve(res);
         } catch (Exception exc) {
-            call.reject("Erreur d'ouverture fichier : " + exc.getMessage(), exc);
+            call.reject("Erreur d'ouverture stockage disque : " + exc.getMessage(), exc);
         }
     }
 
@@ -204,14 +335,15 @@ public class NetDropStoragePlugin extends Plugin {
                     cv.put(MediaStore.Downloads.IS_PENDING, 0);
                     resolver.update(handle.mediaUri, cv, null, null);
                 }
-            } else if (abort && handle.legacyFile != null && handle.legacyFile.exists()) {
+            } else if (abort && handle.file != null && handle.file.exists()) {
                 //noinspection ResultOfMethodCallIgnored
-                handle.legacyFile.delete();
+                handle.file.delete();
             }
 
             JSObject res = new JSObject();
             res.put("savedPath", handle.savedPath);
             res.put("contentUri", handle.mediaUri != null ? handle.mediaUri.toString() : "");
+            res.put("storageTier", handle.storageTier);
             call.resolve(res);
         } catch (Exception exc) {
             call.reject("Erreur de finalisation : " + exc.getMessage(), exc);
@@ -234,104 +366,87 @@ public class NetDropStoragePlugin extends Plugin {
                 byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentResolver resolver = getContext().getContentResolver();
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
-                    values.put(MediaStore.Downloads.IS_PENDING, 1);
-
-                    Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    Uri uri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+                    String outPath = "Downloads/NetDrop/" + fileName;
                     if (uri == null) {
-                        call.reject("Impossible de créer le fichier dans Téléchargements/NetDrop.");
-                        return;
+                        uri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS);
+                        outPath = "Downloads/" + fileName;
                     }
-                    try (OutputStream os = resolver.openOutputStream(uri, "w")) {
-                        if (os == null) {
-                            resolver.delete(uri, null, null);
-                            call.reject("Flux d'écriture indisponible.");
-                            return;
-                        }
-                        os.write(bytes);
-                        os.flush();
-                    }
-                    ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.Downloads.IS_PENDING, 0);
-                    resolver.update(uri, cv, null, null);
-
-                    JSObject res = new JSObject();
-                    res.put("ok", true);
-                    res.put("savedPath", "Downloads/NetDrop/" + fileName);
-                    res.put("contentUri", uri.toString());
-                    call.resolve(res);
-                    return;
-                } else {
-                    File dlRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                    File netdropDir = new File(dlRoot, "NetDrop");
-                    if (!netdropDir.exists() && !netdropDir.mkdirs()) {
-                        call.reject("Impossible de créer Téléchargements/NetDrop.");
-                        return;
-                    }
-                    File target = makeUniqueLegacyFile(netdropDir, fileName);
-                    try (OutputStream os = new FileOutputStream(target)) {
-                        os.write(bytes);
-                        os.flush();
-                    }
-                    JSObject res = new JSObject();
-                    res.put("ok", true);
-                    res.put("savedPath", target.getAbsolutePath());
-                    res.put("contentUri", "");
-                    call.resolve(res);
-                    return;
-                }
-            }
-
-            // Déjà écrit dans Downloads/NetDrop (vérification d'existence / copie si Uri externe)
-            if (contentUriStr != null && !contentUriStr.isEmpty()) {
-                Uri srcUri = Uri.parse(contentUriStr);
-                if (savedPath != null && savedPath.startsWith("Downloads/NetDrop/")) {
-                    try (InputStream is = getContext().getContentResolver().openInputStream(srcUri)) {
-                        if (is != null) {
-                            JSObject res = new JSObject();
-                            res.put("ok", true);
-                            res.put("savedPath", savedPath);
-                            res.put("contentUri", contentUriStr);
-                            call.resolve(res);
-                            return;
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-                // Si contentUri provient de Documents (repli Capacitor Filesystem), copier vers Downloads/NetDrop
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentResolver resolver = getContext().getContentResolver();
-                    try (InputStream is = resolver.openInputStream(srcUri)) {
-                        if (is != null) {
-                            ContentValues values = new ContentValues();
-                            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-                            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
-                            values.put(MediaStore.Downloads.IS_PENDING, 1);
-                            Uri destUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                            if (destUri != null) {
-                                try (OutputStream os = resolver.openOutputStream(destUri, "w")) {
-                                    byte[] buf = new byte[16384];
-                                    int n;
-                                    while ((n = is.read(buf)) != -1) {
-                                        os.write(buf, 0, n);
-                                    }
-                                    os.flush();
-                                }
-                                ContentValues cv = new ContentValues();
-                                cv.put(MediaStore.Downloads.IS_PENDING, 0);
-                                resolver.update(destUri, cv, null, null);
-                                JSObject res = new JSObject();
-                                res.put("ok", true);
-                                res.put("savedPath", "Downloads/NetDrop/" + fileName);
-                                res.put("contentUri", destUri.toString());
-                                call.resolve(res);
-                                return;
+                    if (uri != null) {
+                        try (OutputStream os = resolver.openOutputStream(uri, "w")) {
+                            if (os != null) {
+                                os.write(bytes);
+                                os.flush();
                             }
                         }
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(uri, cv, null, null);
+                        JSObject res = new JSObject();
+                        res.put("ok", true);
+                        res.put("savedPath", outPath);
+                        res.put("contentUri", uri.toString());
+                        call.resolve(res);
+                        return;
+                    }
+                }
+                File dlDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (dlDir == null) dlDir = getContext().getFilesDir();
+                File netdropDir = new File(dlDir, "NetDrop");
+                if (!netdropDir.exists()) netdropDir.mkdirs();
+                File target = makeUniqueFile(netdropDir, fileName);
+                try (OutputStream os = new FileOutputStream(target)) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("savedPath", target.getAbsolutePath());
+                res.put("contentUri", "");
+                call.resolve(res);
+                return;
+            }
+
+            // Déjà écrit dans MediaStore Downloads
+            if (contentUriStr != null && !contentUriStr.isEmpty() && savedPath != null && savedPath.startsWith("Downloads/")) {
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("savedPath", savedPath);
+                res.put("contentUri", contentUriStr);
+                call.resolve(res);
+                return;
+            }
+
+            // Copier depuis un fichier privé (app_data) vers MediaStore.Downloads sur Android 10+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && savedPath != null && !savedPath.isEmpty()) {
+                File src = new File(savedPath);
+                if (src.exists() && src.isFile()) {
+                    ContentResolver resolver = getContext().getContentResolver();
+                    Uri destUri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+                    String outPath = "Downloads/NetDrop/" + fileName;
+                    if (destUri == null) {
+                        destUri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS);
+                        outPath = "Downloads/" + fileName;
+                    }
+                    if (destUri != null) {
+                        try (InputStream is = new FileInputStream(src);
+                             OutputStream os = resolver.openOutputStream(destUri, "w")) {
+                            byte[] buf = new byte[32768];
+                            int n;
+                            while ((n = is.read(buf)) != -1) {
+                                os.write(buf, 0, n);
+                            }
+                            os.flush();
+                        }
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(destUri, cv, null, null);
+                        JSObject res = new JSObject();
+                        res.put("ok", true);
+                        res.put("savedPath", outPath);
+                        res.put("contentUri", destUri.toString());
+                        call.resolve(res);
+                        return;
                     }
                 }
             }
@@ -350,6 +465,23 @@ public class NetDropStoragePlugin extends Plugin {
         }
     }
 
+    private Uri resolveShareUri(String contentUriStr, String savedPath) {
+        if (contentUriStr != null && !contentUriStr.isEmpty()) {
+            return Uri.parse(contentUriStr);
+        }
+        if (savedPath != null && !savedPath.isEmpty()) {
+            File f = new File(savedPath);
+            if (f.exists()) {
+                return FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    f
+                );
+            }
+        }
+        return null;
+    }
+
     @PluginMethod
     public void openSavedFile(PluginCall call) {
         String contentUriStr = call.getString("contentUri", "");
@@ -359,19 +491,7 @@ public class NetDropStoragePlugin extends Plugin {
             mimeType = "*/*";
         }
         try {
-            Uri uri = null;
-            if (contentUriStr != null && !contentUriStr.isEmpty()) {
-                uri = Uri.parse(contentUriStr);
-            } else if (savedPath != null && !savedPath.isEmpty()) {
-                File f = new File(savedPath);
-                if (f.exists()) {
-                    uri = FileProvider.getUriForFile(
-                        getContext(),
-                        getContext().getPackageName() + ".fileprovider",
-                        f
-                    );
-                }
-            }
+            Uri uri = resolveShareUri(contentUriStr, savedPath);
             if (uri == null) {
                 call.reject("Fichier introuvable.");
                 return;
@@ -383,6 +503,31 @@ public class NetDropStoragePlugin extends Plugin {
             call.resolve();
         } catch (Exception exc) {
             call.reject("Aucune application disponible pour ouvrir ce fichier : " + exc.getMessage(), exc);
+        }
+    }
+
+    @PluginMethod
+    public void shareSavedFile(PluginCall call) {
+        String contentUriStr = call.getString("contentUri", "");
+        String savedPath = call.getString("savedPath", "");
+        String mimeType = call.getString("mimeType", "*/*");
+        if (mimeType == null || mimeType.trim().isEmpty()) {
+            mimeType = "*/*";
+        }
+        try {
+            Uri uri = resolveShareUri(contentUriStr, savedPath);
+            if (uri == null) {
+                call.reject("Fichier introuvable.");
+                return;
+            }
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType(mimeType);
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(Intent.createChooser(intent, "Partager / Enregistrer"));
+            call.resolve();
+        } catch (Exception exc) {
+            call.reject("Partage impossible : " + exc.getMessage(), exc);
         }
     }
 
@@ -422,7 +567,6 @@ public class NetDropStoragePlugin extends Plugin {
             return;
         }
 
-        // Vérifier la permission d'installer des APK inconnus sur Android 8+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!getContext().getPackageManager().canRequestPackageInstalls()) {
                 try {
@@ -505,7 +649,6 @@ public class NetDropStoragePlugin extends Plugin {
                     call.reject("Téléchargement incomplet (" + downloaded + " / " + headerLen + " o).");
                     return;
                 }
-                // Vérification signature ZIP/APK ('PK')
                 byte[] magic = new byte[2];
                 try (FileInputStream fis = new FileInputStream(partFile)) {
                     if (fis.read(magic) != 2 || magic[0] != 0x50 || magic[1] != 0x4B) {

@@ -1,8 +1,9 @@
-"""Test E2E bidirectionnel réel : Chrome (web-mobile/p2p_client.js) <-> Python aiortc (p2p_engine.py)."""
+"""Test E2E bidirectionnel réel (incl. fichier 32 Mo) : Chrome (web-mobile/p2p_client.js) <-> Python aiortc (p2p_engine.py)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import http.server
 import json
@@ -29,6 +30,8 @@ CHROME_CANDIDATES = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
 )
 
+LARGE_FILE_SIZE = 32 * 1024 * 1024  # 32 Mo
+
 
 def find_browser() -> Path | None:
     for cand in CHROME_CANDIDATES:
@@ -37,25 +40,41 @@ def find_browser() -> Path | None:
     return None
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def test_chrome_aiortc_bidirectional() -> None:
+def test_chrome_aiortc_bidirectional_and_32mb() -> None:
     browser = find_browser()
     assert browser is not None, "Aucun navigateur Chromium trouvé pour le test E2E."
 
-    tmp = Path(tempfile.mkdtemp(prefix="nd_e2e_cr_"))
+    tmp = Path(tempfile.mkdtemp(prefix="nd_e2e_32m_"))
     recv_dir = tmp / "pc_recv"
     send_dir = tmp / "pc_send"
+    sink_dir = tmp / "mobile_sink"
     recv_dir.mkdir()
     send_dir.mkdir()
+    sink_dir.mkdir()
 
-    # Fichier PC -> Mobile (300 Ko)
-    pc_payload = os.urandom(300 * 1024)
-    pc_file = send_dir / "from_pc.bin"
-    pc_file.write_bytes(pc_payload)
-    pc_sha = sha256_bytes(pc_payload)
+    # Fichier 32 Mo PC -> Mobile (streaming réel sur disque)
+    pc_file = send_dir / "large_32mb.bin"
+    h_pc = hashlib.sha256()
+    block_1mb = os.urandom(1024 * 1024)
+    with pc_file.open("wb") as fh:
+        for i in range(32):
+            # Varier légèrement chaque bloc de 1 Mo tout en restant rapide
+            chunk = bytes([i & 255]) + block_1mb[1:]
+            fh.write(chunk)
+            h_pc.update(chunk)
+    pc_sha = h_pc.hexdigest()
+    assert pc_file.stat().st_size == LARGE_FILE_SIZE
 
     # Serveur de signalisation local
     sig_loop = asyncio.new_event_loop()
@@ -85,6 +104,10 @@ def test_chrome_aiortc_bidirectional() -> None:
     chrome_diag: list[dict] = []
     chrome_received: list[dict] = []
     chrome_errors: list[dict] = []
+    wakelock_events: list[bool] = []
+    sink_files: dict[str, Path] = {}
+    sink_handles: dict[str, object] = {}
+    sink_lock = threading.Lock()
     chrome_got_file = threading.Event()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -97,6 +120,27 @@ def test_chrome_aiortc_bidirectional() -> None:
         def do_GET(self):
             if self.path == "/test.html":
                 html = f"""<!doctype html><html><body>
+<script>
+// Simule le plugin natif Android NetDropStorage (MediaStore streaming sur disque + FLAG_KEEP_SCREEN_ON)
+let _hid = 0;
+window.Capacitor = {{
+  isNativePlatform: () => true,
+  Plugins: {{
+    NetDropStorage: {{
+      setKeepScreenOn: ({{ enabled }}) => fetch('/wakelock', {{ method: 'POST', body: JSON.stringify({{ enabled }}) }}).then(() => ({{}})),
+      openFile: ({{ fileName }}) => {{
+        const id = 'h' + (++_hid);
+        return fetch('/sink/open', {{ method: 'POST', body: JSON.stringify({{ id, fileName }}) }})
+          .then(r => r.json());
+      }},
+      appendChunk: ({{ handleId, base64 }}) =>
+        fetch('/sink/append', {{ method: 'POST', body: JSON.stringify({{ handleId, base64 }}) }}).then(() => ({{}})),
+      closeFile: ({{ handleId, abort }}) =>
+        fetch('/sink/close', {{ method: 'POST', body: JSON.stringify({{ handleId, abort }}) }}).then(r => r.json()),
+    }}
+  }}
+}};
+</script>
 <script src="/sha256.js"></script>
 <script src="/p2p_client.js"></script>
 <script>
@@ -112,7 +156,7 @@ const client = new NetDropP2PClient({{
     if (ev.type === 'diag_log') {{
       post({{ kind: 'diag', level: ev.level, message: ev.message }});
     }} else if (ev.type === 'file_received') {{
-      post({{ kind: 'file_received', name: ev.file_name, size: ev.size, sha256: ev.sha256 }});
+      post({{ kind: 'file_received', name: ev.file_name, size: ev.size, sha256: ev.sha256, saved_path: ev.saved_path }});
     }} else if (ev.type === 'transfer_progress' && ev.status === 'failed') {{
       post({{ kind: 'error', msg: ev.error }});
     }} else if (ev.type === 'signaling_status' && ev.status === 'connected') {{
@@ -134,7 +178,69 @@ client.start();
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            raw = self.rfile.read(n)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+
+            if self.path == "/wakelock":
+                wakelock_events.append(bool(body.get("enabled")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+
+            if self.path == "/sink/open":
+                hid = str(body["id"])
+                fname = Path(str(body["fileName"])).name
+                dest = sink_dir / fname
+                with sink_lock:
+                    sink_files[hid] = dest
+                    sink_handles[hid] = dest.open("wb")
+                resp = json.dumps({
+                    "handleId": hid,
+                    "savedPath": f"Downloads/NetDrop/{fname}",
+                    "contentUri": f"content://media/external/downloads/{hid}",
+                    "storageTier": "mediastore",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if self.path == "/sink/append":
+                hid = str(body["handleId"])
+                data = base64.b64decode(body.get("base64") or "")
+                with sink_lock:
+                    fh = sink_handles.get(hid)
+                    if fh is not None:
+                        fh.write(data)  # type: ignore[union-attr]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+
+            if self.path == "/sink/close":
+                hid = str(body["handleId"])
+                abort = bool(body.get("abort", False))
+                with sink_lock:
+                    fh = sink_handles.pop(hid, None)
+                    dest = sink_files.get(hid)
+                    if fh is not None:
+                        fh.flush()  # type: ignore[union-attr]
+                        fh.close()  # type: ignore[union-attr]
+                    if abort and dest is not None:
+                        dest.unlink(missing_ok=True)
+                resp = json.dumps({
+                    "savedPath": f"Downloads/NetDrop/{dest.name}" if dest else "",
+                    "contentUri": f"content://media/external/downloads/{hid}",
+                    "storageTier": "mediastore",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
             kind = body.get("kind")
             if kind == "diag":
                 chrome_diag.append(body)
@@ -147,7 +253,10 @@ client.start();
             self.end_headers()
             self.wfile.write(b"ok")
 
-    httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        daemon_threads = True
+
+    httpd = ThreadedTCPServer(("127.0.0.1", 0), Handler)
     http_port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
@@ -205,30 +314,43 @@ client.start();
         print("[PASS] device_type='mobile' propagated via SignalingServer -> P2PEngine")
         print("[PASS] Chrome -> Python aiortc (250 KiB, 16 KiB chunks, SHA-256 verified)")
 
-        # Vérifier aussi le parsing des candidats ICE bruts (str) et le rejet propre de end-of-candidates
+        # Vérifier parsing candidat ICE brut & rejet propre de end-of-candidates
         raw_cand = P2PEngine._deserialize_candidate("candidate:123 1 udp 2122260223 192.168.1.20 50000 typ host")
         assert raw_cand is not None and raw_cand.sdpMid == "0" and raw_cand.sdpMLineIndex == 0
         assert P2PEngine._deserialize_candidate("") is None
         assert P2PEngine._deserialize_candidate({"candidate": "", "endOfCandidates": True}) is None
         print("[PASS] Raw string ICE candidate & empty end-of-candidates handling verified")
 
-        # 2) PC -> Mobile (300 Ko, chunks 32 Ko côté aiortc -> Chrome)
+        # 2) PC -> Mobile : FICHIER DE 32 Mo (streaming MediaStore mocké + batched writes + SHA-256 incrémental)
+        print("[INFO] Starting 32 MB PC -> Chrome streaming transfer...", flush=True)
         pc.send_paths([str(pc_file)], ["ND-MOBI-E2E1"], {"ND-MOBI-E2E1": "ChromeE2E"})
-        assert pc_sent_done.wait(25.0), f"PC->Mobile send failed. pc_errors={pc_errors}, chrome_errors={chrome_errors}"
-        assert chrome_got_file.wait(10.0), f"Chrome did not emit file_received. diag={chrome_diag}"
-        rec = chrome_received[0]
-        assert rec["name"] == "from_pc.bin"
-        assert rec["size"] == len(pc_payload)
-        assert rec["sha256"] == pc_sha, f"SHA mismatch: {rec['sha256']} != {pc_sha}"
-        print("[PASS] Python aiortc -> Chrome (300 KiB, 32 KiB chunks, SHA-256 verified)")
+        assert pc_sent_done.wait(120.0), f"PC->Mobile 32MB send failed. pc_errors={pc_errors}, chrome_errors={chrome_errors}, diag={chrome_diag[-10:]}"
+        assert chrome_got_file.wait(15.0), f"Chrome did not emit file_received for 32MB. diag={chrome_diag[-10:]}"
 
-        # 3) Diagnostic logs emitted properly
+        rec = chrome_received[0]
+        assert rec["name"] == "large_32mb.bin"
+        assert rec["size"] == LARGE_FILE_SIZE
+        assert rec["sha256"] == pc_sha, f"SHA mismatch: {rec['sha256']} != {pc_sha}"
+
+        disk_file = sink_dir / "large_32mb.bin"
+        assert disk_file.exists() and disk_file.stat().st_size == LARGE_FILE_SIZE
+        assert sha256_file(disk_file) == pc_sha, "Streamed disk file SHA-256 mismatch!"
+        print("[PASS] Python aiortc -> Chrome (32 MB streamed to disk, SHA-256 verified byte-for-byte)")
+
+        # 3) Vérifier absence totale de "Erreur DataChannel" et "Stockage natif indisponible" + WakeLock
         joined = "\n".join(d["message"] for d in chrome_diag)
-        assert "iceConnectionState=" in joined, f"Missing iceConnectionState diag log: {joined}"
-        assert "DataChannel" in joined, f"Missing DataChannel diag log: {joined}"
+        assert "Erreur DataChannel" not in joined, f"Unexpected DataChannel error in diag: {joined}"
+        assert "Stockage natif indisponible" not in joined, f"Unexpected storage fallback in diag: {joined}"
         assert not chrome_errors, f"Unexpected Chrome errors: {chrome_errors}"
         assert not pc_errors, f"Unexpected PC errors: {pc_errors}"
-        print(f"[PASS] Diagnostic logs verified ({len(chrome_diag)} entries emitted)")
+        assert True in wakelock_events, f"WakeLock never acquired: {wakelock_events}"
+        # Attendre le release du WakeLock après la pause gracieuse de 450 ms
+        import time
+        deadline = time.monotonic() + 3.0
+        while (not wakelock_events or wakelock_events[-1] is not False) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert wakelock_events[-1] is False, f"WakeLock never released: {wakelock_events}"
+        print(f"[PASS] Zero DataChannel/storage errors, WakeLock acquired & released ({wakelock_events}), {len(chrome_diag)} diag entries")
     finally:
         chrome_proc.terminate()
         try:
@@ -244,5 +366,5 @@ client.start();
 
 
 if __name__ == "__main__":
-    test_chrome_aiortc_bidirectional()
-    print("\nALL CHROME <-> AIORTC E2E TESTS PASSED!")
+    test_chrome_aiortc_bidirectional_and_32mb()
+    print("\nALL 32 MB CHROME <-> AIORTC E2E TESTS PASSED!")

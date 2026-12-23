@@ -2032,7 +2032,7 @@ class P2PEngine:
                     )
                 )
 
-                ack = await self._wait_control(tx, "file_ack", closed_event, timeout=30.0)
+                ack = await self._wait_control(tx, "file_ack", closed_event, timeout=90.0)
                 if ack is None:
                     return
                 if int(ack.get("index", -1)) != idx or not ack.get("ok"):
@@ -2044,12 +2044,14 @@ class P2PEngine:
                 tx.bytes_transferred = completed_bytes
                 resume_offset = 0
 
-            # Étape 4 : attendre la confirmation finale du destinataire
-            done_msg = await self._wait_control(tx, "transfer_done", closed_event, timeout=30.0)
+            # Étape 4 : attendre la confirmation finale du destinataire (timeout généreux pour flush disque mobile)
+            done_msg = await self._wait_control(tx, "transfer_done", closed_event, timeout=90.0)
             if done_msg is None:
                 return
             if not done_msg.get("ok"):
                 raise _FatalTransferError(done_msg.get("error") or "Échec de finalisation côté destinataire.")
+            # Petite pause gracieuse pour éviter un User-Initiated Abort côté WebView réceptrice
+            await asyncio.sleep(0.5)
         finally:
             ice_task.cancel()
             try:

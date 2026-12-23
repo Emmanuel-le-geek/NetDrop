@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.6.0";
+  var APP_VERSION = "1.6.1";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -58,37 +58,97 @@
     return m + "m " + ("0" + s).slice(-2) + "s";
   }
 
-  function loadConfig() {
-    var fallback = {
-      deviceId: generateDeviceId(),
-      deviceName: "Android",
-      signalingUrl: DEFAULT_SIGNALING_URL,
-      peers: []
+  function normalizeConfig(parsed) {
+    if (!parsed || typeof parsed !== "object") return null;
+    var id = String(parsed.deviceId || "").trim();
+    if (!id) return null;
+    return {
+      deviceId: id,
+      deviceName: parsed.deviceName || "Android",
+      signalingUrl: parsed.signalingUrl || DEFAULT_SIGNALING_URL,
+      peers: Array.isArray(parsed.peers) ? parsed.peers : []
     };
+  }
+
+  function loadConfigLocal() {
     try {
       var raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) {
-        saveConfig(fallback);
-        return fallback;
-      }
-      var parsed = JSON.parse(raw);
-      return {
-        deviceId: parsed.deviceId || generateDeviceId(),
-        deviceName: parsed.deviceName || "Android",
-        signalingUrl: parsed.signalingUrl || DEFAULT_SIGNALING_URL,
-        peers: Array.isArray(parsed.peers) ? parsed.peers : []
-      };
+      return raw ? normalizeConfig(JSON.parse(raw)) : null;
     } catch (_err) {
-      return fallback;
+      return null;
     }
   }
 
-  function saveConfig(cfg) {
+  function saveConfigLocal(cfg) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
     } catch (_err) {
       // ignore
     }
+  }
+
+  function saveConfig(cfg) {
+    var jsonStr = JSON.stringify(cfg);
+    saveConfigLocal(cfg);
+    try {
+      var prefs = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences;
+      if (prefs && prefs.set) {
+        prefs.set({ key: STORAGE_KEY, value: jsonStr }).catch(function () {});
+      }
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      var nativeStorage = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NetDropStorage;
+      if (nativeStorage && nativeStorage.writeIdentityFile) {
+        nativeStorage.writeIdentityFile({ value: jsonStr }).catch(function () {});
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  // Triple persistance : @capacitor/preferences -> fichier natif Directory.Data -> localStorage
+  function loadConfigAsync() {
+    var prefs = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences;
+    var nativeStorage = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NetDropStorage;
+
+    var p1 = prefs && prefs.get
+      ? prefs.get({ key: STORAGE_KEY })
+          .then(function (r) { return r && r.value ? normalizeConfig(JSON.parse(r.value)) : null; })
+          .catch(function () { return null; })
+      : Promise.resolve(null);
+
+    return p1.then(function (fromPrefs) {
+      if (fromPrefs) {
+        saveConfig(fromPrefs);
+        return fromPrefs;
+      }
+      var p2 = nativeStorage && nativeStorage.readIdentityFile
+        ? nativeStorage.readIdentityFile()
+            .then(function (r) { return r && r.value ? normalizeConfig(JSON.parse(r.value)) : null; })
+            .catch(function () { return null; })
+        : Promise.resolve(null);
+      return p2.then(function (fromFile) {
+        if (fromFile) {
+          saveConfig(fromFile);
+          return fromFile;
+        }
+        var fromLocal = loadConfigLocal();
+        if (fromLocal) {
+          saveConfig(fromLocal);
+          return fromLocal;
+        }
+        var created = {
+          deviceId: generateDeviceId(),
+          deviceName: "Android",
+          signalingUrl: DEFAULT_SIGNALING_URL,
+          peers: []
+        };
+        saveConfig(created);
+        return created;
+      });
+    });
   }
 
   function loadReceivedMeta() {
@@ -122,8 +182,13 @@
     }
   }
 
-  // État applicatif
-  var config = loadConfig();
+  // État applicatif (initialisé depuis Preferences -> Directory.Data -> localStorage)
+  var config = loadConfigLocal() || {
+    deviceId: "",
+    deviceName: "Android",
+    signalingUrl: DEFAULT_SIGNALING_URL,
+    peers: []
+  };
   var peerOnline = new Map();
   var selectedPeerIds = new Set();
   var selectedFiles = [];
@@ -985,9 +1050,19 @@
     }
   });
 
-  // Démarrage
-  renderPeers();
-  renderReceived();
-  client.start();
-  setTimeout(function () { checkForUpdates(false); }, 1800);
+  // Démarrage après chargement asynchrone de l'identité persistante
+  loadConfigAsync().then(function (loaded) {
+    config = loaded;
+    myDeviceIdEl.textContent = config.deviceId;
+    inputDeviceName.value = config.deviceName;
+    inputSignalingUrl.value = config.signalingUrl;
+    client.deviceId = config.deviceId;
+    client.deviceName = config.deviceName;
+    client.signalingUrl = config.signalingUrl;
+    syncPeersToEngine();
+    renderPeers();
+    renderReceived();
+    client.start();
+    setTimeout(function () { checkForUpdates(false); }, 1800);
+  });
 })();
