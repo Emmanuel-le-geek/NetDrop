@@ -14,11 +14,11 @@
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-text">
           <div class="brand-title">NetDrop</div>
-          <div class="brand-sub" id="lbl-version">v1.6.2 • P2P WebRTC</div>
+          <div class="brand-sub" id="lbl-version">v1.6.3 • P2P WebRTC</div>
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.6.2 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.6.3 • MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -57,6 +57,24 @@
             <button class="btn-link" id="btn-clear-files" type="button">Tout retirer</button>
           </div>
           <div class="file-list" id="selected-files-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">⚡ Mode local rapide (Wi-Fi / Hors ligne)</h2>
+            <label class="toggle-inline">
+              <input type="checkbox" id="chk-lan-mode" checked />
+              <span>Actif</span>
+            </label>
+          </div>
+          <div class="input-with-btn">
+            <input type="text" id="input-lan-ip" class="input" placeholder="IP du PC (ex. 192.168.1.42)" inputmode="decimal" />
+            <button class="btn btn-secondary btn-sm" id="btn-lan-ping" type="button">Tester IP</button>
+          </div>
+          <div class="lan-actions-row">
+            <button class="btn btn-secondary btn-sm" id="btn-lan-scan" type="button">Scanner le Wi-Fi (LAN)</button>
+            <span class="lan-status-text" id="lan-status-text">Découverte locale prête</span>
+          </div>
         </div>
 
         <div class="card">
@@ -185,6 +203,7 @@
   <div class="toast hidden" id="toast"></div>
 
   <script src="sha256.js"></script>
+  <script src="lan_client.js"></script>
   <script src="p2p_client.js"></script>
   <script src="app.js"></script>
 </body>

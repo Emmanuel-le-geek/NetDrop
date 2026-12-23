@@ -8,6 +8,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
@@ -20,17 +21,30 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -218,8 +232,9 @@ public class NetDropStoragePlugin extends Plugin {
             }
             if (uri != null) {
                 try {
-                    OutputStream os = resolver.openOutputStream(uri, "w");
-                    if (os != null) {
+                    OutputStream rawOs = resolver.openOutputStream(uri, "w");
+                    if (rawOs != null) {
+                        OutputStream os = new BufferedOutputStream(rawOs, 256 * 1024);
                         handles.put(handleId, new OpenHandle(os, uri, null, savedPath, "mediastore", true));
                         JSObject res = new JSObject();
                         res.put("handleId", handleId);
@@ -246,7 +261,7 @@ public class NetDropStoragePlugin extends Plugin {
                 File netdropDir = new File(dlRoot, "NetDrop");
                 if ((netdropDir.exists() || netdropDir.mkdirs()) && netdropDir.canWrite()) {
                     File target = makeUniqueFile(netdropDir, fileName);
-                    OutputStream os = new FileOutputStream(target);
+                    OutputStream os = new BufferedOutputStream(new FileOutputStream(target), 256 * 1024);
                     String savedPath = target.getAbsolutePath();
                     handles.put(handleId, new OpenHandle(os, null, target, savedPath, "downloads", false));
                     JSObject res = new JSObject();
@@ -272,7 +287,7 @@ public class NetDropStoragePlugin extends Plugin {
                 netdropDir = getContext().getFilesDir();
             }
             File target = makeUniqueFile(netdropDir, fileName);
-            OutputStream os = new FileOutputStream(target);
+            OutputStream os = new BufferedOutputStream(new FileOutputStream(target), 256 * 1024);
             String savedPath = target.getAbsolutePath();
             handles.put(handleId, new OpenHandle(os, null, target, savedPath, "app_data", false));
 
@@ -688,6 +703,138 @@ public class NetDropStoragePlugin extends Plugin {
                 call.reject("Erreur mise à jour APK : " + exc.getMessage(), exc);
             } finally {
                 if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private static String findLocalIpv4() {
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            String fallback = "";
+            for (NetworkInterface nif : Collections.list(ifaces)) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                        String ip = addr.getHostAddress();
+                        if (ip != null && ip.startsWith("192.168.")) return ip;
+                        if (fallback.isEmpty() && ip != null) fallback = ip;
+                    }
+                }
+            }
+            return fallback;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @PluginMethod
+    public void getLocalIp(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("ip", findLocalIpv4());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void discoverLanPeers(PluginCall call) {
+        String deviceId = call.getString("deviceId", "");
+        String deviceName = call.getString("deviceName", "Android");
+        int discoveryPort = call.getInt("discoveryPort", 47890);
+        int timeoutMs = call.getInt("timeoutMs", 1600);
+
+        ioExecutor.execute(() -> {
+            WifiManager.MulticastLock lock = null;
+            DatagramSocket socket = null;
+            Map<String, JSONObject> found = new LinkedHashMap<>();
+            try {
+                try {
+                    WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        lock = wm.createMulticastLock("netdrop-lan-discovery");
+                        lock.setReferenceCounted(false);
+                        lock.acquire();
+                    }
+                } catch (Exception ignored) {
+                }
+
+                socket = new DatagramSocket();
+                socket.setBroadcast(true);
+                socket.setSoTimeout(300);
+
+                JSONObject probe = new JSONObject();
+                probe.put("proto", "netdrop-lan-v1");
+                probe.put("type", "discover");
+                probe.put("device_id", deviceId != null ? deviceId : "");
+                probe.put("device_name", deviceName != null ? deviceName : "Android");
+                probe.put("device_type", "mobile");
+                probe.put("http_port", 0);
+                byte[] probeBytes = probe.toString().getBytes(StandardCharsets.UTF_8);
+
+                try {
+                    socket.send(new DatagramPacket(probeBytes, probeBytes.length, InetAddress.getByName("255.255.255.255"), discoveryPort));
+                } catch (Exception ignored) {
+                }
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    for (NetworkInterface nif : Collections.list(ifaces)) {
+                        if (!nif.isUp() || nif.isLoopback()) continue;
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                            InetAddress bcast = ia.getBroadcast();
+                            if (bcast instanceof Inet4Address) {
+                                try {
+                                    socket.send(new DatagramPacket(probeBytes, probeBytes.length, bcast, discoveryPort));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+
+                long deadline = System.currentTimeMillis() + Math.max(400, timeoutMs);
+                byte[] buf = new byte[4096];
+                while (System.currentTimeMillis() < deadline) {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    try {
+                        socket.receive(pkt);
+                    } catch (SocketTimeoutException timeoutExc) {
+                        continue;
+                    }
+                    String text = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                    try {
+                        JSONObject msg = new JSONObject(text);
+                        if (!"netdrop-lan-v1".equals(msg.optString("proto"))) continue;
+                        String pid = msg.optString("device_id", "").trim();
+                        if (pid.isEmpty() || pid.equals(deviceId)) continue;
+                        int httpPort = msg.optInt("http_port", 0);
+                        if (httpPort <= 0) continue;
+                        JSONObject peer = new JSONObject();
+                        peer.put("device_id", pid);
+                        peer.put("device_name", msg.optString("device_name", pid));
+                        peer.put("device_type", msg.optString("device_type", "pc"));
+                        peer.put("ip", pkt.getAddress().getHostAddress());
+                        peer.put("http_port", httpPort);
+                        found.put(pid, peer);
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                JSONArray arr = new JSONArray();
+                for (JSONObject p : found.values()) {
+                    arr.put(p);
+                }
+                JSObject res = new JSObject();
+                res.put("peers", arr);
+                res.put("localIp", findLocalIpv4());
+                call.resolve(res);
+            } catch (Exception exc) {
+                call.reject("Erreur découverte LAN : " + exc.getMessage(), exc);
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Exception ignored) {}
+                }
+                if (lock != null && lock.isHeld()) {
+                    try { lock.release(); } catch (Exception ignored) {}
+                }
             }
         });
     }

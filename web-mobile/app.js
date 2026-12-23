@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.6.2";
+  var APP_VERSION = "1.6.3";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -186,6 +186,15 @@
     peers: []
   };
   var peerOnline = new Map();
+  var lanPeers = new Map();
+  var activeLanTransfers = new Map();
+  var signalingConnected = false;
+  var lanModeEnabled = localStorage.getItem("netdrop_lan_mode") !== "0";
+  var manualLanIps = [];
+  try {
+    var savedLanIps = JSON.parse(localStorage.getItem("netdrop_lan_ips") || "[]");
+    if (Array.isArray(savedLanIps)) manualLanIps = savedLanIps.filter(Boolean);
+  } catch (_e) {}
   var selectedPeerIds = new Set();
   var selectedFiles = [];
   var transfers = new Map();
@@ -213,6 +222,11 @@
   var selectedSummaryText = document.getElementById("selected-summary-text");
   var selectedFilesList = document.getElementById("selected-files-list");
   var btnClearFiles = document.getElementById("btn-clear-files");
+  var chkLanMode = document.getElementById("chk-lan-mode");
+  var inputLanIp = document.getElementById("input-lan-ip");
+  var btnLanPing = document.getElementById("btn-lan-ping");
+  var btnLanScan = document.getElementById("btn-lan-scan");
+  var lanStatusText = document.getElementById("lan-status-text");
   var btnSelectOnline = document.getElementById("btn-select-online");
   var sendPeersList = document.getElementById("send-peers-list");
   var btnSend = document.getElementById("btn-send");
@@ -251,6 +265,8 @@
   btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
   myDeviceIdEl.textContent = config.deviceId;
   inputDeviceName.value = config.deviceName;
+  if (chkLanMode) chkLanMode.checked = lanModeEnabled;
+  if (inputLanIp && manualLanIps.length) inputLanIp.value = manualLanIps[0];
 
   function flashButtonCopied(btnEl, label) {
     if (!btnEl) return;
@@ -444,6 +460,7 @@
 
     if (ev.type === "signaling_status") {
       sigDot.className = "dot";
+      signalingConnected = ev.status === "connected";
       if (ev.status === "connected") {
         sigDot.classList.add("dot-online");
         sigLabel.textContent = "Serveur connecté";
@@ -452,7 +469,7 @@
         sigLabel.textContent = ev.status === "reconnecting" ? "Reconnexion…" : "Connexion…";
       } else {
         sigDot.classList.add("dot-error");
-        sigLabel.textContent = "Déconnecté";
+        sigLabel.textContent = lanPeers.size > 0 ? "Mode local" : "Déconnecté";
       }
       return;
     }
@@ -479,8 +496,10 @@
     }
 
     if (ev.type === "transfer_progress") {
+      var prev = transfers.get(ev.transfer_id);
+      var statusChanged = !prev || prev.status !== ev.status;
       transfers.set(ev.transfer_id, ev);
-      renderTransfers();
+      scheduleRenderTransfers(statusChanged || ev.status !== "transferring");
       return;
     }
 
@@ -551,35 +570,59 @@
     renderSelectedFiles();
   });
 
-  // Rendu des PC appairés (Envoyer + Appareils)
+  // Rendu des PC appairés + PC détectés en local (Envoyer + Appareils)
+  function getSendPeerList() {
+    var result = [];
+    var seen = new Set();
+    config.peers.forEach(function (peer) {
+      seen.add(peer.id);
+      result.push({ id: peer.id, name: peer.name || peer.id, lan: lanPeers.get(peer.id) || null, paired: true });
+    });
+    lanPeers.forEach(function (lp, pid) {
+      if (!seen.has(pid)) {
+        result.push({ id: pid, name: lp.device_name || pid, lan: lp, paired: false });
+      }
+    });
+    return result;
+  }
+
   function renderPeers() {
-    // Onglet Envoyer
+    // Onglet Envoyer (PC appairés + découverts sur le Wi-Fi/LAN)
     sendPeersList.innerHTML = "";
-    if (!config.peers.length) {
+    var sendList = getSendPeerList();
+    if (!sendList.length) {
       sendPeersList.innerHTML =
-        '<div class="empty-state">Aucun PC enregistré. Ajoutez-en un dans l’onglet « Appareils ».</div>';
+        '<div class="empty-state">Aucun PC détecté. Scannez le LAN, saisissez une IP locale ou ajoutez un PC dans « Appareils ».</div>';
     } else {
-      config.peers.forEach(function (peer) {
-        var online = !!peerOnline.get(peer.id);
+      sendList.forEach(function (item) {
+        var online = !!peerOnline.get(item.id);
+        var isLan = !!item.lan;
+        var dotClass = isLan || online ? "dot-online" : "dot-offline";
+        var statusText = isLan
+          ? (online ? "⚡ Local" : "⚡ Local (hors ligne)")
+          : (online ? "En ligne" : "Hors ligne");
+        var statusColor = isLan ? "var(--cyan)" : (online ? "var(--green)" : "var(--gray)");
+        var badgeHtml = isLan ? '<span class="lan-badge">Local ' + escapeHtml(item.lan.ip) + "</span>" : "";
+
         var row = document.createElement("label");
         row.className = "peer-row";
         row.innerHTML =
           '<div class="peer-row-left">' +
             '<input type="checkbox" class="peer-checkbox" ' +
-              (selectedPeerIds.has(peer.id) ? "checked" : "") + " />" +
-            '<span class="dot ' + (online ? "dot-online" : "dot-offline") + '"></span>' +
+              (selectedPeerIds.has(item.id) ? "checked" : "") + " />" +
+            '<span class="dot ' + dotClass + '"></span>' +
             '<div class="peer-meta">' +
-              '<div class="peer-name">' + escapeHtml(peer.name || peer.id) + "</div>" +
-              '<div class="peer-id">' + escapeHtml(peer.id) + "</div>" +
+              '<div class="peer-name">' + escapeHtml(item.name) + badgeHtml + "</div>" +
+              '<div class="peer-id">' + escapeHtml(item.id) + "</div>" +
             "</div>" +
           "</div>" +
-          '<span class="peer-status-text" style="color:' + (online ? "var(--green)" : "var(--gray)") + '">' +
-            (online ? "En ligne" : "Hors ligne") +
+          '<span class="peer-status-text" style="color:' + statusColor + '">' +
+            escapeHtml(statusText) +
           "</span>";
         var cb = row.querySelector("input");
         cb.addEventListener("change", function () {
-          if (cb.checked) selectedPeerIds.add(peer.id);
-          else selectedPeerIds.delete(peer.id);
+          if (cb.checked) selectedPeerIds.add(item.id);
+          else selectedPeerIds.delete(item.id);
         });
         sendPeersList.appendChild(row);
       });
@@ -628,9 +671,91 @@
     client.updatePeers(config.peers.map(function (p) { return p.id; }), names);
   }
 
+  function saveManualLanIps() {
+    try {
+      localStorage.setItem("netdrop_lan_ips", JSON.stringify(manualLanIps.slice(0, 10)));
+    } catch (_e) {}
+  }
+
+  function runLanScan(showFeedback) {
+    if (!window.NetDropLan) return Promise.resolve([]);
+    if (lanStatusText) lanStatusText.textContent = "Scan du Wi-Fi en cours…";
+    if (btnLanScan) btnLanScan.disabled = true;
+    return window.NetDropLan.discoverLanPeers({
+      deviceId: config.deviceId,
+      deviceName: config.deviceName,
+      manualIps: manualLanIps,
+      timeoutMs: 1600
+    }).then(function (found) {
+      lanPeers.clear();
+      found.forEach(function (p) {
+        lanPeers.set(p.device_id, p);
+        if (!selectedPeerIds.size) selectedPeerIds.add(p.device_id);
+      });
+      if (lanStatusText) {
+        lanStatusText.textContent = found.length
+          ? found.length + " PC détecté(s) en local ✓"
+          : "Aucun PC local détecté";
+      }
+      if (btnLanScan) btnLanScan.disabled = false;
+      if (!signalingConnected && found.length) {
+        sigLabel.textContent = "Mode local";
+      }
+      renderPeers();
+      if (showFeedback) {
+        showToast(found.length ? found.length + " PC local(aux) prêt(s) !" : "Aucun PC détecté sur ce Wi-Fi.");
+      }
+      return found;
+    }).catch(function () {
+      if (btnLanScan) btnLanScan.disabled = false;
+      if (lanStatusText) lanStatusText.textContent = "Scan LAN indisponible";
+      return [];
+    });
+  }
+
+  if (chkLanMode) {
+    chkLanMode.addEventListener("change", function () {
+      lanModeEnabled = !!chkLanMode.checked;
+      try { localStorage.setItem("netdrop_lan_mode", lanModeEnabled ? "1" : "0"); } catch (_e) {}
+      showToast(lanModeEnabled ? "Mode local rapide activé ⚡" : "Mode local désactivé (WebRTC uniquement)");
+    });
+  }
+
+  if (btnLanScan) {
+    btnLanScan.addEventListener("click", function () { runLanScan(true); });
+  }
+
+  if (btnLanPing && inputLanIp) {
+    btnLanPing.addEventListener("click", function () {
+      var rawIp = inputLanIp.value.trim();
+      var ep = window.NetDropLan && window.NetDropLan.parseLanEndpoint(rawIp);
+      if (!ep) {
+        showToast("Saisissez une IP privée locale (ex. 192.168.1.42).");
+        return;
+      }
+      if (lanStatusText) lanStatusText.textContent = "Test " + ep.ip + "…";
+      window.NetDropLan.pingLanPeer(ep.ip, ep.port, 2000).then(function (peer) {
+        if (!peer) {
+          if (lanStatusText) lanStatusText.textContent = "PC injoignable sur " + ep.ip + ":" + ep.port;
+          showToast("Aucune réponse sur " + ep.ip + ":" + ep.port);
+          return;
+        }
+        var entry = ep.port === window.NetDropLan.LAN_HTTP_PORT ? ep.ip : (ep.ip + ":" + ep.port);
+        manualLanIps = [entry].concat(manualLanIps.filter(function (x) { return x !== entry; }));
+        saveManualLanIps();
+        lanPeers.set(peer.device_id, peer);
+        selectedPeerIds.add(peer.device_id);
+        if (lanStatusText) lanStatusText.textContent = "⚡ " + peer.device_name + " (" + peer.ip + ")";
+        pushDiagLog("info", "PC local vérifié : " + peer.device_name + " (" + peer.ip + ":" + peer.http_port + ")");
+        renderPeers();
+        showToast("Connecté en local à " + peer.device_name + " ✓");
+      });
+    });
+  }
+
   btnSelectOnline.addEventListener("click", function () {
-    config.peers.forEach(function (p) {
-      if (peerOnline.get(p.id)) selectedPeerIds.add(p.id);
+    getSendPeerList().forEach(function (item) {
+      if (peerOnline.get(item.id) || item.lan) selectedPeerIds.add(item.id);
     });
     renderPeers();
   });
@@ -645,22 +770,104 @@
       showToast("Cochez au moins un PC destinataire.");
       return;
     }
+    var filesToSend = selectedFiles.slice();
     var names = {};
-    config.peers.forEach(function (p) { names[p.id] = p.name || p.id; });
-    try {
-      client.sendFiles(selectedFiles, targets, names);
-      showToast("Envoi P2P démarré (" + selectedFiles.length + " fichier(s))");
-      selectedFiles = [];
-      renderSelectedFiles();
-    } catch (err) {
-      showToast(String((err && err.message) || err));
+    getSendPeerList().forEach(function (item) { names[item.id] = item.name; });
+
+    var lanTargets = [];
+    var webrtcTargets = [];
+    targets.forEach(function (tid) {
+      var lp = lanPeers.get(tid);
+      if (lp && (lanModeEnabled || !signalingConnected) && window.NetDropLan) {
+        lanTargets.push(lp);
+      } else {
+        webrtcTargets.push(tid);
+      }
+    });
+
+    // 1) Envoi direct TCP/HTTP (sans Internet / sans limite SCTP) pour les PC locaux
+    if (lanTargets.length) {
+      lanTargets.forEach(function (lp) {
+        var chain = Promise.resolve();
+        filesToSend.forEach(function (file) {
+          chain = chain.then(function () {
+            var handle = window.NetDropLan.sendFileLanHttp(
+              file,
+              lp,
+              { deviceId: config.deviceId, deviceName: config.deviceName },
+              function (ev) {
+                if (ev.type === "transfer_completed") {
+                  pushDiagLog("info", "[LAN HTTP] Envoyé : " + file.name + " → " + lp.device_name + " (" + ev.avg_speed_mbps + " Mo/s en " + ev.duration_seconds + " s)");
+                }
+                handleEngineEvent(ev);
+              }
+            );
+            activeLanTransfers.set(handle.transferId, handle);
+            return handle.promise
+              .catch(function (err) {
+                pushDiagLog("warn", "[LAN HTTP] Échec " + file.name + " : " + String((err && err.message) || err));
+                if (signalingConnected && String((err && err.message) || "") !== "Annulé") {
+                  pushDiagLog("info", "Bascule automatique vers WebRTC pour " + lp.device_name);
+                  try { client.sendFiles([file], [lp.device_id], names); } catch (_e) {}
+                }
+              })
+              .finally(function () {
+                activeLanTransfers.delete(handle.transferId);
+              });
+          });
+        });
+      });
     }
+
+    // 2) Envoi WebRTC Internet existant pour les PC distants (inchangé)
+    if (webrtcTargets.length) {
+      try {
+        client.sendFiles(filesToSend, webrtcTargets, names);
+      } catch (err) {
+        showToast(String((err && err.message) || err));
+      }
+    }
+
+    var modeMsg = lanTargets.length && webrtcTargets.length
+      ? "Envoi LAN + WebRTC démarré"
+      : (lanTargets.length ? "⚡ Envoi local rapide démarré" : "Envoi P2P démarré");
+    showToast(modeMsg + " (" + filesToSend.length + " fichier(s))");
+    selectedFiles = [];
+    renderSelectedFiles();
   });
 
-  // Rendu des transferts
+  // Rendu des transferts (throttlé à 200 ms pour ne pas freiner la réception WebRTC)
+  var TRANSFER_UI_THROTTLE_MS = 200;
+  var _lastTransfersRenderAt = 0;
+  var _transfersRenderTimer = null;
+
+  function scheduleRenderTransfers(immediate) {
+    if (immediate) {
+      if (_transfersRenderTimer) {
+        clearTimeout(_transfersRenderTimer);
+        _transfersRenderTimer = null;
+      }
+      _lastTransfersRenderAt = Date.now();
+      renderTransfers();
+      return;
+    }
+    var elapsed = Date.now() - _lastTransfersRenderAt;
+    if (elapsed >= TRANSFER_UI_THROTTLE_MS) {
+      _lastTransfersRenderAt = Date.now();
+      renderTransfers();
+      return;
+    }
+    if (!_transfersRenderTimer) {
+      _transfersRenderTimer = setTimeout(function () {
+        _transfersRenderTimer = null;
+        _lastTransfersRenderAt = Date.now();
+        renderTransfers();
+      }, TRANSFER_UI_THROTTLE_MS - elapsed);
+    }
+  }
+
   function renderTransfers() {
     var list = Array.from(transfers.values()).reverse();
-    transfersList.innerHTML = "";
     if (!list.length) {
       transfersList.innerHTML = '<div class="empty-state">Aucun transfert pour le moment.</div>';
       return;
@@ -668,25 +875,68 @@
 
     var statusLabels = {
       queued: "En attente…",
-      connecting: "Connexion P2P…",
+      connecting: "Connexion…",
       transferring: "Transfert",
       completed: "Terminé ✓",
       failed: "Échec",
       cancelled: "Annulé"
     };
 
-    list.forEach(function (t) {
+    // Vérifier si on peut mettre à jour les cartes existantes en place (sans rebuild innerHTML)
+    var existingCards = transfersList.querySelectorAll(".transfer-card[data-tid]");
+    var canPatchInPlace = existingCards.length === list.length;
+    if (canPatchInPlace) {
+      for (var i = 0; i < list.length; i++) {
+        if (existingCards[i].getAttribute("data-tid") !== list[i].transfer_id) {
+          canPatchInPlace = false;
+          break;
+        }
+      }
+    }
+
+    if (!canPatchInPlace) {
+      transfersList.innerHTML = "";
+    }
+
+    list.forEach(function (t, idx) {
       var pct = Math.max(0, Math.min(100, Math.round((t.progress || 0) * 100)));
-      var arrow = t.direction === "receive" ? "↙" : "↗";
-      var speed = t.status === "transferring" ? " • " + (t.speed_mbps || 0).toFixed(2) + " Mo/s" : "";
+      var arrow = (t.transport === "lan_http" ? "⚡ " : "") + (t.direction === "receive" ? "↙" : "↗");
+      var speed = t.status === "transferring"
+        ? " • " + (t.speed_mbps || 0).toFixed(2) + " Mo/s"
+        : (t.status === "completed" && t.avg_speed_mbps > 0
+            ? " • " + Number(t.avg_speed_mbps).toFixed(2) + " Mo/s" + (t.duration_seconds != null ? " (" + Number(t.duration_seconds).toFixed(1) + " s)" : "")
+            : "");
       var eta = t.status === "transferring" ? " • " + formatEta(t.eta_seconds) : "";
       var fillCls = "progress-fill" + (t.status === "completed" ? " done" : t.status === "failed" ? " error" : "");
       var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring";
       var label = t.error ? t.error : (statusLabels[t.status] || t.status) + " (" + pct + "%)" + speed + eta;
+      var metaCls = t.status === "failed" || t.error ? "transfer-error" : "";
+
+      if (canPatchInPlace) {
+        var cardEl = existingCards[idx];
+        var wasActive = cardEl.getAttribute("data-active") === "1";
+        if (wasActive === active) {
+          var fillEl = cardEl.querySelector(".progress-fill");
+          if (fillEl) {
+            fillEl.className = fillCls;
+            fillEl.style.width = pct + "%";
+          }
+          var metaSpans = cardEl.querySelectorAll(".transfer-meta span");
+          if (metaSpans[0]) {
+            metaSpans[0].className = metaCls;
+            metaSpans[0].textContent = label;
+          }
+          if (metaSpans[1]) {
+            metaSpans[1].textContent = formatBytes(t.transferred_bytes) + " / " + formatBytes(t.total_bytes);
+          }
+          return;
+        }
+      }
 
       var card = document.createElement("div");
       card.className = "transfer-card";
-      var metaCls = t.status === "failed" || t.error ? ' class="transfer-error"' : "";
+      card.setAttribute("data-tid", t.transfer_id);
+      card.setAttribute("data-active", active ? "1" : "0");
       card.innerHTML =
         '<div class="transfer-top">' +
           '<div class="transfer-title">' + arrow + " " + escapeHtml(t.item_name) + " → " + escapeHtml(t.peer_name) + "</div>" +
@@ -696,13 +946,17 @@
         "</div>" +
         '<div class="progress-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
         '<div class="transfer-meta">' +
-          "<span" + metaCls + ">" + escapeHtml(label) + "</span>" +
+          '<span' + (metaCls ? ' class="' + metaCls + '"' : "") + ">" + escapeHtml(label) + "</span>" +
           "<span>" + formatBytes(t.transferred_bytes) + " / " + formatBytes(t.total_bytes) + "</span>" +
         "</div>";
 
       var cancelBtn = card.querySelector(".btn-cancel");
       if (cancelBtn) {
-        cancelBtn.addEventListener("click", function () { client.cancelTransfer(t.transfer_id, true); });
+        cancelBtn.addEventListener("click", function () {
+          var lanH = activeLanTransfers.get(t.transfer_id);
+          if (lanH) lanH.abort();
+          else client.cancelTransfer(t.transfer_id, true);
+        });
       }
       var dismissBtn = card.querySelector(".btn-dismiss");
       if (dismissBtn) {
@@ -711,7 +965,11 @@
           renderTransfers();
         });
       }
-      transfersList.appendChild(card);
+      if (canPatchInPlace) {
+        transfersList.replaceChild(card, existingCards[idx]);
+      } else {
+        transfersList.appendChild(card);
+      }
     });
   }
 
@@ -1047,6 +1305,7 @@
     renderPeers();
     renderReceived();
     client.start();
+    setTimeout(function () { runLanScan(false); }, 600);
     setTimeout(function () { checkForUpdates(false); }, 1800);
   });
 })();

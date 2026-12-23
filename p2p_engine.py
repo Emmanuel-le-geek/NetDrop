@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -40,12 +41,137 @@ from aiortc import (
 from aiortc.sdp import candidate_from_sdp, candidate_to_sdp
 from websockets.asyncio.client import ClientConnection, connect
 
+from lan_transfer import (
+    LAN_DISCOVERY_PORT,
+    LAN_HTTP_PORT,
+    LanPeer,
+    LanService,
+)
+
 logger = logging.getLogger("netdrop.p2p")
 
-CHUNK_SIZE = 32 * 1024  # 32 Ko (compatible Android WebView SCTP)
-HIGH_WATER_MARK = 1024 * 1024  # 1 Mo
-LOW_WATER_MARK = 256 * 1024  # 256 Ko
+CHUNK_SIZE = 64 * 1024  # 64 Ko pour PC <-> PC (respecte le maxMessageSize SCTP négocié)
+MOBILE_DEFAULT_CHUNK_SIZE = 32 * 1024  # 32 Ko si maxMessageSize < 64 Ko
+SAFE_FALLBACK_CHUNK_SIZE = 16 * 1024  # 16 Ko en repli automatique si erreur SCTP
+HIGH_WATER_MARK = 2 * 1024 * 1024  # 2 Mo (pipelining continu)
+LOW_WATER_MARK = 512 * 1024  # 512 Ko (seuil bufferedamountlow)
+UDP_SOCKET_BUFFER_SIZE = 4 * 1024 * 1024  # 4 Mo (évite pertes UDP et timeouts SCTP T3)
+FILE_IO_BUFFER_SIZE = 1024 * 1024  # 1 Mo (lecture/écriture disque & SHA-256 par gros blocs)
+RECEIVE_BATCH_SIZE = 512 * 1024  # 512 Ko (regroupement des écritures/hash en réception)
+PROGRESS_EMIT_INTERVAL = 0.2  # 200 ms (throttling UI)
 MAX_RECONNECT_ATTEMPTS = 5
+
+
+def get_negotiated_max_message_size(sctp: Any) -> int:
+    """Retourne le maxMessageSize SCTP négocié avec le pair (0 si inconnu)."""
+    if sctp is None:
+        return 0
+    raw_max = getattr(sctp, "maxMessageSize", None)
+    if not raw_max:
+        raw_max = getattr(sctp, "_remote_max_message_size", None)
+    if not raw_max:
+        return 0
+    try:
+        return max(0, int(raw_max))
+    except (TypeError, ValueError):
+        return 0
+
+
+def resolve_chunk_size(sctp: Any, peer_is_mobile: bool = False, fallback_safe: bool = False) -> int:
+    """Détermine la taille optimale des chunks (64 Ko par défaut, repli 32 Ko / 16 Ko si maxMessageSize inférieur)."""
+    if fallback_safe:
+        return SAFE_FALLBACK_CHUNK_SIZE
+
+    negotiated = get_negotiated_max_message_size(sctp)
+    if negotiated > 0:
+        if negotiated >= CHUNK_SIZE:
+            return CHUNK_SIZE
+        if negotiated >= MOBILE_DEFAULT_CHUNK_SIZE:
+            return MOBILE_DEFAULT_CHUNK_SIZE
+        if negotiated < SAFE_FALLBACK_CHUNK_SIZE:
+            return negotiated
+        return SAFE_FALLBACK_CHUNK_SIZE
+
+    return CHUNK_SIZE
+
+
+def _get_ice_transport(pc: Optional[RTCPeerConnection]) -> Any:
+    if pc is None:
+        return None
+    sctp = getattr(pc, "sctp", None)
+    if sctp is not None:
+        dtls = getattr(sctp, "transport", None)
+        if dtls is not None:
+            ice = getattr(dtls, "transport", None)
+            if ice is not None:
+                return ice
+    return None
+
+
+def tune_ice_socket_buffers(pc: Optional[RTCPeerConnection], buf_bytes: int = UDP_SOCKET_BUFFER_SIZE) -> None:
+    """Agrandit SO_RCVBUF / SO_SNDBUF sur les sockets UDP ICE pour éviter les pertes en rafale et timeouts T3."""
+    ice = _get_ice_transport(pc)
+    conn = getattr(ice, "_connection", None) if ice is not None else None
+    protocols = getattr(conn, "_protocols", None) if conn is not None else None
+    if not protocols:
+        return
+    for proto in list(protocols):
+        transport = getattr(proto, "transport", None)
+        if transport is None:
+            continue
+        try:
+            sock = transport.get_extra_info("socket")
+        except Exception:
+            sock = None
+        if sock is None:
+            continue
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, buf_bytes)
+            except OSError:
+                pass
+
+
+def inspect_ice_candidate_pair(pc: Optional[RTCPeerConnection]) -> dict[str, Any]:
+    """Inspecte la paire de candidats ICE activement utilisée (host vs srflx vs relay)."""
+    empty: dict[str, Any] = {
+        "pair_type": "unknown",
+        "local_type": "unknown",
+        "remote_type": "unknown",
+        "local_addr": "",
+        "remote_addr": "",
+        "rtt_ms": None,
+    }
+    ice = _get_ice_transport(pc)
+    conn = getattr(ice, "_connection", None) if ice is not None else None
+    if conn is None or not hasattr(conn, "get_statistics"):
+        return empty
+    try:
+        pairs = list(conn.get_statistics() or [])
+    except Exception:
+        return empty
+    selected = next((p for p in pairs if getattr(p, "selected", False)), None)
+    if selected is None:
+        selected = next((p for p in pairs if getattr(p, "nominated", False)), None)
+    if selected is None and pairs:
+        selected = pairs[0]
+    if selected is None:
+        return empty
+    lc = getattr(selected, "local_candidate", None)
+    rc = getattr(selected, "remote_candidate", None)
+    lt = str(getattr(lc, "type", "unknown") or "unknown")
+    rt = str(getattr(rc, "type", "unknown") or "unknown")
+    la = f"{getattr(lc, 'host', '')}:{getattr(lc, 'port', '')}" if lc is not None else ""
+    ra = f"{getattr(rc, 'host', '')}:{getattr(rc, 'port', '')}" if rc is not None else ""
+    rtt = getattr(selected, "current_round_trip_time", None)
+    return {
+        "pair_type": f"{lt} <-> {rt}",
+        "local_type": lt,
+        "remote_type": rt,
+        "local_addr": la,
+        "remote_addr": ra,
+        "rtt_ms": round(float(rtt) * 1000.0, 1) if rtt is not None else None,
+    }
 SIGNALING_PING_INTERVAL = 25.0  # Keepalive applicatif léger (secondes)
 SIGNALING_PONG_TIMEOUT = 20.0
 PARTIAL_DIR_NAME = ".netdrop_partial"
@@ -615,7 +741,7 @@ def _hash_prefix(path: Path, length: int) -> tuple[hashlib._Hash, int]:
         return hasher, 0
     with path.open("rb") as fh:
         while remaining > 0:
-            chunk = fh.read(min(CHUNK_SIZE, remaining))
+            chunk = fh.read(min(FILE_IO_BUFFER_SIZE, remaining))
             if not chunk:
                 break
             hasher.update(chunk)
@@ -637,7 +763,7 @@ class _SpeedTracker:
     def update(self, current_bytes: int, force: bool = False) -> Optional[tuple[float, Optional[float]]]:
         now = time.monotonic()
         dt = now - self.last_time
-        if not force and (now - self.last_emit) < 0.1:
+        if not force and (now - self.last_emit) < PROGRESS_EMIT_INTERVAL:
             return None
 
         if dt >= 0.05:
@@ -676,6 +802,11 @@ class _OutgoingTransfer:
     tracker: _SpeedTracker = field(init=False)
     bytes_transferred: int = 0
     attempt: int = 0
+    chunk_size: int = 0
+    max_message_size: int = 0
+    ice_pair: str = "unknown"
+    force_safe_chunk: bool = False
+    started_at: float = 0.0
 
     def __post_init__(self) -> None:
         self.tracker = _SpeedTracker(total_bytes=int(self.manifest["total_bytes"]))
@@ -733,8 +864,25 @@ class _IncomingTransfer:
     tracker: Optional[_SpeedTracker] = None
     remote_desc_set: bool = False
     pending_ice: list[dict[str, Any]] = field(default_factory=list)
+    write_buffer: bytearray = field(default_factory=bytearray)
+    started_at: float = 0.0
+    chunk_size: int = 0
+    max_message_size: int = 0
+    ice_pair: str = "unknown"
+
+    def flush_write_buffer(self) -> None:
+        if not self.write_buffer:
+            return
+        fh = self.current_file_handle
+        hasher = self.current_file_hasher
+        if fh is not None and hasher is not None:
+            data = bytes(self.write_buffer)
+            fh.write(data)
+            hasher.update(data)
+        self.write_buffer.clear()
 
     def close_current_file(self) -> None:
+        self.flush_write_buffer()
         fh = self.current_file_handle
         if fh is not None:
             try:
@@ -799,6 +947,9 @@ class P2PEngine:
         remote_notify_access: bool = True,
         shared_roots: Optional[list[dict[str, str]]] = None,
         remote_allowed_peers: Optional[list[str]] = None,
+        enable_lan: bool = True,
+        lan_discovery_port: int = LAN_DISCOVERY_PORT,
+        lan_http_port: int = LAN_HTTP_PORT,
         on_event: Optional[EventCallback] = None,
     ) -> None:
         self.device_id = device_id
@@ -806,6 +957,10 @@ class P2PEngine:
         self.device_type = "pc"
         self.signaling_url = signaling_url
         self.receive_dir = Path(receive_dir).expanduser().resolve()
+        self.enable_lan = bool(enable_lan)
+        self.lan_discovery_port = int(lan_discovery_port)
+        self.lan_http_port = int(lan_http_port)
+        self._lan: Optional[LanService] = None
         self._watched_peers: set[str] = {p for p in (peers or []) if p and p != device_id}
         self._stun_servers: list[str] = list(stun_servers or DEFAULT_STUN_SERVERS)
         self.auto_disable_vpn = bool(auto_disable_vpn)
@@ -861,9 +1016,26 @@ class P2PEngine:
         self._thread = threading.Thread(target=self._run_loop, name="NetDropP2PEngine", daemon=True)
         self._thread.start()
         self._started_event.wait(timeout=5.0)
+        if self.enable_lan and self._lan is None:
+            self._lan = LanService(
+                device_id=self.device_id,
+                device_name=self.device_name,
+                device_type=self.device_type,
+                receive_dir=self.receive_dir,
+                discovery_port=self.lan_discovery_port,
+                http_port=self.lan_http_port,
+                on_event=self._emit,
+                on_peers_changed=self._on_lan_peers_changed,
+                authorize_target_dir=self._authorize_lan_target_dir,
+            )
+            info = self._lan.start()
+            self._emit({"type": "lan_info", **info})
 
     def stop(self) -> None:
-        """Arrête proprement tous les transferts et la connexion au serveur de signalisation."""
+        """Arrête proprement tous les transferts, le serveur LAN et la signalisation."""
+        if self._lan is not None:
+            self._lan.stop()
+            self._lan = None
         loop = self._loop
         if loop is None or loop.is_closed():
             return
@@ -919,6 +1091,11 @@ class P2PEngine:
             self.signaling_url = signaling_url.strip()
         if device_name is not None:
             self.device_name = device_name.strip()
+        if self._lan is not None:
+            self._lan.update_config(
+                device_name=device_name.strip() if device_name is not None else None,
+                receive_dir=self.receive_dir if receive_dir is not None else None,
+            )
 
         if self._loop and not self._loop.is_closed():
             if url_changed:
@@ -972,7 +1149,13 @@ class P2PEngine:
         transfer_ids: list[str] = []
         clean_target = target_dir.strip() if isinstance(target_dir, str) and target_dir.strip() else None
         for pid in unique_peers:
-            display_name = (peer_names or {}).get(pid) or self._peer_names.get(pid) or pid
+            lan_peer = self._lan.get_peer(pid) if self._lan is not None else None
+            display_name = (
+                (peer_names or {}).get(pid)
+                or (lan_peer.device_name if lan_peer is not None else "")
+                or self._peer_names.get(pid)
+                or pid
+            )
             for manifest in manifests:
                 tid = uuid.uuid4().hex
                 tx = _OutgoingTransfer(
@@ -983,8 +1166,91 @@ class P2PEngine:
                     target_dir=clean_target,
                 )
                 transfer_ids.append(tid)
-                self._loop.call_soon_threadsafe(self._enqueue_outgoing_transfer, tx)
+                if lan_peer is not None:
+                    threading.Thread(
+                        target=self._run_lan_or_webrtc_transfer,
+                        args=(tx, lan_peer),
+                        name=f"NetDropLanTX-{tid[:8]}",
+                        daemon=True,
+                    ).start()
+                else:
+                    self._loop.call_soon_threadsafe(self._enqueue_outgoing_transfer, tx)
         return transfer_ids
+
+    def _on_lan_peers_changed(self, peers: dict[str, dict[str, Any]]) -> None:
+        for pid, info in peers.items():
+            name = str(info.get("device_name") or "").strip()
+            dtype = str(info.get("device_type") or "").strip().lower()
+            if name and pid not in self._peer_names:
+                self._peer_names[pid] = name
+            if dtype in ("pc", "mobile"):
+                self._peer_types[pid] = dtype
+
+    def _authorize_lan_target_dir(self, sender_id: str, raw_target: str) -> tuple[bool, str, Optional[Path]]:
+        deny = self._check_fs_authorized(sender_id, require_delete=False)
+        if deny:
+            return False, deny, None
+        try:
+            resolved, _ = resolve_shared_path(str(raw_target), self._shared_roots)
+            if not resolved.exists() or not resolved.is_dir():
+                return False, "Le dossier cible distant n'existe pas.", None
+            return True, "", resolved
+        except PermissionError as exc:
+            return False, str(exc), None
+
+    def _run_lan_or_webrtc_transfer(self, tx: _OutgoingTransfer, lan_peer: LanPeer) -> None:
+        assert self._lan is not None
+        try:
+            res = self._lan.send_manifest_sync(
+                manifest=tx.manifest,
+                peer=lan_peer,
+                transfer_id=tx.transfer_id,
+                target_dir=tx.target_dir,
+            )
+            if res.get("ok") or res.get("cancelled"):
+                return
+        except Exception as exc:
+            logger.warning("Échec transfert LAN direct vers %s (%s:%d): %s", tx.peer_id, lan_peer.ip, lan_peer.http_port, exc)
+            if self._ws_connected and self._loop is not None and not self._loop.is_closed() and not tx.cancel_event.is_set():
+                logger.info("Bascule automatique vers WebRTC Internet pour %s", tx.peer_id)
+                self._loop.call_soon_threadsafe(self._enqueue_outgoing_transfer, tx)
+                return
+            self._emit(
+                {
+                    "type": "transfer_progress",
+                    "transfer_id": tx.transfer_id,
+                    "direction": "send",
+                    "peer_id": tx.peer_id,
+                    "peer_name": tx.peer_name,
+                    "item_name": tx.manifest["root_name"],
+                    "is_folder": tx.manifest["is_folder"],
+                    "total_bytes": int(tx.manifest["total_bytes"]),
+                    "transferred_bytes": 0,
+                    "progress": 0.0,
+                    "speed_mbps": 0.0,
+                    "eta_seconds": None,
+                    "status": "failed",
+                    "error": f"Échec transfert local : {exc}",
+                    "transport": "lan_http",
+                }
+            )
+
+    def get_lan_peers(self) -> dict[str, dict[str, Any]]:
+        return self._lan.get_peers() if self._lan is not None else {}
+
+    def get_lan_info(self) -> dict[str, Any]:
+        if self._lan is not None:
+            return self._lan.get_lan_info()
+        return {"lan_ip": "", "ips": [], "http_port": 0, "discovery_port": self.lan_discovery_port, "discovery_active": False}
+
+    def is_peer_reachable_lan(self, peer_id: str) -> bool:
+        return bool(self._lan is not None and self._lan.get_peer(peer_id) is not None)
+
+    def ping_and_register_lan_peer(self, ip: str, port: int = LAN_HTTP_PORT) -> Optional[dict[str, Any]]:
+        if self._lan is None:
+            return None
+        peer = self._lan.register_manual_peer(ip, port=port)
+        return peer.to_dict() if peer is not None else None
 
     def fs_request(
         self,
@@ -1006,11 +1272,14 @@ class P2PEngine:
         return fut.result(timeout=timeout + 10.0)
 
     def has_active_transfers(self) -> bool:
-        """Retourne True si au moins un transfert sortant ou entrant est en cours ou en attente."""
-        return bool(self._outgoing or self._incoming)
+        """Retourne True si au moins un transfert sortant ou entrant est en cours ou en attente (WebRTC ou LAN)."""
+        lan_active = self._lan.has_active_transfers() if self._lan is not None else False
+        return bool(self._outgoing or self._incoming or lan_active)
 
     def cancel_transfer(self, transfer_id: str) -> None:
-        """Annule un transfert sortant ou entrant."""
+        """Annule un transfert sortant ou entrant (LAN HTTP ou WebRTC)."""
+        if self._lan is not None and self._lan.cancel_transfer(transfer_id):
+            return
         if self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._cancel_transfer_async(transfer_id), self._loop)
 
@@ -1034,7 +1303,8 @@ class P2PEngine:
             logger.debug("Erreur dans callback UI: %s", exc)
 
     def _run_loop(self) -> None:
-        loop = asyncio.new_event_loop()
+        # SelectorEventLoop évite la surcharge IOCP par datagramme UDP (1160 o) sur Windows avec aiortc.
+        loop = asyncio.SelectorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
 
@@ -1626,6 +1896,19 @@ class P2PEngine:
                     # Terminé avec succès !
                     tx.status = "completed"
                     tx.bytes_transferred = total_bytes
+                    duration_s = max(0.001, time.monotonic() - (tx.started_at or time.monotonic()))
+                    avg_speed_mbps = (total_bytes / (1024 * 1024)) / duration_s
+                    logger.info(
+                        "Transfert terminé (send -> %s): %s (%.2f Mo) en %.2fs — débit moyen %.2f Mo/s (ICE=%s, chunk_size=%d o, maxMessageSize=%d o)",
+                        tx.peer_name,
+                        tx.manifest["root_name"],
+                        total_bytes / (1024 * 1024),
+                        duration_s,
+                        avg_speed_mbps,
+                        tx.ice_pair,
+                        tx.chunk_size,
+                        tx.max_message_size,
+                    )
                     self._emit_transfer_progress(
                         transfer_id=tx.transfer_id,
                         direction="send",
@@ -1635,9 +1918,12 @@ class P2PEngine:
                         is_folder=tx.manifest["is_folder"],
                         total_bytes=total_bytes,
                         transferred_bytes=total_bytes,
-                        speed_mbps=0.0,
+                        speed_mbps=avg_speed_mbps,
                         eta_seconds=0.0,
                         status="completed",
+                        duration_seconds=round(duration_s, 3),
+                        avg_speed_mbps=round(avg_speed_mbps, 2),
+                        chunk_size=tx.chunk_size,
                     )
                     self._emit(
                         {
@@ -1648,6 +1934,11 @@ class P2PEngine:
                             "peer_name": tx.peer_name,
                             "item_name": tx.manifest["root_name"],
                             "total_bytes": total_bytes,
+                            "duration_seconds": round(duration_s, 3),
+                            "avg_speed_mbps": round(avg_speed_mbps, 2),
+                            "chunk_size": tx.chunk_size,
+                            "max_message_size": tx.max_message_size,
+                            "ice_pair": tx.ice_pair,
                         }
                     )
                     return
@@ -1684,6 +1975,18 @@ class P2PEngine:
                         MAX_RECONNECT_ATTEMPTS,
                         exc,
                     )
+                    err_low = str(exc).lower()
+                    if (
+                        self._peer_types.get(tx.peer_id) == "mobile"
+                        and tx.chunk_size > SAFE_FALLBACK_CHUNK_SIZE
+                        and ("sctp" in err_low or "message" in err_low or "datachannel" in err_low)
+                    ):
+                        tx.force_safe_chunk = True
+                        logger.warning(
+                            "Repli automatique chunk_size=%d o pour le pair mobile %s",
+                            SAFE_FALLBACK_CHUNK_SIZE,
+                            tx.peer_id,
+                        )
                     await self._close_pc(tx.pc)
                     tx.pc = None
                     tx.channel = None
@@ -1920,6 +2223,8 @@ class P2PEngine:
             tx.bytes_transferred = completed_bytes + resume_offset
             tx.tracker = _SpeedTracker(total_bytes=total_bytes, last_bytes=tx.bytes_transferred)
             tx.status = "transferring"
+            if tx.started_at <= 0.0:
+                tx.started_at = time.monotonic()
 
             self._emit_transfer_progress(
                 transfer_id=tx.transfer_id,
@@ -1935,15 +2240,34 @@ class P2PEngine:
                 status="transferring",
             )
 
-            # Respecter l'éventuelle limite SCTP maxMessageSize négociée
-            sctp = pc.sctp
-            max_msg_size = CHUNK_SIZE
-            if sctp is not None and getattr(sctp, "maxMessageSize", None):
-                negotiated = int(sctp.maxMessageSize)
-                if negotiated > 0:
-                    max_msg_size = min(CHUNK_SIZE, negotiated)
+            # Agrandir les tampons UDP ICE et inspecter la paire de candidats sélectionnée
+            tune_ice_socket_buffers(pc)
+            ice_info = inspect_ice_candidate_pair(pc)
+            tx.ice_pair = ice_info["pair_type"]
 
-            # Étape 3 : envoi séquentiel des fichiers en blocs de 64 Ko avec backpressure
+            # Respecter la taille SCTP maxMessageSize négociée & adapter au type du pair
+            peer_is_mobile = self._peer_types.get(tx.peer_id) == "mobile"
+            negotiated_max = get_negotiated_max_message_size(pc.sctp)
+            max_msg_size = resolve_chunk_size(
+                pc.sctp,
+                peer_is_mobile=peer_is_mobile,
+                fallback_safe=tx.force_safe_chunk,
+            )
+            tx.max_message_size = negotiated_max
+            tx.chunk_size = max_msg_size
+            logger.info(
+                "Connexion P2P prête (send -> %s): ICE=%s (%s <-> %s, rtt=%s ms), chunk_size=%d o, maxMessageSize=%d o, high_water=%d Ko",
+                tx.peer_name,
+                ice_info["pair_type"],
+                ice_info["local_addr"],
+                ice_info["remote_addr"],
+                ice_info["rtt_ms"],
+                max_msg_size,
+                negotiated_max,
+                HIGH_WATER_MARK // 1024,
+            )
+
+            # Étape 3 : lecture par gros tampons (1 Mo), SHA-256 par bloc et pipelining DataChannel sans sleep inutile
             for file_info in files:
                 idx = int(file_info["index"])
                 if idx < resume_file_index:
@@ -1965,13 +2289,34 @@ class P2PEngine:
 
                 channel.send(
                     json.dumps(
-                        {"type": "file_start", "index": idx, "offset": offset},
+                        {
+                            "type": "file_start",
+                            "index": idx,
+                            "offset": offset,
+                            "chunk_size": max_msg_size,
+                        },
                         ensure_ascii=False,
                     )
                 )
 
                 sent_in_file = offset
-                with abs_path.open("rb") as fh:
+
+                async def _wait_for_drain() -> bool:
+                    while channel.bufferedAmount > HIGH_WATER_MARK:
+                        if tx.cancel_event.is_set():
+                            return False
+                        if closed_event.is_set() or channel.readyState != "open":
+                            raise ConnectionError("Canal fermé pendant l'attente de vidange mémoire.")
+                        buffer_low_event.clear()
+                        if channel.bufferedAmount <= LOW_WATER_MARK or channel.bufferedAmount <= HIGH_WATER_MARK:
+                            break
+                        try:
+                            await asyncio.wait_for(buffer_low_event.wait(), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            pass
+                    return True
+
+                with abs_path.open("rb", buffering=FILE_IO_BUFFER_SIZE) as fh:
                     if offset > 0:
                         fh.seek(offset)
                     while True:
@@ -1980,49 +2325,70 @@ class P2PEngine:
                         if closed_event.is_set() or channel.readyState != "open":
                             raise ConnectionError("Canal DataChannel coupé pendant l'envoi.")
 
-                        chunk = fh.read(max_msg_size)
-                        if not chunk:
+                        big_block = fh.read(FILE_IO_BUFFER_SIZE)
+                        if not big_block:
                             break
 
-                        # Contrôle de flux pour ne pas saturer la RAM
-                        while channel.bufferedAmount > HIGH_WATER_MARK:
-                            if tx.cancel_event.is_set():
-                                return
-                            if closed_event.is_set() or channel.readyState != "open":
-                                raise ConnectionError("Canal fermé pendant l'attente de vidange mémoire.")
-                            buffer_low_event.clear()
-                            if channel.bufferedAmount <= LOW_WATER_MARK:
-                                break
+                        # SHA-256 mis à jour par gros bloc (1 Mo) pour réduire la surcharge CPU
+                        hasher.update(big_block)
+                        block_len = len(big_block)
+                        pos = 0
+
+                        while pos < block_len:
+                            if channel.bufferedAmount > HIGH_WATER_MARK:
+                                if not await _wait_for_drain():
+                                    return
+
+                            chunk = big_block[pos : pos + max_msg_size]
                             try:
-                                await asyncio.wait_for(buffer_low_event.wait(), timeout=0.05)
-                            except asyncio.TimeoutError:
-                                pass
+                                channel.send(chunk)
+                                pos += len(chunk)
+                                sent_in_file += len(chunk)
+                            except ValueError as sctp_exc:
+                                if (
+                                    max_msg_size > SAFE_FALLBACK_CHUNK_SIZE
+                                    and "message" in str(sctp_exc).lower()
+                                ):
+                                    logger.warning(
+                                        "Limite SCTP atteinte avec chunk_size=%d o (%s) — repli sur %d o",
+                                        max_msg_size,
+                                        sctp_exc,
+                                        SAFE_FALLBACK_CHUNK_SIZE,
+                                    )
+                                    max_msg_size = SAFE_FALLBACK_CHUNK_SIZE
+                                    tx.chunk_size = max_msg_size
+                                    tx.force_safe_chunk = True
+                                    sub_pos = 0
+                                    while sub_pos < len(chunk):
+                                        if channel.bufferedAmount > HIGH_WATER_MARK:
+                                            if not await _wait_for_drain():
+                                                return
+                                        sub_chunk = chunk[sub_pos : sub_pos + max_msg_size]
+                                        channel.send(sub_chunk)
+                                        sub_pos += len(sub_chunk)
+                                        sent_in_file += len(sub_chunk)
+                                    pos += len(chunk)
+                                else:
+                                    raise
 
-                        channel.send(chunk)
-                        hasher.update(chunk)
-                        sent_in_file += len(chunk)
-                        tx.bytes_transferred = completed_bytes + sent_in_file
+                            tx.bytes_transferred = completed_bytes + sent_in_file
 
-                        # Céder la main à la boucle asyncio pour garder 1->N, annulation et signalisation réactifs
-                        if sent_in_file % (CHUNK_SIZE * 2) == 0 or channel.bufferedAmount > LOW_WATER_MARK:
-                            await asyncio.sleep(0)
-
-                        metrics = tx.tracker.update(tx.bytes_transferred)
-                        if metrics is not None:
-                            speed_mbps, eta = metrics
-                            self._emit_transfer_progress(
-                                transfer_id=tx.transfer_id,
-                                direction="send",
-                                peer_id=tx.peer_id,
-                                peer_name=tx.peer_name,
-                                item_name=tx.manifest["root_name"],
-                                is_folder=tx.manifest["is_folder"],
-                                total_bytes=total_bytes,
-                                transferred_bytes=tx.bytes_transferred,
-                                speed_mbps=speed_mbps,
-                                eta_seconds=eta,
-                                status="transferring",
-                            )
+                            metrics = tx.tracker.update(tx.bytes_transferred)
+                            if metrics is not None:
+                                speed_mbps, eta = metrics
+                                self._emit_transfer_progress(
+                                    transfer_id=tx.transfer_id,
+                                    direction="send",
+                                    peer_id=tx.peer_id,
+                                    peer_name=tx.peer_name,
+                                    item_name=tx.manifest["root_name"],
+                                    is_folder=tx.manifest["is_folder"],
+                                    total_bytes=total_bytes,
+                                    transferred_bytes=tx.bytes_transferred,
+                                    speed_mbps=speed_mbps,
+                                    eta_seconds=eta,
+                                    status="transferring",
+                                )
 
                 digest = hasher.hexdigest()
                 channel.send(
@@ -2331,6 +2697,8 @@ class P2PEngine:
                 total_bytes=total_bytes, last_bytes=inc.completed_bytes + resume_offset
             )
             inc.status = "transferring"
+            if inc.started_at <= 0.0:
+                inc.started_at = time.monotonic()
             self._emit_transfer_progress(
                 transfer_id=inc.transfer_id,
                 direction="receive",
@@ -2360,6 +2728,25 @@ class P2PEngine:
                 return
             idx = int(msg.get("index", 0))
             offset = int(msg.get("offset", 0))
+            if msg.get("chunk_size"):
+                try:
+                    inc.chunk_size = int(msg["chunk_size"])
+                except (TypeError, ValueError):
+                    pass
+            tune_ice_socket_buffers(inc.pc)
+            ice_info = inspect_ice_candidate_pair(inc.pc)
+            inc.ice_pair = ice_info["pair_type"]
+            inc.max_message_size = get_negotiated_max_message_size(getattr(inc.pc, "sctp", None))
+            logger.info(
+                "Connexion P2P prête (receive <- %s): ICE=%s (%s <-> %s, rtt=%s ms), chunk_size=%d o, maxMessageSize=%d o",
+                inc.peer_name,
+                ice_info["pair_type"],
+                ice_info["local_addr"],
+                ice_info["remote_addr"],
+                ice_info["rtt_ms"],
+                inc.chunk_size,
+                inc.max_message_size,
+            )
             files = inc.manifest["files"]
             file_info = next((f for f in files if int(f["index"]) == idx), None)
             if file_info is None:
@@ -2371,13 +2758,13 @@ class P2PEngine:
 
             if offset > 0 and part_path.exists():
                 hasher, actual_offset = _hash_prefix(part_path, offset)
-                fh = part_path.open("r+b")
+                fh = part_path.open("r+b", buffering=FILE_IO_BUFFER_SIZE)
                 fh.seek(actual_offset)
                 fh.truncate(actual_offset)
             else:
                 hasher = hashlib.sha256()
                 actual_offset = 0
-                fh = part_path.open("wb")
+                fh = part_path.open("wb", buffering=FILE_IO_BUFFER_SIZE)
 
             inc.current_file_index = idx
             inc.current_file_handle = fh
@@ -2451,9 +2838,12 @@ class P2PEngine:
         hasher = inc.current_file_hasher
         if fh is None or hasher is None or inc.manifest is None:
             return
-        fh.write(chunk)
-        hasher.update(chunk)
+        if inc.chunk_size == 0 and chunk:
+            inc.chunk_size = len(chunk)
+        inc.write_buffer.extend(chunk)
         inc.current_file_written += len(chunk)
+        if len(inc.write_buffer) >= RECEIVE_BATCH_SIZE:
+            inc.flush_write_buffer()
 
         if inc.tracker is not None:
             total_received = inc.total_received_bytes()
@@ -2516,6 +2906,19 @@ class P2PEngine:
             inc.done = True
             inc.status = "completed"
             total_bytes = int(inc.manifest["total_bytes"])
+            duration_s = max(0.001, time.monotonic() - (inc.started_at or time.monotonic()))
+            avg_speed_mbps = (total_bytes / (1024 * 1024)) / duration_s
+            logger.info(
+                "Transfert terminé (receive <- %s): %s (%.2f Mo) en %.2fs — débit moyen %.2f Mo/s (ICE=%s, chunk_size=%d o, maxMessageSize=%d o)",
+                inc.peer_name,
+                inc.manifest["root_name"],
+                total_bytes / (1024 * 1024),
+                duration_s,
+                avg_speed_mbps,
+                inc.ice_pair,
+                inc.chunk_size,
+                inc.max_message_size,
+            )
 
             self._safe_dc_send(
                 channel,
@@ -2530,10 +2933,13 @@ class P2PEngine:
                 is_folder=is_folder,
                 total_bytes=total_bytes,
                 transferred_bytes=total_bytes,
-                speed_mbps=0.0,
+                speed_mbps=avg_speed_mbps,
                 eta_seconds=0.0,
                 status="completed",
                 saved_path=saved_path,
+                duration_seconds=round(duration_s, 3),
+                avg_speed_mbps=round(avg_speed_mbps, 2),
+                chunk_size=inc.chunk_size,
             )
             completed_ev: dict[str, Any] = {
                 "type": "transfer_completed",
@@ -2544,6 +2950,11 @@ class P2PEngine:
                 "item_name": inc.manifest["root_name"],
                 "total_bytes": total_bytes,
                 "saved_path": saved_path,
+                "duration_seconds": round(duration_s, 3),
+                "avg_speed_mbps": round(avg_speed_mbps, 2),
+                "chunk_size": inc.chunk_size,
+                "max_message_size": inc.max_message_size,
+                "ice_pair": inc.ice_pair,
             }
             if inc.target_dir:
                 completed_ev["target_dir"] = inc.target_dir
@@ -3147,29 +3558,37 @@ class P2PEngine:
         status: str,
         error: str = "",
         saved_path: str = "",
+        duration_seconds: Optional[float] = None,
+        avg_speed_mbps: Optional[float] = None,
+        chunk_size: Optional[int] = None,
     ) -> None:
         progress = 1.0 if total_bytes == 0 and status == "completed" else (
             min(1.0, transferred_bytes / total_bytes) if total_bytes > 0 else 0.0
         )
-        self._emit(
-            {
-                "type": "transfer_progress",
-                "transfer_id": transfer_id,
-                "direction": direction,
-                "peer_id": peer_id,
-                "peer_name": peer_name,
-                "item_name": item_name,
-                "is_folder": is_folder,
-                "total_bytes": total_bytes,
-                "transferred_bytes": transferred_bytes,
-                "progress": progress,
-                "speed_mbps": speed_mbps,
-                "eta_seconds": eta_seconds,
-                "status": status,
-                "error": error,
-                "saved_path": saved_path,
-            }
-        )
+        payload: dict[str, Any] = {
+            "type": "transfer_progress",
+            "transfer_id": transfer_id,
+            "direction": direction,
+            "peer_id": peer_id,
+            "peer_name": peer_name,
+            "item_name": item_name,
+            "is_folder": is_folder,
+            "total_bytes": total_bytes,
+            "transferred_bytes": transferred_bytes,
+            "progress": progress,
+            "speed_mbps": speed_mbps,
+            "eta_seconds": eta_seconds,
+            "status": status,
+            "error": error,
+            "saved_path": saved_path,
+        }
+        if duration_seconds is not None:
+            payload["duration_seconds"] = duration_seconds
+        if avg_speed_mbps is not None:
+            payload["avg_speed_mbps"] = avg_speed_mbps
+        if chunk_size is not None:
+            payload["chunk_size"] = chunk_size
+        self._emit(payload)
 
 
 class _FatalTransferError(Exception):

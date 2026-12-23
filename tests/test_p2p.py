@@ -114,6 +114,7 @@ def run_all_tests() -> None:
             receive_dir=str(tmp_root / "send_recv"),
             peers=["ND-RECV-0001", "ND-RECV-0002"],
             stun_servers=[],
+            enable_lan=False,
             on_event=ev_s,
         )
         r1 = P2PEngine(
@@ -123,6 +124,7 @@ def run_all_tests() -> None:
             receive_dir=str(recv1_dir),
             peers=["ND-SEND-0001"],
             stun_servers=[],
+            enable_lan=False,
             on_event=ev_r1,
         )
         r2 = P2PEngine(
@@ -132,6 +134,7 @@ def run_all_tests() -> None:
             receive_dir=str(recv2_dir),
             peers=["ND-SEND-0001"],
             stun_servers=[],
+            enable_lan=False,
             on_event=ev_r2,
         )
         engines = [sender, r1, r2]

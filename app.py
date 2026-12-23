@@ -60,7 +60,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -569,6 +569,8 @@ class TransferCard(ctk.CTkFrame):
         self.saved_path = ""
         self._on_cancel = on_cancel
         self._on_dismiss = on_dismiss
+        self._last_ui_update = 0.0
+        self._last_status = ""
 
         self.grid_columnconfigure(0, weight=1)
 
@@ -644,6 +646,12 @@ class TransferCard(ctk.CTkFrame):
 
     def update_state(self, event: dict[str, Any]) -> None:
         status = str(event.get("status") or "")
+        now = time.monotonic()
+        if status == "transferring" and self._last_status == "transferring" and (now - self._last_ui_update) < 0.18:
+            return
+        self._last_ui_update = now
+        self._last_status = status
+
         progress = float(event.get("progress") or 0.0)
         transferred = int(event.get("transferred_bytes") or 0)
         total = int(event.get("total_bytes") or 0)
@@ -651,6 +659,9 @@ class TransferCard(ctk.CTkFrame):
         eta = event.get("eta_seconds")
         error = str(event.get("error") or "")
         saved = str(event.get("saved_path") or "")
+        transport = str(event.get("transport") or "")
+        is_lan = transport == "lan_http"
+        mode_prefix = "⚡ Local • " if is_lan else ""
         if saved:
             self.saved_path = saved
 
@@ -666,8 +677,8 @@ class TransferCard(ctk.CTkFrame):
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text=f"0%  •  0 o / {format_bytes(total)}")
         elif status == "transferring":
-            self.lbl_status.configure(text="En cours", text_color=CYAN)
-            self.progress.configure(progress_color=ACCENT)
+            self.lbl_status.configure(text=f"{mode_prefix}En cours", text_color=CYAN)
+            self.progress.configure(progress_color=CYAN if is_lan else ACCENT)
             self.lbl_meta.configure(
                 text=f"{pct}%  •  {format_bytes(transferred)} / {format_bytes(total)}  •  "
                 f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
@@ -680,10 +691,20 @@ class TransferCard(ctk.CTkFrame):
                 text=f"{pct}%  •  {format_bytes(transferred)} / {format_bytes(total)}  •  {msg}"
             )
         elif status == "completed":
-            self.lbl_status.configure(text="Terminé ✓ (SHA-256 OK)", text_color=GREEN)
+            self.lbl_status.configure(
+                text=("Terminé ✓ (Local • SHA-256 OK)" if is_lan else "Terminé ✓ (SHA-256 OK)"),
+                text_color=GREEN,
+            )
             self.progress.configure(progress_color=GREEN)
             self.progress.set(1.0)
-            self.lbl_meta.configure(text=f"100%  •  {format_bytes(total)} vérifiés par SHA-256")
+            avg_speed = float(event.get("avg_speed_mbps") or 0.0)
+            dur = event.get("duration_seconds")
+            if avg_speed > 0 and dur is not None:
+                self.lbl_meta.configure(
+                    text=f"100%  •  {format_bytes(total)} vérifiés (SHA-256)  •  {avg_speed:.2f} Mo/s ({float(dur):.1f} s)"
+                )
+            else:
+                self.lbl_meta.configure(text=f"100%  •  {format_bytes(total)} vérifiés par SHA-256")
             if self.saved_path:
                 self.btn_open.grid(row=0, column=1, padx=(6, 0))
             self.btn_action.configure(
@@ -877,6 +898,8 @@ class NetDropApp(_BaseWindow):
         self.phone_selected_paths: list[str] = []
         self.peer_online: dict[str, bool] = {}
         self.peer_types: dict[str, str] = {}
+        self.lan_peers: dict[str, dict[str, Any]] = {}
+        self._lan_ip_display: str = ""
         self.peer_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.phone_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.peer_status_widgets: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
@@ -1413,7 +1436,30 @@ class NetDropApp(_BaseWindow):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._copy_my_id,
         )
-        self.btn_copy_id.grid(row=2, column=1, padx=(0, 16), pady=(0, 16))
+        self.btn_copy_id.grid(row=2, column=1, padx=(0, 16), pady=(0, 10))
+
+        self.lbl_lan_ip = ctk.CTkLabel(
+            my_card,
+            text="Réseau local (hors ligne) : détection de l'IP...",
+            font=ctk.CTkFont(size=11),
+            text_color=CYAN,
+            anchor="w",
+        )
+        self.lbl_lan_ip.grid(row=3, column=0, sticky="w", padx=(16, 8), pady=(0, 14))
+
+        self.btn_copy_lan_ip = ctk.CTkButton(
+            my_card,
+            text="Copier IP",
+            width=110,
+            height=28,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._copy_lan_ip,
+        )
+        self.btn_copy_lan_ip.grid(row=3, column=1, padx=(0, 16), pady=(0, 14))
 
         # Ajouter un PC distant
         add_card = ctk.CTkFrame(
@@ -2307,6 +2353,29 @@ class NetDropApp(_BaseWindow):
         self.btn_copy_id.configure(text="Copié ✓")
         self.after(1500, lambda: self.btn_copy_id.configure(text="Copier"))
 
+    def _copy_lan_ip(self) -> None:
+        if not self._lan_ip_display:
+            info = self.engine.get_lan_info() if hasattr(self, "engine") else {}
+            self._lan_ip_display = str(info.get("lan_ip") or "")
+        if not self._lan_ip_display:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self._lan_ip_display)
+        self.btn_copy_lan_ip.configure(text="Copié ✓")
+        self.after(1500, lambda: self.btn_copy_lan_ip.configure(text="Copier IP"))
+
+    def _peer_status_display(self, pid: str) -> tuple[str, str]:
+        lan = self.lan_peers.get(pid)
+        online = bool(self.peer_online.get(pid, False))
+        if lan is not None:
+            ip = str(lan.get("ip") or "")
+            if online:
+                return CYAN, f"⚡ Local ({ip})" if ip else "⚡ Local"
+            return CYAN, f"⚡ Local (hors ligne • {ip})" if ip else "⚡ Local (hors ligne)"
+        if online:
+            return GREEN, "En ligne"
+        return GRAY, "Hors ligne"
+
     def _build_phone_tab(self) -> None:
         self.tab_phone.grid_columnconfigure(0, weight=1)
         self.tab_phone.grid_columnconfigure(1, weight=1)
@@ -2620,17 +2689,25 @@ class NetDropApp(_BaseWindow):
         if not self.phone_selected_paths:
             messagebox.showwarning("Aucun fichier", "Choisissez au moins un fichier, photo ou vidéo.")
             return
-        targets = [
-            p["id"]
-            for p in self.config_data.get("peers", [])
-            if p.get("device_type") == "mobile"
-            and p.get("id")
-            and self.phone_checkbox_vars.get(p["id"], tk.BooleanVar(value=False)).get()
-        ]
+        targets: list[str] = []
+        seen_t: set[str] = set()
+        for p in self.config_data.get("peers", []):
+            pid = p.get("id")
+            if p.get("device_type") == "mobile" and pid and pid not in seen_t:
+                if self.phone_checkbox_vars.get(pid, tk.BooleanVar(value=False)).get():
+                    targets.append(pid)
+                    seen_t.add(pid)
+        for pid, info in self.lan_peers.items():
+            if str(info.get("device_type") or "").lower() == "mobile" and pid not in seen_t:
+                if self.phone_checkbox_vars.get(pid, tk.BooleanVar(value=False)).get():
+                    targets.append(pid)
+                    seen_t.add(pid)
         if not targets:
             messagebox.showwarning("Aucun téléphone", "Cochez au moins un téléphone destinataire.")
             return
         peer_names = {p["id"]: p.get("name", p["id"]) for p in self.config_data.get("peers", [])}
+        for pid, info in self.lan_peers.items():
+            peer_names.setdefault(pid, str(info.get("device_name") or pid))
         pending_send = {
             "paths": list(self.phone_selected_paths),
             "targets": list(targets),
@@ -2803,41 +2880,56 @@ class NetDropApp(_BaseWindow):
         self.phone_status_widgets.clear()
         self.device_status_dots.clear()
 
-        peers: list[dict[str, str]] = self.config_data.get("peers", [])
-        if not peers:
+        peers: list[dict[str, str]] = list(self.config_data.get("peers", []))
+        saved_ids = {str(p.get("id") or "") for p in peers}
+        lan_only_peers: list[dict[str, Any]] = [
+            {
+                "id": pid,
+                "name": str(info.get("device_name") or pid),
+                "device_type": str(info.get("device_type") or "pc").lower(),
+                "_lan_only": True,
+            }
+            for pid, info in self.lan_peers.items()
+            if pid and pid not in saved_ids
+        ]
+        send_candidates: list[dict[str, Any]] = list(peers) + lan_only_peers
+
+        if not send_candidates:
             ctk.CTkLabel(
                 self.send_peers_scroll,
-                text="Aucun PC appairé.\nAjoutez-en un dans l'onglet « Appareils ».",
+                text="Aucun PC appairé ni détecté en local.\nAjoutez-en un dans « Appareils » ou lancez NetDrop sur le même Wi-Fi.",
                 font=ctk.CTkFont(size=12),
                 text_color=TEXT_SECONDARY,
                 justify="center",
             ).grid(row=0, column=0, pady=24)
+        if not peers:
             ctk.CTkLabel(
                 self.devices_scroll,
                 text="Aucun appareil enregistré pour le moment.",
                 font=ctk.CTkFont(size=12),
                 text_color=TEXT_SECONDARY,
             ).grid(row=0, column=0, pady=24)
-            if hasattr(self, "phone_peers_scroll"):
-                ctk.CTkLabel(
-                    self.phone_peers_scroll,
-                    text="Aucun téléphone enregistré.\nAjoutez son ID ci-dessous.",
-                    font=ctk.CTkFont(size=12),
-                    text_color=TEXT_SECONDARY,
-                    justify="center",
-                ).grid(row=0, column=0, pady=20)
+        if not send_candidates and hasattr(self, "phone_peers_scroll"):
+            ctk.CTkLabel(
+                self.phone_peers_scroll,
+                text="Aucun téléphone enregistré ni détecté en local.\nAjoutez son ID ci-dessous.",
+                font=ctk.CTkFont(size=12),
+                text_color=TEXT_SECONDARY,
+                justify="center",
+            ).grid(row=0, column=0, pady=20)
             return
 
         phone_row_idx = 0
-        for idx, peer in enumerate(peers):
-            pid = peer.get("id", "")
-            pname = peer.get("name", pid)
+        for idx, peer in enumerate(send_candidates):
+            pid = str(peer.get("id") or "")
+            pname = str(peer.get("name") or pid)
+            is_lan_only = bool(peer.get("_lan_only", False))
             dtype = str(peer.get("device_type") or self.peer_types.get(pid) or "pc").lower()
             is_mobile = dtype == "mobile"
             badge_icon = "📱" if is_mobile else "💻"
             online = self.peer_online.get(pid, False)
-            dot_color = GREEN if online else GRAY
-            status_text = "En ligne" if online else "Hors ligne"
+            is_lan = pid in self.lan_peers
+            dot_color, status_text = self._peer_status_display(pid)
 
             # Ligne dans l'onglet Envoyer
             row = ctk.CTkFrame(
@@ -2852,7 +2944,7 @@ class NetDropApp(_BaseWindow):
 
             var = self.peer_checkbox_vars.get(pid)
             if var is None:
-                var = tk.BooleanVar(value=online)
+                var = tk.BooleanVar(value=bool(online or is_lan))
                 self.peer_checkbox_vars[pid] = var
 
             chk = ctk.CTkCheckBox(row, text="", variable=var, width=22, checkbox_width=18, checkbox_height=18)
@@ -2894,7 +2986,7 @@ class NetDropApp(_BaseWindow):
 
                 pvar = self.phone_checkbox_vars.get(pid)
                 if pvar is None:
-                    pvar = tk.BooleanVar(value=online)
+                    pvar = tk.BooleanVar(value=bool(online or is_lan))
                     self.phone_checkbox_vars[pid] = pvar
 
                 ctk.CTkCheckBox(prow, text="", variable=pvar, width=22, checkbox_width=18, checkbox_height=18).grid(
@@ -2913,7 +3005,10 @@ class NetDropApp(_BaseWindow):
                 pst.grid(row=0, column=3, padx=(6, 10))
                 self.phone_status_widgets[pid] = (pdot, pst)
 
-            # Ligne dans l'onglet Appareils
+            if is_lan_only:
+                continue
+
+            # Ligne dans l'onglet Appareils (appareils enregistrés uniquement)
             drow = ctk.CTkFrame(
                 self.devices_scroll,
                 fg_color=CARD_ALT,
@@ -2993,8 +3088,8 @@ class NetDropApp(_BaseWindow):
         self._refresh_explorer_peer_menu()
 
     def _update_peer_status_ui(self, peer_id: str, online: bool) -> None:
-        dot_color = GREEN if online else GRAY
-        status_text = "En ligne" if online else "Hors ligne"
+        self.peer_online[peer_id] = online
+        dot_color, status_text = self._peer_status_display(peer_id)
         if peer_id in self.peer_status_widgets:
             dot, lbl = self.peer_status_widgets[peer_id]
             dot.configure(text_color=dot_color)
@@ -3011,7 +3106,7 @@ class NetDropApp(_BaseWindow):
 
     def _select_all_online(self) -> None:
         for pid, var in self.peer_checkbox_vars.items():
-            var.set(bool(self.peer_online.get(pid, False)))
+            var.set(bool(self.peer_online.get(pid, False) or pid in self.lan_peers))
 
     # ------------------------------------------------------------------
     # Transferts
@@ -3026,7 +3121,10 @@ class NetDropApp(_BaseWindow):
             messagebox.showwarning("Aucun destinataire", "Cochez au moins un PC destinataire.")
             return
 
-        offline = [pid for pid in targets if not self.peer_online.get(pid, False)]
+        offline = [
+            pid for pid in targets
+            if not self.peer_online.get(pid, False) and pid not in self.lan_peers
+        ]
         if offline:
             proceed = messagebox.askyesno(
                 "Destinataire(s) hors ligne",
@@ -3037,6 +3135,8 @@ class NetDropApp(_BaseWindow):
                 return
 
         peer_names = {p["id"]: p.get("name", p["id"]) for p in self.config_data.get("peers", [])}
+        for pid, info in self.lan_peers.items():
+            peer_names.setdefault(pid, str(info.get("device_name") or pid))
         pending_send = {
             "paths": list(self.selected_paths),
             "targets": list(targets),
@@ -3140,6 +3240,34 @@ class NetDropApp(_BaseWindow):
 
     def _handle_engine_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
+
+        if etype == "lan_info":
+            lan_ip = str(event.get("lan_ip") or "")
+            port = int(event.get("http_port") or 0)
+            self._lan_ip_display = lan_ip
+            if hasattr(self, "lbl_lan_ip"):
+                if lan_ip and port:
+                    self.lbl_lan_ip.configure(
+                        text=f"⚡ Réseau local (hors ligne) : {lan_ip} (port {port})",
+                        text_color=CYAN,
+                    )
+                else:
+                    self.lbl_lan_ip.configure(
+                        text="Réseau local : aucune interface LAN active",
+                        text_color=TEXT_SECONDARY,
+                    )
+            return
+
+        if etype == "lan_peers_updated":
+            peers_map = event.get("peers") or {}
+            if isinstance(peers_map, dict):
+                self.lan_peers = dict(peers_map)
+                for pid, info in self.lan_peers.items():
+                    dtype = str(info.get("device_type") or "").strip().lower()
+                    if dtype in ("pc", "mobile"):
+                        self.peer_types[pid] = dtype
+                self._refresh_peer_lists()
+            return
 
         if etype == "signaling_status":
             status = event.get("status")

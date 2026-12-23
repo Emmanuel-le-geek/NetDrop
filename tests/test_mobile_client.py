@@ -18,12 +18,12 @@ WEB_DIR = ROOT / "web-mobile"
 
 
 def test_js_syntax() -> None:
-    for name in ("sha256.js", "p2p_client.js", "app.js"):
+    for name in ("sha256.js", "sha256_worker.js", "p2p_client.js", "app.js"):
         path = WEB_DIR / name
         assert path.exists(), f"Missing {path}"
         proc = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
         assert proc.returncode == 0, f"Syntax error in {name}: {proc.stderr}"
-    print("[PASS] JS syntax checks (sha256.js, p2p_client.js, app.js) passed")
+    print("[PASS] JS syntax checks (sha256.js, sha256_worker.js, p2p_client.js, app.js) passed")
 
 
 def test_streaming_sha256_matches_crypto() -> None:
@@ -205,7 +205,7 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "1.6.2"' in app_js
+    assert 'APP_VERSION = "1.6.3"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
     assert "copyText(" in app_js and "execCommand" in app_js
     assert "saveToDownloads" in app_js
@@ -215,7 +215,7 @@ def test_version_sync() -> None:
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "input-signaling-url" not in index_html
     assert "onrender.com" not in index_html
-    assert "v1.6.2" in index_html
+    assert "v1.6.3" in index_html
     p2p_js = (WEB_DIR / "p2p_client.js").read_text(encoding="utf-8")
     assert "wakeLock" in p2p_js and "setKeepScreenOn" in p2p_js and "sctpCauseCode" in p2p_js
     assert "WebSocket connecté à" not in p2p_js and "Erreur WebSocket vers" not in p2p_js
@@ -238,13 +238,43 @@ def test_version_sync() -> None:
     assert cap_cfg["server"]["androidScheme"] == "https"
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     assert "@capacitor/preferences" in pkg["dependencies"]
-    print("[PASS] Mobile v1.6.2, hidden signaling URL, auto versionCode, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
+    print("[PASS] Mobile v1.6.3, hidden signaling URL, auto versionCode, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
+
+
+def test_chunk_size_adaptation() -> None:
+    from types import SimpleNamespace
+    import p2p_engine
+
+    # Python resolve_chunk_size
+    assert p2p_engine.resolve_chunk_size(None, peer_is_mobile=False) == 64 * 1024
+    assert p2p_engine.resolve_chunk_size(SimpleNamespace(_remote_max_message_size=262144), peer_is_mobile=False) == 64 * 1024
+    assert p2p_engine.resolve_chunk_size(SimpleNamespace(_remote_max_message_size=16384), peer_is_mobile=False) == 16 * 1024
+    assert p2p_engine.resolve_chunk_size(None, peer_is_mobile=True) == 64 * 1024
+    assert p2p_engine.resolve_chunk_size(SimpleNamespace(_remote_max_message_size=65536), peer_is_mobile=True) == 64 * 1024
+    assert p2p_engine.resolve_chunk_size(SimpleNamespace(_remote_max_message_size=32768), peer_is_mobile=True) == 32 * 1024
+    assert p2p_engine.resolve_chunk_size(SimpleNamespace(_remote_max_message_size=262144), peer_is_mobile=True, fallback_safe=True) == 16 * 1024
+
+    # JS selectChunkSize
+    js = r"""
+const { selectChunkSize } = require('./web-mobile/p2p_client.js');
+if (selectChunkSize({}, false) !== 32768) throw new Error('default mobile');
+if (selectChunkSize({ sctp: { maxMessageSize: 65536 } }, false) !== 65536) throw new Error('64k');
+if (selectChunkSize({ sctp: { maxMessageSize: 262144 } }, false) !== 65536) throw new Error('capped 64k');
+if (selectChunkSize({ sctp: { maxMessageSize: 32768 } }, false) !== 32768) throw new Error('32k');
+if (selectChunkSize({ sctp: { maxMessageSize: 16384 } }, false) !== 16384) throw new Error('16k');
+if (selectChunkSize({ sctp: { maxMessageSize: 262144 } }, true) !== 16384) throw new Error('fallback safe');
+console.log('CHUNK_OK');
+"""
+    proc = subprocess.run(["node", "-e", js], cwd=str(ROOT), capture_output=True, text=True)
+    assert proc.returncode == 0 and "CHUNK_OK" in proc.stdout, proc.stderr or proc.stdout
+    print("[PASS] Adaptive chunk size (64K / 32K / 16K fallback) verified in Python & JS")
 
 
 if __name__ == "__main__":
     test_js_syntax()
     test_streaming_sha256_matches_crypto()
     test_candidate_helpers()
+    test_chunk_size_adaptation()
     test_mobile_signaling_protocol_against_server()
     test_version_sync()
     print("\nALL MOBILE CLIENT TESTS PASSED!")

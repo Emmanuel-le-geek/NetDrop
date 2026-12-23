@@ -88,7 +88,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.6.2"
+    assert app.APP_VERSION == "1.6.3"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -199,9 +199,9 @@ def test_multi_file_queue_and_fault_isolation() -> None:
         shas = {f.name: sha256_file(f) for f in (f1, f2, f3)}
 
         ev_s, ev_r1, ev_r2 = EventCollector(), EventCollector(), EventCollector()
-        sender = P2PEngine("ND-S", "S", sig.url, str(tmp_root / "sr"), ["ND-1", "ND-2"], [], on_event=ev_s)
-        r1 = P2PEngine("ND-1", "R1", sig.url, str(r1_dir), ["ND-S"], [], on_event=ev_r1)
-        r2 = P2PEngine("ND-2", "R2", sig.url, str(r2_dir), ["ND-S"], [], on_event=ev_r2)
+        sender = P2PEngine("ND-S", "S", sig.url, str(tmp_root / "sr"), ["ND-1", "ND-2"], [], enable_lan=False, on_event=ev_s)
+        r1 = P2PEngine("ND-1", "R1", sig.url, str(r1_dir), ["ND-S"], [], enable_lan=False, on_event=ev_r1)
+        r2 = P2PEngine("ND-2", "R2", sig.url, str(r2_dir), ["ND-S"], [], enable_lan=False, on_event=ev_r2)
         engines = [sender, r1, r2]
         for eng in engines:
             eng.start()
@@ -269,7 +269,7 @@ def test_ui_v12_features() -> None:
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.6.2" in ui.btn_header_update.cget("text")
+        assert "1.6.3" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,

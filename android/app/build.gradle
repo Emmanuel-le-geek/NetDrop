@@ -1,6 +1,6 @@
 apply plugin: 'com.android.application'
 
-def resolvedVersionName = (System.getenv("APP_VERSION") ?: "1.6.2").replaceFirst(/^[vV]/, "")
+def resolvedVersionName = (System.getenv("APP_VERSION") ?: "1.6.3").replaceFirst(/^[vV]/, "")
 def verParts = resolvedVersionName.tokenize('.').collect { it.isInteger() ? it.toInteger() : 0 }
 def majorVer = verParts.size() > 0 ? verParts[0] : 1
 def minorVer = verParts.size() > 1 ? verParts[1] : 0

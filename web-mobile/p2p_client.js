@@ -8,10 +8,14 @@
     "stun:stun1.l.google.com:19302",
     "stun:stun.cloudflare.com:3478"
   ];
-  var CHUNK_SIZE = 16 * 1024;          // 16 Ko (sûr pour limite SCTP Android WebView)
-  var HIGH_WATER_MARK = 512 * 1024;    // 512 Ko
-  var LOW_WATER_MARK = 128 * 1024;     // 128 Ko
-  var NATIVE_WRITE_BATCH = 256 * 1024; // 256 Ko par appel bridge JNI (faible latence + RAM bornée)
+  var CHUNK_SIZE = 64 * 1024;               // 64 Ko max (selon sctp.maxMessageSize)
+  var DEFAULT_MOBILE_CHUNK_SIZE = 32 * 1024;// 32 Ko par défaut si limite SCTP inconnue
+  var SAFE_FALLBACK_CHUNK_SIZE = 16 * 1024; // 16 Ko en repli automatique si erreur SCTP
+  var HIGH_WATER_MARK = 2 * 1024 * 1024;    // 2 Mo (pipelining continu)
+  var LOW_WATER_MARK = 512 * 1024;          // 512 Ko (seuil bufferedamountlow)
+  var READ_BUFFER_SIZE = 1024 * 1024;       // 1 Mo par lecture fichier
+  var NATIVE_WRITE_BATCH = 512 * 1024;      // 512 Ko par lot disque/JNI/Worker
+  var PROGRESS_THROTTLE_MS = 200;           // 200 ms entre rafraîchissements UI
   var SIGNALING_PING_INTERVAL_MS = 25000;
   var ICE_GATHER_WAIT_MS = 4000;
   var ICE_SRFLX_GRACE_MS = 500;
@@ -19,6 +23,171 @@
   var Sha256Ctor =
     (typeof root !== "undefined" && root.StreamingSha256) ||
     (typeof require !== "undefined" ? require("./sha256.js").StreamingSha256 : null);
+
+  function selectChunkSize(pc, fallbackSafe) {
+    if (fallbackSafe) return SAFE_FALLBACK_CHUNK_SIZE;
+    var sctpMax = pc && pc.sctp && pc.sctp.maxMessageSize ? Number(pc.sctp.maxMessageSize) : 0;
+    if (sctpMax >= CHUNK_SIZE) return CHUNK_SIZE;
+    if (sctpMax >= DEFAULT_MOBILE_CHUNK_SIZE) return DEFAULT_MOBILE_CHUNK_SIZE;
+    if (sctpMax > 0) return Math.min(DEFAULT_MOBILE_CHUNK_SIZE, sctpMax);
+    return DEFAULT_MOBILE_CHUNK_SIZE;
+  }
+
+  // Web Worker SHA-256 partagé (offload CPU hors thread principal) + repli crypto.subtle / JS pur
+  var _shaWorker = null;
+  var _shaWorkerDisabled = false;
+  var _shaWorkerSeq = 0;
+  var _shaWorkerPending = new Map();
+
+  function getShaWorker() {
+    if (_shaWorkerDisabled || typeof Worker === "undefined") return null;
+    if (_shaWorker) return _shaWorker;
+    try {
+      var w = new Worker("sha256_worker.js");
+      w.onmessage = function (ev) {
+        var msg = ev.data || {};
+        var waiter = _shaWorkerPending.get(msg.id);
+        if (!waiter) return;
+        _shaWorkerPending.delete(msg.id);
+        if (msg.ok) waiter.resolve(msg.hex);
+        else waiter.reject(new Error(msg.error || "Erreur SHA-256 Worker"));
+      };
+      w.onerror = function () {
+        _shaWorkerDisabled = true;
+        _shaWorkerPending.forEach(function (waiter) {
+          waiter.reject(new Error("Web Worker SHA-256 indisponible"));
+        });
+        _shaWorkerPending.clear();
+        try { w.terminate(); } catch (_e) {}
+        _shaWorker = null;
+      };
+      _shaWorker = w;
+      return w;
+    } catch (_err) {
+      _shaWorkerDisabled = true;
+      return null;
+    }
+  }
+
+  function cloneToOwnedArrayBuffer(uint8) {
+    var out = new Uint8Array(uint8.byteLength);
+    out.set(uint8);
+    return out.buffer;
+  }
+
+  function bytesToHex(buffer) {
+    var u8 = new Uint8Array(buffer);
+    var hex = "";
+    for (var i = 0; i < u8.length; i++) {
+      hex += ("0" + u8[i].toString(16)).slice(-2);
+    }
+    return hex;
+  }
+
+  function createAsyncHasher(expectedSize) {
+    var worker = getShaWorker();
+    if (worker) {
+      var wid = "h_" + (++_shaWorkerSeq);
+      var localFallback = null;
+      var sentToWorker = false;
+      try {
+        worker.postMessage({ cmd: "init", id: wid });
+        sentToWorker = true;
+      } catch (_err) {
+        _shaWorkerDisabled = true;
+      }
+      if (sentToWorker) {
+        return {
+          mode: "worker",
+          update: function (uint8) {
+            if (!uint8 || !uint8.byteLength) return;
+            if (localFallback) {
+              localFallback.update(uint8);
+              return;
+            }
+            if (_shaWorkerDisabled || !_shaWorker) {
+              // Worker tombé en cours de route : impossible de récupérer les blocs déjà envoyés
+              return;
+            }
+            try {
+              var ab = cloneToOwnedArrayBuffer(uint8);
+              _shaWorker.postMessage({ cmd: "update", id: wid, buf: ab }, [ab]);
+            } catch (_err) {
+              _shaWorkerDisabled = true;
+            }
+          },
+          digest: function () {
+            if (localFallback) return Promise.resolve(localFallback.hex());
+            if (_shaWorkerDisabled || !_shaWorker) {
+              return Promise.reject(new Error("Web Worker SHA-256 arrêté pendant le transfert."));
+            }
+            return new Promise(function (resolve, reject) {
+              _shaWorkerPending.set(wid, { resolve: resolve, reject: reject });
+              try {
+                _shaWorker.postMessage({ cmd: "digest", id: wid });
+              } catch (err) {
+                _shaWorkerPending.delete(wid);
+                reject(err);
+              }
+            });
+          },
+          dispose: function () {
+            _shaWorkerPending.delete(wid);
+            if (_shaWorker && !_shaWorkerDisabled) {
+              try { _shaWorker.postMessage({ cmd: "dispose", id: wid }); } catch (_e) {}
+            }
+          }
+        };
+      }
+    }
+
+    // Repli crypto.subtle (HTTPS) pour fichiers <= 32 Mo si Worker indisponible
+    var hasSubtle =
+      typeof crypto !== "undefined" &&
+      crypto.subtle &&
+      typeof crypto.subtle.digest === "function" &&
+      Number(expectedSize || 0) <= 32 * 1024 * 1024;
+    if (hasSubtle && typeof root !== "undefined" && typeof Worker === "undefined" && typeof process === "undefined") {
+      var subtleParts = [];
+      var subtleLen = 0;
+      return {
+        mode: "subtle",
+        update: function (uint8) {
+          if (!uint8 || !uint8.byteLength) return;
+          var copy = new Uint8Array(uint8.byteLength);
+          copy.set(uint8);
+          subtleParts.push(copy);
+          subtleLen += copy.byteLength;
+        },
+        digest: function () {
+          var merged = new Uint8Array(subtleLen);
+          var off = 0;
+          for (var i = 0; i < subtleParts.length; i++) {
+            merged.set(subtleParts[i], off);
+            off += subtleParts[i].byteLength;
+          }
+          subtleParts = [];
+          return crypto.subtle.digest("SHA-256", merged).then(bytesToHex);
+        },
+        dispose: function () {
+          subtleParts = [];
+          subtleLen = 0;
+        }
+      };
+    }
+
+    var syncHasher = new Sha256Ctor();
+    return {
+      mode: "js",
+      update: function (uint8) {
+        if (uint8 && uint8.byteLength) syncHasher.update(uint8);
+      },
+      digest: function () {
+        return Promise.resolve(syncHasher.hex());
+      },
+      dispose: function () {}
+    };
+  }
 
   function randomHex32() {
     if (typeof crypto !== "undefined" && crypto.getRandomValues) {
@@ -135,7 +304,7 @@
   SpeedTracker.prototype.update = function (currentBytes, force) {
     var now = Date.now();
     var dt = (now - this.lastTime) / 1000;
-    if (!force && now - this.lastEmit < 120) {
+    if (!force && now - this.lastEmit < PROGRESS_THROTTLE_MS) {
       return null;
     }
     if (dt >= 0.05) {
@@ -228,6 +397,65 @@
     };
   }
 
+  function inspectSelectedIcePair(pc) {
+    var empty = {
+      pairType: "unknown",
+      localType: "unknown",
+      remoteType: "unknown",
+      localAddr: "",
+      remoteAddr: "",
+      rttMs: null
+    };
+    if (!pc || typeof pc.getStats !== "function") {
+      return Promise.resolve(empty);
+    }
+    return pc
+      .getStats()
+      .then(function (stats) {
+        var pair = null;
+        var byId = {};
+        stats.forEach(function (report) {
+          byId[report.id] = report;
+          if (report.type === "transport" && report.selectedCandidatePairId) {
+            pair = stats.get ? stats.get(report.selectedCandidatePairId) : byId[report.selectedCandidatePairId];
+          }
+        });
+        if (!pair) {
+          stats.forEach(function (report) {
+            if (report.type === "candidate-pair" && (report.selected || (report.nominated && report.state === "succeeded"))) {
+              if (!pair || report.selected) pair = report;
+            }
+          });
+        }
+        if (!pair) {
+          stats.forEach(function (report) {
+            if (!pair && report.type === "candidate-pair" && report.state === "succeeded") {
+              pair = report;
+            }
+          });
+        }
+        if (!pair) return empty;
+        var lc = byId[pair.localCandidateId] || null;
+        var rc = byId[pair.remoteCandidateId] || null;
+        var lt = (lc && lc.candidateType) || "unknown";
+        var rt = (rc && rc.candidateType) || "unknown";
+        var la = lc ? ((lc.address || lc.ip || "") + ":" + (lc.port || "")) : "";
+        var ra = rc ? ((rc.address || rc.ip || "") + ":" + (rc.port || "")) : "";
+        var rttMs = pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 10000) / 10 : null;
+        return {
+          pairType: lt + " <-> " + rt,
+          localType: lt,
+          remoteType: rt,
+          localAddr: la,
+          remoteAddr: ra,
+          rttMs: rttMs
+        };
+      })
+      .catch(function () {
+        return empty;
+      });
+  }
+
   function formatDataChannelError(ev, channel, transferred, total, iceState) {
     var err = ev && ev.error ? ev.error : null;
     var parts = [];
@@ -300,12 +528,16 @@
       },
       write: function (uint8) {
         if (fallback) return fallback.write(uint8);
+        if (batchBytes === 0 && uint8.byteLength >= NATIVE_WRITE_BATCH && handleId) {
+          var directB64 = uint8ToBase64(uint8);
+          return nativePlugin.appendChunk({ handleId: handleId, base64: directB64 });
+        }
         var copy = new Uint8Array(uint8.byteLength);
         copy.set(uint8);
         batchParts.push(copy);
         batchBytes += copy.byteLength;
         if (batchBytes >= NATIVE_WRITE_BATCH) {
-          return flushBatch().then(yieldToEventLoop);
+          return flushBatch();
         }
         return Promise.resolve();
       },
@@ -1059,7 +1291,21 @@
     };
 
     channel.onopen = function () {
-      self._log("info", tag + "DataChannel 'netdrop' ouvert (maxSctp=" + ((pc.sctp && pc.sctp.maxMessageSize) || "?") + ")");
+      var sctpMax = pc.sctp && pc.sctp.maxMessageSize ? Number(pc.sctp.maxMessageSize) : 0;
+      tx.maxMessageSize = sctpMax;
+      inspectSelectedIcePair(pc).then(function (info) {
+        tx.icePair = info.pairType;
+        self._log(
+          "info",
+          tag +
+            "DataChannel 'netdrop' ouvert (ICE=" +
+            info.pairType +
+            (info.rttMs != null ? ", rtt=" + info.rttMs + "ms" : "") +
+            ", maxMessageSize=" +
+            (sctpMax || "?") +
+            " o)"
+        );
+      });
       openResolve();
     };
     channel.onerror = function (ev) {
@@ -1184,10 +1430,27 @@
         var resumeOffset = Number(readyMsg.resume_offset || 0);
         if (resumeOffset < 0 || resumeOffset > totalBytes) resumeOffset = 0;
 
-        var sctpMax = pc.sctp && pc.sctp.maxMessageSize ? Number(pc.sctp.maxMessageSize) : CHUNK_SIZE;
-        var maxMsgSize = Math.min(CHUNK_SIZE, sctpMax > 0 ? sctpMax : CHUNK_SIZE);
+        var chunkSize = selectChunkSize(pc, false);
+        var sctpMax = pc.sctp && pc.sctp.maxMessageSize ? Number(pc.sctp.maxMessageSize) : 0;
+        tx.maxMessageSize = sctpMax;
         var tracker = new SpeedTracker(totalBytes, resumeOffset);
-        var hasher = new Sha256Ctor();
+        var hasher = createAsyncHasher(totalBytes);
+        var startedAt = Date.now();
+        self._log(
+          "info",
+          tag +
+            "Envoi démarré (ICE=" +
+            (tx.icePair || "unknown") +
+            ", chunk_size=" +
+            chunkSize +
+            " o, maxMessageSize=" +
+            (sctpMax || "?") +
+            " o, hasher=" +
+            hasher.mode +
+            ", high_water=" +
+            (HIGH_WATER_MARK / 1024) +
+            " Ko)"
+        );
 
         self._emit({
           type: "transfer_progress",
@@ -1204,39 +1467,61 @@
           status: "transferring"
         });
 
-        channel.send(JSON.stringify({ type: "file_start", index: 0, offset: resumeOffset }));
+        channel.send(JSON.stringify({ type: "file_start", index: 0, offset: resumeOffset, chunk_size: chunkSize }));
 
         function waitBufferDrain() {
-          if (channel.bufferedAmount <= HIGH_WATER_MARK) return Promise.resolve();
+          if (channel.bufferedAmount < HIGH_WATER_MARK) return Promise.resolve();
           return new Promise(function (resolve, reject) {
+            var doneWait = false;
             function cleanup() {
+              if (doneWait) return;
+              doneWait = true;
               channel.removeEventListener("bufferedamountlow", onLow);
-              clearInterval(poll);
+              clearInterval(guard);
             }
             function onLow() {
-              if (channel.bufferedAmount <= LOW_WATER_MARK) {
-                cleanup();
-                resolve();
-              }
+              cleanup();
+              resolve();
             }
-            var poll = setInterval(function () {
+            var guard = setInterval(function () {
               if (tx.cancelled || channel.readyState !== "open") {
                 cleanup();
                 reject(new Error("Canal fermé pendant l'envoi."));
-              } else if (channel.bufferedAmount <= LOW_WATER_MARK) {
+              } else if (channel.bufferedAmount < HIGH_WATER_MARK) {
                 cleanup();
                 resolve();
               }
-            }, 40);
+            }, 250);
             channel.addEventListener("bufferedamountlow", onLow);
           });
+        }
+
+        function sendSliceSafe(sliceU8) {
+          try {
+            channel.send(sliceU8);
+          } catch (err) {
+            var msg = String((err && err.message) || err || "");
+            if (
+              chunkSize > SAFE_FALLBACK_CHUNK_SIZE &&
+              channel.readyState === "open" &&
+              /message|size|sctp|too big|limit/i.test(msg)
+            ) {
+              self._log("warn", tag + "Limite SCTP atteinte avec chunk_size=" + chunkSize + " o — repli sur " + SAFE_FALLBACK_CHUNK_SIZE + " o");
+              chunkSize = SAFE_FALLBACK_CHUNK_SIZE;
+              for (var subPos = 0; subPos < sliceU8.byteLength; subPos += chunkSize) {
+                channel.send(sliceU8.subarray(subPos, Math.min(subPos + chunkSize, sliceU8.byteLength)));
+              }
+              return;
+            }
+            throw err;
+          }
         }
 
         function hashPrefix(offset) {
           var pos = 0;
           function step() {
             if (pos >= offset) return Promise.resolve();
-            var end = Math.min(pos + CHUNK_SIZE, offset);
+            var end = Math.min(pos + READ_BUFFER_SIZE, offset);
             return readBlobAsArrayBuffer(file.slice(pos, end)).then(function (buf) {
               hasher.update(new Uint8Array(buf));
               pos = end;
@@ -1248,51 +1533,73 @@
 
         var sentBytes = resumeOffset;
         tx.sentBytes = sentBytes;
-        function pump() {
+        function emitTxProgress(force) {
+          var m = tracker.update(sentBytes, force);
+          if (m) {
+            self._emit({
+              type: "transfer_progress",
+              transfer_id: tx.transferId,
+              direction: "send",
+              peer_id: tx.peerId,
+              peer_name: tx.peerName,
+              item_name: file.name,
+              total_bytes: totalBytes,
+              transferred_bytes: sentBytes,
+              progress: totalBytes > 0 ? sentBytes / totalBytes : 1,
+              speed_mbps: m.speedMbps,
+              eta_seconds: m.etaSeconds,
+              status: "transferring"
+            });
+          }
+        }
+
+        function pumpBlock() {
           if (tx.cancelled) return Promise.resolve(false);
           if (channel.readyState !== "open") {
             return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ", bytes=" + sentBytes + "/" + totalBytes + ")."));
           }
           if (sentBytes >= totalBytes) return Promise.resolve(true);
-          var end = Math.min(sentBytes + maxMsgSize, totalBytes);
-          return waitBufferDrain()
-            .then(function () {
-              return readBlobAsArrayBuffer(file.slice(sentBytes, end));
-            })
-            .then(function (buf) {
-              if (tx.cancelled) return false;
-              var u8 = new Uint8Array(buf);
-              channel.send(buf);
-              hasher.update(u8);
-              sentBytes += u8.byteLength;
-              tx.sentBytes = sentBytes;
-              var m = tracker.update(sentBytes, sentBytes === totalBytes);
-              if (m) {
-                self._emit({
-                  type: "transfer_progress",
-                  transfer_id: tx.transferId,
-                  direction: "send",
-                  peer_id: tx.peerId,
-                  peer_name: tx.peerName,
-                  item_name: file.name,
-                  total_bytes: totalBytes,
-                  transferred_bytes: sentBytes,
-                  progress: totalBytes > 0 ? sentBytes / totalBytes : 1,
-                  speed_mbps: m.speedMbps,
-                  eta_seconds: m.etaSeconds,
-                  status: "transferring"
-                });
+          var blockEnd = Math.min(sentBytes + READ_BUFFER_SIZE, totalBytes);
+          return readBlobAsArrayBuffer(file.slice(sentBytes, blockEnd)).then(function (buf) {
+            if (tx.cancelled) return false;
+            var block = new Uint8Array(buf);
+            // Hash hors thread principal via Web Worker par bloc de 1 Mo
+            hasher.update(block);
+            var pos = 0;
+            function sendSub() {
+              while (pos < block.byteLength) {
+                if (tx.cancelled) return Promise.resolve(false);
+                if (channel.readyState !== "open") {
+                  return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ", bytes=" + sentBytes + "/" + totalBytes + ")."));
+                }
+                if (channel.bufferedAmount >= HIGH_WATER_MARK) {
+                  return waitBufferDrain().then(sendSub);
+                }
+                var nextEnd = Math.min(pos + chunkSize, block.byteLength);
+                var sub = block.subarray(pos, nextEnd);
+                sendSliceSafe(sub);
+                pos = nextEnd;
+                sentBytes += sub.byteLength;
+                tx.sentBytes = sentBytes;
+                emitTxProgress(sentBytes === totalBytes);
               }
-              return pump();
-            });
+              return pumpBlock();
+            }
+            return sendSub();
+          });
         }
 
         return hashPrefix(resumeOffset)
-          .then(pump)
+          .then(pumpBlock)
           .then(function (completed) {
-            if (!completed || tx.cancelled) return null;
-            channel.send(JSON.stringify({ type: "file_end", index: 0, sha256: hasher.hex() }));
-            return self._waitControl(tx, "file_ack", 90000);
+            if (!completed || tx.cancelled) {
+              hasher.dispose();
+              return null;
+            }
+            return hasher.digest().then(function (hex) {
+              channel.send(JSON.stringify({ type: "file_end", index: 0, sha256: hex }));
+              return self._waitControl(tx, "file_ack", 90000);
+            });
           })
           .then(function (ack) {
             if (!ack || ack.cancelled || tx.cancelled) return null;
@@ -1307,7 +1614,27 @@
               throw new Error(doneMsg.error || "Échec de finalisation côté destinataire.");
             }
             tx.done = true;
-            self._log("info", tag + "Transfert terminé ✓ (" + file.name + ")");
+            var durationSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+            var avgMbps = (totalBytes / (1024 * 1024)) / durationSec;
+            self._log(
+              "info",
+              tag +
+                "Transfert terminé ✓ (" +
+                file.name +
+                ", " +
+                (totalBytes / (1024 * 1024)).toFixed(2) +
+                " Mo en " +
+                durationSec.toFixed(2) +
+                " s — " +
+                avgMbps.toFixed(2) +
+                " Mo/s, ICE=" +
+                (tx.icePair || "unknown") +
+                ", chunk_size=" +
+                chunkSize +
+                " o, maxMessageSize=" +
+                (tx.maxMessageSize || 0) +
+                " o)"
+            );
             self._emit({
               type: "transfer_progress",
               transfer_id: tx.transferId,
@@ -1318,7 +1645,12 @@
               total_bytes: totalBytes,
               transferred_bytes: totalBytes,
               progress: 1,
-              speed_mbps: 0,
+              speed_mbps: avgMbps,
+              avg_speed_mbps: Number(avgMbps.toFixed(2)),
+              duration_seconds: Number(durationSec.toFixed(3)),
+              chunk_size: chunkSize,
+              max_message_size: tx.maxMessageSize || 0,
+              ice_pair: tx.icePair || "unknown",
               eta_seconds: 0,
               status: "completed"
             });
@@ -1329,8 +1661,16 @@
               peer_id: tx.peerId,
               peer_name: tx.peerName,
               item_name: file.name,
-              total_bytes: totalBytes
+              total_bytes: totalBytes,
+              avg_speed_mbps: Number(avgMbps.toFixed(2)),
+              duration_seconds: Number(durationSec.toFixed(3)),
+              chunk_size: chunkSize,
+              max_message_size: tx.maxMessageSize || 0,
+              ice_pair: tx.icePair || "unknown"
             });
+          })
+          .finally(function () {
+            hasher.dispose();
           });
       })
       .finally(function () {
@@ -1383,6 +1723,9 @@
         this._sendSignaling({ type: "cancel", to: inc.peerId, transfer_id: transferId });
       }
       if (inc.sink) inc.sink.close(true).catch(function () {});
+      if (inc.hasher && inc.hasher.dispose) inc.hasher.dispose();
+      inc.rxBatchParts = [];
+      inc.rxBatchBytes = 0;
       this._closePc(inc.pc);
       this._incoming.delete(transferId);
       this._syncWakeLock();
@@ -1450,6 +1793,12 @@
       hasher: null,
       sink: null,
       writeChain: Promise.resolve(),
+      rxBatchParts: [],
+      rxBatchBytes: 0,
+      startedAt: 0,
+      chunkSize: 0,
+      maxMessageSize: 0,
+      icePair: "unknown",
       tracker: null,
       cancelled: false,
       done: false,
@@ -1465,6 +1814,9 @@
       inc.cancelled = true;
       self._log("error", tag + reason);
       if (inc.sink) inc.sink.close(true).catch(function () {});
+      if (inc.hasher && inc.hasher.dispose) inc.hasher.dispose();
+      inc.rxBatchParts = [];
+      inc.rxBatchBytes = 0;
       self._emit({
         type: "transfer_progress",
         transfer_id: inc.transferId,
@@ -1528,7 +1880,23 @@
       var channel = ev.channel;
       channel.binaryType = "arraybuffer";
       inc.channel = channel;
-      self._log("info", tag + "DataChannel reçu: '" + channel.label + "'");
+      var sctpMax = pc.sctp && pc.sctp.maxMessageSize ? Number(pc.sctp.maxMessageSize) : 0;
+      inc.maxMessageSize = sctpMax;
+      inspectSelectedIcePair(pc).then(function (info) {
+        inc.icePair = info.pairType;
+        self._log(
+          "info",
+          tag +
+            "DataChannel reçu: '" +
+            channel.label +
+            "' (ICE=" +
+            info.pairType +
+            (info.rttMs != null ? ", rtt=" + info.rttMs + "ms" : "") +
+            ", maxMessageSize=" +
+            (sctpMax || "?") +
+            " o)"
+        );
+      });
 
       channel.onmessage = function (mev) {
         self._handleIncomingData(inc, channel, mev.data);
@@ -1602,54 +1970,92 @@
     }
   };
 
+  NetDropP2PClient.prototype._flushRxBatch = function (inc) {
+    if (!inc.rxBatchBytes || inc.cancelled || !inc.sink || !inc.hasher) return;
+    var parts = inc.rxBatchParts;
+    var total = inc.rxBatchBytes;
+    inc.rxBatchParts = [];
+    inc.rxBatchBytes = 0;
+    var merged;
+    if (parts.length === 1) {
+      merged = parts[0];
+    } else {
+      merged = new Uint8Array(total);
+      var off = 0;
+      for (var i = 0; i < parts.length; i++) {
+        merged.set(parts[i], off);
+        off += parts[i].byteLength;
+      }
+    }
+    var self = this;
+    // Hash déporté dans le Web Worker en parallèle de l'écriture disque
+    inc.hasher.update(merged);
+    inc.writeChain = inc.writeChain
+      .then(function () {
+        if (inc.cancelled || !inc.sink) return;
+        return inc.sink.write(merged);
+      })
+      .catch(function (err) {
+        self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur écriture bloc : " + String((err && err.message) || err));
+      });
+  };
+
   NetDropP2PClient.prototype._handleIncomingData = function (inc, channel, data) {
     if (inc.cancelled) return;
     var self = this;
 
     if (typeof data !== "string") {
-      var chunkPromise =
-        typeof Blob !== "undefined" && data instanceof Blob
-          ? readBlobAsArrayBuffer(data).then(function (buf) { return new Uint8Array(buf); })
-          : Promise.resolve(
-              data instanceof ArrayBuffer
-                ? new Uint8Array(data)
-                : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength)
-            );
-
-      inc.writeChain = inc.writeChain
-        .then(function () {
-          return chunkPromise;
-        })
-        .then(function (u8) {
-          if (inc.cancelled || !inc.sink || !inc.hasher) return;
-          inc.hasher.update(u8);
-          inc.currentWritten += u8.byteLength;
-          return inc.sink.write(u8).then(function () {
-            if (!inc.tracker || !inc.manifest) return;
-            var totalRec = inc.completedBytes + inc.currentWritten;
-            var m = inc.tracker.update(totalRec, false);
-            if (m) {
-              var totalBytes = Number(inc.manifest.total_bytes || 0);
-              self._emit({
-                type: "transfer_progress",
-                transfer_id: inc.transferId,
-                direction: "receive",
-                peer_id: inc.peerId,
-                peer_name: inc.peerName,
-                item_name: inc.manifest.root_name,
-                total_bytes: totalBytes,
-                transferred_bytes: totalRec,
-                progress: totalBytes > 0 ? totalRec / totalBytes : 1,
-                speed_mbps: m.speedMbps,
-                eta_seconds: m.etaSeconds,
-                status: "transferring"
-              });
-            }
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
+        inc.writeChain = inc.writeChain
+          .then(function () { return readBlobAsArrayBuffer(data); })
+          .then(function (buf) {
+            if (inc.cancelled || !inc.sink || !inc.hasher) return;
+            var u8b = new Uint8Array(buf);
+            if (inc.chunkSize === 0 && u8b.byteLength) inc.chunkSize = u8b.byteLength;
+            inc.hasher.update(u8b);
+            inc.currentWritten += u8b.byteLength;
+            return inc.sink.write(u8b);
+          })
+          .catch(function (err) {
+            self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur écriture Blob : " + String((err && err.message) || err));
           });
-        })
-        .catch(function (err) {
-          self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur écriture chunk : " + String((err && err.message) || err));
-        });
+        return;
+      }
+
+      var u8 =
+        data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength);
+      if (inc.chunkSize === 0 && u8.byteLength) inc.chunkSize = u8.byteLength;
+      inc.rxBatchParts.push(u8);
+      inc.rxBatchBytes += u8.byteLength;
+      inc.currentWritten += u8.byteLength;
+
+      if (inc.rxBatchBytes >= NATIVE_WRITE_BATCH) {
+        this._flushRxBatch(inc);
+      }
+
+      if (inc.tracker && inc.manifest) {
+        var totalRec = inc.completedBytes + inc.currentWritten;
+        var m = inc.tracker.update(totalRec, false);
+        if (m) {
+          var totalBytes = Number(inc.manifest.total_bytes || 0);
+          self._emit({
+            type: "transfer_progress",
+            transfer_id: inc.transferId,
+            direction: "receive",
+            peer_id: inc.peerId,
+            peer_name: inc.peerName,
+            item_name: inc.manifest.root_name,
+            total_bytes: totalBytes,
+            transferred_bytes: totalRec,
+            progress: totalBytes > 0 ? totalRec / totalBytes : 1,
+            speed_mbps: m.speedMbps,
+            eta_seconds: m.etaSeconds,
+            status: "transferring"
+          });
+        }
+      }
       return;
     }
 
@@ -1668,6 +2074,7 @@
     if (msg.type === "transfer_init") {
       inc.manifest = msg.manifest || { files: [], total_bytes: 0, root_name: "Fichier" };
       inc.tracker = new SpeedTracker(Number(inc.manifest.total_bytes || 0), 0);
+      inc.startedAt = Date.now();
       this._emit({
         type: "transfer_progress",
         transfer_id: inc.transferId,
@@ -1693,6 +2100,7 @@
 
     if (msg.type === "file_start" && inc.manifest) {
       var idx = Number(msg.index || 0);
+      if (msg.chunk_size) inc.chunkSize = Number(msg.chunk_size) || inc.chunkSize;
       var files = inc.manifest.files || [];
       var fileInfo = files.find(function (f) { return Number(f.index) === idx; });
       if (!fileInfo) return;
@@ -1703,7 +2111,9 @@
       inc.currentWritten = 0;
       inc.currentName = baseName;
       inc.currentMime = mime;
-      inc.hasher = new Sha256Ctor();
+      inc.rxBatchParts = [];
+      inc.rxBatchBytes = 0;
+      inc.hasher = createAsyncHasher(inc.currentExpected);
       inc.sink = createReceiveSink(inc.transferId + "_" + idx, baseName, mime, function (lvl, m) {
         self._log(lvl, "[RX " + inc.transferId.slice(0, 6) + "] " + m);
       });
@@ -1716,6 +2126,7 @@
     if (msg.type === "file_end" && inc.manifest) {
       var endIdx = Number(msg.index != null ? msg.index : -1);
       var expectedSha = String(msg.sha256 || "").toLowerCase();
+      this._flushRxBatch(inc);
       inc.writeChain = inc.writeChain
         .then(function () {
           if (inc.cancelled) return;
@@ -1728,115 +2139,153 @@
             });
             return;
           }
-          var computedSha = inc.hasher.hex().toLowerCase();
-          if (computedSha !== expectedSha) {
-            var badSink = inc.sink;
-            inc.sink = null;
-            return badSink.close(true).then(function () {
-              var errText = "Empreinte SHA-256 invalide (reçu " + inc.currentWritten + "/" + inc.currentExpected + " o).";
-              self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] " + errText);
-              self._safeDcSend(channel, {
-                type: "file_ack",
-                index: endIdx,
-                ok: false,
-                error: errText
-              });
-              self._emit({
-                type: "transfer_progress",
-                transfer_id: inc.transferId,
-                direction: "receive",
-                peer_id: inc.peerId,
-                peer_name: inc.peerName,
-                item_name: inc.currentName || inc.manifest.root_name,
-                total_bytes: Number(inc.manifest.total_bytes || 0),
-                transferred_bytes: inc.completedBytes,
-                progress: 0,
-                speed_mbps: 0,
-                eta_seconds: null,
-                status: "failed",
-                error: errText
-              });
-            });
-          }
-
-          var okSink = inc.sink;
-          var savedName = inc.currentName;
-          var savedSize = inc.currentExpected;
-          var savedMime = inc.currentMime;
-          inc.sink = null;
-
-          return okSink.close(false).then(function (savedMeta) {
-            inc.completedIndices.add(endIdx);
-            inc.completedBytes += savedSize;
-            inc.currentWritten = 0;
-            inc.currentIndex = null;
+          var activeHasher = inc.hasher;
+          return activeHasher.digest().then(function (hex) {
+            var computedSha = String(hex || "").toLowerCase();
+            activeHasher.dispose();
             inc.hasher = null;
-
-            self._safeDcSend(channel, { type: "file_ack", index: endIdx, ok: true });
-            self._emit({
-              type: "file_received",
-              transfer_id: inc.transferId,
-              peer_id: inc.peerId,
-              peer_name: inc.peerName,
-              file_name: savedName,
-              size: savedSize,
-              mime_type: savedMime,
-              sha256: computedSha,
-              saved_path: savedMeta.savedPath || savedName,
-              content_uri: savedMeta.contentUri || "",
-              blob_url: savedMeta.blobUrl || "",
-              blob: savedMeta.blob || null,
-              timestamp: Date.now()
-            });
-
-            var allDone = (inc.manifest.files || []).every(function (f) {
-              return inc.completedIndices.has(Number(f.index));
-            });
-            if (allDone) {
-              inc.done = true;
-              inc.finalizing = true;
-              var totalBytes = Number(inc.manifest.total_bytes || 0);
-              self._log("info", "[RX " + inc.transferId.slice(0, 6) + "] Réception terminée ✓ (" + savedName + ")");
-              self._safeDcSend(channel, {
-                type: "transfer_done",
-                transfer_id: inc.transferId,
-                ok: true,
-                saved_path: savedMeta.savedPath || savedName
+            if (computedSha !== expectedSha) {
+              var badSink = inc.sink;
+              inc.sink = null;
+              return badSink.close(true).then(function () {
+                var errText = "Empreinte SHA-256 invalide (reçu " + inc.currentWritten + "/" + inc.currentExpected + " o).";
+                self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] " + errText);
+                self._safeDcSend(channel, {
+                  type: "file_ack",
+                  index: endIdx,
+                  ok: false,
+                  error: errText
+                });
+                self._emit({
+                  type: "transfer_progress",
+                  transfer_id: inc.transferId,
+                  direction: "receive",
+                  peer_id: inc.peerId,
+                  peer_name: inc.peerName,
+                  item_name: inc.currentName || inc.manifest.root_name,
+                  total_bytes: Number(inc.manifest.total_bytes || 0),
+                  transferred_bytes: inc.completedBytes,
+                  progress: 0,
+                  speed_mbps: 0,
+                  eta_seconds: null,
+                  status: "failed",
+                  error: errText
+                });
               });
-              self._emit({
-                type: "transfer_progress",
-                transfer_id: inc.transferId,
-                direction: "receive",
-                peer_id: inc.peerId,
-                peer_name: inc.peerName,
-                item_name: inc.manifest.root_name || savedName,
-                total_bytes: totalBytes,
-                transferred_bytes: totalBytes,
-                progress: 1,
-                speed_mbps: 0,
-                eta_seconds: 0,
-                status: "completed",
-                saved_path: savedMeta.savedPath || savedName
-              });
-              self._emit({
-                type: "transfer_completed",
-                transfer_id: inc.transferId,
-                direction: "receive",
-                peer_id: inc.peerId,
-                peer_name: inc.peerName,
-                item_name: inc.manifest.root_name || savedName,
-                total_bytes: totalBytes,
-                saved_path: savedMeta.savedPath || savedName
-              });
-              setTimeout(function () {
-                self._closePc(inc.pc);
-                self._incoming.delete(inc.transferId);
-                self._syncWakeLock();
-              }, 450);
             }
+
+            var okSink = inc.sink;
+            var savedName = inc.currentName;
+            var savedSize = inc.currentExpected;
+            var savedMime = inc.currentMime;
+            inc.sink = null;
+
+            return okSink.close(false).then(function (savedMeta) {
+              inc.completedIndices.add(endIdx);
+              inc.completedBytes += savedSize;
+              inc.currentWritten = 0;
+              inc.currentIndex = null;
+
+              self._safeDcSend(channel, { type: "file_ack", index: endIdx, ok: true });
+              self._emit({
+                type: "file_received",
+                transfer_id: inc.transferId,
+                peer_id: inc.peerId,
+                peer_name: inc.peerName,
+                file_name: savedName,
+                size: savedSize,
+                mime_type: savedMime,
+                sha256: computedSha,
+                saved_path: savedMeta.savedPath || savedName,
+                content_uri: savedMeta.contentUri || "",
+                blob_url: savedMeta.blobUrl || "",
+                blob: savedMeta.blob || null,
+                timestamp: Date.now()
+              });
+
+              var allDone = (inc.manifest.files || []).every(function (f) {
+                return inc.completedIndices.has(Number(f.index));
+              });
+              if (allDone) {
+                inc.done = true;
+                inc.finalizing = true;
+                var totalBytes = Number(inc.manifest.total_bytes || 0);
+                var durationSec = Math.max(0.001, (Date.now() - (inc.startedAt || Date.now())) / 1000);
+                var avgMbps = (totalBytes / (1024 * 1024)) / durationSec;
+                self._log(
+                  "info",
+                  "[RX " +
+                    inc.transferId.slice(0, 6) +
+                    "] Réception terminée ✓ (" +
+                    savedName +
+                    ", " +
+                    (totalBytes / (1024 * 1024)).toFixed(2) +
+                    " Mo en " +
+                    durationSec.toFixed(2) +
+                    " s — " +
+                    avgMbps.toFixed(2) +
+                    " Mo/s, ICE=" +
+                    (inc.icePair || "unknown") +
+                    ", chunk_size=" +
+                    inc.chunkSize +
+                    " o, maxMessageSize=" +
+                    (inc.maxMessageSize || 0) +
+                    " o, hasher=" +
+                    activeHasher.mode +
+                    ")"
+                );
+                self._safeDcSend(channel, {
+                  type: "transfer_done",
+                  transfer_id: inc.transferId,
+                  ok: true,
+                  saved_path: savedMeta.savedPath || savedName
+                });
+                self._emit({
+                  type: "transfer_progress",
+                  transfer_id: inc.transferId,
+                  direction: "receive",
+                  peer_id: inc.peerId,
+                  peer_name: inc.peerName,
+                  item_name: inc.manifest.root_name || savedName,
+                  total_bytes: totalBytes,
+                  transferred_bytes: totalBytes,
+                  progress: 1,
+                  speed_mbps: avgMbps,
+                  avg_speed_mbps: Number(avgMbps.toFixed(2)),
+                  duration_seconds: Number(durationSec.toFixed(3)),
+                  chunk_size: inc.chunkSize,
+                  max_message_size: inc.maxMessageSize || 0,
+                  ice_pair: inc.icePair || "unknown",
+                  eta_seconds: 0,
+                  status: "completed",
+                  saved_path: savedMeta.savedPath || savedName
+                });
+                self._emit({
+                  type: "transfer_completed",
+                  transfer_id: inc.transferId,
+                  direction: "receive",
+                  peer_id: inc.peerId,
+                  peer_name: inc.peerName,
+                  item_name: inc.manifest.root_name || savedName,
+                  total_bytes: totalBytes,
+                  avg_speed_mbps: Number(avgMbps.toFixed(2)),
+                  duration_seconds: Number(durationSec.toFixed(3)),
+                  chunk_size: inc.chunkSize,
+                  max_message_size: inc.maxMessageSize || 0,
+                  ice_pair: inc.icePair || "unknown",
+                  saved_path: savedMeta.savedPath || savedName
+                });
+                setTimeout(function () {
+                  self._closePc(inc.pc);
+                  self._incoming.delete(inc.transferId);
+                  self._syncWakeLock();
+                }, 450);
+              }
+            });
           });
         })
         .catch(function (err) {
+          if (inc.hasher && inc.hasher.dispose) inc.hasher.dispose();
           self._log("error", "[RX " + inc.transferId.slice(0, 6) + "] Erreur finalisation : " + String((err && err.message) || err));
           self._safeDcSend(channel, {
             type: "transfer_done",
@@ -1853,6 +2302,7 @@
     root.NetDropProtocol = {
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
+      selectChunkSize: selectChunkSize,
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,
       classifyCandidate: classifyCandidate,
@@ -1864,6 +2314,7 @@
       NetDropP2PClient: NetDropP2PClient,
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
+      selectChunkSize: selectChunkSize,
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,
       classifyCandidate: classifyCandidate
