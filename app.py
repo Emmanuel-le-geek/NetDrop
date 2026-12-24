@@ -54,13 +54,22 @@ from p2p_engine import (
     is_windows_admin,
     list_local_drives,
 )
+from video_downloader import (
+    DownloadManager,
+    analyze_url,
+    default_quality_options,
+    download_ffmpeg_binary,
+    find_ffmpeg,
+    get_ytdlp_version,
+    update_ytdlp,
+)
 
 logger = logging.getLogger("netdrop.app")
 
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.7.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -488,6 +497,21 @@ def format_eta(seconds: Optional[float]) -> str:
     return f"{hours}h {mins:02d}m"
 
 
+def open_file_default(target_path: str) -> None:
+    path = Path(target_path)
+    if not path.exists():
+        return
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as exc:
+        logger.warning("Impossible d'ouvrir le fichier %s: %s", target_path, exc)
+
+
 def open_in_explorer(target_path: str) -> None:
     path = Path(target_path)
     if not path.exists():
@@ -742,6 +766,240 @@ class TransferCard(ctk.CTkFrame):
         self.lbl_title.configure(text=f"{arrow} {new_name}  •  {self.item_name}")
 
 
+class DownloadCard(ctk.CTkFrame):
+    """Carte visuelle de progression pour un téléchargement vidéo ou fichier direct."""
+
+    def __init__(
+        self,
+        master: Any,
+        download_id: str,
+        title: str,
+        total_bytes: int,
+        mode: str,
+        on_cancel: Any,
+        on_dismiss: Any,
+        on_send_pc: Any,
+        on_send_phone: Any,
+    ) -> None:
+        super().__init__(
+            master,
+            fg_color=CARD_ALT,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.download_id = download_id
+        self.title_text = title
+        self.saved_path = ""
+        self.mode = mode
+        self._on_cancel = on_cancel
+        self._on_dismiss = on_dismiss
+        self._on_send_pc = on_send_pc
+        self._on_send_phone = on_send_phone
+        self._last_ui_update = 0.0
+        self._last_status = ""
+
+        self.grid_columnconfigure(0, weight=1)
+
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        top.grid_columnconfigure(0, weight=1)
+
+        self.lbl_title = ctk.CTkLabel(
+            top,
+            text=f"↓  {title}",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self.lbl_title.grid(row=0, column=0, sticky="w")
+
+        self.lbl_status = ctk.CTkLabel(
+            top,
+            text="Préparation...",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=ORANGE,
+        )
+        self.lbl_status.grid(row=0, column=1, padx=(8, 0))
+
+        self.progress = ctk.CTkProgressBar(
+            self,
+            height=10,
+            corner_radius=5,
+            fg_color="#0f172a",
+            progress_color=ACCENT,
+        )
+        self.progress.set(0.0)
+        self.progress.grid(row=1, column=0, sticky="ew", padx=12, pady=4)
+
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 10))
+        bottom.grid_columnconfigure(0, weight=1)
+
+        size_hint = format_bytes(total_bytes) if total_bytes > 0 else "—"
+        self.lbl_meta = ctk.CTkLabel(
+            bottom,
+            text=f"0%  •  0 o / {size_hint}  •  0.00 Mo/s  •  ETA —",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_meta.grid(row=0, column=0, sticky="w")
+
+        self.actions_frame = ctk.CTkFrame(bottom, fg_color="transparent")
+        self.actions_frame.grid(row=0, column=1, sticky="e")
+
+        self.btn_open_file = ctk.CTkButton(
+            self.actions_frame,
+            text="Ouvrir le fichier",
+            width=108,
+            height=26,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=lambda: open_file_default(self.saved_path),
+        )
+
+        self.btn_open_dir = ctk.CTkButton(
+            self.actions_frame,
+            text="Ouvrir le dossier",
+            width=108,
+            height=26,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=lambda: open_in_explorer(self.saved_path),
+        )
+
+        self.btn_send_pc = ctk.CTkButton(
+            self.actions_frame,
+            text="Envoyer vers un appareil",
+            width=156,
+            height=26,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_send_pc(self.saved_path),
+        )
+
+        self.btn_send_phone = ctk.CTkButton(
+            self.actions_frame,
+            text="📱 Téléphone",
+            width=94,
+            height=26,
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_send_phone(self.saved_path),
+        )
+
+        self.btn_action = ctk.CTkButton(
+            self.actions_frame,
+            text="Annuler",
+            width=70,
+            height=26,
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            font=ctk.CTkFont(size=11),
+            command=lambda: self._on_cancel(self.download_id),
+        )
+        self.btn_action.pack(side="left", padx=(6, 0))
+
+    def _show_completed_buttons(self) -> None:
+        self.btn_action.pack_forget()
+        self.btn_open_file.pack(side="left", padx=(6, 0))
+        self.btn_open_dir.pack(side="left", padx=(6, 0))
+        self.btn_send_pc.pack(side="left", padx=(6, 0))
+        self.btn_send_phone.pack(side="left", padx=(6, 0))
+        self.btn_action.configure(
+            text="×",
+            width=30,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            command=lambda: self._on_dismiss(self.download_id),
+        )
+        self.btn_action.pack(side="left", padx=(6, 0))
+
+    def update_state(self, event: dict[str, Any]) -> None:
+        status = str(event.get("status") or "")
+        now = time.monotonic()
+        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.18:
+            return
+        self._last_ui_update = now
+        self._last_status = status
+
+        title = str(event.get("title") or "")
+        if title and title != self.title_text:
+            self.title_text = title
+            self.lbl_title.configure(text=f"↓  {title}")
+
+        progress = float(event.get("progress") or 0.0)
+        downloaded = int(event.get("downloaded_bytes") or 0)
+        total = int(event.get("total_bytes") or 0)
+        speed = float(event.get("speed_mbps") or 0.0)
+        eta = event.get("eta_seconds")
+        error = str(event.get("error") or "")
+        saved = str(event.get("saved_path") or "")
+        mode = str(event.get("mode") or self.mode)
+        self.mode = mode
+        if saved:
+            self.saved_path = saved
+
+        self.progress.set(max(0.0, min(1.0, progress)))
+        pct = int(round(progress * 100))
+        mode_tag = "⚡ Multi-connexions • " if mode == "direct_multi" else ""
+
+        if status == "starting":
+            self.lbl_status.configure(text="Démarrage...", text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.lbl_meta.configure(text=f"{mode_tag}Connexion à la source...")
+        elif status == "downloading":
+            self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
+            self.progress.configure(progress_color=ACCENT)
+            total_txt = format_bytes(total) if total > 0 else "—"
+            self.lbl_meta.configure(
+                text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
+            )
+        elif status == "merging":
+            self.lbl_status.configure(text="Finalisation / Fusion...", text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.lbl_meta.configure(text="Assemblage et finalisation du fichier...")
+        elif status == "completed":
+            self.lbl_status.configure(text="Terminé ✓", text_color=GREEN)
+            self.progress.configure(progress_color=GREEN)
+            self.progress.set(1.0)
+            self.lbl_meta.configure(text=f"100%  •  {format_bytes(total)}  •  Enregistré dans {Path(self.saved_path).parent.name}")
+            if self.saved_path:
+                self._show_completed_buttons()
+        elif status == "cancelled":
+            self.lbl_status.configure(text="Annulé", text_color=GRAY)
+            self.progress.configure(progress_color=GRAY)
+            self.lbl_meta.configure(text="Téléchargement annulé par l'utilisateur.")
+            self.btn_action.configure(
+                text="Fermer",
+                width=70,
+                fg_color=CARD_BG,
+                hover_color="#25344f",
+                command=lambda: self._on_dismiss(self.download_id),
+            )
+        elif status == "error":
+            self.lbl_status.configure(text="Erreur", text_color=RED)
+            self.progress.configure(progress_color=RED)
+            self.lbl_meta.configure(text=error or "Erreur lors du téléchargement.")
+            self.btn_action.configure(
+                text="Fermer",
+                width=70,
+                fg_color=CARD_BG,
+                hover_color="#25344f",
+                command=lambda: self._on_dismiss(self.download_id),
+            )
+
+
 class UpdateDialog(ctk.CTkToplevel):
     """Fenêtre modale moderne intégrée pour afficher les notes de version et suivre la mise à jour."""
 
@@ -909,6 +1167,12 @@ class NetDropApp(_BaseWindow):
         self.device_status_dots: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         self.transfer_cards: dict[str, TransferCard] = {}
         self.phone_transfer_cards: dict[str, TransferCard] = {}
+        self.download_cards: dict[str, DownloadCard] = {}
+        self._dl_analysis: Optional[dict[str, Any]] = None
+        self._dl_quality_map: dict[str, dict[str, Any]] = {}
+        self._dl_analyzing = False
+        self._dl_installing_ffmpeg = False
+        self._dl_updating_ytdlp = False
         self.event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._tray_icon: Any = None
         self._quitting = False
@@ -974,6 +1238,7 @@ class NetDropApp(_BaseWindow):
             on_event=self.event_queue.put,
         )
         self.engine.start()
+        self.downloader = DownloadManager(on_event=self.event_queue.put)
 
         # Icône dans la barre des tâches Windows (System Tray)
         self._setup_tray()
@@ -1147,12 +1412,14 @@ class NetDropApp(_BaseWindow):
 
         self.tab_send = self.tabs.add("Envoyer")
         self.tab_phone = self.tabs.add("Téléphone")
+        self.tab_download = self.tabs.add("Télécharger")
         self.tab_explorer = self.tabs.add("Explorateur")
         self.tab_devices = self.tabs.add("Appareils")
         self.tab_settings = self.tabs.add("Paramètres")
 
         self._build_send_tab()
         self._build_phone_tab()
+        self._build_download_tab()
         self._build_explorer_tab()
         self._build_devices_tab()
         self._build_settings_tab()
@@ -2077,6 +2344,446 @@ class NetDropApp(_BaseWindow):
         ).grid(row=0, column=2)
 
         self._refresh_shared_roots_ui()
+
+    # ------------------------------------------------------------------
+    # Onglet Télécharger (yt-dlp + ffmpeg + HTTP direct multi-connexions)
+    # ------------------------------------------------------------------
+
+    def _build_download_tab(self) -> None:
+        self.tab_download.grid_columnconfigure(0, weight=1)
+        self.tab_download.grid_rowconfigure(2, weight=1)
+
+        # Carte saisie URL
+        url_card = ctk.CTkFrame(
+            self.tab_download,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        url_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 6))
+        url_card.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(url_card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            hdr,
+            text="Télécharger une vidéo ou un fichier",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        tools_bar = ctk.CTkFrame(hdr, fg_color="transparent")
+        tools_bar.grid(row=0, column=1, sticky="e")
+
+        self.lbl_ffmpeg_status = ctk.CTkLabel(
+            tools_bar,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+        )
+        self.lbl_ffmpeg_status.pack(side="left", padx=(0, 6))
+
+        self.btn_install_ffmpeg = ctk.CTkButton(
+            tools_bar,
+            text="Installer ffmpeg",
+            width=116,
+            height=26,
+            fg_color="#78350f",
+            hover_color="#92400e",
+            border_width=1,
+            border_color=ORANGE,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._dl_install_ffmpeg_clicked,
+        )
+
+        self.btn_update_ytdlp = ctk.CTkButton(
+            tools_bar,
+            text="Mettre à jour yt-dlp",
+            width=142,
+            height=26,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._dl_update_ytdlp_clicked,
+        )
+        self.btn_update_ytdlp.pack(side="left", padx=(4, 0))
+
+        input_row = ctk.CTkFrame(url_card, fg_color="transparent")
+        input_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
+        input_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_dl_url = ctk.CTkEntry(
+            input_row,
+            placeholder_text="Collez un lien YouTube, TikTok, Instagram, Facebook, X, Vimeo ou lien direct MP4/fichier...",
+            height=38,
+            fg_color="#0f172a",
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+        )
+        self.entry_dl_url.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.entry_dl_url.bind("<Return>", lambda _e: self._dl_analyze_clicked())
+
+        ctk.CTkButton(
+            input_row,
+            text="Coller",
+            width=82,
+            height=38,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._dl_paste_url,
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        self.btn_dl_analyze = ctk.CTkButton(
+            input_row,
+            text="Analyser",
+            width=110,
+            height=38,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._dl_analyze_clicked,
+        )
+        self.btn_dl_analyze.grid(row=0, column=2)
+
+        # Carte résultat & options de téléchargement
+        opts_card = ctk.CTkFrame(
+            self.tab_download,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        opts_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
+        opts_card.grid_columnconfigure(0, weight=1)
+
+        info_row = ctk.CTkFrame(opts_card, fg_color="transparent")
+        info_row.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        info_row.grid_columnconfigure(0, weight=1)
+
+        self.lbl_dl_title = ctk.CTkLabel(
+            info_row,
+            text="Collez un lien puis cliquez sur « Analyser » (ou directement « Télécharger »).",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self.lbl_dl_title.grid(row=0, column=0, sticky="w")
+
+        self.lbl_dl_info = ctk.CTkLabel(
+            info_row,
+            text="Durée : —",
+            font=ctk.CTkFont(size=11),
+            text_color=CYAN,
+            anchor="w",
+        )
+        self.lbl_dl_info.grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        ctrl_row = ctk.CTkFrame(opts_card, fg_color="transparent")
+        ctrl_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 12))
+        ctrl_row.grid_columnconfigure(1, weight=1)
+
+        default_opts = default_quality_options()
+        self._dl_quality_map = {q["label"]: q for q in default_opts}
+        q_labels = [q["label"] for q in default_opts]
+        self.var_dl_quality = tk.StringVar(value=q_labels[0])
+
+        q_col = ctk.CTkFrame(ctrl_row, fg_color="transparent")
+        q_col.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ctk.CTkLabel(
+            q_col,
+            text="Qualité / Format",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 2))
+        self.menu_dl_quality = ctk.CTkOptionMenu(
+            q_col,
+            values=q_labels,
+            variable=self.var_dl_quality,
+            width=220,
+            height=34,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_HOVER,
+            dropdown_fg_color=CARD_BG,
+        )
+        self.menu_dl_quality.pack(anchor="w")
+
+        dest_col = ctk.CTkFrame(ctrl_row, fg_color="transparent")
+        dest_col.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        dest_col.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            dest_col,
+            text="Dossier de destination",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+
+        self.entry_dl_dest = ctk.CTkEntry(
+            dest_col,
+            height=34,
+            fg_color="#0f172a",
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+        )
+        self.entry_dl_dest.insert(0, str(self.config_data.get("receive_dir") or ""))
+        self.entry_dl_dest.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            dest_col,
+            text="Parcourir",
+            width=86,
+            height=34,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._dl_browse_dest,
+        ).grid(row=1, column=1)
+
+        btn_col = ctk.CTkFrame(ctrl_row, fg_color="transparent")
+        btn_col.grid(row=0, column=2, sticky="s")
+        ctk.CTkLabel(btn_col, text=" ", font=ctk.CTkFont(size=11)).pack(pady=(0, 2))
+        self.btn_dl_start = ctk.CTkButton(
+            btn_col,
+            text="⬇  Télécharger",
+            width=158,
+            height=34,
+            fg_color=GREEN,
+            hover_color="#16a34a",
+            text_color="#052e16",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._dl_start_clicked,
+        )
+        self.btn_dl_start.pack()
+
+        # Liste des téléchargements en cours et récents
+        list_card = ctk.CTkFrame(
+            self.tab_download,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        list_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            list_card,
+            text="Téléchargements en cours et récents",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+
+        self.downloads_scroll = ctk.CTkScrollableFrame(
+            list_card,
+            fg_color="#0f172a",
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.downloads_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        self.downloads_scroll.grid_columnconfigure(0, weight=1)
+
+        self.lbl_no_downloads = ctk.CTkLabel(
+            self.downloads_scroll,
+            text="Aucun téléchargement pour le moment.",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+        )
+        self.lbl_no_downloads.grid(row=0, column=0, pady=28)
+
+        self._refresh_ffmpeg_status_ui()
+        self._refresh_ytdlp_version_label()
+
+    def _refresh_ffmpeg_status_ui(self) -> None:
+        if not hasattr(self, "lbl_ffmpeg_status"):
+            return
+        ff = find_ffmpeg()
+        if ff:
+            self.lbl_ffmpeg_status.configure(text="✓ ffmpeg prêt", text_color=GREEN)
+            self.btn_install_ffmpeg.pack_forget()
+        else:
+            self.lbl_ffmpeg_status.configure(text="⚠ ffmpeg absent", text_color=ORANGE)
+            self.btn_install_ffmpeg.pack(side="left", padx=(0, 6), before=self.btn_update_ytdlp)
+
+    def _refresh_ytdlp_version_label(self) -> None:
+        def _worker() -> None:
+            ver = get_ytdlp_version()
+            if not self._quitting:
+                self.event_queue.put({"type": "ytdlp_version_info", "version": ver})
+
+        threading.Thread(target=_worker, name="NetDropYtDlpVer", daemon=True).start()
+
+    def _dl_paste_url(self) -> None:
+        try:
+            text = self.clipboard_get().strip()
+        except Exception:
+            text = ""
+        if text:
+            self.entry_dl_url.delete(0, tk.END)
+            self.entry_dl_url.insert(0, text)
+
+    def _dl_browse_dest(self) -> None:
+        current = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
+        folder = filedialog.askdirectory(title="Choisir le dossier de téléchargement", initialdir=current or None)
+        if folder:
+            self.entry_dl_dest.delete(0, tk.END)
+            self.entry_dl_dest.insert(0, folder)
+
+    def _dl_analyze_clicked(self) -> None:
+        if self._dl_analyzing:
+            return
+        url = self.entry_dl_url.get().strip()
+        if not url:
+            messagebox.showwarning("Lien requis", "Collez un lien vidéo ou un lien direct de fichier.")
+            return
+        self._dl_analyzing = True
+        self._dl_analysis = None
+        self.btn_dl_analyze.configure(state="disabled", text="Analyse...")
+        self.lbl_dl_title.configure(text="Analyse du lien en cours...", text_color=CYAN)
+        self.lbl_dl_info.configure(text="Récupération du titre, de la durée et des qualités...", text_color=TEXT_SECONDARY)
+
+        def _worker() -> None:
+            res = analyze_url(url)
+            self.event_queue.put({"type": "url_analysis_result", "result": res})
+
+        threading.Thread(target=_worker, name="NetDropAnalyzeURL", daemon=True).start()
+
+    def _handle_url_analysis_result(self, res: dict[str, Any]) -> None:
+        self._dl_analyzing = False
+        self.btn_dl_analyze.configure(state="normal", text="Analyser")
+        if not res.get("ok"):
+            err = str(res.get("error") or "Impossible d'analyser ce lien.")
+            self.lbl_dl_title.configure(text="Échec de l'analyse", text_color=RED)
+            self.lbl_dl_info.configure(text=err, text_color=ORANGE)
+            return
+
+        self._dl_analysis = res
+        title = str(res.get("title") or "Vidéo")
+        dur_str = str(res.get("duration_str") or "—")
+        mode = str(res.get("mode") or "ytdlp")
+        fsize = int(res.get("filesize") or 0)
+        uploader = str(res.get("uploader") or "")
+
+        parts = [f"Durée : {dur_str}"]
+        if fsize > 0:
+            parts.append(f"Taille : {format_bytes(fsize)}")
+        if uploader:
+            parts.append(uploader)
+        if mode == "direct":
+            parts.append("Lien direct (reprise & multi-connexions)" if res.get("supports_range") else "Lien direct HTTP")
+
+        self.lbl_dl_title.configure(text=title, text_color=TEXT_PRIMARY)
+        self.lbl_dl_info.configure(text="  •  ".join(parts), text_color=CYAN)
+
+        qualities = list(res.get("qualities") or default_quality_options())
+        self._dl_quality_map = {q["label"]: q for q in qualities}
+        labels = [q["label"] for q in qualities]
+        self.menu_dl_quality.configure(values=labels)
+        self.var_dl_quality.set(labels[0])
+
+    def _dl_start_clicked(self) -> None:
+        url = self.entry_dl_url.get().strip()
+        if not url:
+            messagebox.showwarning("Lien requis", "Collez un lien vidéo ou un lien direct de fichier.")
+            return
+        dest_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
+        if not dest_dir:
+            messagebox.showwarning("Destination requise", "Choisissez un dossier de destination.")
+            return
+
+        chosen_label = self.var_dl_quality.get()
+        quality = self._dl_quality_map.get(chosen_label) or default_quality_options()[0]
+
+        analysis = self._dl_analysis if (self._dl_analysis and self._dl_analysis.get("url") == url) else None
+        mode = str(analysis.get("mode") if analysis else "ytdlp")
+        title = str(analysis.get("title") if analysis else url)
+        direct_info = None
+        if analysis and mode == "direct":
+            direct_info = {
+                "ok": True,
+                "url": str(analysis.get("url") or url),
+                "filename": str(analysis.get("direct_filename") or title),
+                "total_bytes": int(analysis.get("filesize") or 0),
+                "supports_range": bool(analysis.get("supports_range")),
+                "content_type": "",
+            }
+
+        self.downloader.start_download(
+            url=url,
+            quality=quality,
+            dest_dir=dest_dir,
+            title=title,
+            mode=mode,
+            direct_info=direct_info,
+        )
+
+    def _dl_cancel(self, download_id: str) -> None:
+        self.downloader.cancel_download(download_id)
+
+    def _dl_dismiss_card(self, download_id: str) -> None:
+        card = self.download_cards.pop(download_id, None)
+        if card is not None:
+            card.destroy()
+        if not self.download_cards:
+            self.lbl_no_downloads.grid(row=0, column=0, pady=28)
+
+    def _dl_send_to_pc(self, saved_path: str) -> None:
+        if not saved_path or not Path(saved_path).exists():
+            messagebox.showwarning("Fichier introuvable", "Le fichier téléchargé n'existe plus à cet emplacement.")
+            return
+        self._add_selected_paths([saved_path])
+        self.tabs.set("Envoyer")
+
+    def _dl_send_to_phone(self, saved_path: str) -> None:
+        if not saved_path or not Path(saved_path).exists():
+            messagebox.showwarning("Fichier introuvable", "Le fichier téléchargé n'existe plus à cet emplacement.")
+            return
+        self._add_phone_selected_paths([saved_path])
+        self.tabs.set("Téléphone")
+
+    def _dl_install_ffmpeg_clicked(self) -> None:
+        if self._dl_installing_ffmpeg:
+            return
+        self._dl_installing_ffmpeg = True
+        self.btn_install_ffmpeg.configure(state="disabled", text="Installation...")
+        self.lbl_ffmpeg_status.configure(text="Téléchargement ffmpeg...", text_color=CYAN)
+
+        def _prog(done: int, total: int) -> None:
+            pct = int(done * 100 / total) if total > 0 else 0
+            self.event_queue.put({"type": "ffmpeg_install_progress", "pct": pct})
+
+        def _worker() -> None:
+            ok, msg = download_ffmpeg_binary(progress_cb=_prog)
+            self.event_queue.put({"type": "ffmpeg_install_result", "ok": ok, "message": msg})
+
+        threading.Thread(target=_worker, name="NetDropInstallFFmpeg", daemon=True).start()
+
+    def _dl_update_ytdlp_clicked(self) -> None:
+        if self._dl_updating_ytdlp:
+            return
+        self._dl_updating_ytdlp = True
+        self.btn_update_ytdlp.configure(state="disabled", text="Mise à jour yt-dlp...")
+
+        def _worker() -> None:
+            ok, msg = update_ytdlp()
+            self.event_queue.put({"type": "ytdlp_update_result", "ok": ok, "message": msg})
+
+        threading.Thread(target=_worker, name="NetDropUpdateYtDlp", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Onglet Explorateur de fichiers distant (100 % P2P)
@@ -3686,6 +4393,78 @@ class NetDropApp(_BaseWindow):
             self._handle_vpn_notice(event)
             return
 
+        if etype == "url_analysis_result":
+            self._handle_url_analysis_result(event.get("result") or {})
+            return
+
+        if etype == "download_progress":
+            did = str(event.get("download_id") or "")
+            if not did:
+                return
+            card = self.download_cards.get(did)
+            if card is None:
+                self.lbl_no_downloads.grid_forget()
+                card = DownloadCard(
+                    self.downloads_scroll,
+                    download_id=did,
+                    title=str(event.get("title") or "Téléchargement"),
+                    total_bytes=int(event.get("total_bytes") or 0),
+                    mode=str(event.get("mode") or "ytdlp"),
+                    on_cancel=self._dl_cancel,
+                    on_dismiss=self._dl_dismiss_card,
+                    on_send_pc=self._dl_send_to_pc,
+                    on_send_phone=self._dl_send_to_phone,
+                )
+                first_card = next(iter(self.download_cards.values()), None)
+                if first_card is not None and first_card.winfo_manager() == "pack":
+                    card.pack(fill="x", padx=2, pady=4, before=first_card)
+                else:
+                    card.pack(fill="x", padx=2, pady=4)
+                self.download_cards[did] = card
+            card.update_state(event)
+            return
+
+        if etype == "download_completed":
+            if self.config_data.get("notifications_enabled", True):
+                t_name = str(event.get("title") or "Fichier")
+                sz = format_bytes(int(event.get("total_bytes") or 0))
+                self._notify(title="NetDrop — Téléchargement terminé", message=f"{t_name} ({sz}) est prêt.")
+            return
+
+        if etype == "ytdlp_version_info":
+            ver = str(event.get("version") or "")
+            if ver and hasattr(self, "btn_update_ytdlp") and not self._dl_updating_ytdlp:
+                self.btn_update_ytdlp.configure(text=f"yt-dlp {ver} • MAJ")
+            return
+
+        if etype == "ffmpeg_install_progress":
+            pct = int(event.get("pct") or 0)
+            if hasattr(self, "lbl_ffmpeg_status"):
+                self.lbl_ffmpeg_status.configure(text=f"ffmpeg {pct}%...", text_color=CYAN)
+            return
+
+        if etype == "ffmpeg_install_result":
+            self._dl_installing_ffmpeg = False
+            ok = bool(event.get("ok"))
+            msg = str(event.get("message") or "")
+            self.btn_install_ffmpeg.configure(state="normal", text="Installer ffmpeg")
+            self._refresh_ffmpeg_status_ui()
+            if not ok:
+                messagebox.showerror("Installation ffmpeg", msg)
+            return
+
+        if etype == "ytdlp_update_result":
+            self._dl_updating_ytdlp = False
+            ok = bool(event.get("ok"))
+            msg = str(event.get("message") or "")
+            self.btn_update_ytdlp.configure(state="normal")
+            self._refresh_ytdlp_version_label()
+            if ok:
+                self.lbl_dl_info.configure(text=msg, text_color=GREEN)
+            else:
+                messagebox.showerror("Mise à jour yt-dlp", msg)
+            return
+
     # ------------------------------------------------------------------
     # Détection VPN & Pare-feu Windows (anti-blocage P2P)
     # ------------------------------------------------------------------
@@ -4636,6 +5415,10 @@ class NetDropApp(_BaseWindow):
             self.engine.stop()
         except Exception:
             pass
+        try:
+            self.downloader.shutdown()
+        except Exception:
+            pass
         os._exit(0)
 
     def _open_update_download(self) -> None:
@@ -4744,6 +5527,10 @@ class NetDropApp(_BaseWindow):
         self._quitting = True
         try:
             self.engine.stop()
+        except Exception:
+            pass
+        try:
+            self.downloader.shutdown()
         except Exception:
             pass
         if self._tray_icon is not None:

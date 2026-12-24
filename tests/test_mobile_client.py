@@ -205,7 +205,7 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "1.6.5"' in app_js
+    assert 'APP_VERSION = "1.7.0"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
     assert "copyText(" in app_js and "execCommand" in app_js
     assert "saveToDownloads" in app_js
@@ -215,7 +215,7 @@ def test_version_sync() -> None:
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "input-signaling-url" not in index_html
     assert "onrender.com" not in index_html
-    assert "v1.6.5" in index_html
+    assert "v1.7.0" in index_html
     p2p_js = (WEB_DIR / "p2p_client.js").read_text(encoding="utf-8")
     assert "wakeLock" in p2p_js and "setKeepScreenOn" in p2p_js and "sctpCauseCode" in p2p_js
     assert "WebSocket connecté à" not in p2p_js and "Erreur WebSocket vers" not in p2p_js
@@ -238,7 +238,7 @@ def test_version_sync() -> None:
     assert cap_cfg["server"]["androidScheme"] == "https"
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     assert "@capacitor/preferences" in pkg["dependencies"]
-    print("[PASS] Mobile v1.6.5, hidden signaling URL, auto versionCode, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
+    print("[PASS] Mobile v1.7.0, hidden signaling URL, auto versionCode, WakeLock, MediaStore/app_data streaming, triple persistence & manifest verified")
 
 
 def test_chunk_size_adaptation() -> None:

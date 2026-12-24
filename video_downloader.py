@@ -1,0 +1,1597 @@
+"""Moteur de téléchargement vidéo et fichiers directs pour NetDrop (Windows & macOS).
+
+Fonctionnalités :
+- Analyse d'URL via yt-dlp (YouTube, TikTok, Facebook, Instagram, Vimeo, X, 1000+ sites)
+  avec détection des qualités disponibles (Meilleure, 4K, 1080p, 720p, 480p, Audio MP3).
+- Bascule automatique en téléchargement HTTP direct multi-connexions avec reprise (.part)
+  lorsqu'un lien pointe vers un fichier direct (MP4, ZIP, ISO, PDF, etc.).
+- Détection et installation automatique sans droits admin de ffmpeg (Windows & macOS).
+- Mise à jour intégrée de yt-dlp (via pip en mode dev ou binaire standalone en mode figé).
+- Exécution des sous-processus sans fenêtre console parasite sous Windows (CREATE_NO_WINDOW).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+logger = logging.getLogger("netdrop.downloader")
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+DIRECT_BINARY_EXTENSIONS = {
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz",
+    ".iso", ".img", ".exe", ".msi", ".dmg", ".pkg", ".apk", ".deb", ".rpm",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
+    ".bin", ".dat", ".torrent", ".epub", ".mobi",
+}
+
+MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_CONNECTIONS = 6
+PROGRESS_THROTTLE_SECONDS = 0.2
+HTTP_CHUNK_SIZE = 256 * 1024  # 256 KiB
+
+# URLs de téléchargement officiel des outils
+FFMPEG_WIN_URLS = [
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+]
+FFMPEG_MAC_URLS = [
+    "https://evermeet.cx/ffmpeg/getrelease/zip",
+]
+YTDLP_WIN_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+YTDLP_MAC_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?\s*(?P<total>[0-9.]+\s*[KMGTP]?i?B)"
+    r"(?:\s+at\s+(?P<speed>[0-9.]+\s*[KMGTP]?i?B/s|Unknown\s+B/s))?"
+    r"(?:\s+ETA\s+(?P<eta>[0-9:]+|Unknown))?",
+    re.IGNORECASE,
+)
+_YTDLP_DEST_RE = re.compile(
+    r"(?:\[download\]\s+Destination:\s+|\[Merger\]\s+Merging formats into\s+\"|\[ExtractAudio\]\s+Destination:\s+|\[download\]\s+)(.+?)(?:\"\s*$|\s+has already been downloaded\s*$|\s*$)"
+)
+_popen_patch_lock = threading.Lock()
+_popen_patch_depth = 0
+_orig_subprocess_popen: Any = None
+
+
+class _DownloadCancelled(Exception):
+    """Exception interne levée lorsqu'un utilisateur annule un téléchargement."""
+
+
+def get_tools_dir() -> Path:
+    """Retourne le dossier utilisateur dédié aux outils externes (ffmpeg, yt-dlp)."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop" / "bin"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "NetDrop" / "bin") if appdata else (Path.home() / ".netdrop" / "bin")
+    else:
+        base = Path.home() / ".netdrop" / "bin"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _win_subprocess_kwargs() -> dict[str, Any]:
+    """Arguments pour masquer toute fenêtre console noire sous Windows."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {}
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    kwargs["creationflags"] = create_no_window
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
+    kwargs["startupinfo"] = startupinfo
+    return kwargs
+
+
+@contextlib.contextmanager
+def _suppress_windows_console_popups() -> Any:
+    """Empêche yt-dlp d'ouvrir une console noire lors de ses appels ffmpeg sous Windows."""
+    if sys.platform != "win32":
+        yield
+        return
+
+    global _popen_patch_depth, _orig_subprocess_popen
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    def _silent_popen(*args: Any, **kwargs: Any) -> Any:
+        flags = int(kwargs.get("creationflags", 0) or 0)
+        kwargs["creationflags"] = flags | create_no_window
+        if "startupinfo" not in kwargs or kwargs["startupinfo"] is None:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
+        return _orig_subprocess_popen(*args, **kwargs)
+
+    with _popen_patch_lock:
+        if _popen_patch_depth == 0:
+            _orig_subprocess_popen = subprocess.Popen
+            subprocess.Popen = _silent_popen  # type: ignore[misc]
+        _popen_patch_depth += 1
+    try:
+        yield
+    finally:
+        with _popen_patch_lock:
+            _popen_patch_depth -= 1
+            if _popen_patch_depth == 0 and _orig_subprocess_popen is not None:
+                subprocess.Popen = _orig_subprocess_popen  # type: ignore[misc]
+                _orig_subprocess_popen = None
+
+
+def sanitize_filename(name: str, max_len: int = 160) -> str:
+    """Nettoie un nom de fichier pour Windows et macOS."""
+    cleaned = _INVALID_FILENAME_RE.sub("_", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = "telechargement"
+    if len(cleaned) > max_len:
+        stem, ext = os.path.splitext(cleaned)
+        ext = ext[:16]
+        keep = max(1, max_len - len(ext))
+        cleaned = stem[:keep].rstrip(" .") + ext
+    return cleaned
+
+
+def make_unique_path(dest_dir: Path, filename: str) -> Path:
+    """Évite d'écraser un fichier existant en ajoutant ' (1)', ' (2)', etc."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe = sanitize_filename(filename)
+    candidate = dest_dir / safe
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    for i in range(1, 1000):
+        alt = dest_dir / f"{stem} ({i}){suffix}"
+        if not alt.exists():
+            return alt
+    return dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _parse_size_str(text: str) -> int:
+    """Convertit '12.4MiB' / '5.2 MB' en octets."""
+    m = re.match(r"([0-9.]+)\s*([KMGTP]?)(i?)B", (text or "").strip(), re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    binary = bool(m.group(3))
+    base = 1024 if binary else 1000
+    mult = {"": 1, "K": base, "M": base**2, "G": base**3, "T": base**4, "P": base**5}.get(unit, 1)
+    return int(val * mult)
+
+
+def _parse_eta_str(text: str) -> Optional[float]:
+    if not text or text.lower() == "unknown":
+        return None
+    parts = text.strip().split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return float(nums[0] * 60 + nums[1])
+    if len(nums) == 3:
+        return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
+    return None
+
+
+def _make_executable(path: Path) -> None:
+    if sys.platform != "win32":
+        mode = path.stat().st_mode
+        path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+# ---------------------------------------------------------------------------
+# Détection et installation automatique de ffmpeg
+# ---------------------------------------------------------------------------
+
+def find_ffmpeg() -> Optional[str]:
+    """Localise ffmpeg sur le système ou dans le dossier outils NetDrop."""
+    exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+
+    candidates: list[Path] = [
+        get_tools_dir() / exe_name,
+        Path(sys.executable).resolve().parent / exe_name,
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / exe_name)
+    if sys.platform == "darwin":
+        candidates.extend([
+            Path("/opt/homebrew/bin/ffmpeg"),
+            Path("/usr/local/bin/ffmpeg"),
+        ])
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+
+    which_path = shutil.which("ffmpeg")
+    if which_path:
+        return which_path
+    return None
+
+
+def _download_file_stream(
+    url: str,
+    dest_path: Path,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    timeout: int = 120,
+) -> int:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if progress_cb is not None:
+                    try:
+                        progress_cb(downloaded, total)
+                    except Exception:
+                        pass
+    return downloaded
+
+
+def download_ffmpeg_binary(
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> tuple[bool, str]:
+    """Télécharge et extrait ffmpeg dans le dossier outils de NetDrop (sans droits admin)."""
+    tools_dir = get_tools_dir()
+    if sys.platform == "win32":
+        urls = FFMPEG_WIN_URLS
+        targets = {"ffmpeg.exe", "ffprobe.exe"}
+        final_name = "ffmpeg.exe"
+    elif sys.platform == "darwin":
+        urls = FFMPEG_MAC_URLS
+        targets = {"ffmpeg"}
+        final_name = "ffmpeg"
+    else:
+        return False, "Installation automatique de ffmpeg non prise en charge sur ce système."
+
+    last_err = "Aucune source ffmpeg accessible."
+    with tempfile.TemporaryDirectory(prefix="netdrop_ffmpeg_") as tmp_dir:
+        zip_path = Path(tmp_dir) / "ffmpeg.zip"
+        for url in urls:
+            try:
+                size = _download_file_stream(url, zip_path, progress_cb=progress_cb, timeout=180)
+                if size < 100 * 1024:
+                    raise ValueError("Archive ffmpeg incomplète.")
+
+                extracted: list[Path] = []
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    for member in zf.infolist():
+                        base = os.path.basename(member.filename)
+                        if base.lower() in targets and not member.is_dir():
+                            out_tmp = Path(tmp_dir) / base
+                            with zf.open(member) as src, open(out_tmp, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            out_final = tools_dir / base
+                            shutil.move(str(out_tmp), str(out_final))
+                            _make_executable(out_final)
+                            extracted.append(out_final)
+
+                final_bin = tools_dir / final_name
+                if final_bin.is_file():
+                    return True, str(final_bin)
+                raise ValueError(f"{final_name} introuvable dans l'archive téléchargée.")
+            except Exception as exc:
+                last_err = str(exc)
+                logger.warning("Échec téléchargement ffmpeg depuis %s : %s", url, exc)
+                if zip_path.exists():
+                    try:
+                        zip_path.unlink()
+                    except OSError:
+                        pass
+
+    return False, f"Échec installation ffmpeg : {last_err}"
+
+
+# ---------------------------------------------------------------------------
+# Version et mise à jour de yt-dlp
+# ---------------------------------------------------------------------------
+
+def find_external_ytdlp() -> Optional[Path]:
+    """Retourne le binaire yt-dlp mis à jour dans le dossier outils, s'il existe."""
+    name = "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp_macos"
+    cand = get_tools_dir() / name
+    try:
+        if cand.is_file() and cand.stat().st_size > 200 * 1024:
+            return cand
+    except OSError:
+        pass
+    return None
+
+
+def _get_bundled_ytdlp_version() -> str:
+    try:
+        import yt_dlp
+        return str(getattr(yt_dlp.version, "__version__", "inconnue"))
+    except Exception:
+        return "inconnue"
+
+
+def get_ytdlp_version() -> str:
+    """Retourne la version active de yt-dlp (binaire externe prioritaire)."""
+    ext_bin = find_external_ytdlp()
+    if ext_bin is not None:
+        try:
+            proc = subprocess.run(
+                [str(ext_bin), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                **_win_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip().splitlines()[0]
+        except Exception:
+            pass
+    return _get_bundled_ytdlp_version()
+
+
+def update_ytdlp(
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> tuple[bool, str]:
+    """Met à jour yt-dlp (pip en dev, binaire officiel standalone en exécutable figé)."""
+    if not getattr(sys, "frozen", False):
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                **_win_subprocess_kwargs(),
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                msg = detail[-1] if detail else f"code {proc.returncode}"
+                return False, f"Échec mise à jour yt-dlp : {msg}"
+            # Recharger la version fraîche depuis un sous-processus Python
+            vproc = subprocess.run(
+                [sys.executable, "-c", "import yt_dlp; print(yt_dlp.version.__version__)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **_win_subprocess_kwargs(),
+            )
+            ver = vproc.stdout.strip() if vproc.returncode == 0 else _get_bundled_ytdlp_version()
+            return True, f"yt-dlp mis à jour ({ver})"
+        except Exception as exc:
+            return False, f"Échec mise à jour yt-dlp : {exc}"
+
+    # Mode compilé (.exe / .app) : téléchargement du binaire officiel standalone
+    if sys.platform == "win32":
+        dl_url = YTDLP_WIN_BIN_URL
+        bin_name = "yt-dlp.exe"
+    elif sys.platform == "darwin":
+        dl_url = YTDLP_MAC_BIN_URL
+        bin_name = "yt-dlp_macos"
+    else:
+        return False, "Mise à jour automatique yt-dlp non supportée sur cette plateforme."
+
+    tools_dir = get_tools_dir()
+    target = tools_dir / bin_name
+    tmp_path = tools_dir / f"{bin_name}.tmp"
+    try:
+        size = _download_file_stream(dl_url, tmp_path, progress_cb=progress_cb, timeout=180)
+        if size < 500 * 1024:
+            raise ValueError("Binaire yt-dlp incomplet.")
+        _make_executable(tmp_path)
+        vproc = subprocess.run(
+            [str(tmp_path), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            **_win_subprocess_kwargs(),
+        )
+        if vproc.returncode != 0 or not vproc.stdout.strip():
+            raise ValueError("Le binaire yt-dlp téléchargé ne répond pas correctement.")
+        ver = vproc.stdout.strip().splitlines()[0]
+        os.replace(tmp_path, target)
+        _make_executable(target)
+        return True, f"yt-dlp mis à jour ({ver})"
+    except Exception as exc:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        return False, f"Échec mise à jour yt-dlp : {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Sondage HTTP direct & analyse d'URL
+# ---------------------------------------------------------------------------
+
+def _filename_from_url_and_headers(url: str, headers: Any) -> str:
+    cd = ""
+    if headers is not None:
+        cd = headers.get("Content-Disposition") or headers.get("content-disposition") or ""
+    if cd:
+        # RFC 5987 filename*=UTF-8''...
+        m_star = re.search(r"filename\*\s*=\s*[^']*'[^']*'([^;\r\n]+)", cd, re.IGNORECASE)
+        if m_star:
+            return sanitize_filename(urllib.parse.unquote(m_star.group(1).strip(' "')))
+        m_std = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', cd, re.IGNORECASE)
+        if m_std:
+            raw = (m_std.group(1) or m_std.group(2) or "").strip()
+            return sanitize_filename(urllib.parse.unquote(raw))
+
+    parsed = urllib.parse.urlparse(url)
+    base = os.path.basename(urllib.parse.unquote(parsed.path))
+    if base:
+        return sanitize_filename(base)
+    return "telechargement.bin"
+
+
+def _probe_direct_url(url: str, timeout: int = 15) -> dict[str, Any]:
+    """Sonde un lien HTTP direct (taille, nom de fichier, support des requêtes Range)."""
+    headers_req = {"User-Agent": USER_AGENT}
+    try:
+        req = urllib.request.Request(url, headers=headers_req, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            accept_ranges = str(resp.headers.get("Accept-Ranges") or "").lower()
+            supports_range = "bytes" in accept_ranges
+            content_type = str(resp.headers.get("Content-Type") or "").lower()
+            filename = _filename_from_url_and_headers(resp.geturl() or url, resp.headers)
+            return {
+                "ok": True,
+                "url": resp.geturl() or url,
+                "filename": filename,
+                "total_bytes": total,
+                "supports_range": supports_range,
+                "content_type": content_type,
+            }
+    except Exception:
+        pass
+
+    # Repli : GET Range: bytes=0-0 (utile si le serveur refuse HEAD)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            content_range = str(resp.headers.get("Content-Range") or "")
+            total = 0
+            supports_range = False
+            if status == 206 and "/" in content_range:
+                supports_range = True
+                total_str = content_range.rsplit("/", 1)[-1].strip()
+                if total_str.isdigit():
+                    total = int(total_str)
+            else:
+                total = int(resp.headers.get("Content-Length") or 0)
+                supports_range = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+            content_type = str(resp.headers.get("Content-Type") or "").lower()
+            filename = _filename_from_url_and_headers(resp.geturl() or url, resp.headers)
+            return {
+                "ok": True,
+                "url": resp.geturl() or url,
+                "filename": filename,
+                "total_bytes": total,
+                "supports_range": supports_range,
+                "content_type": content_type,
+            }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _is_likely_direct_binary(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    ext = os.path.splitext(parsed.path)[1].lower()
+    return ext in DIRECT_BINARY_EXTENSIONS
+
+
+def default_quality_options() -> list[dict[str, Any]]:
+    """Liste de qualités par défaut avant analyse."""
+    return [
+        {
+            "id": "best",
+            "label": "Meilleure qualité (MP4)",
+            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "is_audio": False,
+            "ext": "mp4",
+        },
+        {
+            "id": "1080p",
+            "label": "1080p MP4",
+            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        },
+        {
+            "id": "720p",
+            "label": "720p MP4",
+            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        },
+        {
+            "id": "480p",
+            "label": "480p MP4",
+            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        },
+        {
+            "id": "mp3",
+            "label": "Audio MP3 (320 kbps)",
+            "format_spec": "bestaudio/best",
+            "is_audio": True,
+            "ext": "mp3",
+        },
+    ]
+
+
+def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Construit la liste de qualités disponibles à partir des métadonnées yt-dlp."""
+    formats = info.get("formats") or []
+    heights: set[int] = set()
+    best_size_hint: dict[int, int] = {}
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        vcodec = fmt.get("vcodec")
+        if vcodec == "none":
+            continue
+        h = fmt.get("height")
+        if isinstance(h, (int, float)) and h > 0:
+            hi = int(h)
+            heights.add(hi)
+            fsize = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+            if fsize and fsize > best_size_hint.get(hi, 0):
+                best_size_hint[hi] = int(fsize)
+
+    max_h = max(heights) if heights else 0
+    options: list[dict[str, Any]] = [
+        {
+            "id": "best",
+            "label": "Meilleure qualité (MP4)",
+            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "is_audio": False,
+            "ext": "mp4",
+        }
+    ]
+
+    if max_h >= 2160:
+        options.append({
+            "id": "2160p",
+            "label": "4K (2160p MP4)",
+            "format_spec": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        })
+    if max_h >= 1080 or not heights:
+        options.append({
+            "id": "1080p",
+            "label": "1080p MP4",
+            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        })
+    if max_h >= 720 or not heights:
+        options.append({
+            "id": "720p",
+            "label": "720p MP4",
+            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        })
+    if max_h >= 480:
+        options.append({
+            "id": "480p",
+            "label": "480p MP4",
+            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "is_audio": False,
+            "ext": "mp4",
+        })
+
+    options.append({
+        "id": "mp3",
+        "label": "Audio MP3 (320 kbps)",
+        "format_spec": "bestaudio/best",
+        "is_audio": True,
+        "ext": "mp3",
+    })
+    return options
+
+
+def _extract_ytdlp_info(url: str) -> dict[str, Any]:
+    """Extrait les métadonnées vidéo via le binaire yt-dlp mis à jour ou la lib embarquée."""
+    ext_bin = find_external_ytdlp()
+    if ext_bin is not None:
+        proc = subprocess.run(
+            [
+                str(ext_bin),
+                "-J",
+                "--no-playlist",
+                "--no-warnings",
+                "--socket-timeout", "20",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            **_win_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "Échec analyse yt-dlp").strip()
+            raise RuntimeError(err.splitlines()[-1] if err else "Échec analyse yt-dlp")
+        return json.loads(proc.stdout)
+
+    import yt_dlp
+
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+        "skip_download": True,
+    }
+    with _suppress_windows_console_popups():
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not isinstance(info, dict):
+                raise RuntimeError("Métadonnées vidéo indisponibles.")
+            if info.get("_type") == "playlist" and info.get("entries"):
+                first = next((e for e in info["entries"] if e), None)
+                if isinstance(first, dict):
+                    return first
+            return info
+
+
+def analyze_url(url: str) -> dict[str, Any]:
+    """Analyse une URL vidéo (yt-dlp) ou un lien direct de fichier HTTP."""
+    clean_url = (url or "").strip()
+    if not clean_url or not re.match(r"^https?://", clean_url, re.IGNORECASE):
+        return {
+            "ok": False,
+            "url": clean_url,
+            "error": "Veuillez saisir une URL valide commençant par http:// ou https://",
+        }
+
+    # Si extension binaire directe évidente, sonder directement en HTTP
+    if _is_likely_direct_binary(clean_url):
+        probe = _probe_direct_url(clean_url)
+        if probe.get("ok"):
+            fname = str(probe["filename"])
+            ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
+            return {
+                "ok": True,
+                "mode": "direct",
+                "url": str(probe["url"]),
+                "title": fname,
+                "duration": None,
+                "duration_str": "—",
+                "uploader": "",
+                "filesize": int(probe.get("total_bytes") or 0),
+                "direct_filename": fname,
+                "supports_range": bool(probe.get("supports_range")),
+                "qualities": [{
+                    "id": "direct",
+                    "label": "Fichier direct (multi-connexions)" if probe.get("supports_range") else "Fichier direct",
+                    "format_spec": "direct",
+                    "is_audio": False,
+                    "ext": ext,
+                }],
+                "error": "",
+            }
+
+    ytdlp_error = ""
+    try:
+        info = _extract_ytdlp_info(clean_url)
+        extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+        formats = info.get("formats") or []
+
+        # Si yt-dlp renvoie 'generic' sur un fichier vidéo/binaire direct, préférer le téléchargeur HTTP multi-connexions
+        if extractor == "generic" and len(formats) <= 1:
+            probe = _probe_direct_url(clean_url)
+            ctype = str(probe.get("content_type") or "")
+            if probe.get("ok") and not ctype.startswith("text/html"):
+                fname = str(probe["filename"])
+                ext = os.path.splitext(fname)[1].lstrip(".").lower() or str(info.get("ext") or "mp4")
+                return {
+                    "ok": True,
+                    "mode": "direct",
+                    "url": str(probe["url"]),
+                    "title": fname,
+                    "duration": info.get("duration"),
+                    "duration_str": format_duration(info.get("duration")),
+                    "uploader": "",
+                    "filesize": int(probe.get("total_bytes") or info.get("filesize") or 0),
+                    "direct_filename": fname,
+                    "supports_range": bool(probe.get("supports_range")),
+                    "qualities": [{
+                        "id": "direct",
+                        "label": "Fichier direct (multi-connexions)" if probe.get("supports_range") else "Fichier direct",
+                        "format_spec": "direct",
+                        "is_audio": False,
+                        "ext": ext,
+                    }],
+                    "error": "",
+                }
+
+        duration = info.get("duration")
+        fsize = int(info.get("filesize") or info.get("filesize_approx") or 0)
+        return {
+            "ok": True,
+            "mode": "ytdlp",
+            "url": clean_url,
+            "title": str(info.get("title") or "Vidéo"),
+            "duration": duration,
+            "duration_str": format_duration(duration),
+            "uploader": str(info.get("uploader") or info.get("channel") or ""),
+            "filesize": fsize,
+            "direct_filename": "",
+            "supports_range": False,
+            "qualities": build_qualities_from_info(info),
+            "error": "",
+        }
+    except Exception as exc:
+        ytdlp_error = str(exc)
+        logger.debug("yt-dlp n'a pas pu analyser %s : %s", clean_url, exc)
+
+    # Repli automatique : sondage HTTP direct
+    probe = _probe_direct_url(clean_url)
+    if probe.get("ok"):
+        ctype = str(probe.get("content_type") or "")
+        if not ctype.startswith("text/html"):
+            fname = str(probe["filename"])
+            ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
+            return {
+                "ok": True,
+                "mode": "direct",
+                "url": str(probe["url"]),
+                "title": fname,
+                "duration": None,
+                "duration_str": "—",
+                "uploader": "",
+                "filesize": int(probe.get("total_bytes") or 0),
+                "direct_filename": fname,
+                "supports_range": bool(probe.get("supports_range")),
+                "qualities": [{
+                    "id": "direct",
+                    "label": "Fichier direct (multi-connexions)" if probe.get("supports_range") else "Fichier direct",
+                    "format_spec": "direct",
+                    "is_audio": False,
+                    "ext": ext,
+                }],
+                "error": "",
+            }
+
+    return {
+        "ok": False,
+        "url": clean_url,
+        "error": ytdlp_error or str(probe.get("error") or "Impossible d'analyser ce lien."),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gestionnaire de téléchargements (yt-dlp + HTTP direct multi-connexions)
+# ---------------------------------------------------------------------------
+
+class DownloadManager:
+    """Orchestre les téléchargements en arrière-plan avec progression throttlée et annulation."""
+
+    def __init__(self, on_event: Callable[[dict[str, Any]], None]) -> None:
+        self._on_event = on_event
+        self._lock = threading.Lock()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self._shutdown_event = threading.Event()
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        try:
+            self._on_event(event)
+        except Exception as exc:
+            logger.debug("Erreur émission événement download: %s", exc)
+
+    def start_download(
+        self,
+        url: str,
+        quality: Optional[dict[str, Any]],
+        dest_dir: str,
+        title: str = "",
+        mode: str = "ytdlp",
+        direct_info: Optional[dict[str, Any]] = None,
+    ) -> str:
+        download_id = f"dl-{uuid.uuid4().hex[:10]}"
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._cancel_events[download_id] = cancel_ev
+
+        chosen_quality = dict(quality) if quality else default_quality_options()[0]
+        display_title = title.strip() or url
+
+        self._emit({
+            "type": "download_progress",
+            "download_id": download_id,
+            "title": display_title,
+            "status": "starting",
+            "progress": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": int((direct_info or {}).get("total_bytes") or 0),
+            "speed_mbps": 0.0,
+            "eta_seconds": None,
+            "saved_path": "",
+            "error": "",
+            "mode": mode,
+        })
+
+        thread = threading.Thread(
+            target=self._run_task,
+            args=(download_id, url.strip(), chosen_quality, dest_dir, display_title, mode, direct_info, cancel_ev),
+            name=f"NetDropDL-{download_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._threads[download_id] = thread
+        thread.start()
+        return download_id
+
+    def cancel_download(self, download_id: str) -> None:
+        with self._lock:
+            ev = self._cancel_events.get(download_id)
+        if ev is not None:
+            ev.set()
+
+    def has_active_downloads(self) -> bool:
+        with self._lock:
+            return any(t.is_alive() for t in self._threads.values())
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        with self._lock:
+            for ev in self._cancel_events.values():
+                ev.set()
+
+    def _run_task(
+        self,
+        download_id: str,
+        url: str,
+        quality: dict[str, Any],
+        dest_dir: str,
+        display_title: str,
+        mode: str,
+        direct_info: Optional[dict[str, Any]],
+        cancel_ev: threading.Event,
+    ) -> None:
+        dest_path = Path(dest_dir).expanduser()
+        try:
+            dest_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._emit_error(download_id, display_title, mode, f"Dossier de destination invalide : {exc}")
+            self._cleanup_task(download_id)
+            return
+
+        try:
+            if mode == "direct" or quality.get("id") == "direct" or _is_likely_direct_binary(url):
+                saved = self._download_direct_http(
+                    download_id=download_id,
+                    url=url,
+                    dest_dir=dest_path,
+                    display_title=display_title,
+                    direct_info=direct_info,
+                    cancel_ev=cancel_ev,
+                )
+            else:
+                try:
+                    saved = self._download_with_ytdlp(
+                        download_id=download_id,
+                        url=url,
+                        quality=quality,
+                        dest_dir=dest_path,
+                        display_title=display_title,
+                        cancel_ev=cancel_ev,
+                    )
+                except _DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    # Si yt-dlp échoue sur un lien direct, tenter le fallback HTTP multi-connexions
+                    probe = _probe_direct_url(url)
+                    ctype = str(probe.get("content_type") or "")
+                    if probe.get("ok") and not ctype.startswith("text/html"):
+                        saved = self._download_direct_http(
+                            download_id=download_id,
+                            url=str(probe["url"]),
+                            dest_dir=dest_path,
+                            display_title=str(probe.get("filename") or display_title),
+                            direct_info=probe,
+                            cancel_ev=cancel_ev,
+                        )
+                    else:
+                        raise exc
+
+            final_size = saved.stat().st_size if saved.exists() else 0
+            if final_size <= 0:
+                raise RuntimeError("Le fichier téléchargé est vide ou introuvable.")
+
+            final_title = saved.name
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": final_title,
+                "status": "completed",
+                "progress": 1.0,
+                "downloaded_bytes": final_size,
+                "total_bytes": final_size,
+                "speed_mbps": 0.0,
+                "eta_seconds": 0.0,
+                "saved_path": str(saved),
+                "error": "",
+                "mode": mode,
+            })
+            self._emit({
+                "type": "download_completed",
+                "download_id": download_id,
+                "title": final_title,
+                "saved_path": str(saved),
+                "total_bytes": final_size,
+                "mode": mode,
+            })
+        except _DownloadCancelled:
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": display_title,
+                "status": "cancelled",
+                "progress": 0.0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "speed_mbps": 0.0,
+                "eta_seconds": None,
+                "saved_path": "",
+                "error": "",
+                "mode": mode,
+            })
+        except Exception as exc:
+            logger.warning("Échec téléchargement %s : %s", url, exc)
+            self._emit_error(download_id, display_title, mode, str(exc))
+        finally:
+            self._cleanup_task(download_id)
+
+    def _emit_error(self, download_id: str, title: str, mode: str, error: str) -> None:
+        self._emit({
+            "type": "download_progress",
+            "download_id": download_id,
+            "title": title,
+            "status": "error",
+            "progress": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "speed_mbps": 0.0,
+            "eta_seconds": None,
+            "saved_path": "",
+            "error": error,
+            "mode": mode,
+        })
+
+    def _cleanup_task(self, download_id: str) -> None:
+        with self._lock:
+            self._cancel_events.pop(download_id, None)
+            self._threads.pop(download_id, None)
+
+    # ------------------------------------------------------------------
+    # Téléchargement via yt-dlp (librairie embarquée ou binaire externe)
+    # ------------------------------------------------------------------
+
+    def _download_with_ytdlp(
+        self,
+        download_id: str,
+        url: str,
+        quality: dict[str, Any],
+        dest_dir: Path,
+        display_title: str,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        ffmpeg_path = find_ffmpeg()
+        is_audio = bool(quality.get("is_audio"))
+
+        if is_audio and not ffmpeg_path:
+            raise RuntimeError(
+                "ffmpeg est requis pour convertir l'audio en MP3. "
+                "Cliquez sur « Installer ffmpeg » puis réessayez."
+            )
+
+        format_spec = str(quality.get("format_spec") or "bestvideo+bestaudio/best")
+        if not is_audio and not ffmpeg_path:
+            # Sans ffmpeg, demander un flux progressif déjà muxé pour éviter un échec de fusion
+            q_id = str(quality.get("id") or "best")
+            max_h_map = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}
+            if q_id in max_h_map:
+                mh = max_h_map[q_id]
+                format_spec = f"best[height<={mh}][ext=mp4]/best[height<={mh}]/best[ext=mp4]/best"
+            else:
+                format_spec = "best[ext=mp4]/best"
+
+        ext_bin = find_external_ytdlp()
+        if ext_bin is not None:
+            return self._download_with_external_ytdlp(
+                ext_bin=ext_bin,
+                download_id=download_id,
+                url=url,
+                format_spec=format_spec,
+                is_audio=is_audio,
+                ffmpeg_path=ffmpeg_path,
+                dest_dir=dest_dir,
+                display_title=display_title,
+                cancel_ev=cancel_ev,
+            )
+
+        import yt_dlp
+
+        last_emit = 0.0
+        captured_files: list[Path] = []
+        partial_files: set[Path] = set()
+        current_title = display_title
+
+        def _progress_hook(d: dict[str, Any]) -> None:
+            nonlocal last_emit, current_title
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+
+            status = d.get("status")
+            fname = d.get("filename")
+            if fname:
+                p = Path(str(fname))
+                if status == "downloading":
+                    partial_files.add(p)
+                elif status == "finished":
+                    captured_files.append(p)
+            info_dict = d.get("info_dict")
+            if isinstance(info_dict, dict) and info_dict.get("title"):
+                current_title = str(info_dict["title"])
+
+            now = time.monotonic()
+            if status == "downloading":
+                if now - last_emit < PROGRESS_THROTTLE_SECONDS:
+                    return
+                last_emit = now
+                downloaded = int(d.get("downloaded_bytes") or 0)
+                total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                speed_bps = float(d.get("speed") or 0.0)
+                eta = d.get("eta")
+                frac = (downloaded / total) if total > 0 else 0.0
+                self._emit({
+                    "type": "download_progress",
+                    "download_id": download_id,
+                    "title": current_title,
+                    "status": "downloading",
+                    "progress": max(0.0, min(1.0, frac)),
+                    "downloaded_bytes": downloaded,
+                    "total_bytes": total,
+                    "speed_mbps": speed_bps / (1024 * 1024),
+                    "eta_seconds": float(eta) if eta is not None else None,
+                    "saved_path": "",
+                    "error": "",
+                    "mode": "ytdlp",
+                })
+            elif status == "finished":
+                last_emit = now
+                total = int(d.get("total_bytes") or d.get("downloaded_bytes") or 0)
+                self._emit({
+                    "type": "download_progress",
+                    "download_id": download_id,
+                    "title": current_title,
+                    "status": "merging",
+                    "progress": 0.99,
+                    "downloaded_bytes": total,
+                    "total_bytes": total,
+                    "speed_mbps": 0.0,
+                    "eta_seconds": 0.0,
+                    "saved_path": "",
+                    "error": "",
+                    "mode": "ytdlp",
+                })
+
+        def _postprocessor_hook(d: dict[str, Any]) -> None:
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+            if d.get("status") == "finished":
+                info_dict = d.get("info_dict")
+                if isinstance(info_dict, dict):
+                    fp = info_dict.get("filepath") or info_dict.get("_filename")
+                    if fp:
+                        captured_files.append(Path(str(fp)))
+
+        ydl_opts: dict[str, Any] = {
+            "format": format_spec,
+            "outtmpl": str(dest_dir / "%(title).140B.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "nocolor": True,
+            "socket_timeout": 30,
+            "retries": 5,
+            "fragment_retries": 5,
+            "progress_hooks": [_progress_hook],
+            "postprocessor_hooks": [_postprocessor_hook],
+        }
+        if ffmpeg_path:
+            ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
+        if is_audio:
+            ydl_opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "320",
+            }]
+        elif ffmpeg_path:
+            ydl_opts["merge_output_format"] = "mp4"
+
+        before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+        try:
+            with _suppress_windows_console_popups():
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    final_candidate = self._resolve_ytdlp_final_path(info, captured_files, dest_dir, before_files)
+        except _DownloadCancelled:
+            self._cleanup_ytdlp_partials(partial_files)
+            raise
+
+        if final_candidate is None or not final_candidate.is_file():
+            raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
+        return final_candidate
+
+    def _download_with_external_ytdlp(
+        self,
+        ext_bin: Path,
+        download_id: str,
+        url: str,
+        format_spec: str,
+        is_audio: bool,
+        ffmpeg_path: Optional[str],
+        dest_dir: Path,
+        display_title: str,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        cmd: list[str] = [
+            str(ext_bin),
+            "--newline",
+            "--no-color",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout", "30",
+            "-f", format_spec,
+            "-o", str(dest_dir / "%(title).140B.%(ext)s"),
+            "--print", "after_move:NETDROP_FILE:%(filepath)s",
+        ]
+        if ffmpeg_path:
+            cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+        if is_audio:
+            cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "320K"])
+        elif ffmpeg_path:
+            cmd.extend(["--merge-output-format", "mp4"])
+        cmd.append(url)
+
+        before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_win_subprocess_kwargs(),
+        )
+        last_emit = 0.0
+        final_file_str = ""
+        last_err_line = ""
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                if cancel_ev.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise _DownloadCancelled()
+
+                line = _ANSI_RE.sub("", raw_line).strip()
+                if not line:
+                    continue
+                if line.startswith("NETDROP_FILE:"):
+                    final_file_str = line.split("NETDROP_FILE:", 1)[1].strip()
+                    continue
+                if line.startswith("ERROR:"):
+                    last_err_line = line[6:].strip()
+                    continue
+
+                if "[Merger]" in line or "[ExtractAudio]" in line:
+                    self._emit({
+                        "type": "download_progress",
+                        "download_id": download_id,
+                        "title": display_title,
+                        "status": "merging",
+                        "progress": 0.99,
+                        "downloaded_bytes": 0,
+                        "total_bytes": 0,
+                        "speed_mbps": 0.0,
+                        "eta_seconds": 0.0,
+                        "saved_path": "",
+                        "error": "",
+                        "mode": "ytdlp",
+                    })
+                    continue
+
+                m = _YTDLP_PROGRESS_RE.search(line)
+                if m:
+                    now = time.monotonic()
+                    if now - last_emit < PROGRESS_THROTTLE_SECONDS:
+                        continue
+                    last_emit = now
+                    pct = float(m.group("pct"))
+                    total = _parse_size_str(m.group("total"))
+                    downloaded = int(total * (pct / 100.0)) if total > 0 else 0
+                    speed_bps = _parse_size_str((m.group("speed") or "").replace("/s", ""))
+                    eta = _parse_eta_str(m.group("eta") or "")
+                    self._emit({
+                        "type": "download_progress",
+                        "download_id": download_id,
+                        "title": display_title,
+                        "status": "downloading",
+                        "progress": max(0.0, min(1.0, pct / 100.0)),
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": total,
+                        "speed_mbps": speed_bps / (1024 * 1024),
+                        "eta_seconds": eta,
+                        "saved_path": "",
+                        "error": "",
+                        "mode": "ytdlp",
+                    })
+
+            rc = proc.wait()
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+            if rc != 0:
+                raise RuntimeError(last_err_line or f"yt-dlp a quitté avec le code {rc}.")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        if final_file_str:
+            p = Path(final_file_str)
+            if p.is_file():
+                return p
+
+        # Repli : trouver le fichier le plus récent créé dans dest_dir
+        new_files = [
+            p for p in dest_dir.iterdir()
+            if p.is_file() and p not in before_files and not p.name.endswith((".part", ".ytdl"))
+        ]
+        if new_files:
+            return max(new_files, key=lambda x: x.stat().st_mtime)
+        raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
+
+    def _resolve_ytdlp_final_path(
+        self,
+        info: Any,
+        captured_files: list[Path],
+        dest_dir: Path,
+        before_files: set[Path],
+    ) -> Optional[Path]:
+        for cand in reversed(captured_files):
+            if cand.is_file() and not cand.name.endswith((".part", ".ytdl")):
+                return cand
+        if isinstance(info, dict):
+            req_dl = info.get("requested_downloads") or []
+            if req_dl and isinstance(req_dl[0], dict):
+                fp = req_dl[0].get("filepath")
+                if fp and Path(str(fp)).is_file():
+                    return Path(str(fp))
+            fp = info.get("_filename") or info.get("filepath")
+            if fp and Path(str(fp)).is_file():
+                return Path(str(fp))
+        new_files = [
+            p for p in dest_dir.iterdir()
+            if p.is_file() and p not in before_files and not p.name.endswith((".part", ".ytdl"))
+        ]
+        if new_files:
+            return max(new_files, key=lambda x: x.stat().st_mtime)
+        return None
+
+    def _cleanup_ytdlp_partials(self, partial_files: set[Path]) -> None:
+        for p in partial_files:
+            for cand in (p, Path(str(p) + ".part"), Path(str(p) + ".ytdl")):
+                try:
+                    if cand.is_file():
+                        cand.unlink()
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Téléchargement HTTP direct multi-connexions avec reprise (.part)
+    # ------------------------------------------------------------------
+
+    def _download_direct_http(
+        self,
+        download_id: str,
+        url: str,
+        dest_dir: Path,
+        display_title: str,
+        direct_info: Optional[dict[str, Any]],
+        cancel_ev: threading.Event,
+    ) -> Path:
+        probe = dict(direct_info) if (direct_info and direct_info.get("ok")) else _probe_direct_url(url)
+        if not probe.get("ok"):
+            raise RuntimeError(str(probe.get("error") or "Serveur distant inaccessible."))
+
+        eff_url = str(probe.get("url") or url)
+        filename = str(probe.get("filename") or display_title or "telechargement.bin")
+        total_bytes = int(probe.get("total_bytes") or 0)
+        supports_range = bool(probe.get("supports_range"))
+
+        # Dossier temporaire déterministe pour permettre la reprise entre deux essais
+        key_hash = hashlib.sha1(f"{eff_url}|{dest_dir.resolve()}|{filename}".encode("utf-8")).hexdigest()[:12]
+        resume_dir = dest_dir / f".netdrop_dl_{key_hash}"
+        final_path = make_unique_path(dest_dir, filename)
+
+        if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES:
+            return self._download_single_stream(
+                download_id=download_id,
+                url=eff_url,
+                final_path=final_path,
+                resume_dir=resume_dir,
+                title=filename,
+                total_bytes=total_bytes,
+                cancel_ev=cancel_ev,
+            )
+
+        num_workers = min(MAX_CONNECTIONS, max(2, total_bytes // (1024 * 1024)))
+        seg_size = total_bytes // num_workers
+        segments: list[tuple[int, int, int]] = []
+        for idx in range(num_workers):
+            start = idx * seg_size
+            end = (total_bytes - 1) if idx == num_workers - 1 else (start + seg_size - 1)
+            segments.append((idx, start, end))
+
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = resume_dir / "meta.json"
+        if meta_path.is_file():
+            try:
+                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if int(old_meta.get("total_bytes") or -1) != total_bytes or int(old_meta.get("num_workers") or -1) != num_workers:
+                    shutil.rmtree(resume_dir, ignore_errors=True)
+                    resume_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                shutil.rmtree(resume_dir, ignore_errors=True)
+                resume_dir.mkdir(parents=True, exist_ok=True)
+
+        meta_path.write_text(
+            json.dumps({"url": eff_url, "total_bytes": total_bytes, "num_workers": num_workers, "filename": filename}),
+            encoding="utf-8",
+        )
+
+        # Comptabiliser les octets déjà présents pour la reprise
+        initial_done = 0
+        for idx, start, end in segments:
+            part_file = resume_dir / f"part.{idx}"
+            expected_len = end - start + 1
+            if part_file.is_file():
+                sz = part_file.stat().st_size
+                if sz > expected_len:
+                    part_file.unlink()
+                else:
+                    initial_done += sz
+
+        downloaded_lock = threading.Lock()
+        downloaded_bytes = initial_done
+        last_emit = 0.0
+        started_at = time.monotonic()
+        worker_errors: list[Exception] = []
+
+        def _report(force: bool = False, status: str = "downloading") -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if not force and (now - last_emit) < PROGRESS_THROTTLE_SECONDS:
+                return
+            last_emit = now
+            with downloaded_lock:
+                done_now = downloaded_bytes
+            elapsed = max(0.001, now - started_at)
+            session_bytes = max(0, done_now - initial_done)
+            speed_bps = session_bytes / elapsed
+            remaining = max(0, total_bytes - done_now)
+            eta = (remaining / speed_bps) if speed_bps > 1.0 else None
+            frac = (done_now / total_bytes) if total_bytes > 0 else 0.0
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": filename,
+                "status": status,
+                "progress": max(0.0, min(1.0, frac)),
+                "downloaded_bytes": done_now,
+                "total_bytes": total_bytes,
+                "speed_mbps": speed_bps / (1024 * 1024),
+                "eta_seconds": eta,
+                "saved_path": "",
+                "error": "",
+                "mode": "direct_multi",
+            })
+
+        def _fetch_segment(idx: int, start: int, end: int) -> None:
+            nonlocal downloaded_bytes
+            part_file = resume_dir / f"part.{idx}"
+            expected_len = end - start + 1
+            existing = part_file.stat().st_size if part_file.is_file() else 0
+            if existing >= expected_len:
+                return
+
+            req_start = start + existing
+            req = urllib.request.Request(
+                eff_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Range": f"bytes={req_start}-{end}",
+                },
+                method="GET",
+            )
+            mode_open = "ab" if existing > 0 else "wb"
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                status_code = getattr(resp, "status", resp.getcode())
+                if status_code not in (200, 206):
+                    raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
+                if status_code == 200 and req_start > 0:
+                    raise RuntimeError("Le serveur a ignoré l'en-tête Range lors de la reprise.")
+                with open(part_file, mode_open) as f:
+                    while True:
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        chunk = resp.read(HTTP_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        with downloaded_lock:
+                            downloaded_bytes += len(chunk)
+                        _report(force=False)
+
+        _report(force=True, status="downloading")
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
+                futs = [pool.submit(_fetch_segment, idx, s, e) for idx, s, e in segments]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        worker_errors.append(exc)
+                        break
+
+            if cancel_ev.is_set():
+                shutil.rmtree(resume_dir, ignore_errors=True)
+                raise _DownloadCancelled()
+            if worker_errors:
+                # En cas d'erreur réseau, on conserve resume_dir pour permettre la reprise !
+                raise worker_errors[0]
+
+            # Assemblage atomique dans le fichier final
+            _report(force=True, status="merging")
+            tmp_final = final_path.with_suffix(final_path.suffix + ".ndtmp")
+            with open(tmp_final, "wb") as out:
+                for idx, start, end in segments:
+                    part_file = resume_dir / f"part.{idx}"
+                    expected_len = end - start + 1
+                    if not part_file.is_file() or part_file.stat().st_size != expected_len:
+                        raise RuntimeError(f"Segment {idx} incomplet lors de l'assemblage.")
+                    with open(part_file, "rb") as src:
+                        shutil.copyfileobj(src, out, length=1024 * 1024)
+            os.replace(tmp_final, final_path)
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            return final_path
+        except _DownloadCancelled:
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            raise
+
+    def _download_single_stream(
+        self,
+        download_id: str,
+        url: str,
+        final_path: Path,
+        resume_dir: Path,
+        title: str,
+        total_bytes: int,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        part_file = resume_dir / "single.part"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
+        downloaded = 0
+        started_at = time.monotonic()
+        last_emit = 0.0
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                if total_bytes <= 0:
+                    total_bytes = int(resp.headers.get("Content-Length") or 0)
+                with open(part_file, "wb") as f:
+                    while True:
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        chunk = resp.read(HTTP_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if (now - last_emit) >= PROGRESS_THROTTLE_SECONDS:
+                            last_emit = now
+                            elapsed = max(0.001, now - started_at)
+                            speed_bps = downloaded / elapsed
+                            remaining = max(0, total_bytes - downloaded) if total_bytes > 0 else 0
+                            eta = (remaining / speed_bps) if (total_bytes > 0 and speed_bps > 1.0) else None
+                            frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
+                            self._emit({
+                                "type": "download_progress",
+                                "download_id": download_id,
+                                "title": title,
+                                "status": "downloading",
+                                "progress": max(0.0, min(1.0, frac)),
+                                "downloaded_bytes": downloaded,
+                                "total_bytes": total_bytes,
+                                "speed_mbps": speed_bps / (1024 * 1024),
+                                "eta_seconds": eta,
+                                "saved_path": "",
+                                "error": "",
+                                "mode": "direct_single",
+                            })
+            os.replace(part_file, final_path)
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            return final_path
+        except _DownloadCancelled:
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            raise

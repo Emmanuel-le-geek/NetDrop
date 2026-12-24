@@ -5,3 +5,4 @@ tkinterdnd2>=0.4.2
 pystray>=0.19.5
 Pillow>=10.0.0
 pyinstaller>=6.0.0
+yt-dlp>=2024.10.0

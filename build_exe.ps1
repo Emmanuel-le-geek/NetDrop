@@ -30,6 +30,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     --collect-binaries av `
     --collect-submodules aiortc `
     --collect-submodules pystray `
+    --collect-all yt_dlp `
     --hidden-import websockets.asyncio.server `
     --hidden-import websockets.asyncio.client `
     app.py
