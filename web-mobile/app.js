@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.6.3";
+  var APP_VERSION = "1.6.5";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -250,6 +250,15 @@
   var btnAddPeer = document.getElementById("btn-add-peer");
   var addPeerFeedback = document.getElementById("add-peer-feedback");
   var devicesPeersList = document.getElementById("devices-peers-list");
+  var btnScanNearby = document.getElementById("btn-scan-nearby");
+  var nearbyStatusText = document.getElementById("nearby-status-text");
+  var nearbyDevicesList = document.getElementById("nearby-devices-list");
+  var nearbyDevices = new Map();
+  var ignoredNearbyIds = new Set();
+  try {
+    var savedIgnored = JSON.parse(localStorage.getItem("netdrop_ignored_nearby") || "[]");
+    if (Array.isArray(savedIgnored)) savedIgnored.forEach(function (x) { if (x) ignoredNearbyIds.add(String(x).toUpperCase()); });
+  } catch (_e) {}
 
   var receivedList = document.getElementById("received-list");
   var btnClearReceived = document.getElementById("btn-clear-received");
@@ -389,6 +398,7 @@
   var client = new window.NetDropP2PClient({
     deviceId: config.deviceId,
     deviceName: config.deviceName,
+    appVersion: APP_VERSION,
     peers: config.peers.map(function (p) { return p.id; }),
     onEvent: handleEngineEvent
   });
@@ -455,6 +465,31 @@
 
     if (ev.type === "diag_log") {
       pushDiagLog(ev.level, ev.message, ev.timestamp);
+      return;
+    }
+
+    if (ev.type === "nearby_peers") {
+      var list = Array.isArray(ev.peers) ? ev.peers : [];
+      // Rafraîchir les entrées same_ip sans écraser les entrées UDP plus précises
+      Array.from(nearbyDevices.keys()).forEach(function (k) {
+        if (nearbyDevices.get(k).source === "same_ip") nearbyDevices.delete(k);
+      });
+      list.forEach(function (item) {
+        if (!item || !item.id || item.id === config.deviceId) return;
+        var existing = nearbyDevices.get(item.id);
+        if (!existing || existing.source !== "udp") {
+          nearbyDevices.set(item.id, {
+            id: String(item.id),
+            name: String(item.name || item.id),
+            type: String(item.type || "pc").toLowerCase(),
+            version: String(item.version || ""),
+            http_port: Number(item.http_port || 0),
+            ip: "",
+            source: "same_ip"
+          });
+        }
+      });
+      renderNearbyDevices();
       return;
     }
 
@@ -1294,6 +1329,170 @@
     }
   });
 
+  function saveIgnoredNearby() {
+    try {
+      localStorage.setItem("netdrop_ignored_nearby", JSON.stringify(Array.from(ignoredNearbyIds)));
+    } catch (_e) {}
+  }
+
+  function renderNearbyDevices() {
+    if (!nearbyDevicesList) return;
+    nearbyDevicesList.innerHTML = "";
+    var savedIds = new Set(config.peers.map(function (p) { return String(p.id || "").toUpperCase(); }));
+    var list = [];
+    nearbyDevices.forEach(function (dev) {
+      var uid = String(dev.id || "").toUpperCase();
+      if (!uid || uid === String(config.deviceId || "").toUpperCase()) return;
+      if (savedIds.has(uid) || ignoredNearbyIds.has(uid)) return;
+      list.push(dev);
+    });
+    if (!list.length) {
+      nearbyDevicesList.innerHTML = '<div class="empty-state">Aucun nouvel appareil détecté à proximité.</div>';
+      return;
+    }
+    list.forEach(function (dev) {
+      var icon = dev.type === "mobile" ? "📱" : "💻";
+      var badge = dev.source === "udp" ? "À proximité (Wi-Fi)" : "Même réseau";
+      var row = document.createElement("div");
+      row.className = "peer-row";
+      row.innerHTML =
+        '<div class="peer-row-left">' +
+          '<span class="dot dot-online"></span>' +
+          '<div class="peer-meta">' +
+            '<div class="peer-name">' + icon + " " + escapeHtml(dev.name || dev.id) +
+              '<span class="lan-badge">' + escapeHtml(badge) + "</span>" +
+            "</div>" +
+            '<div class="peer-id">' + escapeHtml(dev.id) + "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="peer-actions">' +
+          '<button type="button" class="btn btn-green btn-sm btn-nearby-add">Ajouter</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm btn-nearby-hide">×</button>' +
+        "</div>";
+      row.querySelector(".btn-nearby-add").addEventListener("click", function () {
+        var pid = String(dev.id).toUpperCase();
+        var exists = config.peers.find(function (p) { return String(p.id).toUpperCase() === pid; });
+        if (!exists) {
+          config.peers.push({ id: pid, name: dev.name || pid, device_type: dev.type || "pc" });
+        }
+        if (dev.ip && dev.http_port > 0) {
+          lanPeers.set(pid, {
+            device_id: pid,
+            device_name: dev.name || pid,
+            device_type: dev.type || "pc",
+            ip: dev.ip,
+            http_port: dev.http_port,
+            transport: "lan_http"
+          });
+        }
+        saveConfig(config);
+        syncPeersToEngine();
+        renderPeers();
+        renderNearbyDevices();
+        showToast("Ajouté : " + (dev.name || pid) + " ✓");
+      });
+      row.querySelector(".btn-nearby-hide").addEventListener("click", function () {
+        ignoredNearbyIds.add(String(dev.id).toUpperCase());
+        saveIgnoredNearby();
+        renderNearbyDevices();
+      });
+      nearbyDevicesList.appendChild(row);
+    });
+  }
+
+  function runNearbyScan(showFeedback) {
+    if (nearbyStatusText) nearbyStatusText.textContent = "Analyse du réseau en cours…";
+    if (btnScanNearby) btnScanNearby.disabled = true;
+
+    // 1) Fallback même IP publique via le serveur (sans exposer d'URL)
+    if (client && typeof client.scanNearbySignaling === "function") {
+      client.scanNearbySignaling();
+    }
+
+    // 2) Scan UDP 47892 natif Android (MulticastLock)
+    var nativePlugin =
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
+
+    var p = (nativePlugin && typeof nativePlugin.scanNearbyDevices === "function")
+      ? nativePlugin.scanNearbyDevices({
+          deviceId: config.deviceId,
+          deviceName: config.deviceName,
+          appVersion: APP_VERSION,
+          udpPort: 47892,
+          timeoutMs: 1600
+        })
+      : Promise.resolve({ devices: [] });
+
+    return p
+      .then(function (res) {
+        var devs = (res && Array.isArray(res.devices)) ? res.devices : [];
+        devs.forEach(function (d) {
+          if (!d || !d.id || d.id === config.deviceId) return;
+          nearbyDevices.set(String(d.id), {
+            id: String(d.id),
+            name: String(d.name || d.id),
+            type: String(d.type || "pc").toLowerCase(),
+            version: String(d.version || ""),
+            http_port: Number(d.http_port || 0),
+            ip: String(d.ip || ""),
+            source: "udp"
+          });
+          if (d.ip && Number(d.http_port || 0) > 0) {
+            lanPeers.set(String(d.id), {
+              device_id: String(d.id),
+              device_name: String(d.name || d.id),
+              device_type: String(d.type || "pc").toLowerCase(),
+              ip: String(d.ip),
+              http_port: Number(d.http_port),
+              transport: "lan_http"
+            });
+          }
+        });
+        renderNearbyDevices();
+        renderPeers();
+        var count = nearbyDevices.size;
+        if (nearbyStatusText) {
+          nearbyStatusText.textContent = count
+            ? count + " appareil(s) détecté(s) à proximité ✓"
+            : "Aucun appareil détecté. Relancez l’analyse si besoin.";
+        }
+        if (showFeedback) {
+          showToast(count ? count + " appareil(s) trouvé(s) !" : "Aucun nouvel appareil à proximité.");
+        }
+      })
+      .catch(function () {
+        if (nearbyStatusText) nearbyStatusText.textContent = "Analyse UDP indisponible (secours même réseau actif).";
+      })
+      .finally(function () {
+        if (btnScanNearby) btnScanNearby.disabled = false;
+      });
+  }
+
+  function sendNativeNearbyAnnounce() {
+    var nativePlugin =
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
+    if (nativePlugin && typeof nativePlugin.announceNearby === "function") {
+      nativePlugin.announceNearby({
+        deviceId: config.deviceId,
+        deviceName: config.deviceName,
+        appVersion: APP_VERSION,
+        udpPort: 47892
+      }).catch(function () {});
+    }
+  }
+
+  if (btnScanNearby) {
+    btnScanNearby.addEventListener("click", function () { runNearbyScan(true); });
+  }
+
   // Démarrage après chargement asynchrone de l'identité persistante
   loadConfigAsync().then(function (loaded) {
     config = loaded;
@@ -1303,9 +1502,12 @@
     client.deviceName = config.deviceName;
     syncPeersToEngine();
     renderPeers();
+    renderNearbyDevices();
     renderReceived();
     client.start();
-    setTimeout(function () { runLanScan(false); }, 600);
+    sendNativeNearbyAnnounce();
+    setInterval(sendNativeNearbyAnnounce, 3000);
+    setTimeout(function () { runLanScan(false); runNearbyScan(false); }, 700);
     setTimeout(function () { checkForUpdates(false); }, 1800);
   });
 })();

@@ -41,6 +41,10 @@ from aiortc import (
 from aiortc.sdp import candidate_from_sdp, candidate_to_sdp
 from websockets.asyncio.client import ClientConnection, connect
 
+from lan_discovery import (
+    NEARBY_UDP_PORT,
+    NearbyDiscoveryService,
+)
 from lan_transfer import (
     LAN_DISCOVERY_PORT,
     LAN_HTTP_PORT,
@@ -240,6 +244,8 @@ _VPN_REGEXES = (
 
 _FW_RULE_IN = "NetDrop P2P (Entrant)"
 _FW_RULE_OUT = "NetDrop P2P (Sortant)"
+_FW_RULE_UDP_IN = "NetDrop Découverte (UDP 47892 Entrant)"
+_FW_RULE_UDP_OUT = "NetDrop Découverte (UDP 47892 Sortant)"
 
 
 def is_vpn_adapter(name: str, description: str = "") -> bool:
@@ -338,13 +344,21 @@ def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, st
     ps_script = (
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_IN}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_OUT}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_IN}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_OUT}' | Out-Null; "
         f"netsh advfirewall firewall add rule name='{_FW_RULE_IN}' dir=in action=allow "
         f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
         "$c1 = $LASTEXITCODE; "
         f"netsh advfirewall firewall add rule name='{_FW_RULE_OUT}' dir=out action=allow "
         f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
         "$c2 = $LASTEXITCODE; "
-        "if ($c1 -ne 0 -or $c2 -ne 0) { exit 1 } else { exit 0 }"
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_IN}' dir=in action=allow "
+        f"protocol=UDP localport={NEARBY_UDP_PORT} enable=yes profile=private,public | Out-Null; "
+        "$c3 = $LASTEXITCODE; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_OUT}' dir=out action=allow "
+        f"protocol=UDP localport={NEARBY_UDP_PORT} enable=yes profile=private,public | Out-Null; "
+        "$c4 = $LASTEXITCODE; "
+        "if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0) { exit 1 } else { exit 0 }"
     )
 
     try:
@@ -950,17 +964,22 @@ class P2PEngine:
         enable_lan: bool = True,
         lan_discovery_port: int = LAN_DISCOVERY_PORT,
         lan_http_port: int = LAN_HTTP_PORT,
+        nearby_udp_port: int = NEARBY_UDP_PORT,
+        app_version: str = "",
         on_event: Optional[EventCallback] = None,
     ) -> None:
         self.device_id = device_id
         self.device_name = device_name
         self.device_type = "pc"
+        self.app_version = app_version
         self.signaling_url = signaling_url
         self.receive_dir = Path(receive_dir).expanduser().resolve()
         self.enable_lan = bool(enable_lan)
         self.lan_discovery_port = int(lan_discovery_port)
         self.lan_http_port = int(lan_http_port)
+        self.nearby_udp_port = int(nearby_udp_port)
         self._lan: Optional[LanService] = None
+        self._nearby: Optional[NearbyDiscoveryService] = None
         self._watched_peers: set[str] = {p for p in (peers or []) if p and p != device_id}
         self._stun_servers: list[str] = list(stun_servers or DEFAULT_STUN_SERVERS)
         self.auto_disable_vpn = bool(auto_disable_vpn)
@@ -1030,9 +1049,24 @@ class P2PEngine:
             )
             info = self._lan.start()
             self._emit({"type": "lan_info", **info})
+            if self._nearby is None:
+                self._nearby = NearbyDiscoveryService(
+                    device_id=self.device_id,
+                    device_name=self.device_name,
+                    device_type=self.device_type,
+                    app_version=self.app_version,
+                    http_port=int(info.get("http_port") or 0),
+                    udp_port=self.nearby_udp_port,
+                    on_nearby_changed=self._on_nearby_devices_changed,
+                    on_udp_peer_found=self._on_nearby_udp_peer_found,
+                )
+                self._nearby.start()
 
     def stop(self) -> None:
         """Arrête proprement tous les transferts, le serveur LAN et la signalisation."""
+        if self._nearby is not None:
+            self._nearby.stop()
+            self._nearby = None
         if self._lan is not None:
             self._lan.stop()
             self._lan = None
@@ -1096,6 +1130,8 @@ class P2PEngine:
                 device_name=device_name.strip() if device_name is not None else None,
                 receive_dir=self.receive_dir if receive_dir is not None else None,
             )
+        if self._nearby is not None and device_name is not None:
+            self._nearby.update_identity(device_name=device_name.strip())
 
         if self._loop and not self._loop.is_closed():
             if url_changed:
@@ -1234,6 +1270,44 @@ class P2PEngine:
                     "transport": "lan_http",
                 }
             )
+
+    def _on_nearby_devices_changed(self, devices: dict[str, dict[str, Any]]) -> None:
+        for pid, info in devices.items():
+            name = str(info.get("name") or "").strip()
+            dtype = str(info.get("type") or "").strip().lower()
+            if name and pid not in self._peer_names:
+                self._peer_names[pid] = name
+            if dtype in ("pc", "mobile"):
+                self._peer_types[pid] = dtype
+        self._emit({"type": "nearby_devices_updated", "devices": devices})
+
+    def _on_nearby_udp_peer_found(self, pid: str, name: str, dtype: str, ip: str, http_port: int) -> None:
+        if self._lan is not None and self._lan.discovery is not None and http_port > 0:
+            self._lan.discovery.register_peer(
+                LanPeer(
+                    device_id=pid,
+                    device_name=name,
+                    device_type=dtype,
+                    ip=ip,
+                    http_port=http_port,
+                )
+            )
+
+    def scan_nearby(self) -> dict[str, dict[str, Any]]:
+        """Lance immédiatement un scan UDP 47892 + une demande de pairs sur la même IP publique."""
+        if self._nearby is not None:
+            self._nearby.scan_now()
+        if self._lan is not None and self._lan.discovery is not None:
+            self._lan.discovery.send_discover_probe()
+        if self._loop is not None and not self._loop.is_closed() and self._ws_connected:
+            asyncio.run_coroutine_threadsafe(
+                self._send_signaling({"type": "scan_nearby"}),
+                self._loop,
+            )
+        return self.get_nearby_devices()
+
+    def get_nearby_devices(self) -> dict[str, dict[str, Any]]:
+        return self._nearby.get_nearby_devices() if self._nearby is not None else {}
 
     def get_lan_peers(self) -> dict[str, dict[str, Any]]:
         return self._lan.get_peers() if self._lan is not None else {}
@@ -1630,12 +1704,15 @@ class P2PEngine:
                     if self._last_pong_event is not None:
                         self._last_pong_event.set()
 
+                    http_port_val = int(self._lan.http_server.bound_port) if self._lan is not None else 0
                     await self._send_signaling(
                         {
                             "type": "register",
                             "peer_id": self.device_id,
                             "name": self.device_name,
                             "device_type": self.device_type,
+                            "version": self.app_version,
+                            "http_port": http_port_val,
                             "peers": sorted(self._watched_peers),
                         }
                     )
@@ -1667,6 +1744,8 @@ class P2PEngine:
                     self._peer_online[pid] = False
                 self._emit({"type": "signaling_status", "status": "disconnected"})
                 self._emit({"type": "presence_reset"})
+                if self._nearby is not None:
+                    self._nearby.clear_signaling_nearby()
 
             if self._stop_event.is_set():
                 break
@@ -1686,6 +1765,29 @@ class P2PEngine:
         if mtype == "pong":
             if self._last_pong_event is not None:
                 self._last_pong_event.set()
+            return
+
+        if mtype == "nearby_peers":
+            peers_list = msg.get("peers") or []
+            if isinstance(peers_list, list):
+                if self._nearby is not None:
+                    self._nearby.update_signaling_nearby(peers_list)
+                else:
+                    fallback_map: dict[str, dict[str, Any]] = {}
+                    for item in peers_list:
+                        if isinstance(item, dict) and item.get("id"):
+                            pid_item = str(item["id"]).strip()
+                            if pid_item and pid_item != self.device_id:
+                                fallback_map[pid_item] = {
+                                    "id": pid_item,
+                                    "name": str(item.get("name") or pid_item),
+                                    "type": "mobile" if str(item.get("type") or "").lower() == "mobile" else "pc",
+                                    "version": str(item.get("version") or ""),
+                                    "ip": "",
+                                    "http_port": int(item.get("http_port") or 0),
+                                    "source": "same_ip",
+                                }
+                    self._emit({"type": "nearby_devices_updated", "devices": fallback_map})
             return
 
         if mtype == "presence_snapshot":

@@ -838,4 +838,169 @@ public class NetDropStoragePlugin extends Plugin {
             }
         });
     }
+
+    @PluginMethod
+    public void scanNearbyDevices(PluginCall call) {
+        String deviceId = call.getString("deviceId", "");
+        String deviceName = call.getString("deviceName", "Android");
+        String appVersion = call.getString("appVersion", "");
+        int udpPort = call.getInt("udpPort", 47892);
+        int timeoutMs = call.getInt("timeoutMs", 1600);
+
+        executor.execute(() -> {
+            WifiManager.MulticastLock lock = null;
+            DatagramSocket socket = null;
+            Map<String, JSONObject> found = new LinkedHashMap<>();
+            try {
+                try {
+                    WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        lock = wm.createMulticastLock("netdrop-nearby-discovery");
+                        lock.setReferenceCounted(false);
+                        lock.acquire();
+                    }
+                } catch (Exception ignored) {
+                }
+
+                try {
+                    socket = new DatagramSocket(udpPort);
+                } catch (Exception bindErr) {
+                    socket = new DatagramSocket();
+                }
+                socket.setReuseAddress(true);
+                socket.setBroadcast(true);
+                socket.setSoTimeout(300);
+
+                JSONObject pktJson = new JSONObject();
+                pktJson.put("app", "netdrop");
+                pktJson.put("action", "scan");
+                pktJson.put("id", deviceId != null ? deviceId : "");
+                pktJson.put("name", deviceName != null ? deviceName : "Android");
+                pktJson.put("type", "mobile");
+                pktJson.put("version", appVersion != null ? appVersion : "");
+                pktJson.put("http_port", 0);
+                byte[] payload = pktJson.toString().getBytes(StandardCharsets.UTF_8);
+
+                try {
+                    socket.send(new DatagramPacket(payload, payload.length, InetAddress.getByName("255.255.255.255"), udpPort));
+                } catch (Exception ignored) {
+                }
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    for (NetworkInterface nif : Collections.list(ifaces)) {
+                        if (!nif.isUp() || nif.isLoopback()) continue;
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                            InetAddress bcast = ia.getBroadcast();
+                            if (bcast instanceof Inet4Address) {
+                                try {
+                                    socket.send(new DatagramPacket(payload, payload.length, bcast, udpPort));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+
+                long deadline = System.currentTimeMillis() + Math.max(500, timeoutMs);
+                byte[] buf = new byte[4096];
+                while (System.currentTimeMillis() < deadline) {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    try {
+                        socket.receive(pkt);
+                    } catch (SocketTimeoutException timeoutExc) {
+                        continue;
+                    }
+                    String text = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                    try {
+                        JSONObject msg = new JSONObject(text);
+                        if (!"netdrop".equals(msg.optString("app"))) continue;
+                        String pid = msg.optString("id", "").trim();
+                        if (pid.isEmpty() || pid.equals(deviceId)) continue;
+                        JSONObject dev = new JSONObject();
+                        dev.put("id", pid);
+                        dev.put("name", msg.optString("name", pid));
+                        dev.put("type", msg.optString("type", "pc"));
+                        dev.put("version", msg.optString("version", ""));
+                        dev.put("http_port", msg.optInt("http_port", 0));
+                        dev.put("ip", pkt.getAddress().getHostAddress());
+                        dev.put("source", "udp");
+                        found.put(pid, dev);
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                JSONArray arr = new JSONArray();
+                for (JSONObject d : found.values()) {
+                    arr.put(d);
+                }
+                JSObject res = new JSObject();
+                res.put("devices", arr);
+                res.put("localIp", findLocalIpv4());
+                call.resolve(res);
+            } catch (Exception exc) {
+                call.reject("Erreur scan à proximité : " + exc.getMessage(), exc);
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Exception ignored) {}
+                }
+                if (lock != null && lock.isHeld()) {
+                    try { lock.release(); } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void announceNearby(PluginCall call) {
+        String deviceId = call.getString("deviceId", "");
+        String deviceName = call.getString("deviceName", "Android");
+        String appVersion = call.getString("appVersion", "");
+        int udpPort = call.getInt("udpPort", 47892);
+
+        executor.execute(() -> {
+            DatagramSocket socket = null;
+            try {
+                socket = new DatagramSocket();
+                socket.setBroadcast(true);
+                JSONObject pktJson = new JSONObject();
+                pktJson.put("app", "netdrop");
+                pktJson.put("action", "announce");
+                pktJson.put("id", deviceId != null ? deviceId : "");
+                pktJson.put("name", deviceName != null ? deviceName : "Android");
+                pktJson.put("type", "mobile");
+                pktJson.put("version", appVersion != null ? appVersion : "");
+                pktJson.put("http_port", 0);
+                byte[] payload = pktJson.toString().getBytes(StandardCharsets.UTF_8);
+
+                try {
+                    socket.send(new DatagramPacket(payload, payload.length, InetAddress.getByName("255.255.255.255"), udpPort));
+                } catch (Exception ignored) {
+                }
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    for (NetworkInterface nif : Collections.list(ifaces)) {
+                        if (!nif.isUp() || nif.isLoopback()) continue;
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                            InetAddress bcast = ia.getBroadcast();
+                            if (bcast instanceof Inet4Address) {
+                                try {
+                                    socket.send(new DatagramPacket(payload, payload.length, bcast, udpPort));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                call.resolve(new JSObject().put("ok", true));
+            } catch (Exception exc) {
+                call.resolve(new JSObject().put("ok", false));
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
 }

@@ -88,7 +88,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.6.3"
+    assert app.APP_VERSION == "1.6.5"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -269,7 +269,7 @@ def test_ui_v12_features() -> None:
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.6.3" in ui.btn_header_update.cget("text")
+        assert "1.6.5" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,
@@ -312,13 +312,28 @@ def test_ui_v12_features() -> None:
         assert app.load_config()["peers"][0]["name"] == "PC Salon"
         assert "PC Salon" in card.lbl_title.cget("text")
 
-        # Vérifier restauration de la fenêtre
+        # Vérifier restauration maximisée de la fenêtre depuis le System Tray
+        ui.update()
+        assert ui.state() == "withdrawn", f"Expected withdrawn before restore, got {ui.state()}"
         ui._show_window()
-        assert ui.state() == "normal"
+        ui.update()
+        if sys.platform == "win32":
+            assert ui.state() == "zoomed", f"Expected zoomed on tray restore, got {ui.state()}"
 
         ui.after(600, ui.shutdown)
         ui.mainloop()
-        print("[PASS] UI v1.2.0 features (header badge, --minimized, multi-file, rename) verified")
+
+        # Vérifier ouverture maximisée lors d'un lancement normal (sans --minimized)
+        cfg_norm = app.load_config()
+        cfg_norm["start_minimized"] = False
+        app.save_config(cfg_norm)
+        ui2 = app.NetDropApp(start_minimized_cli=False)
+        ui2.update()
+        if sys.platform == "win32":
+            assert ui2.state() == "zoomed", f"Expected zoomed on normal launch, got {ui2.state()}"
+        ui2.after(300, ui2.shutdown)
+        ui2.mainloop()
+        print("[PASS] UI v1.2.0 features (header badge, --minimized, auto-maximize, tray restore, multi-file, rename) verified")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

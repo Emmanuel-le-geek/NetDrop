@@ -35,6 +35,9 @@ class ClientSession:
     name: str
     websocket: ServerConnection
     device_type: str = "pc"
+    public_ip: str = ""
+    version: str = ""
+    http_port: int = 0
     watched_peers: set[str] = field(default_factory=set)
 
 
@@ -125,6 +128,60 @@ class SignalingServer:
         except Exception:
             return False
 
+    @staticmethod
+    def _extract_client_ip(websocket: ServerConnection) -> str:
+        """Extrait l'IP publique du client (supporte X-Forwarded-For derrière le proxy Render)."""
+        req = getattr(websocket, "request", None)
+        headers = getattr(req, "headers", None) if req is not None else None
+        if headers is not None:
+            xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for")
+            if xff:
+                first = str(xff).split(",", 1)[0].strip()
+                if first:
+                    return first
+            real_ip = headers.get("X-Real-IP") or headers.get("x-real-ip")
+            if real_ip:
+                return str(real_ip).strip()
+        remote = getattr(websocket, "remote_address", None)
+        if isinstance(remote, tuple) and remote:
+            return str(remote[0]).strip()
+        return ""
+
+    def _build_nearby_peers(self, session: ClientSession) -> list[dict[str, Any]]:
+        """Retourne les autres appareils connectés partageant la même IP publique."""
+        if not session.public_ip:
+            return []
+        nearby: list[dict[str, Any]] = []
+        for other_id, other in list(self._clients.items()):
+            if other_id != session.peer_id and other.public_ip == session.public_ip:
+                nearby.append(
+                    {
+                        "id": other.peer_id,
+                        "name": other.name,
+                        "type": other.device_type,
+                        "version": other.version,
+                        "http_port": other.http_port,
+                        "source": "same_ip",
+                    }
+                )
+        return nearby
+
+    async def _notify_same_ip_peers(self, public_ip: str) -> None:
+        """Met à jour la liste 'à proximité' des clients partageant la même IP publique."""
+        if not public_ip:
+            return
+        targets = [s for s in list(self._clients.values()) if s.public_ip == public_ip]
+        if not targets:
+            return
+        tasks = [
+            self._safe_send(
+                s.websocket,
+                {"type": "nearby_peers", "peers": self._build_nearby_peers(s)},
+            )
+            for s in targets
+        ]
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def _build_presence_snapshot(self, watched_peers: set[str]) -> dict[str, dict[str, Any]]:
         statuses: dict[str, dict[str, Any]] = {}
         for pid in watched_peers:
@@ -189,6 +246,12 @@ class SignalingServer:
                     name = str(data.get("name") or peer_id).strip()[:64]
                     raw_type = str(data.get("device_type") or "pc").strip().lower()
                     device_type = "mobile" if raw_type == "mobile" else "pc"
+                    version = str(data.get("version") or "").strip()[:32]
+                    try:
+                        http_port = int(data.get("http_port") or 0)
+                    except (TypeError, ValueError):
+                        http_port = 0
+                    public_ip = self._extract_client_ip(websocket)
                     raw_peers = data.get("peers") or []
                     watched = {
                         str(p).strip()
@@ -211,6 +274,9 @@ class SignalingServer:
                         name=name or peer_id,
                         websocket=websocket,
                         device_type=device_type,
+                        public_ip=public_ip,
+                        version=version,
+                        http_port=http_port,
                         watched_peers=watched,
                     )
                     self._clients[peer_id] = new_session
@@ -247,6 +313,7 @@ class SignalingServer:
                         },
                     )
                     await self._notify_watchers(peer_id, session.name, True, session.device_type)
+                    await self._notify_same_ip_peers(session.public_ip)
                     continue
 
                 # Les commandes suivantes nécessitent d'être enregistré.
@@ -273,11 +340,19 @@ class SignalingServer:
                     )
                     continue
 
+                if msg_type == "scan_nearby":
+                    await self._safe_send(
+                        websocket,
+                        {"type": "nearby_peers", "peers": self._build_nearby_peers(session)},
+                    )
+                    continue
+
                 if msg_type == "update_name":
                     new_name = str(data.get("name") or session.peer_id).strip()[:64]
                     if new_name and new_name != session.name:
                         session.name = new_name
                         await self._notify_watchers(session.peer_id, session.name, True, session.device_type)
+                        await self._notify_same_ip_peers(session.public_ip)
                     continue
 
                 if msg_type in RELAY_TYPES:
@@ -341,6 +416,7 @@ class SignalingServer:
                     del self._clients[session.peer_id]
                     logger.info("Déconnecté: %s (%s)", session.peer_id, session.name)
                     await self._notify_watchers(session.peer_id, session.name, False, session.device_type)
+                    await self._notify_same_ip_peers(session.public_ip)
 
 
 def parse_args() -> argparse.Namespace:

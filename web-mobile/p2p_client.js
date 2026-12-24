@@ -573,6 +573,7 @@
     this.deviceId = options.deviceId;
     this.deviceName = options.deviceName || this.deviceId;
     this.deviceType = options.deviceType || "mobile";
+    this.appVersion = options.appVersion || "";
     this.signalingUrl = options.signalingUrl || _INTERNAL_SIGNALING_URL;
     this.watchedPeers = new Set((options.peers || []).filter(Boolean));
     this.stunServers = (options.stunServers && options.stunServers.length
@@ -731,6 +732,10 @@
     });
   };
 
+  NetDropP2PClient.prototype.scanNearbySignaling = function () {
+    return this._sendSignaling({ type: "scan_nearby" });
+  };
+
   NetDropP2PClient.prototype._sendSignaling = function (msg) {
     if (!this._ws || !this._wsConnected || this._ws.readyState !== 1) {
       return false;
@@ -773,6 +778,8 @@
         peer_id: self.deviceId,
         name: self.deviceName,
         device_type: self.deviceType,
+        version: self.appVersion || "",
+        http_port: 0,
         peers: Array.from(self.watchedPeers).sort()
       });
       self._emit({ type: "signaling_status", status: "connected" });
@@ -829,6 +836,14 @@
   NetDropP2PClient.prototype._handleSignalingMessage = function (msg) {
     var type = msg.type;
     if (type === "pong" || type === "registered") return;
+
+    if (type === "nearby_peers") {
+      this._emit({
+        type: "nearby_peers",
+        peers: Array.isArray(msg.peers) ? msg.peers : []
+      });
+      return;
+    }
 
     if (type === "presence_snapshot") {
       var statuses = msg.statuses || {};

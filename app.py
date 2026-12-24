@@ -60,7 +60,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.6.5"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -431,6 +431,7 @@ def load_config() -> dict[str, Any]:
         "remote_notify_access": True,
         "shared_roots": [{"name": "Dossier NetDrop", "path": default_receive}],
         "stun_servers": list(DEFAULT_STUN_SERVERS),
+        "ignored_nearby_ids": [],
         "peers": [],
     }
     if not path.exists():
@@ -899,6 +900,7 @@ class NetDropApp(_BaseWindow):
         self.peer_online: dict[str, bool] = {}
         self.peer_types: dict[str, str] = {}
         self.lan_peers: dict[str, dict[str, Any]] = {}
+        self.nearby_devices: dict[str, dict[str, Any]] = {}
         self._lan_ip_display: str = ""
         self.peer_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.phone_checkbox_vars: dict[str, tk.BooleanVar] = {}
@@ -968,6 +970,7 @@ class NetDropApp(_BaseWindow):
             remote_notify_access=bool(self.config_data.get("remote_notify_access", True)),
             shared_roots=list(self.config_data.get("shared_roots", [])),
             remote_allowed_peers=allowed_peers,
+            app_version=APP_VERSION,
             on_event=self.event_queue.put,
         )
         self.engine.start()
@@ -982,6 +985,8 @@ class NetDropApp(_BaseWindow):
 
         if self._start_hidden:
             self.after(50, self._hide_to_tray)
+        else:
+            self.after(0, self._maximize_window)
 
     # ------------------------------------------------------------------
     # Construction de l'interface
@@ -1319,6 +1324,19 @@ class NetDropApp(_BaseWindow):
 
         ctk.CTkButton(
             peers_header,
+            text="Scanner",
+            width=72,
+            height=26,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._scan_nearby_devices,
+        ).grid(row=0, column=1, padx=(0, 6), sticky="e")
+
+        ctk.CTkButton(
+            peers_header,
             text="Tout cocher en ligne",
             width=136,
             height=26,
@@ -1328,7 +1346,7 @@ class NetDropApp(_BaseWindow):
             border_color=BORDER,
             font=ctk.CTkFont(size=11),
             command=self._select_all_online,
-        ).grid(row=0, column=1, sticky="e")
+        ).grid(row=0, column=2, sticky="e")
 
         self.send_peers_scroll = ctk.CTkScrollableFrame(
             peers_card,
@@ -1388,7 +1406,7 @@ class NetDropApp(_BaseWindow):
 
     def _build_devices_tab(self) -> None:
         self.tab_devices.grid_columnconfigure(0, weight=1)
-        self.tab_devices.grid_rowconfigure(2, weight=1)
+        self.tab_devices.grid_rowconfigure(3, weight=1)
 
         # Mon ID
         my_card = ctk.CTkFrame(
@@ -1461,6 +1479,60 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_copy_lan_ip.grid(row=3, column=1, padx=(0, 16), pady=(0, 14))
 
+        # Appareils détectés à proximité (UDP 47892 + secours même IP publique)
+        nearby_card = ctk.CTkFrame(
+            self.tab_devices,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        nearby_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        nearby_card.grid_columnconfigure(0, weight=1)
+
+        nearby_header = ctk.CTkFrame(nearby_card, fg_color="transparent")
+        nearby_header.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        nearby_header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            nearby_header,
+            text="📡  Appareils détectés à proximité",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w")
+
+        self.btn_reset_ignored_nearby = ctk.CTkButton(
+            nearby_header,
+            text="Réafficher masqués",
+            width=128,
+            height=28,
+            fg_color="transparent",
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(size=11),
+            command=self._reset_ignored_nearby,
+        )
+        self.btn_reset_ignored_nearby.grid(row=0, column=1, padx=(0, 6))
+
+        self.btn_scan_nearby = ctk.CTkButton(
+            nearby_header,
+            text="Scanner",
+            width=96,
+            height=28,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._scan_nearby_devices,
+        )
+        self.btn_scan_nearby.grid(row=0, column=2)
+
+        self.nearby_scroll = ctk.CTkScrollableFrame(nearby_card, fg_color="transparent", height=96)
+        self.nearby_scroll.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
+        self.nearby_scroll.grid_columnconfigure(0, weight=1)
+        self._refresh_nearby_devices_ui()
+
         # Ajouter un PC distant
         add_card = ctk.CTkFrame(
             self.tab_devices,
@@ -1469,7 +1541,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        add_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        add_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 10))
         add_card.grid_columnconfigure(0, weight=1)
         add_card.grid_columnconfigure(1, weight=1)
 
@@ -1528,7 +1600,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        list_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        list_card.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(1, weight=1)
 
@@ -2364,6 +2436,144 @@ class NetDropApp(_BaseWindow):
         self.btn_copy_lan_ip.configure(text="Copié ✓")
         self.after(1500, lambda: self.btn_copy_lan_ip.configure(text="Copier IP"))
 
+    def _scan_nearby_devices(self) -> None:
+        if hasattr(self, "engine"):
+            found = self.engine.scan_nearby()
+            if isinstance(found, dict):
+                self.nearby_devices = dict(found)
+        self._refresh_nearby_devices_ui()
+        if hasattr(self, "btn_scan_nearby"):
+            self.btn_scan_nearby.configure(text="Scan…")
+            self.after(1200, lambda: self.btn_scan_nearby.configure(text="Scanner") if not self._quitting else None)
+
+    def _add_nearby_device(self, dev: dict[str, Any]) -> None:
+        pid = str(dev.get("id") or "").strip().upper()
+        if not pid or pid == self.config_data["device_id"].upper():
+            return
+        name = str(dev.get("name") or pid).strip()
+        dtype = "mobile" if str(dev.get("type") or "pc").lower() == "mobile" else "pc"
+        peers: list[dict[str, Any]] = self.config_data.setdefault("peers", [])
+        existing = next((p for p in peers if str(p.get("id", "")).upper() == pid), None)
+        if existing is not None:
+            existing["name"] = name
+            existing["device_type"] = dtype
+        else:
+            peers.append({"id": pid, "name": name, "device_type": dtype})
+        self.peer_types[pid] = dtype
+        ignored = list(self.config_data.get("ignored_nearby_ids") or [])
+        if pid in ignored:
+            self.config_data["ignored_nearby_ids"] = [x for x in ignored if x != pid]
+        save_config(self.config_data)
+        self._refresh_peer_lists()
+        self._refresh_nearby_devices_ui()
+        self._sync_peers_with_engine()
+
+    def _ignore_nearby_device(self, pid: str) -> None:
+        clean = str(pid or "").strip().upper()
+        if not clean:
+            return
+        ignored = list(self.config_data.get("ignored_nearby_ids") or [])
+        if clean not in ignored:
+            ignored.append(clean)
+            self.config_data["ignored_nearby_ids"] = ignored
+            save_config(self.config_data)
+        self._refresh_nearby_devices_ui()
+
+    def _reset_ignored_nearby(self) -> None:
+        self.config_data["ignored_nearby_ids"] = []
+        save_config(self.config_data)
+        self._refresh_nearby_devices_ui()
+
+    def _refresh_nearby_devices_ui(self) -> None:
+        if not hasattr(self, "nearby_scroll"):
+            return
+        for w in self.nearby_scroll.winfo_children():
+            w.destroy()
+
+        saved_ids = {str(p.get("id") or "").upper() for p in self.config_data.get("peers", [])}
+        ignored_ids = {str(x).upper() for x in (self.config_data.get("ignored_nearby_ids") or [])}
+        candidates = [
+            dev for pid, dev in self.nearby_devices.items()
+            if pid.upper() not in saved_ids
+            and pid.upper() not in ignored_ids
+            and pid.upper() != self.config_data["device_id"].upper()
+        ]
+
+        if hasattr(self, "btn_reset_ignored_nearby"):
+            if ignored_ids:
+                self.btn_reset_ignored_nearby.grid(row=0, column=1, padx=(0, 6))
+            else:
+                self.btn_reset_ignored_nearby.grid_forget()
+
+        if not candidates:
+            ctk.CTkLabel(
+                self.nearby_scroll,
+                text="Aucun nouvel appareil détecté pour l'instant.\nLancez NetDrop sur le même Wi-Fi puis cliquez sur « Scanner ».",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_SECONDARY,
+                justify="center",
+            ).grid(row=0, column=0, pady=18)
+            return
+
+        for idx, dev in enumerate(candidates):
+            pid = str(dev.get("id") or "")
+            name = str(dev.get("name") or pid)
+            dtype = "mobile" if str(dev.get("type") or "pc").lower() == "mobile" else "pc"
+            icon = "📱" if dtype == "mobile" else "💻"
+            source = str(dev.get("source") or "udp")
+            badge_text = "À proximité (Wi-Fi)" if source == "udp" else "À proximité (même réseau)"
+
+            nrow = ctk.CTkFrame(
+                self.nearby_scroll,
+                fg_color=CARD_ALT,
+                corner_radius=8,
+                border_width=1,
+                border_color=BORDER,
+            )
+            nrow.grid(row=idx, column=0, sticky="ew", pady=3, padx=2)
+            nrow.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                nrow,
+                text=f"{icon}  {name}   ({pid})",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=(10, 6), pady=8)
+
+            ctk.CTkLabel(
+                nrow,
+                text=badge_text,
+                font=ctk.CTkFont(size=10, weight="bold"),
+                text_color=CYAN,
+            ).grid(row=0, column=1, padx=(0, 8))
+
+            ctk.CTkButton(
+                nrow,
+                text="Masquer",
+                width=70,
+                height=26,
+                fg_color="transparent",
+                hover_color="#25344f",
+                border_width=1,
+                border_color=BORDER,
+                text_color=TEXT_SECONDARY,
+                font=ctk.CTkFont(size=11),
+                command=lambda p=pid: self._ignore_nearby_device(p),
+            ).grid(row=0, column=2, padx=(0, 6))
+
+            ctk.CTkButton(
+                nrow,
+                text="+ Ajouter",
+                width=82,
+                height=26,
+                fg_color=GREEN,
+                hover_color="#16a34a",
+                text_color="#052e16",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda d=dict(dev): self._add_nearby_device(d),
+            ).grid(row=0, column=3, padx=(0, 10))
+
     def _peer_status_display(self, pid: str) -> tuple[str, str]:
         lan = self.lan_peers.get(pid)
         online = bool(self.peer_online.get(pid, False))
@@ -2466,12 +2676,29 @@ class NetDropApp(_BaseWindow):
         phones_card.grid_columnconfigure(0, weight=1)
         phones_card.grid_rowconfigure(1, weight=1)
 
+        phead = ctk.CTkFrame(phones_card, fg_color="transparent")
+        phead.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        phead.grid_columnconfigure(0, weight=1)
+
         ctk.CTkLabel(
-            phones_card,
+            phead,
             text="Téléphones appairés",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkButton(
+            phead,
+            text="Scanner",
+            width=76,
+            height=26,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._scan_nearby_devices,
+        ).grid(row=0, column=1, sticky="e")
 
         self.phone_peers_scroll = ctk.CTkScrollableFrame(
             phones_card,
@@ -2882,16 +3109,31 @@ class NetDropApp(_BaseWindow):
 
         peers: list[dict[str, str]] = list(self.config_data.get("peers", []))
         saved_ids = {str(p.get("id") or "") for p in peers}
-        lan_only_peers: list[dict[str, Any]] = [
-            {
-                "id": pid,
-                "name": str(info.get("device_name") or pid),
-                "device_type": str(info.get("device_type") or "pc").lower(),
-                "_lan_only": True,
-            }
-            for pid, info in self.lan_peers.items()
-            if pid and pid not in saved_ids
-        ]
+        ignored_ids = {str(x).upper() for x in (self.config_data.get("ignored_nearby_ids") or [])}
+        lan_only_peers: list[dict[str, Any]] = []
+        seen_extra: set[str] = set()
+        for pid, info in self.lan_peers.items():
+            if pid and pid not in saved_ids and pid.upper() not in ignored_ids:
+                seen_extra.add(pid)
+                lan_only_peers.append(
+                    {
+                        "id": pid,
+                        "name": str(info.get("device_name") or pid),
+                        "device_type": str(info.get("device_type") or "pc").lower(),
+                        "_lan_only": True,
+                    }
+                )
+        for pid, dev in self.nearby_devices.items():
+            if pid and pid not in saved_ids and pid not in seen_extra and pid.upper() not in ignored_ids:
+                seen_extra.add(pid)
+                lan_only_peers.append(
+                    {
+                        "id": pid,
+                        "name": str(dev.get("name") or pid),
+                        "device_type": str(dev.get("type") or "pc").lower(),
+                        "_lan_only": True,
+                    }
+                )
         send_candidates: list[dict[str, Any]] = list(peers) + lan_only_peers
 
         if not send_candidates:
@@ -3256,6 +3498,14 @@ class NetDropApp(_BaseWindow):
                         text="Réseau local : aucune interface LAN active",
                         text_color=TEXT_SECONDARY,
                     )
+            return
+
+        if etype == "nearby_devices_updated":
+            devs = event.get("devices") or {}
+            if isinstance(devs, dict):
+                self.nearby_devices = dict(devs)
+                self._refresh_nearby_devices_ui()
+                self._refresh_peer_lists()
             return
 
         if etype == "lan_peers_updated":
@@ -4437,6 +4687,22 @@ class NetDropApp(_BaseWindow):
             except Exception as exc:
                 logger.debug("Notification macOS échouée: %s", exc)
 
+    def _maximize_window(self) -> None:
+        if self._quitting:
+            return
+        try:
+            if sys.platform == "win32":
+                self.state("zoomed")
+            elif sys.platform == "darwin":
+                self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
+            else:
+                try:
+                    self.attributes("-zoomed", True)
+                except Exception:
+                    self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
+        except Exception:
+            pass
+
     def _hide_to_tray(self) -> None:
         if self._tray_icon is not None:
             self.withdraw()
@@ -4445,10 +4711,8 @@ class NetDropApp(_BaseWindow):
 
     def _show_window(self) -> None:
         self.deiconify()
-        try:
-            self.state("normal")
-        except Exception:
-            pass
+        self._maximize_window()
+        self.after(0, self._maximize_window)
         try:
             self.attributes("-topmost", True)
             self.lift()
