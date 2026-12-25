@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.10.1"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -842,6 +842,7 @@ class DownloadCard(ctk.CTkFrame):
         self._display_progress = 0.0
         self._max_progress = 0.0
         self._max_percent = 0
+        self._last_total_bytes = 0
         self._smooth_speed = 0.0
         self._last_nonzero_speed = 0.0
         self._last_nonzero_speed_at = 0.0
@@ -1035,7 +1036,9 @@ class DownloadCard(ctk.CTkFrame):
                     self._display_progress = self._target_progress
                 else:
                     self._display_progress = max(self._display_progress, self._display_progress + diff * 0.22)
-            self.progress.set(max(0.0, min(1.0, self._display_progress)))
+            max_cap = 0.99 if self._last_status == "downloading" else 1.0
+            self._display_progress = min(max_cap, max(0.0, self._display_progress))
+            self.progress.set(self._display_progress)
         self._anim_after_id = self.after(33, self._animate_progress)
 
     def destroy(self) -> None:
@@ -1056,20 +1059,32 @@ class DownloadCard(ctk.CTkFrame):
             self.lbl_title.configure(text=f"↓  {title}")
 
         raw_progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+        downloaded = int(event.get("downloaded_bytes") or 0)
+        total = int(event.get("total_bytes") or 0)
         if status == "queued" or (status == "cancelled"):
             self._max_progress = 0.0
             self._max_percent = 0
-            progress = raw_progress
-        elif status in ("downloading", "merging", "converting"):
-            progress = max(self._max_progress, raw_progress)
-            self._max_progress = progress
+            self._last_total_bytes = 0
+            self._display_progress = 0.0
+            progress = min(0.99, raw_progress)
         elif status == "completed":
             progress = 1.0
             self._max_progress = 1.0
+        elif status in ("downloading", "merging", "converting"):
+            if status == "downloading" and total > 0:
+                if (self._last_total_bytes == 0 and self._max_progress > 0.5) or (
+                    self._last_total_bytes > 0 and total > self._last_total_bytes * 1.5
+                ):
+                    self._max_progress = 0.0
+                    self._max_percent = 0
+                    self._display_progress = 0.0
+                    self._last_text_update = 0.0
+            if total > 0:
+                self._last_total_bytes = total
+            progress = min(0.99, max(self._max_progress, min(0.99, raw_progress)))
+            self._max_progress = progress
         else:
-            progress = max(self._max_progress, raw_progress)
-        downloaded = int(event.get("downloaded_bytes") or 0)
-        total = int(event.get("total_bytes") or 0)
+            progress = min(0.99, max(self._max_progress, raw_progress))
         raw_speed = float(event.get("speed_mbps") or 0.0)
         if raw_speed > 0:
             self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
@@ -1091,13 +1106,13 @@ class DownloadCard(ctk.CTkFrame):
         self._target_progress = progress
         raw_pct = int(round(progress * 100))
         if status in ("downloading", "merging", "converting"):
-            pct = max(self._max_percent, raw_pct)
+            pct = min(99, max(self._max_percent, raw_pct))
             self._max_percent = pct
         elif status == "completed":
             pct = 100
             self._max_percent = 100
         else:
-            pct = raw_pct
+            pct = min(99, raw_pct)
         mode_tag = "⚡ Multi-connexions • " if mode in ("direct_multi", "hls") else ""
 
         if status == "queued":

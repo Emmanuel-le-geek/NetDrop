@@ -2049,6 +2049,7 @@ class DownloadManager:
         self._threads: dict[str, threading.Thread] = {}
         self._last_progress_snap: dict[str, dict[str, Any]] = {}
         self._max_progress: dict[str, float] = {}
+        self._last_total_bytes: dict[str, int] = {}
         self._route_info: dict[str, dict[str, Any]] = {}
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
@@ -2071,20 +2072,29 @@ class DownloadManager:
                 with self._lock:
                     prev = self._last_progress_snap.get(did) or {}
                     raw_prog = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+                    new_tot = int(event.get("total_bytes") or 0)
+                    prev_tot = self._last_total_bytes.get(did, 0)
+                    if st == "downloading" and new_tot > 0:
+                        if (prev_tot == 0 and self._max_progress.get(did, 0.0) > 0.5) or (
+                            prev_tot > 0 and new_tot > prev_tot * 1.5
+                        ):
+                            self._max_progress[did] = 0.0
+                    if new_tot > 0:
+                        self._last_total_bytes[did] = new_tot
                     if st in ("downloading", "merging", "converting"):
-                        mono_prog = max(self._max_progress.get(did, 0.0), raw_prog)
+                        capped_raw = min(0.99, raw_prog)
+                        mono_prog = min(0.99, max(self._max_progress.get(did, 0.0), capped_raw))
                         self._max_progress[did] = mono_prog
                         event["progress"] = mono_prog
                     else:
-                        mono_prog = self._max_progress.get(did, raw_prog)
+                        mono_prog = min(0.99, self._max_progress.get(did, raw_prog))
                     dl_b = max(int(event.get("downloaded_bytes") or 0), int(prev.get("downloaded_bytes") or 0))
-                    tot_b = max(int(event.get("total_bytes") or 0), int(prev.get("total_bytes") or 0))
-                    prog = max(mono_prog, float(prev.get("progress") or 0.0))
+                    tot_b = max(new_tot, int(prev.get("total_bytes") or 0))
                     segs = list(event.get("segments") or prev.get("segments") or [])
                     self._last_progress_snap[did] = {
                         "downloaded_bytes": dl_b,
                         "total_bytes": tot_b,
-                        "progress": prog,
+                        "progress": mono_prog,
                         "segments": segs,
                     }
             elif st == "completed":
@@ -2093,6 +2103,7 @@ class DownloadManager:
             elif st == "cancelled":
                 with self._lock:
                     self._max_progress.pop(did, None)
+                    self._last_total_bytes.pop(did, None)
         try:
             self._on_event(event)
         except Exception as exc:
@@ -2290,6 +2301,7 @@ class DownloadManager:
         with self._lock:
             ev = self._cancel_events.get(download_id)
             self._max_progress.pop(download_id, None)
+            self._last_total_bytes.pop(download_id, None)
         if ev is not None:
             ev.set()
 
@@ -2568,6 +2580,7 @@ class DownloadManager:
                 self._rate_limiters.pop(download_id, None)
                 self._last_progress_snap.pop(download_id, None)
                 self._max_progress.pop(download_id, None)
+                self._last_total_bytes.pop(download_id, None)
 
     # ------------------------------------------------------------------
     # Téléchargeur HLS (.m3u8) natif multi-connexions (6–8 threads parallèles)
@@ -2713,6 +2726,7 @@ class DownloadManager:
         last_byte_time = started_at
         last_nonzero_speed_bps = 0.0
         smoothed_total_bytes = 0.0
+        last_est_total = 0
         max_frac_local = 0.0
         speed_samples: deque[tuple[float, int]] = deque(maxlen=60)
         speed_samples.append((started_at, initial_done))
@@ -2746,7 +2760,8 @@ class DownloadManager:
                 if est_total > 0 and total_segments > 0:
                     est_w = max(worker_done[w], int(round(est_total * (sl_len / total_segments))))
                 else:
-                    est_w = max(1, worker_done[w] or 1)
+                    # Ne JAMAIS renvoyer total == downloaded avant de connaître la taille réelle
+                    est_w = 0
                 st = default_status if default_status is not None else worker_status[w]
                 rows.append({
                     "id": w + 1,
@@ -2757,7 +2772,7 @@ class DownloadManager:
             return rows
 
         def _report(force: bool = False, status: str = "downloading", row_override: Optional[str] = None) -> None:
-            nonlocal last_emit, last_nonzero_speed_bps, max_frac_local
+            nonlocal last_emit, last_nonzero_speed_bps, max_frac_local, last_est_total
             now = time.monotonic()
             if not force and last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
                 return
@@ -2786,16 +2801,25 @@ class DownloadManager:
                 elif speed_bps > 0.0:
                     last_nonzero_speed_bps = speed_bps
                 est_total = _estimate_total_bytes(dl_now, c_count, c_bytes, c_dur)
+                if est_total > 0 and last_est_total > 0 and est_total > last_est_total * 1.5:
+                    max_frac_local = 0.0
+                if est_total > 0:
+                    last_est_total = est_total
                 rows = _build_worker_rows(est_total, default_status=row_override)
 
                 if total_segments > 0:
-                    raw_frac = min(0.99, max(0.0, (c_count + inflight) / total_segments))
+                    seg_frac = min(0.99, max(0.0, (c_count + inflight) / total_segments))
                 else:
-                    raw_frac = 0.0
-                # Progression strictement monotone (ne recule jamais)
+                    seg_frac = 0.0
+                if est_total > 0 and c_count >= 1:
+                    byte_frac = min(0.99, max(0.0, dl_now / est_total))
+                    raw_frac = min(0.99, 0.5 * seg_frac + 0.5 * byte_frac)
+                else:
+                    raw_frac = seg_frac
+                # Progression monotone plafonnée strictement à 99 % avant la fin réelle
                 if raw_frac > max_frac_local:
-                    max_frac_local = raw_frac
-                frac = max_frac_local
+                    max_frac_local = min(0.99, raw_frac)
+                frac = min(0.99, max_frac_local)
 
             if est_total > dl_now and speed_bps > 1.0:
                 eta: Optional[float] = (est_total - dl_now) / speed_bps

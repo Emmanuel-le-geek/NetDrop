@@ -621,7 +621,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._on_close = on_close
 
         self.title(f"0% • {filename}")
-        self.geometry("680x580")
+        self.geometry("680x670")
         self.minsize(590, 360)
         self.configure(fg_color=BG_DARK)
 
@@ -817,7 +817,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         ctk.CTkLabel(hdr, text="Téléchargé", width=110, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=1, padx=6, pady=2)
         ctk.CTkLabel(hdr, text="Info", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=2, sticky="w", padx=6, pady=2)
 
-        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=180)
+        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=215)
         self.seg_rows_scroll.grid(row=1, column=0, sticky="nsew")
         self.seg_rows_scroll.grid_columnconfigure(2, weight=1)
         self._seg_row_widgets: dict[int, tuple[ctk.CTkLabel, ctk.CTkLabel, ctk.CTkLabel]] = {}
@@ -951,7 +951,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         if self._details_visible:
             self.details_frame.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
             self.btn_toggle_details.configure(text="<< Cacher les détails")
-            self.geometry("680x580")
+            self.geometry("680x670")
         else:
             self.details_frame.grid_forget()
             self.btn_toggle_details.configure(text="Afficher les détails >>")
@@ -1005,9 +1005,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             done_txt = format_bytes_fr(int(seg.get("downloaded") or 0))
             info_txt = str(seg.get("status") or "Réception des données…")
             if idx not in self._seg_row_widgets:
-                l_num = ctk.CTkLabel(self.seg_rows_scroll, text=str(idx), width=42, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
-                l_done = ctk.CTkLabel(self.seg_rows_scroll, text=done_txt, width=110, font=ctk.CTkFont(size=11), text_color=TEXT_PRIMARY, anchor="w")
-                l_info = ctk.CTkLabel(self.seg_rows_scroll, text=info_txt, font=ctk.CTkFont(size=11), text_color=info_color, anchor="w")
+                l_num = ctk.CTkLabel(self.seg_rows_scroll, text=str(idx), width=42, height=22, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
+                l_done = ctk.CTkLabel(self.seg_rows_scroll, text=done_txt, width=110, height=22, font=ctk.CTkFont(size=11), text_color=TEXT_PRIMARY, anchor="w")
+                l_info = ctk.CTkLabel(self.seg_rows_scroll, text=info_txt, height=22, font=ctk.CTkFont(size=11), text_color=info_color, anchor="w")
                 l_num.grid(row=idx - 1, column=0, padx=6, pady=1)
                 l_done.grid(row=idx - 1, column=1, padx=6, pady=1, sticky="w")
                 l_info.grid(row=idx - 1, column=2, padx=6, pady=1, sticky="w")
@@ -1050,7 +1050,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                     self._display_progress = self._target_progress
                 else:
                     self._display_progress = max(self._display_progress, self._display_progress + diff * 0.22)
-            self.main_progress.set(max(0.0, min(1.0, self._display_progress)))
+            max_cap = 0.99 if self._last_status == "downloading" else 1.0
+            self._display_progress = min(max_cap, max(0.0, self._display_progress))
+            self.main_progress.set(self._display_progress)
         self._anim_after_id = self.after(33, self._animate_progress)
 
     def destroy(self) -> None:
@@ -1092,35 +1094,52 @@ class DownloadProgressDialog(ctk.CTkToplevel):
 
         if status in ("error", "cancelled", "paused"):
             downloaded = raw_downloaded or seg_sum or self._last_downloaded_bytes
-            total = raw_total or (seg_tot if seg_tot > 1 else 0) or self._last_total_bytes
+            total = raw_total or self._last_total_bytes
             progress = max(self._max_progress, raw_progress or self._last_progress)
+            if status != "completed":
+                progress = min(0.99, progress)
         else:
             downloaded = max(raw_downloaded, seg_sum, self._last_downloaded_bytes)
-            total = max(raw_total, seg_tot) if (raw_total == 0 and seg_tot > 1) else raw_total
-            progress = raw_progress
-            if total > 0:
-                progress = max(progress, min(1.0, downloaded / total))
-            # Progression strictement monotone : la barre et le % ne reculent jamais
-            if status in ("downloading", "merging", "converting"):
-                progress = max(self._max_progress, progress)
-                self._max_progress = progress
-            elif status == "completed":
+            # Ne JAMAIS substituer seg_tot à raw_total when raw_total == 0 (cause le faux 100 % au démarrage)
+            total = raw_total
+            # Réinitialiser max_progress si la taille totale réelle apparaît ou bondit fortement au démarrage
+            if status == "downloading" and total > 0:
+                if (self._last_total_bytes == 0 and self._max_progress > 0.5) or (
+                    self._last_total_bytes > 0 and total > self._last_total_bytes * 1.5
+                ):
+                    self._max_progress = 0.0
+                    self._max_percent = 0
+                    self._display_progress = 0.0
+                    self._last_text_update = 0.0
+            if status == "completed":
                 progress = 1.0
                 self._max_progress = 1.0
+            elif status in ("downloading", "merging", "converting"):
+                if str(event.get("mode") or "") == "hls" and raw_progress > 0.0:
+                    eff_prog = min(0.99, raw_progress)
+                elif total > 0:
+                    eff_prog = min(0.99, max(raw_progress, min(0.99, downloaded / total)))
+                else:
+                    eff_prog = min(0.99, raw_progress)
+                progress = min(0.99, max(self._max_progress, eff_prog))
+                self._max_progress = progress
+            else:
+                progress = min(0.99, raw_progress)
 
         self._last_downloaded_bytes = downloaded
-        self._last_total_bytes = total
+        if total > 0:
+            self._last_total_bytes = total
         self._last_progress = progress
 
         raw_pct = int(round(progress * 100))
         if status in ("downloading", "merging", "converting"):
-            pct = max(self._max_percent, raw_pct)
+            pct = min(99, max(self._max_percent, raw_pct))
             self._max_percent = pct
         elif status == "completed":
             pct = 100
             self._max_percent = 100
         else:
-            pct = max(self._max_percent, raw_pct)
+            pct = min(99, max(self._max_percent, raw_pct))
 
         raw_speed = float(event.get("speed_mbps") or 0.0)
         if raw_speed > 0.0:
