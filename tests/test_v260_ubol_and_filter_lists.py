@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.0 :
+"""Tests obligatoires NetDrop v2.6.1 :
 1. Listes de filtres officielles (EasyList, EasyPrivacy, Liste FR, uBlock filters & Quick fixes)
    + cache strict 7 jours + protection absolue des flux vidéo (.m3u8, .mpd, .mp4) + WKContentRuleList JSON.
 2. ubol_manager.py : téléchargement/installation réelle de uBlock Origin Lite dans
@@ -73,7 +73,7 @@ def test_1_official_filter_lists_and_cache() -> None:
     wk_json = browser_adblock.AdBlocker.build_wk_content_rule_list_json(max_rules=5000)
     wk_rules = json.loads(wk_json)
     assert isinstance(wk_rules, list) and len(wk_rules) >= 1000
-    assert app.APP_VERSION == "2.6.0"
+    assert app.APP_VERSION == "2.6.1"
     print(f"  OK -> {ab.domain_count} domaines officiels, cache 7j OK, vidéo protégée, WKContentRuleList={len(wk_rules)} règles")
 
 
@@ -141,12 +141,13 @@ def test_3_webview2_real_ubol_and_anime_sama() -> None:
         assert ub_on.get("loaded") is True and ub_on.get("enabled") is True and ub_on.get("mode") == "ubol_native", f"uBOL non chargé nativement : {ub_on}"
         print(f"  [a] uBOL native chargée : id={ub_on.get('id')} name={ub_on.get('name')!r} IsEnabled={ub_on.get('enabled')}")
 
-        # [b] Bascule EnableAsync(False) puis EnableAsync(True)
+        # [b] Attendre fin de chargement puis bascule EnableAsync(False) -> EnableAsync(True)
+        _wait(lambda e: e.get("event") == "loading_changed" and e.get("loading") is False, 20.0)
         with ev_lock:
             start_idx = len(events)
         _send({"cmd": "set_adblock", "enabled": False})
         ub_off = None
-        dl = time.monotonic() + 10.0
+        dl = time.monotonic() + 15.0
         while time.monotonic() < dl:
             with ev_lock:
                 for e in events[start_idx:]:
@@ -162,7 +163,7 @@ def test_3_webview2_real_ubol_and_anime_sama() -> None:
             start_idx2 = len(events)
         _send({"cmd": "set_adblock", "enabled": True})
         ub_reon = None
-        dl = time.monotonic() + 10.0
+        dl = time.monotonic() + 15.0
         while time.monotonic() < dl:
             with ev_lock:
                 for e in events[start_idx2:]:
@@ -180,13 +181,13 @@ def test_3_webview2_real_ubol_and_anime_sama() -> None:
         time.sleep(2.5)
         _send({
             "cmd": "eval_js", "tab_id": "ub1", "req_id": 70,
-            "js": "JSON.stringify({title:document.title, designMode:document.designMode, overscroll:getComputedStyle(document.documentElement).overscrollBehavior, iframes:document.querySelectorAll('iframe').length});",
+            "js": "JSON.stringify({title:document.title, designMode:document.designMode, overscrollX:getComputedStyle(document.documentElement).overscrollBehaviorX, overflowX:getComputedStyle(document.documentElement).overflowX, iframes:document.querySelectorAll('iframe').length});",
         })
         ev_info = _wait(lambda e: e.get("event") == "eval_result" and e.get("req_id") == 70, 12.0)
         assert ev_info is not None
         info = json.loads(ev_info["result"])
         streams = [e for e in events if e.get("event") == "stream_detected"]
-        assert info["designMode"] == "off" and info["overscroll"] == "none", info
+        assert info["designMode"] == "off" and info["overscrollX"] == "none" and info["overflowX"] == "clip", info
         print(f"  [c] anime-sama.tv OK : title={info['title']!r} iframes={info['iframes']} streams={len(streams)} lock=OK")
 
         _send({"cmd": "quit"})
@@ -235,7 +236,7 @@ def main() -> None:
     test_2_ubol_manager_install()
     test_4_ui_shield_fixed_width_and_android_engine()
     test_3_webview2_real_ubol_and_anime_sama()
-    print("\nALL V2.6.0 UBLOCK ORIGIN LITE & FILTER LISTS TESTS PASSED!")
+    print("\nALL V2.6.1 UBLOCK ORIGIN LITE & FILTER LISTS TESTS PASSED!")
 
 
 if __name__ == "__main__":

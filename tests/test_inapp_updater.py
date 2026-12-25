@@ -73,12 +73,12 @@ def test_fetch_latest_release_selects_setup_only() -> None:
 
 
 def test_version_comparison_anti_loop() -> None:
-    assert app.APP_VERSION == "2.6.0"
-    assert app.is_newer_version("v2.7.0", "2.6.0") is True
-    assert app.is_newer_version("v3.0.0", "2.6.0") is True
-    assert app.is_newer_version("v2.6.0", "2.6.0") is False
-    assert app.is_newer_version("2.6.0", "2.6.0") is False
-    assert app.is_newer_version("v2.5.0", "2.6.0") is False
+    assert app.APP_VERSION == "2.6.1"
+    assert app.is_newer_version("v2.7.0", "2.6.1") is True
+    assert app.is_newer_version("v3.0.0", "2.6.1") is True
+    assert app.is_newer_version("v2.6.1", "2.6.1") is False
+    assert app.is_newer_version("2.6.1", "2.6.1") is False
+    assert app.is_newer_version("v2.5.0", "2.6.1") is False
     assert app.parse_version("v1.2.1") == (1, 2, 1)
     assert app.parse_version("v1.3.0") > app.parse_version("v1.2.1")
     print("[PASS] Numeric tuple version comparison (anti-loop) verified")

@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.0 :
+"""Tests obligatoires NetDrop v2.6.1 :
 1. PC — Verrouillage définitif de la page de lecture WebView2 (Windows) & WKWebView (macOS) :
    - easy_drag=False, zoomable=False, draggable=False sur toutes les fenêtres pywebview
    - Patch winforms.BrowserView.move (empêche tout déplacement enfant hors de (0, 0))
@@ -90,12 +90,14 @@ def test_1_pc_page_lock_static_and_controls() -> None:
     assert '"zoomable": False' in bv_src and '"draggable": False' in bv_src
     assert "_locked_wf_move" in bv_src and "_win32_lock_child_bounds" in bv_src and "_win32_get_client_size" in bv_src
     assert 'document.designMode = "off"' in ab_src
-    assert "overscroll-behavior: none" in ab_src
-    assert "overflow-x: hidden" in ab_src
+    assert "overscroll-behavior-x: none" in ab_src
+    assert "overflow-x: clip" in ab_src
+    assert "overscroll-behavior: none" not in ab_src
+    assert "overflow-x: hidden" not in ab_src
     assert 'addEventListener("dragstart"' in ab_src
     assert "ev.button === 1" in ab_src
     assert "root.draggable = false" in bv_src
-    assert app.APP_VERSION == "2.6.0"
+    assert app.APP_VERSION == "2.6.1"
     print("  OK -> Verrouillage Windows + macOS (easy_drag=False, designMode=off, Bounds, dragstart) vérifié")
 
 
@@ -136,9 +138,11 @@ def test_2_pc_reparented_drag_lock_and_live_anime_sama() -> None:
                 "  var bcs = getComputedStyle(document.body);"
                 "  return JSON.stringify({"
                 "    designMode: document.designMode,"
-                "    overscroll: hcs.overscrollBehavior,"
+                "    overscrollX: hcs.overscrollBehaviorX,"
                 "    overflowX: hcs.overflowX,"
+                "    overflowY: hcs.overflowY,"
                 "    bodyOverflowX: bcs.overflowX,"
+                "    bodyOverflowY: bcs.overflowY,"
                 "    dragPrevented: ds.defaultPrevented,"
                 "    c1: c1, c2: c2, clicks: window.__clicks,"
                 "    hasFloatBtn: !!document.getElementById('netdrop-inapp-float-btn')"
@@ -237,8 +241,9 @@ def test_2_pc_reparented_drag_lock_and_live_anime_sama() -> None:
                 assert ev_p is not None
                 probe = json.loads(ev_p["result"])
                 assert probe["designMode"] == "off", probe
-                assert probe["overscroll"] == "none", probe
-                assert probe["overflowX"] == "hidden" and probe["bodyOverflowX"] == "hidden", probe
+                assert probe["overscrollX"] == "none", probe
+                assert probe["overflowX"] == "clip" and probe["bodyOverflowX"] == "clip", probe
+                assert probe["overflowY"] != "hidden" and probe["bodyOverflowY"] != "hidden", probe
                 assert probe["dragPrevented"] is True, f"dragstart non bloqué sur <video> ! {probe}"
                 assert probe["c1"] is True and probe["c2"] is False and probe["clicks"] == 2, probe
                 assert probe["hasFloatBtn"] is True, probe
@@ -276,7 +281,7 @@ def test_2_pc_reparented_drag_lock_and_live_anime_sama() -> None:
                         "document.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, clientX:250, clientY:250}));"
                         "window.dispatchEvent(new MouseEvent('mousemove', {bubbles:true, clientX:450, clientY:420, screenX:450, screenY:420}));"
                         "window.dispatchEvent(new MouseEvent('mouseup', {bubbles:true, clientX:450, clientY:420}));"
-                        "JSON.stringify({title:document.title, designMode:document.designMode, overscroll:getComputedStyle(document.documentElement).overscrollBehavior, overflowX:getComputedStyle(document.documentElement).overflowX, docW:document.documentElement.clientWidth, innerW:window.innerWidth});"
+                        "JSON.stringify({title:document.title, designMode:document.designMode, overscrollX:getComputedStyle(document.documentElement).overscrollBehaviorX, overflowX:getComputedStyle(document.documentElement).overflowX, overflowY:getComputedStyle(document.documentElement).overflowY, docW:document.documentElement.clientWidth, innerW:window.innerWidth});"
                     ),
                 })
                 ev_live = _wait(lambda e: e.get("event") == "eval_result" and e.get("req_id") == 3, 12.0)
@@ -285,7 +290,7 @@ def test_2_pc_reparented_drag_lock_and_live_anime_sama() -> None:
                 live_rect = _get_rect_tuple(child_hwnd)
                 assert (live_rect[0] - host_rect[0]) == 0 and (live_rect[1] - host_rect[1]) == 0, live_rect
                 assert abs(live_rect[2] - host_cw) <= 2, f"Bande noire droite sur anime-sama.tv: {live_rect} vs {host_cw}"
-                assert live["designMode"] == "off" and live["overscroll"] == "none" and live["overflowX"] == "hidden", live
+                assert live["designMode"] == "off" and live["overscrollX"] == "none" and live["overflowX"] == "clip" and live["overflowY"] != "hidden", live
                 print(f"  OK -> 0px drag shift, Bounds={live_rect}==host({host_cw},{host_ch}), live={live['title']!r}, Play/Pause & Download OK")
 
                 _send({"cmd": "quit"})
@@ -329,7 +334,7 @@ def test_3_android_quality_sheet_parsers_and_3_tabs() -> None:
     assert 'id="btn-open-add-device"' in html
     assert 'id="received-list"' in html and 'id="transfers-list"' in html
     assert 'id="quality-sheet"' in html and "Analyse des qualités…" in html
-    assert "v2.6.0" in html and 'APP_VERSION = "2.6.0"' in js
+    assert "v2.6.1" in html and 'APP_VERSION = "2.6.1"' in js
     assert "openQualitySheet(" in js
 
     # Test Node.js de parseMasterM3u8Manifest(...)
@@ -417,7 +422,7 @@ def main() -> None:
     test_1_pc_page_lock_static_and_controls()
     test_3_android_quality_sheet_parsers_and_3_tabs()
     test_2_pc_reparented_drag_lock_and_live_anime_sama()
-    print("\nALL V2.6.0 PAGE LOCK, QUALITY SHEET & 3-TAB TESTS PASSED!")
+    print("\nALL V2.6.1 PAGE LOCK, QUALITY SHEET & 3-TAB TESTS PASSED!")
 
 
 if __name__ == "__main__":

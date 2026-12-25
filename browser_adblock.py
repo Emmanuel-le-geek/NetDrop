@@ -711,8 +711,8 @@ DOCUMENT_START_SHIELD_JS = r"""
         lockSt.id = PAGE_LOCK_STYLE_ID;
         lockSt.textContent = [
           "html, body {",
-          "  overscroll-behavior: none !important;",
-          "  overflow-x: hidden !important;",
+          "  overscroll-behavior-x: none !important;",
+          "  overflow-x: clip !important;",
           "  max-width: 100vw !important;",
           "  box-sizing: border-box !important;",
           "}",

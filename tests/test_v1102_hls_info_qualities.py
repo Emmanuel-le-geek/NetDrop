@@ -32,7 +32,7 @@ import video_downloader as vd
 def test_extension_prefers_master_and_forwards_pair() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "2.6.0"
+    assert manifest["version"] == "2.6.1"
 
     for fname in ("background.js", "content.js", "popup.js"):
         proc = subprocess.run(["node", "--check", str(ext_dir / fname)], capture_output=True, text=True)
