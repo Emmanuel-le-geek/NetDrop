@@ -323,22 +323,23 @@ public class NetDropStoragePlugin extends Plugin {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return null;
         }
+        String safeName = sanitizeName(fileName);
         String effMime = (mimeType == null || mimeType.trim().isEmpty() || "application/octet-stream".equalsIgnoreCase(mimeType.trim()))
-            ? guessMimeFromName(fileName)
+            ? guessMimeFromName(safeName)
             : mimeType.trim();
 
         Uri collection;
         String relDir;
         String displayPrefix;
-        if (isVideoFile(fileName, effMime)) {
+        if (isVideoFile(safeName, effMime)) {
             collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
             relDir = Environment.DIRECTORY_MOVIES + "/NetDrop";
             displayPrefix = "Movies/NetDrop/";
-        } else if (isImageFile(fileName, effMime)) {
+        } else if (isImageFile(safeName, effMime)) {
             collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             relDir = Environment.DIRECTORY_PICTURES + "/NetDrop";
             displayPrefix = "Pictures/NetDrop/";
-        } else if (isAudioFile(fileName, effMime)) {
+        } else if (isAudioFile(safeName, effMime)) {
             collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
             relDir = Environment.DIRECTORY_MUSIC + "/NetDrop";
             displayPrefix = "Music/NetDrop/";
@@ -348,18 +349,18 @@ public class NetDropStoragePlugin extends Plugin {
             displayPrefix = "Downloads/NetDrop/";
         }
 
-        Uri uri = tryInsertCollection(resolver, collection, fileName, effMime, relDir);
+        Uri uri = tryInsertCollection(resolver, collection, safeName, effMime, relDir);
         if (uri != null) {
-            return new MediaTarget(uri, displayPrefix + fileName);
+            return new MediaTarget(uri, displayPrefix + safeName);
         }
         // Repli vers Downloads/NetDrop ou Downloads
-        Uri dlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, fileName, effMime, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+        Uri dlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, safeName, effMime, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
         if (dlUri != null) {
-            return new MediaTarget(dlUri, "Downloads/NetDrop/" + fileName);
+            return new MediaTarget(dlUri, "Downloads/NetDrop/" + safeName);
         }
-        Uri rootDlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, fileName, effMime, Environment.DIRECTORY_DOWNLOADS);
+        Uri rootDlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, safeName, effMime, Environment.DIRECTORY_DOWNLOADS);
         if (rootDlUri != null) {
-            return new MediaTarget(rootDlUri, "Downloads/" + fileName);
+            return new MediaTarget(rootDlUri, "Downloads/" + safeName);
         }
         return null;
     }
@@ -509,7 +510,8 @@ public class NetDropStoragePlugin extends Plugin {
                     YoutubeDLRequest req = new YoutubeDLRequest(cleanUrl);
                     req.addOption("--no-playlist");
                     req.addOption("--no-mtime");
-                    req.addOption("-o", new File(stagingDir, "%(title).100B.%(ext)s").getAbsolutePath());
+                    req.addOption("--restrict-filenames");
+                    req.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
 
                     if ("mp3".equals(effQuality)) {
                         req.addOption("-x");
@@ -570,7 +572,8 @@ public class NetDropStoragePlugin extends Plugin {
                                 YoutubeDLRequest bestReq = new YoutubeDLRequest(cleanUrl);
                                 bestReq.addOption("--no-playlist");
                                 bestReq.addOption("--no-mtime");
-                                bestReq.addOption("-o", new File(stagingDir, "%(title).100B.%(ext)s").getAbsolutePath());
+                                bestReq.addOption("--restrict-filenames");
+                                bestReq.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
                                 bestReq.addOption("-f", "best");
                                 bestReq.addOption("--merge-output-format", "mp4");
                                 if (!ytProfiles[attempt].isEmpty()) {
@@ -622,28 +625,69 @@ public class NetDropStoragePlugin extends Plugin {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     MediaTarget target = insertMediaStoreForFile(resolver, finalName, mimeType);
                     if (target != null) {
-                        mediaUri = target.uri;
-                        savedPath = target.displayPath;
-                        try (InputStream is = new FileInputStream(resultFile);
-                             OutputStream os = resolver.openOutputStream(mediaUri, "w")) {
-                            byte[] buf = new byte[64 * 1024];
-                            int n;
-                            while ((n = is.read(buf)) != -1) {
-                                os.write(buf, 0, n);
+                        Uri candidateUri = target.uri;
+                        String candidatePath = target.displayPath;
+                        try {
+                            copyFileToMediaStoreUri(resolver, resultFile, candidateUri);
+                            finalizeMediaStore(resolver, candidateUri, mimeType);
+                            mediaUri = candidateUri;
+                            savedPath = candidatePath;
+                        } catch (Exception msErr) {
+                            try {
+                                resolver.delete(candidateUri, null, null);
+                            } catch (Exception ignored) {
                             }
-                            os.flush();
+                            // Repli MediaStore vers Downloads/NetDrop si Movies/NetDrop a été refusé par le système
+                            Uri dlUri = tryInsertCollection(
+                                resolver,
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                finalName,
+                                mimeType,
+                                Environment.DIRECTORY_DOWNLOADS + "/NetDrop"
+                            );
+                            if (dlUri != null) {
+                                try {
+                                    copyFileToMediaStoreUri(resolver, resultFile, dlUri);
+                                    finalizeMediaStore(resolver, dlUri, mimeType);
+                                    mediaUri = dlUri;
+                                    savedPath = "Downloads/NetDrop/" + finalName;
+                                } catch (Exception dlErr) {
+                                    try {
+                                        resolver.delete(dlUri, null, null);
+                                    } catch (Exception ignored) {
+                                    }
+                                    mediaUri = null;
+                                }
+                            }
                         }
-                        finalizeMediaStore(resolver, mediaUri, mimeType);
                     }
                 }
 
                 if (mediaUri == null) {
-                    File outDir = (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
-                        ? getPublicFallbackDirForFile(finalName, mimeType)
-                        : new File(getContext().getFilesDir(), "downloads");
-                    if (!outDir.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        outDir.mkdirs();
+                    File outDir = null;
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        File pubDir = getPublicFallbackDirForFile(finalName, mimeType);
+                        if ((pubDir.exists() || pubDir.mkdirs()) && pubDir.canWrite()) {
+                            outDir = pubDir;
+                        }
+                    }
+                    if (outDir == null) {
+                        File extMovies = getContext().getExternalFilesDir(
+                            isVideoFile(finalName, mimeType) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_DOWNLOADS
+                        );
+                        if (extMovies != null) {
+                            File sub = new File(extMovies, "NetDrop");
+                            if ((sub.exists() || sub.mkdirs()) && sub.canWrite()) {
+                                outDir = sub;
+                            }
+                        }
+                    }
+                    if (outDir == null) {
+                        outDir = new File(getContext().getFilesDir(), "downloads");
+                        if (!outDir.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            outDir.mkdirs();
+                        }
                     }
                     File destFile = makeUniqueFile(outDir, finalName);
                     try (InputStream is = new FileInputStream(resultFile);
@@ -819,12 +863,58 @@ public class NetDropStoragePlugin extends Plugin {
         });
     }
 
+    private static void copyFileToMediaStoreUri(ContentResolver resolver, File src, Uri destUri) throws Exception {
+        try (InputStream is = new FileInputStream(src);
+             OutputStream os = resolver.openOutputStream(destUri, "w")) {
+            if (os == null) {
+                throw new Exception("Impossible d'ouvrir le flux MediaStore.");
+            }
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+        }
+    }
+
+    private static final int MAX_FILENAME_STEM_CHARS = 80;
+
     private static String sanitizeName(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
             return "fichier";
         }
-        String cleaned = raw.replace("\\", "_").replace("/", "_").replace("..", "_").trim();
-        return cleaned.isEmpty() ? "fichier" : cleaned;
+        String trimmed = raw.trim();
+        String stem = trimmed;
+        String ext = "";
+        int lastDot = trimmed.lastIndexOf('.');
+        if (lastDot > 0 && lastDot < trimmed.length() - 1) {
+            String candExt = trimmed.substring(lastDot + 1).trim();
+            if (candExt.length() <= 10 && candExt.matches("[A-Za-z0-9]+")) {
+                stem = trimmed.substring(0, lastDot);
+                ext = "." + candExt.toLowerCase();
+            }
+        }
+        // Remplace les caractères interdits / problématiques sur Android FUSE & MediaStore
+        // (|, /, \, :, *, ?, ", <, >, ·, retours ligne, tabulations, caractères de contrôle)
+        String cleaned = stem
+            .replace("..", "_")
+            .replaceAll("[|\\\\/:*?\"<>\\u00b7\\r\\n\\t\\p{Cntrl}]+", "_")
+            .replaceAll("\\s+", " ")
+            .replaceAll("_+", "_")
+            .replaceAll("^[._\\s]+|[._\\s]+$", "")
+            .trim();
+        if (cleaned.length() > MAX_FILENAME_STEM_CHARS) {
+            cleaned = cleaned.substring(0, MAX_FILENAME_STEM_CHARS)
+                .replaceAll("[._\\s]+$", "")
+                .trim();
+        }
+        if (cleaned.isEmpty()) {
+            cleaned = ext.matches("\\.(mp4|mov|mkv|webm|m4v|avi|mp3|m4a|wav|flac|ogg|opus|aac)")
+                ? "video_netdrop"
+                : "fichier";
+        }
+        return cleaned + ext;
     }
 
     private static File makeUniqueFile(File dir, String fileName) {

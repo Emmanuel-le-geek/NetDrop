@@ -74,7 +74,7 @@ YOUTUBE_PLAYER_CLIENT_PROFILES: list[list[str]] = [
 PROGRESS_EMIT_INTERVAL = 0.18
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\u00b7\r\n\t\x00-\x1f]')
 _YTDLP_PROGRESS_RE = re.compile(
     r"\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?\s*(?P<total>[0-9.]+\s*[KMGTP]?i?B)"
     r"(?:\s+at\s+(?P<speed>[0-9.]+\s*[KMGTP]?i?B/s|Unknown\s+B/s))?"
@@ -219,16 +219,92 @@ def format_ytdlp_error(err: str, cookies_mode: str = "none") -> str:
     return raw
 
 
+def _find_chromium_user_data_dir(browser: str) -> Optional[Path]:
+    """Localise le dossier User Data d'un navigateur Chromium (Chrome, Edge, Brave)."""
+    name = (browser or "").strip().lower()
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        if not local_app:
+            return None
+        base = Path(local_app)
+        rel_map = {
+            "chrome": base / "Google" / "Chrome" / "User Data",
+            "edge": base / "Microsoft" / "Edge" / "User Data",
+            "brave": base / "BraveSoftware" / "Brave-Browser" / "User Data",
+        }
+    elif sys.platform == "darwin":
+        support = Path.home() / "Library" / "Application Support"
+        rel_map = {
+            "chrome": support / "Google" / "Chrome",
+            "edge": support / "Microsoft Edge",
+            "brave": support / "BraveSoftware" / "Brave-Browser",
+        }
+    else:
+        cfg = Path.home() / ".config"
+        rel_map = {
+            "chrome": cfg / "google-chrome",
+            "edge": cfg / "microsoft-edge",
+            "brave": cfg / "BraveSoftware" / "Brave-Browser",
+        }
+    cand = rel_map.get(name)
+    if cand and cand.is_dir():
+        return cand
+    return None
+
+
+def _try_copy_chromium_cookies_profile(browser: str) -> Optional[Path]:
+    """Tente de copier temporairement la base Cookies Chromium (lecture seule si accessible).
+
+    Retourne le chemin d'un dossier profil temporaire à supprimer par l'appelant,
+    ou None si le fichier est absent ou verrouillé par le navigateur.
+    """
+    name = (browser or "").strip().lower()
+    if name not in ("chrome", "edge", "brave"):
+        return None
+    user_data = _find_chromium_user_data_dir(name)
+    if user_data is None:
+        return None
+    cookie_candidates = [
+        Path("Default") / "Network" / "Cookies",
+        Path("Default") / "Cookies",
+    ]
+    src_rel: Optional[Path] = None
+    for rel in cookie_candidates:
+        if (user_data / rel).is_file():
+            src_rel = rel
+            break
+    if src_rel is None:
+        return None
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"netdrop_{name}_ck_"))
+    try:
+        dest_cookie = tmp_dir / src_rel
+        dest_cookie.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(user_data / src_rel, dest_cookie)
+        local_state = user_data / "Local State"
+        if local_state.is_file():
+            try:
+                shutil.copy2(local_state, tmp_dir / "Local State")
+            except OSError:
+                pass
+        return tmp_dir
+    except OSError as exc:
+        logger.debug("Copie temporaire des cookies %s impossible : %s", name, exc)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+
+
 def _apply_cookies_to_ydl_opts(
     opts: dict[str, Any],
     cookies_mode: str = "none",
     cookies_file: str = "",
     alt_clients: bool = False,
     player_clients: Optional[list[str]] = None,
+    cookies_profile: Optional[str] = None,
 ) -> dict[str, Any]:
     mode = (cookies_mode or "none").strip().lower()
     if mode in YOUTUBE_COOKIE_BROWSERS:
-        opts["cookiesfrombrowser"] = (mode,)
+        opts["cookiesfrombrowser"] = (mode, cookies_profile) if cookies_profile else (mode,)
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         opts["cookiefile"] = str(cookies_file)
     chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
@@ -243,10 +319,12 @@ def _apply_cookies_to_cli_cmd(
     cookies_file: str = "",
     alt_clients: bool = False,
     player_clients: Optional[list[str]] = None,
+    cookies_profile: Optional[str] = None,
 ) -> list[str]:
     mode = (cookies_mode or "none").strip().lower()
     if mode in YOUTUBE_COOKIE_BROWSERS:
-        cmd.extend(["--cookies-from-browser", mode])
+        browser_arg = f"{mode}:{cookies_profile}" if cookies_profile else mode
+        cmd.extend(["--cookies-from-browser", browser_arg])
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         cmd.extend(["--cookies", str(cookies_file)])
     chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
@@ -319,17 +397,24 @@ def _suppress_windows_console_popups() -> Any:
 
 
 def sanitize_filename(name: str, max_len: int = 160) -> str:
-    """Nettoie un nom de fichier pour Windows et macOS."""
-    cleaned = _INVALID_FILENAME_RE.sub("_", (name or "").strip())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    if not cleaned:
-        cleaned = "telechargement"
-    if len(cleaned) > max_len:
-        stem, ext = os.path.splitext(cleaned)
-        ext = ext[:16]
-        keep = max(1, max_len - len(ext))
-        cleaned = stem[:keep].rstrip(" .") + ext
-    return cleaned
+    """Nettoie un nom de fichier pour Windows, macOS et Android."""
+    raw = (name or "").strip()
+    stem, ext = os.path.splitext(raw)
+    if ext and re.fullmatch(r"\.[A-Za-z0-9]{1,15}", ext):
+        ext = ext.lower()
+    else:
+        stem = raw
+        ext = ""
+    cleaned_stem = stem.replace("..", "_")
+    cleaned_stem = _INVALID_FILENAME_RE.sub("_", cleaned_stem)
+    cleaned_stem = re.sub(r"\s+", " ", cleaned_stem)
+    cleaned_stem = re.sub(r"_+", "_", cleaned_stem).strip(" ._")
+    if not cleaned_stem:
+        cleaned_stem = "telechargement"
+    keep = max(1, max_len - len(ext))
+    if len(cleaned_stem) > keep:
+        cleaned_stem = cleaned_stem[:keep].rstrip(" ._") or "telechargement"
+    return cleaned_stem + ext
 
 
 def make_unique_path(dest_dir: Path, filename: str) -> Path:
@@ -820,12 +905,13 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
     return options
 
 
-def _extract_ytdlp_info(
+def _extract_ytdlp_info_once(
     url: str,
     cookies_mode: str = "none",
     cookies_file: str = "",
     alt_clients: bool = False,
     player_clients: Optional[list[str]] = None,
+    cookies_profile: Optional[str] = None,
 ) -> dict[str, Any]:
     """Extrait les métadonnées vidéo via le binaire yt-dlp mis à jour ou la lib embarquée."""
     ext_bin = find_external_ytdlp()
@@ -838,7 +924,12 @@ def _extract_ytdlp_info(
             "--socket-timeout", "20",
         ]
         _apply_cookies_to_cli_cmd(
-            cmd, cookies_mode, cookies_file, alt_clients=alt_clients, player_clients=player_clients
+            cmd,
+            cookies_mode,
+            cookies_file,
+            alt_clients=alt_clients,
+            player_clients=player_clients,
+            cookies_profile=cookies_profile,
         )
         cmd.append(url)
         proc = subprocess.run(
@@ -863,7 +954,12 @@ def _extract_ytdlp_info(
         "skip_download": True,
     }
     _apply_cookies_to_ydl_opts(
-        opts, cookies_mode, cookies_file, alt_clients=alt_clients, player_clients=player_clients
+        opts,
+        cookies_mode,
+        cookies_file,
+        alt_clients=alt_clients,
+        player_clients=player_clients,
+        cookies_profile=cookies_profile,
     )
     with _suppress_windows_console_popups():
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -875,6 +971,41 @@ def _extract_ytdlp_info(
                 if isinstance(first, dict):
                     return first
             return info
+
+
+def _extract_ytdlp_info(
+    url: str,
+    cookies_mode: str = "none",
+    cookies_file: str = "",
+    alt_clients: bool = False,
+    player_clients: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Extrait les métadonnées vidéo avec repli par copie temporaire de la base Cookies Chromium."""
+    try:
+        return _extract_ytdlp_info_once(
+            url,
+            cookies_mode=cookies_mode,
+            cookies_file=cookies_file,
+            alt_clients=alt_clients,
+            player_clients=player_clients,
+        )
+    except Exception as exc:
+        mode = (cookies_mode or "none").strip().lower()
+        if mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
+            tmp_profile = _try_copy_chromium_cookies_profile(mode)
+            if tmp_profile is not None:
+                try:
+                    return _extract_ytdlp_info_once(
+                        url,
+                        cookies_mode=mode,
+                        cookies_file=cookies_file,
+                        alt_clients=alt_clients,
+                        player_clients=player_clients,
+                        cookies_profile=str(tmp_profile),
+                    )
+                finally:
+                    shutil.rmtree(tmp_profile, ignore_errors=True)
+        raise
 
 
 def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") -> dict[str, Any]:
@@ -1495,7 +1626,11 @@ class DownloadManager:
                 return str(dest_dir / f"{stem}.%(ext)s")
             return str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_attempt(player_clients: Optional[list[str]], fmt_override: Optional[str] = None) -> Path:
+        def _run_attempt(
+            player_clients: Optional[list[str]],
+            fmt_override: Optional[str] = None,
+            cookies_profile: Optional[str] = None,
+        ) -> Path:
             eff_format = fmt_override if fmt_override is not None else format_spec
             last_emit = 0.0
             last_downloaded = 0
@@ -1627,7 +1762,11 @@ class DownloadManager:
             if cur_rate > 0:
                 ydl_opts["ratelimit"] = cur_rate
             _apply_cookies_to_ydl_opts(
-                ydl_opts, cookies_mode, cookies_file, player_clients=player_clients
+                ydl_opts,
+                cookies_mode,
+                cookies_file,
+                player_clients=player_clients,
+                cookies_profile=cookies_profile,
             )
             if ffmpeg_path:
                 ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
@@ -1672,6 +1811,21 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 last_exc = exc
+                eff_ck_mode = (cookies_mode or "none").strip().lower()
+                if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
+                    tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
+                    if tmp_profile is not None:
+                        try:
+                            return _run_attempt(
+                                player_clients=profile,
+                                cookies_profile=str(tmp_profile),
+                            )
+                        except (_DownloadCancelled, _DownloadPaused):
+                            raise
+                        except Exception as cp_exc:
+                            last_exc = cp_exc
+                        finally:
+                            shutil.rmtree(tmp_profile, ignore_errors=True)
                 if is_format_unavailable_error(str(exc)) and format_spec != "best":
                     logger.info("Format indisponible (%s), repli automatique sur format='best'...", format_spec)
                     try:
@@ -1720,7 +1874,11 @@ class DownloadManager:
         else:
             outtmpl = str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_cli(player_clients: Optional[list[str]], fmt_override: Optional[str] = None) -> Path:
+        def _run_cli(
+            player_clients: Optional[list[str]],
+            fmt_override: Optional[str] = None,
+            cookies_profile: Optional[str] = None,
+        ) -> Path:
             eff_format = fmt_override if fmt_override is not None else format_spec
             cmd: list[str] = [
                 str(ext_bin),
@@ -1739,7 +1897,11 @@ class DownloadManager:
             if cur_rate > 0:
                 cmd.extend(["--limit-rate", str(cur_rate)])
             _apply_cookies_to_cli_cmd(
-                cmd, cookies_mode, cookies_file, player_clients=player_clients
+                cmd,
+                cookies_mode,
+                cookies_file,
+                player_clients=player_clients,
+                cookies_profile=cookies_profile,
             )
             if ffmpeg_path:
                 cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
@@ -1877,6 +2039,21 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 last_exc = exc
+                eff_ck_mode = (cookies_mode or "none").strip().lower()
+                if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
+                    tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
+                    if tmp_profile is not None:
+                        try:
+                            return _run_cli(
+                                player_clients=profile,
+                                cookies_profile=str(tmp_profile),
+                            )
+                        except (_DownloadCancelled, _DownloadPaused):
+                            raise
+                        except Exception as cp_exc:
+                            last_exc = cp_exc
+                        finally:
+                            shutil.rmtree(tmp_profile, ignore_errors=True)
                 if is_format_unavailable_error(str(exc)) and format_spec != "best":
                     try:
                         return _run_cli(player_clients=profile, fmt_override="best")

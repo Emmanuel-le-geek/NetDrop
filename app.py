@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.9.3"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -2529,7 +2529,7 @@ class NetDropApp(_BaseWindow):
         # Barre secondaire : Cookies YouTube (anti-bot) & pop-ups IDM
         dl_prefs_row = ctk.CTkFrame(url_card, fg_color="transparent")
         dl_prefs_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
-        dl_prefs_row.grid_columnconfigure(2, weight=1)
+        dl_prefs_row.grid_columnconfigure(3, weight=1)
 
         ctk.CTkLabel(
             dl_prefs_row,
@@ -2560,7 +2560,23 @@ class NetDropApp(_BaseWindow):
             dropdown_fg_color=CARD_BG,
             command=self._dl_on_cookies_changed,
         )
-        self.menu_yt_cookies.grid(row=0, column=1, padx=(0, 8))
+        self.menu_yt_cookies.grid(row=0, column=1, padx=(0, 6))
+
+        self.btn_cookies_help = ctk.CTkButton(
+            dl_prefs_row,
+            text="?",
+            width=28,
+            height=28,
+            corner_radius=6,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            text_color=CYAN,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._dl_show_cookies_help,
+        )
+        self.btn_cookies_help.grid(row=0, column=2, padx=(0, 8))
 
         cur_ck_file = str(self.config_data.get("yt_cookies_file") or "")
         ck_hint = f"({Path(cur_ck_file).name})" if (cur_ck_mode == "file" and cur_ck_file) else ""
@@ -2571,7 +2587,7 @@ class NetDropApp(_BaseWindow):
             text_color=CYAN,
             anchor="w",
         )
-        self.lbl_cookies_file.grid(row=0, column=2, sticky="w")
+        self.lbl_cookies_file.grid(row=0, column=3, sticky="w")
 
         self.var_show_dl_popups = tk.BooleanVar(value=bool(self.config_data.get("show_download_popups", True)))
         self.chk_show_dl_popups = ctk.CTkCheckBox(
@@ -2584,7 +2600,7 @@ class NetDropApp(_BaseWindow):
             hover_color=ACCENT_HOVER,
             command=self._dl_toggle_popups,
         )
-        self.chk_show_dl_popups.grid(row=0, column=3, sticky="e")
+        self.chk_show_dl_popups.grid(row=0, column=4, sticky="e")
 
         self.lbl_bridge_warn = ctk.CTkLabel(
             url_card,
@@ -2856,6 +2872,16 @@ class NetDropApp(_BaseWindow):
         self.downloader.set_cookies_config(
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
+        )
+
+    def _dl_show_cookies_help(self) -> None:
+        messagebox.showinfo(
+            "Aide — Cookies YouTube (cookies.txt)",
+            "Quand Chrome ou Edge est ouvert, Windows verrouille sa base de cookies.\n\n"
+            "La méthode la plus fiable (sans fermer votre navigateur) :\n"
+            "1. Installez l'extension « Get cookies.txt LOCALLY » dans Chrome/Edge.\n"
+            "2. Ouvrez youtube.com (connecté) et cliquez sur « Export » pour enregistrer cookies.txt.\n"
+            "3. Dans le menu « Cookies YouTube » de NetDrop, choisissez « Importer cookies.txt… ».",
         )
 
     def _dl_toggle_popups(self) -> None:

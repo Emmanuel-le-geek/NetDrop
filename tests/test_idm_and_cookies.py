@@ -142,7 +142,38 @@ def test_youtube_cookies_and_bot_errors() -> None:
     fmt_err = "ERROR: [youtube] xyz: Requested format is not available. Use --list-formats for a list of available formats"
     assert vd.is_format_unavailable_error(fmt_err) is True
     assert vd.is_youtube_retryable_error(fmt_err) is True
-    print("[PASS] YouTube cookies, DB lock message, format='best' & 3-tier player_client fallback OK")
+
+    # Vérifier cookies_profile dans _apply_cookies_to_ydl_opts / _apply_cookies_to_cli_cmd
+    opts_prof = vd._apply_cookies_to_ydl_opts({}, "chrome", "", cookies_profile="/tmp/fake_profile")
+    assert opts_prof["cookiesfrombrowser"] == ("chrome", "/tmp/fake_profile")
+    cmd_prof = vd._apply_cookies_to_cli_cmd(["yt-dlp"], "chrome", "", cookies_profile="/tmp/fake_profile")
+    assert "chrome:/tmp/fake_profile" in cmd_prof
+
+    # Vérifier _try_copy_chromium_cookies_profile (cas copiable + cas absent + cas verrouillé)
+    import shutil
+    with tempfile.TemporaryDirectory() as fake_ud:
+        ud_path = Path(fake_ud)
+        ck_path = ud_path / "Default" / "Network" / "Cookies"
+        ck_path.parent.mkdir(parents=True, exist_ok=True)
+        ck_path.write_bytes(b"SQLITE_FAKE_COOKIES")
+        (ud_path / "Local State").write_text('{"os_crypt":{}}', encoding="utf-8")
+
+        with mock.patch.object(vd, "_find_chromium_user_data_dir", return_value=ud_path):
+            copied = vd._try_copy_chromium_cookies_profile("chrome")
+            assert copied is not None and copied.is_dir()
+            assert (copied / "Default" / "Network" / "Cookies").read_bytes() == b"SQLITE_FAKE_COOKIES"
+            assert (copied / "Local State").is_file()
+            shutil.rmtree(copied, ignore_errors=True)
+
+            # Simuler un verrouillage PermissionError sur Windows
+            with mock.patch.object(vd.shutil, "copy2", side_effect=PermissionError("locked")):
+                assert vd._try_copy_chromium_cookies_profile("chrome") is None
+
+        # Cas dossier inexistant
+        with mock.patch.object(vd, "_find_chromium_user_data_dir", return_value=None):
+            assert vd._try_copy_chromium_cookies_profile("chrome") is None
+
+    print("[PASS] YouTube cookies, DB lock copy fallback, format='best' & 3-tier player_client fallback OK")
 
 
 def test_pause_resume_queue_segments_and_limiter() -> None:
@@ -252,6 +283,8 @@ def test_idm_dialogs_and_app_wiring() -> None:
     try:
         ui.update_idletasks()
         assert hasattr(ui, "menu_yt_cookies")
+        assert hasattr(ui, "btn_cookies_help")
+        assert hasattr(ui, "_dl_show_cookies_help")
         assert hasattr(ui, "chk_show_dl_popups")
 
         # Changement de cookies sauvegardé et transmis au DownloadManager

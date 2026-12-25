@@ -30,7 +30,7 @@ def test_browser_bridge_server() -> None:
     except ValueError:
         pass
 
-    bridge = vd.BrowserBridgeServer(app_version="1.9.2", on_enqueue=events.append, host="127.0.0.1", port=0)
+    bridge = vd.BrowserBridgeServer(app_version="1.9.3", on_enqueue=events.append, host="127.0.0.1", port=0)
     assert bridge.start() is True
     try:
         base = f"http://127.0.0.1:{bridge.bound_port}"
@@ -40,7 +40,7 @@ def test_browser_bridge_server() -> None:
             assert resp.status == 200
             assert resp.headers.get("Access-Control-Allow-Origin") == "*"
             data = json.loads(resp.read().decode("utf-8"))
-            assert data == {"ok": True, "app": "netdrop", "version": "1.9.2"}
+            assert data == {"ok": True, "app": "netdrop", "version": "1.9.3"}
 
         # OPTIONS preflight CORS
         req_opt = urllib.request.Request(f"{base}/enqueue", method="OPTIONS")
@@ -96,7 +96,7 @@ def test_extension_manifest_and_js_syntax() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "1.9.2"
+    assert manifest["version"] == "1.9.3"
     for perm in ("activeTab", "tabs", "contextMenus", "storage"):
         assert perm in manifest["permissions"], f"Permission manquante: {perm}"
     assert "http://127.0.0.1:47895/*" in manifest["host_permissions"]
@@ -205,6 +205,7 @@ def test_android_share_intent_and_mobile_download_wiring() -> None:
     assert "handleSharedIntentText" in main_java
 
     plugin_java = (ROOT / "android/app/src/main/java/com/netdrop/app/NetDropStoragePlugin.java").read_text(encoding="utf-8")
+    assert "YoutubeDLRequest" in plugin_java
     for sym in (
         "getPendingSharedUrl",
         "sharedUrlReceived",
@@ -221,8 +222,17 @@ def test_android_share_intent_and_mobile_download_wiring() -> None:
         "DIRECTORY_MUSIC",
         "MediaStore.MediaColumns.IS_PENDING",
         "MediaScannerConnection.scanFile",
+        "--restrict-filenames",
+        "%(title).80B.%(ext)s",
+        "MAX_FILENAME_STEM_CHARS = 80",
+        "\\u00b7",
+        "copyFileToMediaStoreUri",
+        "video_netdrop",
     ):
         assert sym in plugin_java, f"Manquant dans NetDropStoragePlugin.java: {sym}"
+    assert "getCacheDir()" in plugin_java
+    assert plugin_java.count("--restrict-filenames") >= 2, "Missing --restrict-filenames on primary or -f best retry"
+    assert "resolver.delete(candidateUri" in plugin_java and "Downloads/NetDrop/" in plugin_java
 
     index_html = (ROOT / "web-mobile/index.html").read_text(encoding="utf-8")
     assert 'data-tab="tab-download"' in index_html
