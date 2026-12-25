@@ -574,6 +574,12 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._details_visible = True
         self._last_ui_update = 0.0
         self._last_status = ""
+        self._target_progress = 0.0
+        self._display_progress = 0.0
+        self._smooth_speed = 0.0
+        self._anim_after_id: Optional[str] = None
+        self._anim_active = False
+        self._pulse_phase = 0.0
 
         self._on_pause = on_pause
         self._on_resume = on_resume
@@ -972,6 +978,45 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 l_done.configure(text=done_txt)
                 l_info.configure(text=info_txt)
 
+    def _start_progress_anim(self) -> None:
+        if self._anim_active or not self.winfo_exists():
+            return
+        self._anim_active = True
+        self._animate_progress()
+
+    def _stop_progress_anim(self) -> None:
+        self._anim_active = False
+        if self._anim_after_id is not None:
+            try:
+                self.after_cancel(self._anim_after_id)
+            except Exception:
+                pass
+            self._anim_after_id = None
+
+    def _animate_progress(self) -> None:
+        self._anim_after_id = None
+        if not self._anim_active or not self.winfo_exists():
+            self._anim_active = False
+            return
+        if self._last_status in ("merging", "converting"):
+            import math
+            self._pulse_phase += 0.18
+            val = 0.94 + 0.045 * (0.5 + 0.5 * math.sin(self._pulse_phase))
+            self._display_progress = val
+            self.main_progress.set(val)
+        else:
+            diff = self._target_progress - self._display_progress
+            if abs(diff) < 0.002:
+                self._display_progress = self._target_progress
+            else:
+                self._display_progress += diff * 0.22
+            self.main_progress.set(max(0.0, min(1.0, self._display_progress)))
+        self._anim_after_id = self.after(30, self._animate_progress)
+
+    def destroy(self) -> None:
+        self._stop_progress_anim()
+        super().destroy()
+
     def update_state(self, event: dict[str, Any]) -> None:
         if not self.winfo_exists():
             return
@@ -990,15 +1035,18 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         pct = int(round(progress * 100))
         downloaded = int(event.get("downloaded_bytes") or 0)
         total = int(event.get("total_bytes") or 0)
-        speed = float(event.get("speed_mbps") or 0.0)
+        raw_speed = float(event.get("speed_mbps") or 0.0)
+        if raw_speed > 0:
+            self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
+        speed = self._smooth_speed if raw_speed > 0 or status == "downloading" else raw_speed
         eta = event.get("eta_seconds")
         can_resume = bool(event.get("can_resume", True))
         saved = str(event.get("saved_path") or "")
         if saved:
             self.saved_path = saved
 
+        self._target_progress = progress
         self.title(f"{pct}% • {self.filename}")
-        self.main_progress.set(progress)
         self.lbl_total.configure(text=format_bytes_fr(total) if total > 0 else "Inconnue")
         self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct}%)")
         self.lbl_speed.configure(text=f"{speed:.2f} Mo/s".replace(".", ","))
@@ -1006,9 +1054,11 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.lbl_resume.configure(text="Oui" if can_resume else "Non", text_color=GREEN if can_resume else ORANGE)
 
         segments = list(event.get("segments") or [])
-        if not segments and status in ("starting", "downloading", "merging", "completed"):
+        if not segments and status in ("starting", "downloading", "merging", "converting", "completed"):
             if status == "starting":
                 seg_st = "Connexion…"
+            elif status == "converting":
+                seg_st = "Conversion H.264/AAC (ffmpeg)…"
             elif status == "merging":
                 seg_st = "Fusion audio/vidéo (ffmpeg)…"
             elif status == "completed":
@@ -1027,18 +1077,29 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._update_segment_rows(segments)
 
         if status == "starting":
+            self._smooth_speed = 0.0
             self.lbl_statut.configure(text="Connexion…", text_color=ORANGE)
+            self._start_progress_anim()
         elif status == "downloading":
             self._is_paused = False
             self.btn_pause.configure(text="Pause")
             self.lbl_statut.configure(text="Réception des données…", text_color=CYAN)
+            self._start_progress_anim()
         elif status == "merging":
             self.lbl_statut.configure(text="Fusion audio/vidéo (ffmpeg)…", text_color=ORANGE)
+            self._start_progress_anim()
+        elif status == "converting":
+            self.lbl_statut.configure(text="Conversion H.264/AAC (ffmpeg)…", text_color=ORANGE)
+            self._start_progress_anim()
         elif status == "paused":
+            self._stop_progress_anim()
             self._is_paused = True
             self.btn_pause.configure(text="Reprendre")
             self.lbl_statut.configure(text="En pause", text_color=ORANGE)
         elif status == "completed":
+            self._stop_progress_anim()
+            self._target_progress = 1.0
+            self._display_progress = 1.0
             self._is_finished = True
             self.title(f"100% • {self.filename}")
             self.main_progress.set(1.0)
@@ -1050,12 +1111,14 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 self.btn_folder_done.pack(side="left", padx=(0, 6))
             self.btn_close_done.pack(side="left")
         elif status == "cancelled":
+            self._stop_progress_anim()
             self._is_finished = True
             self.lbl_statut.configure(text="Annulé", text_color=GRAY)
             self.btn_pause.pack_forget()
             self.btn_cancel.pack_forget()
             self.btn_close_done.pack(side="left")
         elif status == "error":
+            self._stop_progress_anim()
             self._is_finished = True
             err = str(event.get("error") or "Erreur de téléchargement.")
             self.lbl_statut.configure(text=err, text_color=RED)

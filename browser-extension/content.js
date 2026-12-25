@@ -1,6 +1,15 @@
 (function () {
   "use strict";
 
+  // Nettoyage propre lors d'une réinjection ou d'un rechargement de l'extension
+  if (typeof window.__NETDROP_CLEANUP__ === "function") {
+    try {
+      window.__NETDROP_CLEANUP__();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   const MIN_WIDTH = 250;
   const MIN_HEIGHT = 140;
   const PLATFORM_RE =
@@ -141,10 +150,15 @@
     }, 2600);
   }
 
-  function sendCurrentVideo() {
+  function sendCurrentVideo(retryCount = 0) {
     const targetUrl = resolveTargetUrl(activeVideo);
     setButtonFeedback("Envoi…", "");
     try {
+      if (!chrome || !chrome.runtime || !chrome.runtime.id) {
+        if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
+        setButtonFeedback("Actualisez la page", "nd-error");
+        return;
+      }
       chrome.runtime.sendMessage(
         {
           type: "enqueue",
@@ -157,13 +171,18 @@
           const lastErr = chrome.runtime.lastError;
           if (lastErr) {
             const msg = String(lastErr.message || "");
+            if (/context invalidated/i.test(msg)) {
+              if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
+              setButtonFeedback("Actualisez la page", "nd-error");
+              return;
+            }
+            if (retryCount < 1 && /could not establish connection|receiving end does not exist|message port closed/i.test(msg)) {
+              setTimeout(() => sendCurrentVideo(retryCount + 1), 250);
+              return;
+            }
             if (mainBtn) mainBtn.title = `Erreur extension : ${msg}`;
             console.warn("[NetDrop] sendMessage error:", msg);
-            if (/context invalidated/i.test(msg)) {
-              setButtonFeedback("Actualisez la page", "nd-error");
-            } else {
-              setButtonFeedback("Erreur pont local", "nd-error");
-            }
+            setButtonFeedback("Réessayez", "nd-error");
             return;
           }
           if (!resp || !resp.ok) {
@@ -181,9 +200,11 @@
     } catch (err) {
       const msg = String((err && err.message) || err || "");
       if (/context invalidated/i.test(msg)) {
+        if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
         setButtonFeedback("Actualisez la page", "nd-error");
       } else {
-        setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+        if (mainBtn) mainBtn.title = `Erreur extension : ${msg}`;
+        setButtonFeedback("Réessayez", "nd-error");
       }
     }
   }
@@ -257,10 +278,22 @@
   }
 
   // Vérification périodique légère pour les lecteurs chargés dynamiquement
-  setInterval(() => {
+  const pollTimer = setInterval(() => {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
     }
     positionButton();
   }, 1500);
+
+  window.__NETDROP_CLEANUP__ = () => {
+    try { clearInterval(pollTimer); } catch (_e) {}
+    try { observer.disconnect(); } catch (_e) {}
+    try { if (statusResetTimer) clearTimeout(statusResetTimer); } catch (_e) {}
+    try { window.removeEventListener("scroll", scheduleScan); } catch (_e) {}
+    try { window.removeEventListener("resize", scheduleScan); } catch (_e) {}
+    try { window.removeEventListener("popstate", scheduleScan); } catch (_e) {}
+    try { window.removeEventListener("hashchange", scheduleScan); } catch (_e) {}
+    try { if (floatWrap && floatWrap.parentNode) floatWrap.parentNode.removeChild(floatWrap); } catch (_e) {}
+    floatWrap = null;
+  };
 })();

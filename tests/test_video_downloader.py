@@ -108,11 +108,11 @@ def test_analyze_url_mocked_ytdlp() -> None:
     assert res["title"] == "Demo 4K Video"
     assert res["duration_str"] == "03:05"
     labels = [q["label"] for q in res["qualities"]]
-    assert "Meilleure qualité (MP4)" in labels
-    assert "4K (2160p MP4)" in labels
-    assert "1080p MP4" in labels
-    assert "720p MP4" in labels
-    assert "480p MP4" in labels
+    assert "Meilleure qualité (MP4 H.264)" in labels
+    assert "4K (2160p MP4 H.264)" in labels
+    assert "1080p MP4 (H.264)" in labels
+    assert "720p MP4 (H.264)" in labels
+    assert "480p MP4 (H.264)" in labels
     assert "Audio MP3 (320 kbps)" in labels
     print("[OK] analyze_url (yt-dlp mocked 4K/1080p/720p/480p/MP3)")
 

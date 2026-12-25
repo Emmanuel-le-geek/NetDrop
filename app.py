@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.4"
+APP_VERSION = "1.9.5"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -838,6 +838,12 @@ class DownloadCard(ctk.CTkFrame):
         self._on_open_details = on_open_details
         self._last_ui_update = 0.0
         self._last_status = ""
+        self._target_progress = 0.0
+        self._display_progress = 0.0
+        self._smooth_speed = 0.0
+        self._anim_after_id: Optional[str] = None
+        self._anim_active = False
+        self._pulse_phase = 0.0
 
         self.grid_columnconfigure(0, weight=1)
 
@@ -991,6 +997,45 @@ class DownloadCard(ctk.CTkFrame):
         )
         self.btn_action.pack(side="left", padx=(6, 0))
 
+    def _start_progress_anim(self) -> None:
+        if self._anim_active or not self.winfo_exists():
+            return
+        self._anim_active = True
+        self._animate_progress()
+
+    def _stop_progress_anim(self) -> None:
+        self._anim_active = False
+        if self._anim_after_id is not None:
+            try:
+                self.after_cancel(self._anim_after_id)
+            except Exception:
+                pass
+            self._anim_after_id = None
+
+    def _animate_progress(self) -> None:
+        self._anim_after_id = None
+        if not self._anim_active or not self.winfo_exists():
+            self._anim_active = False
+            return
+        if self._last_status in ("merging", "converting"):
+            import math
+            self._pulse_phase += 0.18
+            val = 0.94 + 0.045 * (0.5 + 0.5 * math.sin(self._pulse_phase))
+            self._display_progress = val
+            self.progress.set(val)
+        else:
+            diff = self._target_progress - self._display_progress
+            if abs(diff) < 0.002:
+                self._display_progress = self._target_progress
+            else:
+                self._display_progress += diff * 0.22
+            self.progress.set(max(0.0, min(1.0, self._display_progress)))
+        self._anim_after_id = self.after(30, self._animate_progress)
+
+    def destroy(self) -> None:
+        self._stop_progress_anim()
+        super().destroy()
+
     def update_state(self, event: dict[str, Any]) -> None:
         status = str(event.get("status") or "")
         now = time.monotonic()
@@ -1004,10 +1049,13 @@ class DownloadCard(ctk.CTkFrame):
             self.title_text = title
             self.lbl_title.configure(text=f"↓  {title}")
 
-        progress = float(event.get("progress") or 0.0)
+        progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
         downloaded = int(event.get("downloaded_bytes") or 0)
         total = int(event.get("total_bytes") or 0)
-        speed = float(event.get("speed_mbps") or 0.0)
+        raw_speed = float(event.get("speed_mbps") or 0.0)
+        if raw_speed > 0:
+            self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
+        speed = self._smooth_speed if raw_speed > 0 or status == "downloading" else raw_speed
         eta = event.get("eta_seconds")
         error = str(event.get("error") or "")
         saved = str(event.get("saved_path") or "")
@@ -1016,17 +1064,21 @@ class DownloadCard(ctk.CTkFrame):
         if saved:
             self.saved_path = saved
 
-        self.progress.set(max(0.0, min(1.0, progress)))
+        self._target_progress = progress
         pct = int(round(progress * 100))
         mode_tag = "⚡ Multi-connexions • " if mode == "direct_multi" else ""
 
         if status == "queued":
+            self._stop_progress_anim()
+            self._display_progress = 0.0
+            self.progress.set(0.0)
             self.lbl_status.configure(text="En file d'attente", text_color=TEXT_SECONDARY)
             self.progress.configure(progress_color=GRAY)
             self.lbl_meta.configure(text="Ajouté (« Plus tard ») — prêt à démarrer.")
             self.btn_resume.configure(text="Démarrer")
             self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
         elif status == "paused":
+            self._stop_progress_anim()
             self.lbl_status.configure(text="En pause", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text="Téléchargement en pause — reprenez quand vous voulez.")
@@ -1034,9 +1086,11 @@ class DownloadCard(ctk.CTkFrame):
             self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
         elif status == "starting":
             self.btn_resume.pack_forget()
+            self._smooth_speed = 0.0
             self.lbl_status.configure(text="Démarrage...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text=f"{mode_tag}Connexion à la source...")
+            self._start_progress_anim()
         elif status == "downloading":
             self.btn_resume.pack_forget()
             self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
@@ -1046,11 +1100,21 @@ class DownloadCard(ctk.CTkFrame):
                 text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
                 f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
             )
+            self._start_progress_anim()
         elif status == "merging":
             self.lbl_status.configure(text="Finalisation / Fusion...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
-            self.lbl_meta.configure(text="Assemblage et finalisation du fichier...")
+            self.lbl_meta.configure(text="Assemblage et optimisation MP4 (faststart)...")
+            self._start_progress_anim()
+        elif status == "converting":
+            self.lbl_status.configure(text="Conversion H.264/AAC...", text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.lbl_meta.configure(text="Conversion universelle H.264/AAC (ffmpeg)...")
+            self._start_progress_anim()
         elif status == "completed":
+            self._stop_progress_anim()
+            self._target_progress = 1.0
+            self._display_progress = 1.0
             self.lbl_status.configure(text="Terminé ✓", text_color=GREEN)
             self.progress.configure(progress_color=GREEN)
             self.progress.set(1.0)
@@ -1058,6 +1122,7 @@ class DownloadCard(ctk.CTkFrame):
             if self.saved_path:
                 self._show_completed_buttons()
         elif status == "cancelled":
+            self._stop_progress_anim()
             self.lbl_status.configure(text="Annulé", text_color=GRAY)
             self.progress.configure(progress_color=GRAY)
             self.lbl_meta.configure(text="Téléchargement annulé par l'utilisateur.")
@@ -1069,6 +1134,7 @@ class DownloadCard(ctk.CTkFrame):
                 command=lambda: self._on_dismiss(self.download_id),
             )
         elif status == "error":
+            self._stop_progress_anim()
             self.lbl_status.configure(text="Erreur", text_color=RED)
             self.progress.configure(progress_color=RED)
             self.lbl_meta.configure(text=error or "Erreur lors du téléchargement.")
@@ -1332,6 +1398,7 @@ class NetDropApp(_BaseWindow):
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
         bridge_ok = self.browser_bridge.start()
         self._refresh_bridge_status_ui(bridge_ok)
+        self._verify_browser_bridge_async()
 
         # Icône dans la barre des tâches Windows (System Tray)
         self._setup_tray()
@@ -3140,6 +3207,30 @@ class NetDropApp(_BaseWindow):
                     text=f"⚠ Pont extension navigateur (127.0.0.1:47895) indisponible : {err}",
                     text_color=ORANGE,
                 )
+
+    def _verify_browser_bridge_async(self) -> None:
+        """Vérifie activement au démarrage que http://127.0.0.1:47895/status répond {ok: true}."""
+        def _worker() -> None:
+            import urllib.request
+            port = self.browser_bridge.port
+            for _attempt in range(5):
+                if self._quitting:
+                    return
+                if not self.browser_bridge.running:
+                    self.browser_bridge.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=2.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if resp.status == 200 and data.get("ok"):
+                            if not self._quitting:
+                                self.after(0, lambda: self._refresh_bridge_status_ui(True) if not self._quitting else None)
+                            return
+                except Exception:
+                    time.sleep(0.5)
+            if not self._quitting:
+                self.after(0, lambda: self._refresh_bridge_status_ui(self.browser_bridge.running) if not self._quitting else None)
+
+        threading.Thread(target=_worker, name="NetDropVerifyBridge", daemon=True).start()
 
     def _restart_browser_bridge(self) -> None:
         try:

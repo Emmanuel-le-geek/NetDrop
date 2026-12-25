@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.9.4";
+  var APP_VERSION = "1.9.5";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -1647,7 +1647,10 @@
         var item = mobileDownloads.get(ev.downloadId);
         if (!item) return;
         item.title = ev.fileName || item.title;
-        item.pct = Number(ev.pct || 0);
+        var nextPct = Math.max(0, Math.min(100, Number(ev.pct || 0)));
+        if (nextPct >= item.pct || item.pct === 0 || (item.pct < 99 && nextPct > 0)) {
+          item.pct = Math.max(item.pct, nextPct);
+        }
         if (ev.total != null && Number(ev.total) > 0) {
           item.meta =
             item.pct + "% • " +

@@ -33,7 +33,7 @@ async function checkBridgeStatus() {
       const resp = await fetchWithTimeout(
         `${base}/status`,
         { method: "GET", mode: "cors", credentials: "omit", cache: "no-store" },
-        2500
+        3500
       );
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status} sur ${base}`;
@@ -109,7 +109,39 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
   };
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+const VIDEO_HOST_RE =
+  /(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$/i;
+
+async function reinjectVideoTabs() {
+  if (!chrome.scripting || !chrome.tabs) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const tab of tabs) {
+      if (!tab || typeof tab.id !== "number" || !tab.url) continue;
+      let host = "";
+      try {
+        host = new URL(tab.url).hostname.replace(/^www\./i, "");
+      } catch (_err) {
+        continue;
+      }
+      if (!VIDEO_HOST_RE.test(host)) continue;
+      try {
+        await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ["content.css"] });
+      } catch (_cssErr) {
+        // Ignore les onglets protégés
+      }
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+      } catch (_jsErr) {
+        // Ignore les onglets protégés
+      }
+    }
+  } catch (_err) {
+    // ignore
+  }
+}
+
+function setupContextMenuAndDefaults() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_ID,
@@ -122,6 +154,18 @@ chrome.runtime.onInstalled.addListener(() => {
       chrome.storage.local.set({ showFloatingButton: true });
     }
   });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupContextMenuAndDefaults();
+  reinjectVideoTabs();
+  checkBridgeStatus().catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupContextMenuAndDefaults();
+  reinjectVideoTabs();
+  checkBridgeStatus().catch(() => {});
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

@@ -645,16 +645,20 @@ public class NetDropStoragePlugin extends Plugin {
                         req.addOption("--audio-format", "mp3");
                         req.addOption("--audio-quality", "0");
                     } else if ("1080p".equals(effQuality)) {
-                        req.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best");
+                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
+                        req.addOption("-f", "best[height<=1080][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=1080][ext=mp4][vcodec^=avc1]/best[height<=1080][ext=mp4]/best[height<=1080]/best");
                         req.addOption("--merge-output-format", "mp4");
                     } else if ("720p".equals(effQuality)) {
-                        req.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best");
+                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
+                        req.addOption("-f", "best[height<=720][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=720][ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[height<=720]/best");
                         req.addOption("--merge-output-format", "mp4");
                     } else if ("480p".equals(effQuality)) {
-                        req.addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best");
+                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
+                        req.addOption("-f", "best[height<=480][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=480][ext=mp4][vcodec^=avc1]/best[height<=480][ext=mp4]/best[height<=480]/best");
                         req.addOption("--merge-output-format", "mp4");
                     } else {
-                        req.addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best");
+                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
+                        req.addOption("-f", "best[ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best");
                         req.addOption("--merge-output-format", "mp4");
                     }
 
@@ -701,7 +705,8 @@ public class NetDropStoragePlugin extends Plugin {
                                 bestReq.addOption("--no-mtime");
                                 bestReq.addOption("--restrict-filenames");
                                 bestReq.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
-                                bestReq.addOption("-f", "best");
+                                bestReq.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
+                                bestReq.addOption("-f", "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best");
                                 bestReq.addOption("--merge-output-format", "mp4");
                                 if (!ytProfiles[attempt].isEmpty()) {
                                     bestReq.addOption("--extractor-args", "youtube:player_client=" + ytProfiles[attempt]);

@@ -598,7 +598,7 @@ html, body {
   background: var(--accent);
   border-radius: 999px;
   width: 0%;
-  transition: width 0.15s linear;
+  transition: width 0.2s linear;
 }
 .progress-fill.done { background: var(--green); }
 .progress-fill.error { background: var(--red); }

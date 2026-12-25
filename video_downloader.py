@@ -512,6 +512,206 @@ def find_ffmpeg() -> Optional[str]:
     return None
 
 
+def find_ffprobe() -> Optional[str]:
+    """Localise ffprobe à côté de ffmpeg ou dans le PATH."""
+    exe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    ff = find_ffmpeg()
+    if ff:
+        sibling = Path(ff).resolve().parent / exe_name
+        if sibling.is_file():
+            return str(sibling)
+    candidates: list[Path] = [
+        get_tools_dir() / exe_name,
+        Path(sys.executable).resolve().parent / exe_name,
+    ]
+    if sys.platform == "darwin":
+        candidates.extend([
+            Path("/opt/homebrew/bin/ffprobe"),
+            Path("/usr/local/bin/ffprobe"),
+        ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return shutil.which("ffprobe")
+
+
+def probe_media_codecs(file_path: Path) -> dict[str, Any]:
+    """Inspecte les codecs vidéo/audio réels via ffprobe (ou ffmpeg -i en repli)."""
+    result: dict[str, Any] = {
+        "has_video": False,
+        "has_audio": False,
+        "video_codec": "",
+        "pix_fmt": "",
+        "audio_codec": "",
+    }
+    if not file_path.is_file():
+        return result
+
+    ffprobe = find_ffprobe()
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-print_format", "json",
+                    "-show_streams",
+                    str(file_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                **_win_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                for st in data.get("streams") or []:
+                    if not isinstance(st, dict):
+                        continue
+                    ctype = str(st.get("codec_type") or "").lower()
+                    cname = str(st.get("codec_name") or "").lower()
+                    if ctype == "video" and not result["has_video"]:
+                        result["has_video"] = True
+                        result["video_codec"] = cname
+                        result["pix_fmt"] = str(st.get("pix_fmt") or "").lower()
+                    elif ctype == "audio" and not result["has_audio"]:
+                        result["has_audio"] = True
+                        result["audio_codec"] = cname
+                return result
+        except Exception as exc:
+            logger.debug("ffprobe a échoué sur %s : %s", file_path, exc)
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", str(file_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=25,
+                **_win_subprocess_kwargs(),
+            )
+            out = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            mv = re.search(r"Stream\s+#\d+:\d+.*Video:\s*([a-zA-Z0-9_]+)(?:.*?(yuv\w+))?", out)
+            if mv:
+                result["has_video"] = True
+                result["video_codec"] = mv.group(1).lower()
+                if mv.group(2):
+                    result["pix_fmt"] = mv.group(2).lower()
+            ma = re.search(r"Stream\s+#\d+:\d+.*Audio:\s*([a-zA-Z0-9_]+)", out)
+            if ma:
+                result["has_audio"] = True
+                result["audio_codec"] = ma.group(1).lower()
+        except Exception as exc:
+            logger.debug("ffmpeg -i a échoué sur %s : %s", file_path, exc)
+    return result
+
+
+def is_universal_mp4_codecs(info: dict[str, Any]) -> bool:
+    """True si le fichier utilise H.264 (yuv420p) + AAC (ou sans audio)."""
+    if not info.get("has_video"):
+        return False
+    vcodec = str(info.get("video_codec") or "").lower()
+    pix_fmt = str(info.get("pix_fmt") or "").lower()
+    acodec = str(info.get("audio_codec") or "").lower()
+    has_audio = bool(info.get("has_audio"))
+    video_ok = vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p")
+    audio_ok = (not has_audio) or acodec == "aac"
+    return video_ok and audio_ok
+
+
+def ensure_universal_mp4(
+    src_path: Path,
+    stage_dir: Path,
+    emit_status: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Garantit un fichier MP4 universel H.264 (yuv420p) + AAC + faststart."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not src_path.is_file():
+        return src_path
+
+    info = probe_media_codecs(src_path)
+    if not info.get("has_video"):
+        return src_path
+
+    universal = is_universal_mp4_codecs(info)
+    target_mp4 = stage_dir / f"{src_path.stem}.universal.mp4"
+    if target_mp4 == src_path:
+        target_mp4 = stage_dir / f"{src_path.stem}.faststart.mp4"
+
+    if emit_status is not None:
+        emit_status("merging" if universal else "converting")
+
+    if universal:
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_path),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(target_mp4),
+        ]
+    else:
+        logger.info(
+            "Conversion MP4 universelle requise pour %s (video=%s/%s, audio=%s)",
+            src_path.name,
+            info.get("video_codec"),
+            info.get("pix_fmt"),
+            info.get("audio_codec"),
+        )
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_path),
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "veryfast",
+            "-crf", "22",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(target_mp4),
+        ]
+
+    with _suppress_windows_console_popups():
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+            **_win_subprocess_kwargs(),
+        )
+    if proc.returncode != 0 or not target_mp4.is_file() or target_mp4.stat().st_size <= 0:
+        try:
+            target_mp4.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if universal:
+            # Si le simple remux faststart échoue, conserver le fichier H.264/AAC original
+            return src_path
+        err = (proc.stderr or proc.stdout or "Échec conversion ffmpeg H.264/AAC").strip()
+        raise RuntimeError(f"Conversion MP4 universelle échouée : {err}")
+
+    final_same_stem = stage_dir / f"{src_path.stem}.mp4"
+    try:
+        if src_path != final_same_stem and src_path.is_file():
+            src_path.unlink()
+    except OSError:
+        pass
+    try:
+        os.replace(target_mp4, final_same_stem)
+        return final_same_stem
+    except OSError:
+        return target_mp4
+
+
 def _download_file_stream(
     url: str,
     dest_path: Path,
@@ -791,34 +991,50 @@ def _is_likely_direct_binary(url: str) -> bool:
     return ext in DIRECT_BINARY_EXTENSIONS
 
 
+def _build_universal_format_spec(max_height: Optional[int] = None) -> str:
+    if max_height is not None:
+        h = int(max_height)
+        return (
+            f"bestvideo[vcodec^=avc1][height<={h}]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo[vcodec^=avc1][height<={h}]+bestaudio/"
+            f"best[vcodec^=avc1][height<={h}]/"
+            f"best[height<={h}][ext=mp4]/best[ext=mp4]/best"
+        )
+    return (
+        "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+        "bestvideo[vcodec^=avc1]+bestaudio/"
+        "best[vcodec^=avc1]/best[ext=mp4]/best"
+    )
+
+
 def default_quality_options() -> list[dict[str, Any]]:
     """Liste de qualités par défaut avant analyse."""
     return [
         {
             "id": "best",
-            "label": "Meilleure qualité (MP4)",
-            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "label": "Meilleure qualité (MP4 H.264)",
+            "format_spec": _build_universal_format_spec(),
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "1080p",
-            "label": "1080p MP4",
-            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best[ext=mp4]/best",
+            "label": "1080p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(1080),
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "720p",
-            "label": "720p MP4",
-            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best",
+            "label": "720p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(720),
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "480p",
-            "label": "480p MP4",
-            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480][ext=mp4]/best[height<=480]/best[ext=mp4]/best",
+            "label": "480p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(480),
             "is_audio": False,
             "ext": "mp4",
         },
@@ -855,8 +1071,8 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
     options: list[dict[str, Any]] = [
         {
             "id": "best",
-            "label": "Meilleure qualité (MP4)",
-            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "label": "Meilleure qualité (MP4 H.264)",
+            "format_spec": _build_universal_format_spec(),
             "is_audio": False,
             "ext": "mp4",
         }
@@ -865,32 +1081,32 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
     if max_h >= 2160:
         options.append({
             "id": "2160p",
-            "label": "4K (2160p MP4)",
-            "format_spec": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160][ext=mp4]/best[height<=2160]/best[ext=mp4]/best",
+            "label": "4K (2160p MP4 H.264)",
+            "format_spec": _build_universal_format_spec(2160),
             "is_audio": False,
             "ext": "mp4",
         })
     if max_h >= 1080 or not heights:
         options.append({
             "id": "1080p",
-            "label": "1080p MP4",
-            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best[ext=mp4]/best",
+            "label": "1080p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(1080),
             "is_audio": False,
             "ext": "mp4",
         })
     if max_h >= 720 or not heights:
         options.append({
             "id": "720p",
-            "label": "720p MP4",
-            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best",
+            "label": "720p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(720),
             "is_audio": False,
             "ext": "mp4",
         })
     if max_h >= 480:
         options.append({
             "id": "480p",
-            "label": "480p MP4",
-            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480][ext=mp4]/best[height<=480]/best[ext=mp4]/best",
+            "label": "480p MP4 (H.264)",
+            "format_spec": _build_universal_format_spec(480),
             "is_audio": False,
             "ext": "mp4",
         })
@@ -1597,42 +1813,91 @@ class DownloadManager:
                 "Cliquez sur « Installer ffmpeg » puis réessayez."
             )
 
-        format_spec = str(quality.get("format_spec") or "bestvideo+bestaudio/best")
+        format_spec = str(quality.get("format_spec") or _build_universal_format_spec())
         if not is_audio and not ffmpeg_path:
             q_id = str(quality.get("id") or "best")
             max_h_map = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}
             if q_id in max_h_map:
                 mh = max_h_map[q_id]
-                format_spec = f"best[height<={mh}][ext=mp4]/best[height<={mh}]/best[ext=mp4]/best"
+                format_spec = f"best[vcodec^=avc1][height<={mh}]/best[height<={mh}][ext=mp4]/best[height<={mh}]/best[ext=mp4]/best"
             else:
-                format_spec = "best[ext=mp4]/best"
+                format_spec = "best[vcodec^=avc1]/best[ext=mp4]/best"
+
+        stage_dir = dest_dir / f".netdrop_yt_{download_id[:10]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        keep_stage = False
+
+        def _finalize_from_stage(cand_path: Path) -> Path:
+            eff_cand = cand_path
+            if not is_audio:
+                def _emit_post_status(st: str) -> None:
+                    self._emit({
+                        "type": "download_progress",
+                        "download_id": download_id,
+                        "title": display_title,
+                        "url": url,
+                        "status": st,
+                        "progress": 0.96 if st == "converting" else 0.99,
+                        "downloaded_bytes": eff_cand.stat().st_size if eff_cand.is_file() else 0,
+                        "total_bytes": eff_cand.stat().st_size if eff_cand.is_file() else 0,
+                        "speed_mbps": 0.0,
+                        "eta_seconds": None,
+                        "can_resume": False,
+                        "segments": [{
+                            "id": 1,
+                            "downloaded": eff_cand.stat().st_size if eff_cand.is_file() else 0,
+                            "total": max(1, eff_cand.stat().st_size if eff_cand.is_file() else 1),
+                            "status": "Conversion H.264/AAC (ffmpeg)…" if st == "converting" else "Optimisation MP4 (faststart)…",
+                        }],
+                        "saved_path": "",
+                        "error": "",
+                        "mode": "ytdlp",
+                    })
+                eff_cand = ensure_universal_mp4(eff_cand, stage_dir, emit_status=_emit_post_status)
+            desired_name = custom_filename if custom_filename else eff_cand.name
+            if not is_audio:
+                desired_stem = Path(sanitize_filename(desired_name)).stem
+                desired_name = f"{desired_stem}.mp4"
+            else:
+                desired_name = sanitize_filename(desired_name)
+            final_dest = make_unique_path(dest_dir, desired_name)
+            shutil.move(str(eff_cand), str(final_dest))
+            return final_dest
 
         ext_bin = find_external_ytdlp()
         if ext_bin is not None:
-            return self._download_with_external_ytdlp(
-                ext_bin=ext_bin,
-                download_id=download_id,
-                url=url,
-                format_spec=format_spec,
-                is_audio=is_audio,
-                ffmpeg_path=ffmpeg_path,
-                dest_dir=dest_dir,
-                display_title=display_title,
-                cancel_ev=cancel_ev,
-                custom_filename=custom_filename,
-                cookies_mode=cookies_mode,
-                cookies_file=cookies_file,
-                pause_ev=pause_flag,
-                limiter=rate_lim,
-            )
+            try:
+                cand = self._download_with_external_ytdlp(
+                    ext_bin=ext_bin,
+                    download_id=download_id,
+                    url=url,
+                    format_spec=format_spec,
+                    is_audio=is_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    dest_dir=stage_dir,
+                    display_title=display_title,
+                    cancel_ev=cancel_ev,
+                    custom_filename=custom_filename,
+                    cookies_mode=cookies_mode,
+                    cookies_file=cookies_file,
+                    pause_ev=pause_flag,
+                    limiter=rate_lim,
+                )
+                return _finalize_from_stage(cand)
+            except _DownloadPaused:
+                keep_stage = True
+                raise
+            finally:
+                if not keep_stage:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
 
         import yt_dlp
 
         def _build_outtmpl() -> str:
             if custom_filename:
                 stem = Path(sanitize_filename(custom_filename)).stem
-                return str(dest_dir / f"{stem}.%(ext)s")
-            return str(dest_dir / "%(title).140B.%(ext)s")
+                return str(stage_dir / f"{stem}.%(ext)s")
+            return str(stage_dir / "%(title).140B.%(ext)s")
 
         def _run_attempt(
             player_clients: Optional[list[str]],
@@ -1766,6 +2031,7 @@ class DownloadManager:
 
             ydl_opts: dict[str, Any] = {
                 "format": eff_format,
+                "format_sort": ["vcodec:h264", "ext:mp4:m4a", "acodec:m4a"],
                 "outtmpl": _build_outtmpl(),
                 "noplaylist": True,
                 "quiet": True,
@@ -1800,7 +2066,9 @@ class DownloadManager:
             elif ffmpeg_path:
                 ydl_opts["merge_output_format"] = "mp4"
 
-            before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+            before_mtimes = {
+                p: p.stat().st_mtime_ns for p in stage_dir.iterdir() if p.is_file()
+            }
             try:
                 with _suppress_windows_console_popups():
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1809,7 +2077,9 @@ class DownloadManager:
                             raise _DownloadCancelled()
                         if pause_flag.is_set():
                             raise _DownloadPaused()
-                        final_candidate = self._resolve_ytdlp_final_path(info, captured_files, dest_dir, before_files)
+                        final_candidate = self._resolve_ytdlp_final_path(
+                            info, captured_files, stage_dir, set(before_mtimes.keys()), before_mtimes=before_mtimes
+                        )
             except _DownloadCancelled:
                 self._cleanup_ytdlp_partials(partial_files)
                 raise
@@ -1825,49 +2095,65 @@ class DownloadManager:
             list(YOUTUBE_PLAYER_CLIENT_PROFILES) if is_youtube_url(url) else [None]
         )
         last_exc: Optional[Exception] = None
-        for idx, profile in enumerate(profiles):
-            try:
-                return _run_attempt(player_clients=profile)
-            except (_DownloadCancelled, _DownloadPaused):
-                raise
-            except Exception as exc:
-                last_exc = exc
-                eff_ck_mode = (cookies_mode or "none").strip().lower()
-                if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
-                    tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
-                    if tmp_profile is not None:
+        try:
+            for idx, profile in enumerate(profiles):
+                try:
+                    return _finalize_from_stage(_run_attempt(player_clients=profile))
+                except _DownloadPaused:
+                    keep_stage = True
+                    raise
+                except _DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    eff_ck_mode = (cookies_mode or "none").strip().lower()
+                    if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
+                        tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
+                        if tmp_profile is not None:
+                            try:
+                                return _finalize_from_stage(_run_attempt(
+                                    player_clients=profile,
+                                    cookies_profile=str(tmp_profile),
+                                ))
+                            except _DownloadPaused:
+                                keep_stage = True
+                                raise
+                            except _DownloadCancelled:
+                                raise
+                            except Exception as cp_exc:
+                                last_exc = cp_exc
+                            finally:
+                                shutil.rmtree(tmp_profile, ignore_errors=True)
+                    if is_format_unavailable_error(str(exc)) and format_spec != "best":
+                        logger.info("Format indisponible (%s), repli automatique sur format='best'...", format_spec)
                         try:
-                            return _run_attempt(
-                                player_clients=profile,
-                                cookies_profile=str(tmp_profile),
-                            )
-                        except (_DownloadCancelled, _DownloadPaused):
+                            return _finalize_from_stage(_run_attempt(player_clients=profile, fmt_override="best"))
+                        except _DownloadPaused:
+                            keep_stage = True
                             raise
-                        except Exception as cp_exc:
-                            last_exc = cp_exc
-                        finally:
-                            shutil.rmtree(tmp_profile, ignore_errors=True)
-                if is_format_unavailable_error(str(exc)) and format_spec != "best":
-                    logger.info("Format indisponible (%s), repli automatique sur format='best'...", format_spec)
-                    try:
-                        return _run_attempt(player_clients=profile, fmt_override="best")
-                    except (_DownloadCancelled, _DownloadPaused):
-                        raise
-                    except Exception as best_exc:
-                        last_exc = best_exc
-                        if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
-                            continue
-                        raise best_exc
-                if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
-                    logger.info(
-                        "YouTube fallback téléchargement (%s -> %s) suite à : %s",
-                        profile,
-                        profiles[idx + 1],
-                        exc,
-                    )
-                    continue
-                raise
-        raise last_exc or RuntimeError("Échec du téléchargement YouTube.")
+                        except _DownloadCancelled:
+                            raise
+                        except Exception as best_exc:
+                            last_exc = best_exc
+                            if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
+                                continue
+                            raise best_exc
+                    if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
+                        logger.info(
+                            "YouTube fallback téléchargement (%s -> %s) suite à : %s",
+                            profile,
+                            profiles[idx + 1],
+                            exc,
+                        )
+                        continue
+                    raise
+            raise last_exc or RuntimeError("Échec du téléchargement YouTube.")
+        except _DownloadPaused:
+            keep_stage = True
+            raise
+        finally:
+            if not keep_stage:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     def _download_with_external_ytdlp(
         self,
@@ -1913,6 +2199,7 @@ class DownloadManager:
                 "--socket-timeout", "30",
                 "--progress-template",
                 "download:NETDROP_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+                "-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a",
                 "-f", eff_format,
                 "-o", outtmpl,
                 "--print", "after_move:NETDROP_FILE:%(filepath)s",
@@ -2149,25 +2436,62 @@ class DownloadManager:
         captured_files: list[Path],
         dest_dir: Path,
         before_files: set[Path],
+        before_mtimes: Optional[dict[Path, int]] = None,
     ) -> Optional[Path]:
-        for cand in reversed(captured_files):
-            if cand.is_file() and not cand.name.endswith((".part", ".ytdl")):
+        def _valid(cand: Optional[Path]) -> Optional[Path]:
+            if cand is not None and cand.is_file() and cand.stat().st_size > 0 and not cand.name.endswith((".part", ".ytdl")):
                 return cand
+            return None
+
+        for cand in reversed(captured_files):
+            ok = _valid(cand)
+            if ok is not None:
+                return ok
+            ok_mp4 = _valid(cand.with_suffix(".mp4"))
+            if ok_mp4 is not None:
+                return ok_mp4
+
         if isinstance(info, dict):
             req_dl = info.get("requested_downloads") or []
             if req_dl and isinstance(req_dl[0], dict):
                 fp = req_dl[0].get("filepath")
-                if fp and Path(str(fp)).is_file():
-                    return Path(str(fp))
-            fp = info.get("_filename") or info.get("filepath")
-            if fp and Path(str(fp)).is_file():
-                return Path(str(fp))
+                if fp:
+                    p = Path(str(fp))
+                    ok = _valid(p) or _valid(p.with_suffix(".mp4"))
+                    if ok is not None:
+                        return ok
+            for key in ("filepath", "_filename"):
+                fp = info.get(key)
+                if fp:
+                    p = Path(str(fp))
+                    ok = _valid(p) or _valid(p.with_suffix(".mp4"))
+                    if ok is not None:
+                        return ok
+
+        if before_mtimes is not None:
+            changed = [
+                p for p in dest_dir.iterdir()
+                if p.is_file()
+                and p.stat().st_size > 0
+                and not p.name.endswith((".part", ".ytdl"))
+                and (p not in before_mtimes or p.stat().st_mtime_ns != before_mtimes[p])
+            ]
+            if changed:
+                return max(changed, key=lambda x: x.stat().st_mtime_ns)
+
         new_files = [
             p for p in dest_dir.iterdir()
-            if p.is_file() and p not in before_files and not p.name.endswith((".part", ".ytdl"))
+            if p.is_file() and p.stat().st_size > 0 and p not in before_files and not p.name.endswith((".part", ".ytdl"))
         ]
         if new_files:
-            return max(new_files, key=lambda x: x.stat().st_mtime)
+            return max(new_files, key=lambda x: x.stat().st_mtime_ns)
+
+        any_valid = [
+            p for p in dest_dir.iterdir()
+            if p.is_file() and p.stat().st_size > 0 and not p.name.endswith((".part", ".ytdl"))
+        ]
+        if any_valid:
+            return max(any_valid, key=lambda x: x.stat().st_mtime_ns)
         return None
 
     def _cleanup_ytdlp_partials(self, partial_files: set[Path]) -> None:
