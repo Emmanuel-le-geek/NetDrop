@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.9.3";
+  var APP_VERSION = "1.9.4";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -1593,12 +1593,12 @@
         : "";
       card.innerHTML =
         '<div class="transfer-top">' +
-          '<div class="transfer-name">⬇ ' + escapeHtml(item.title || item.url) + "</div>" +
+          '<div class="transfer-name dl-wrap-text">⬇ ' + escapeHtml(item.title || item.url) + "</div>" +
           '<div class="transfer-status">' + escapeHtml(statusLabel) + "</div>" +
         "</div>" +
         '<div class="progress-track"><div class="progress-fill ' + barClass + '" style="width:' + pct + '%"></div></div>' +
         '<div class="transfer-meta">' +
-          '<span>' + escapeHtml(meta) + "</span>" +
+          '<span class="dl-wrap-text dl-meta-text">' + escapeHtml(meta) + "</span>" +
           cancelHtml +
         "</div>";
       dlListEl.appendChild(card);
@@ -1691,6 +1691,10 @@
       window.Capacitor.Plugins &&
       window.Capacitor.Plugins.NetDropStorage;
 
+    var ensurePermPromise = (nativePlugin && typeof nativePlugin.ensureMediaPermissions === "function")
+      ? nativePlugin.ensureMediaPermissions().catch(function () { return { granted: true }; })
+      : Promise.resolve({ granted: true });
+
     // (a) Mode par défaut : téléchargement autonome DIRECTEMENT sur le téléphone (sans PC)
     if (dlMode !== "pc") {
       if (isDirectMediaUrl(url)) {
@@ -1707,7 +1711,9 @@
 
         if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
           if (btnDlStart) btnDlStart.disabled = true;
-          nativePlugin.downloadDirectUrl({ url: url, downloadId: dlId })
+          ensurePermPromise.then(function () {
+            return nativePlugin.downloadDirectUrl({ url: url, downloadId: dlId });
+          })
             .then(function (res) {
               var item = mobileDownloads.get(dlId);
               if (item) {
@@ -1790,7 +1796,9 @@
 
       if (nativePlugin && typeof nativePlugin.downloadPlatformUrl === "function") {
         if (btnDlStart) btnDlStart.disabled = true;
-        nativePlugin.downloadPlatformUrl({ url: url, quality: quality, downloadId: dlId })
+        ensurePermPromise.then(function () {
+          return nativePlugin.downloadPlatformUrl({ url: url, quality: quality, downloadId: dlId });
+        })
           .then(function (res) {
             var item = mobileDownloads.get(dlId);
             if (item) {

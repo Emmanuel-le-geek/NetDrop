@@ -30,7 +30,11 @@ async function checkBridgeStatus() {
   let lastErr = "";
   for (const base of BRIDGE_BASES) {
     try {
-      const resp = await fetchWithTimeout(`${base}/status`, { method: "GET", cache: "no-store" }, 2500);
+      const resp = await fetchWithTimeout(
+        `${base}/status`,
+        { method: "GET", mode: "cors", credentials: "omit", cache: "no-store" },
+        2500
+      );
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status} sur ${base}`;
         continue;
@@ -70,6 +74,8 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
         `${base}/enqueue`,
         {
           method: "POST",
+          mode: "cors",
+          credentials: "omit",
           headers: { "Content-Type": "application/json" },
           body,
           cache: "no-store",
@@ -85,17 +91,21 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
       lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
     }
   }
+  const st = await checkBridgeStatus().catch(() => null);
+  const exactDetail = (st && st.connected)
+    ? `Pont actif mais /enqueue a échoué : ${lastErr}`
+    : (lastErr || (st && st.detail) || "Connexion refusée sur 127.0.0.1:47895");
   if (showNotifOnFail) {
     notifyUser(
-      "NetDrop PC non détecté",
-      "Ouvrez NetDrop sur votre PC pour lancer le téléchargement."
+      "NetDrop PC — Erreur pont local",
+      st && st.connected ? exactDetail : `Ouvrez NetDrop sur votre PC (${exactDetail}).`
     );
   }
   return {
     ok: false,
-    offline: true,
-    error: "Ouvrez NetDrop sur votre PC pour lancer le téléchargement.",
-    detail: lastErr,
+    offline: !(st && st.connected),
+    error: st && st.connected ? "Erreur d'envoi vers NetDrop PC." : "Ouvrez NetDrop sur votre PC pour lancer le téléchargement.",
+    detail: exactDetail,
   };
 }
 

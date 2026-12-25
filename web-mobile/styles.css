@@ -24,12 +24,14 @@ html, body {
   margin: 0;
   padding: 0;
   width: 100%;
+  max-width: 100%;
   height: 100%;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 14px;
   overflow: hidden;
+  overflow-x: hidden;
 }
 
 .app-shell {
@@ -193,6 +195,8 @@ html, body {
 .tab-content {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
+  max-width: 100%;
   padding: 12px;
   -webkit-overflow-scrolling: touch;
 }
@@ -201,6 +205,8 @@ html, body {
   display: none;
   flex-direction: column;
   gap: 12px;
+  max-width: 100%;
+  min-width: 0;
   padding-bottom: 16px;
 }
 
@@ -214,6 +220,10 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 14px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .card-title {
@@ -513,14 +523,56 @@ html, body {
   background: var(--card-alt);
   border: 1px solid var(--border);
   border-radius: 10px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .transfer-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.transfer-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.transfer-status {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--cyan);
+  flex-shrink: 0;
+}
+
+.dl-wrap-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.dl-meta-text {
+  flex: 1 1 auto;
+}
+
+#dl-list, #dl-list * {
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .transfer-title {

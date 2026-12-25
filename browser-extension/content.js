@@ -157,17 +157,24 @@
           const lastErr = chrome.runtime.lastError;
           if (lastErr) {
             const msg = String(lastErr.message || "");
+            if (mainBtn) mainBtn.title = `Erreur extension : ${msg}`;
+            console.warn("[NetDrop] sendMessage error:", msg);
             if (/context invalidated/i.test(msg)) {
               setButtonFeedback("Actualisez la page", "nd-error");
             } else {
-              setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+              setButtonFeedback("Erreur pont local", "nd-error");
             }
             return;
           }
           if (!resp || !resp.ok) {
-            setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+            const detail = (resp && resp.detail) ? String(resp.detail) : "";
+            const label = (resp && resp.offline) ? "Ouvrez NetDrop PC" : "Erreur pont local";
+            if (mainBtn) mainBtn.title = detail ? `NetDrop : ${detail}` : ((resp && resp.error) || label);
+            console.warn("[NetDrop] enqueue failed:", resp);
+            setButtonFeedback(label, "nd-error");
             return;
           }
+          if (mainBtn) mainBtn.title = "Envoyer cette vidéo vers NetDrop PC";
           setButtonFeedback("Envoyé ✓", "nd-sent");
         }
       );

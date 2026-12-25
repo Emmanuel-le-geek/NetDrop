@@ -978,7 +978,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         import time
         status = str(event.get("status") or "")
         now = time.monotonic()
-        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.18:
+        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.05:
             return
         self._last_ui_update = now
         self._last_status = status
@@ -1006,6 +1006,21 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.lbl_resume.configure(text="Oui" if can_resume else "Non", text_color=GREEN if can_resume else ORANGE)
 
         segments = list(event.get("segments") or [])
+        if not segments and status in ("starting", "downloading", "merging", "completed"):
+            if status == "starting":
+                seg_st = "Connexion…"
+            elif status == "merging":
+                seg_st = "Fusion audio/vidéo (ffmpeg)…"
+            elif status == "completed":
+                seg_st = "Terminé"
+            else:
+                seg_st = "Réception des données…"
+            segments = [{
+                "id": 1,
+                "downloaded": downloaded if status != "completed" else max(downloaded, total),
+                "total": max(1, total or downloaded),
+                "status": seg_st,
+            }]
         if segments:
             self._last_segments = segments
             self._draw_segments(segments)

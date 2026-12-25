@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.3"
+APP_VERSION = "1.9.4"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -994,7 +994,7 @@ class DownloadCard(ctk.CTkFrame):
     def update_state(self, event: dict[str, Any]) -> None:
         status = str(event.get("status") or "")
         now = time.monotonic()
-        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.18:
+        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.05:
             return
         self._last_ui_update = now
         self._last_status = status
@@ -1324,19 +1324,14 @@ class NetDropApp(_BaseWindow):
             on_event=self.event_queue.put,
         )
         self.engine.start()
-        self.downloader = DownloadManager(on_event=self.event_queue.put)
+        self.downloader = DownloadManager(on_event=self._on_downloader_event)
         self.downloader.set_cookies_config(
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
         )
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
         bridge_ok = self.browser_bridge.start()
-        if not bridge_ok and hasattr(self, "lbl_bridge_warn"):
-            self.lbl_bridge_warn.configure(
-                text=f"⚠ Pont extension (port 47895) indisponible : {self.browser_bridge.last_error}",
-                text_color=ORANGE,
-            )
-            self.lbl_bridge_warn.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 8))
+        self._refresh_bridge_status_ui(bridge_ok)
 
         # Icône dans la barre des tâches Windows (System Tray)
         self._setup_tray()
@@ -2323,6 +2318,30 @@ class NetDropApp(_BaseWindow):
             )
             self.lbl_network_status.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 14))
 
+        bridge_row = ctk.CTkFrame(net_card, fg_color="transparent")
+        bridge_row.grid(row=9, column=0, sticky="ew", padx=18, pady=(4, 14))
+        bridge_row.grid_columnconfigure(0, weight=1)
+        self.lbl_settings_bridge_status = ctk.CTkLabel(
+            bridge_row,
+            text="Pont extension navigateur (127.0.0.1:47895) : vérification…",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_settings_bridge_status.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            bridge_row,
+            text="Redémarrer le pont",
+            width=150,
+            height=28,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._restart_browser_bridge,
+        ).grid(row=0, column=1, sticky="e", padx=(8, 0))
+
         # Carte Accès distant & Explorateur P2P
         fs_card = ctk.CTkFrame(
             self.settings_scroll,
@@ -3087,6 +3106,49 @@ class NetDropApp(_BaseWindow):
     def _dl_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
         self.downloader.set_rate_limit(download_id, bytes_per_sec)
 
+    def _on_downloader_event(self, event: dict[str, Any]) -> None:
+        """Route immédiatement les événements de téléchargement vers le thread principal Tk."""
+        if self._quitting:
+            return
+        try:
+            self.after(0, lambda ev=dict(event): self._handle_engine_event(ev) if not self._quitting else None)
+        except Exception:
+            try:
+                self.event_queue.put(event)
+            except Exception:
+                pass
+
+    def _refresh_bridge_status_ui(self, bridge_ok: bool) -> None:
+        if bridge_ok:
+            if hasattr(self, "lbl_bridge_warn"):
+                self.lbl_bridge_warn.grid_forget()
+            if hasattr(self, "lbl_settings_bridge_status"):
+                self.lbl_settings_bridge_status.configure(
+                    text=f"● Pont extension navigateur : actif sur http://127.0.0.1:{self.browser_bridge.bound_port}",
+                    text_color=GREEN,
+                )
+        else:
+            err = self.browser_bridge.last_error or "port 47895 déjà utilisé"
+            if hasattr(self, "lbl_bridge_warn"):
+                self.lbl_bridge_warn.configure(
+                    text=f"⚠ Pont extension (port 47895) indisponible : {err}",
+                    text_color=ORANGE,
+                )
+                self.lbl_bridge_warn.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 8))
+            if hasattr(self, "lbl_settings_bridge_status"):
+                self.lbl_settings_bridge_status.configure(
+                    text=f"⚠ Pont extension navigateur (127.0.0.1:47895) indisponible : {err}",
+                    text_color=ORANGE,
+                )
+
+    def _restart_browser_bridge(self) -> None:
+        try:
+            self.browser_bridge.stop()
+        except Exception:
+            pass
+        ok = self.browser_bridge.start()
+        self._refresh_bridge_status_ui(ok)
+
     def _dl_start_clicked(self) -> None:
         url = self.entry_dl_url.get().strip()
         if not url:
@@ -3098,10 +3160,6 @@ class NetDropApp(_BaseWindow):
             return
 
         analysis = self._dl_analysis if (self._dl_analysis and self._dl_analysis.get("url") == url) else None
-        if self.config_data.get("show_download_popups", True):
-            self._open_download_info_dialog(url=url, initial_title=str((analysis or {}).get("title") or ""), analysis=analysis)
-            return
-
         chosen_label = self.var_dl_quality.get()
         quality = self._dl_quality_map.get(chosen_label) or default_quality_options()[0]
         mode = str(analysis.get("mode") if analysis else "ytdlp")
@@ -3117,7 +3175,9 @@ class NetDropApp(_BaseWindow):
                 "content_type": "",
             }
 
-        did = self.downloader.start_download(
+        # Lancement depuis l'interface principale : progression intégrée dans l'onglet Télécharger
+        # (les fenêtres pop-up IDM sont réservées aux requêtes venant de l'extension navigateur).
+        self.downloader.start_download(
             url=url,
             quality=quality,
             dest_dir=dest_dir,
@@ -3125,8 +3185,6 @@ class NetDropApp(_BaseWindow):
             mode=mode,
             direct_info=direct_info,
         )
-        if self.config_data.get("show_download_popups", True):
-            self._open_progress_dialog(did, url, title)
 
     def _dl_cancel(self, download_id: str) -> None:
         self.downloader.cancel_download(download_id)
@@ -4895,9 +4953,11 @@ class NetDropApp(_BaseWindow):
         if etype == "browser_enqueue":
             url = str(event.get("url") or "").strip()
             title = str(event.get("title") or "").strip()
+            source = str(event.get("source") or "browser_ext").strip().lower()
             if not url:
                 return
-            if self.config_data.get("show_download_popups", True):
+            is_browser_source = source in ("browser_ext", "popup", "context_menu")
+            if is_browser_source and self.config_data.get("show_download_popups", True):
                 # Ouvrir UNIQUEMENT la petite pop-up IDM indépendante, sans afficher la grande fenêtre principale
                 self._open_download_info_dialog(url=url, initial_title=title, analysis=None)
             else:

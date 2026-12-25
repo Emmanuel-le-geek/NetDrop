@@ -1,5 +1,6 @@
 package com.netdrop.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -7,6 +8,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -17,12 +19,16 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.WindowManager;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import com.yausername.ffmpeg.FFmpeg;
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLException;
@@ -61,7 +67,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-@CapacitorPlugin(name = "NetDropStorage")
+@CapacitorPlugin(
+    name = "NetDropStorage",
+    permissions = {
+        @Permission(alias = "mediaVideo", strings = { Manifest.permission.READ_MEDIA_VIDEO }),
+        @Permission(alias = "mediaImages", strings = { Manifest.permission.READ_MEDIA_IMAGES }),
+        @Permission(alias = "mediaAudio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
+        @Permission(alias = "legacyStorage", strings = {
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        })
+    }
+)
 public class NetDropStoragePlugin extends Plugin {
 
     private static class OpenHandle {
@@ -319,7 +336,89 @@ public class NetDropStoragePlugin extends Plugin {
             || low.endsWith(".flac") || low.endsWith(".ogg") || low.endsWith(".opus") || low.endsWith(".aac");
     }
 
+    private boolean hasLegacyWritePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return true;
+        }
+        return ContextCompat.checkSelfPermission(
+            getContext(),
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasMediaReadPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return true;
+        }
+        return getPermissionState("mediaVideo") == PermissionState.GRANTED
+            && getPermissionState("mediaImages") == PermissionState.GRANTED
+            && getPermissionState("mediaAudio") == PermissionState.GRANTED;
+    }
+
+    @PluginMethod
+    public void ensureMediaPermissions(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (hasMediaReadPermissions()) {
+                call.resolve(new JSObject().put("granted", true));
+                return;
+            }
+            requestPermissionForAliases(new String[]{"mediaVideo", "mediaImages", "mediaAudio"}, call, "mediaPermissionsCallback");
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (hasLegacyWritePermission()) {
+                call.resolve(new JSObject().put("granted", true));
+                return;
+            }
+            requestPermissionForAlias("legacyStorage", call, "mediaPermissionsCallback");
+            return;
+        }
+        // API 29-32 : MediaStore autorise l'insertion de nos propres fichiers sans permission runtime
+        call.resolve(new JSObject().put("granted", true));
+    }
+
+    @PermissionCallback
+    private void mediaPermissionsCallback(PluginCall call) {
+        if (call == null) {
+            return;
+        }
+        boolean granted = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            ? hasMediaReadPermissions()
+            : hasLegacyWritePermission();
+        JSObject res = new JSObject();
+        res.put("granted", granted);
+        if (!granted) {
+            res.put("message", "Permission de stockage/médias refusée. Autorisez l'accès dans les paramètres Android pour enregistrer dans la Galerie.");
+        }
+        call.resolve(res);
+    }
+
+    private Uri getMediaCollectionUri(String fileName, String mimeType) {
+        if (isVideoFile(fileName, mimeType)) {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        }
+        if (isImageFile(fileName, mimeType)) {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        }
+        if (isAudioFile(fileName, mimeType)) {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        }
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ? MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+    }
+
     private MediaTarget insertMediaStoreForFile(ContentResolver resolver, String fileName, String mimeType) {
+        return insertMediaStoreForFile(resolver, fileName, mimeType, null);
+    }
+
+    private MediaTarget insertMediaStoreForFile(ContentResolver resolver, String fileName, String mimeType, StringBuilder errOut) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return null;
         }
@@ -328,37 +427,44 @@ public class NetDropStoragePlugin extends Plugin {
             ? guessMimeFromName(safeName)
             : mimeType.trim();
 
-        Uri collection;
+        Uri collection = getMediaCollectionUri(safeName, effMime);
+        String baseDir;
         String relDir;
         String displayPrefix;
         if (isVideoFile(safeName, effMime)) {
-            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-            relDir = Environment.DIRECTORY_MOVIES + "/NetDrop";
+            baseDir = Environment.DIRECTORY_MOVIES;
+            relDir = baseDir + "/NetDrop";
             displayPrefix = "Movies/NetDrop/";
         } else if (isImageFile(safeName, effMime)) {
-            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-            relDir = Environment.DIRECTORY_PICTURES + "/NetDrop";
+            baseDir = Environment.DIRECTORY_PICTURES;
+            relDir = baseDir + "/NetDrop";
             displayPrefix = "Pictures/NetDrop/";
         } else if (isAudioFile(safeName, effMime)) {
-            collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-            relDir = Environment.DIRECTORY_MUSIC + "/NetDrop";
+            baseDir = Environment.DIRECTORY_MUSIC;
+            relDir = baseDir + "/NetDrop";
             displayPrefix = "Music/NetDrop/";
         } else {
-            collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-            relDir = Environment.DIRECTORY_DOWNLOADS + "/NetDrop";
+            baseDir = Environment.DIRECTORY_DOWNLOADS;
+            relDir = baseDir + "/NetDrop";
             displayPrefix = "Downloads/NetDrop/";
         }
 
-        Uri uri = tryInsertCollection(resolver, collection, safeName, effMime, relDir);
+        Uri uri = tryInsertCollection(resolver, collection, safeName, effMime, relDir, errOut);
         if (uri != null) {
             return new MediaTarget(uri, displayPrefix + safeName);
         }
-        // Repli vers Downloads/NetDrop ou Downloads
-        Uri dlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, safeName, effMime, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+        // Repli dans la racine publique de la même collection (ex. Movies/)
+        Uri rootColUri = tryInsertCollection(resolver, collection, safeName, effMime, baseDir, errOut);
+        if (rootColUri != null) {
+            return new MediaTarget(rootColUri, baseDir + "/" + safeName);
+        }
+        // Repli public Downloads/NetDrop puis Downloads/
+        Uri dlCollection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        Uri dlUri = tryInsertCollection(resolver, dlCollection, safeName, effMime, Environment.DIRECTORY_DOWNLOADS + "/NetDrop", errOut);
         if (dlUri != null) {
             return new MediaTarget(dlUri, "Downloads/NetDrop/" + safeName);
         }
-        Uri rootDlUri = tryInsertCollection(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, safeName, effMime, Environment.DIRECTORY_DOWNLOADS);
+        Uri rootDlUri = tryInsertCollection(resolver, dlCollection, safeName, effMime, Environment.DIRECTORY_DOWNLOADS, errOut);
         if (rootDlUri != null) {
             return new MediaTarget(rootDlUri, "Downloads/" + safeName);
         }
@@ -366,6 +472,10 @@ public class NetDropStoragePlugin extends Plugin {
     }
 
     private Uri tryInsertCollection(ContentResolver resolver, Uri collection, String fileName, String mimeType, String relativePath) {
+        return tryInsertCollection(resolver, collection, fileName, mimeType, relativePath, null);
+    }
+
+    private Uri tryInsertCollection(ContentResolver resolver, Uri collection, String fileName, String mimeType, String relativePath, StringBuilder errOut) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return null;
         }
@@ -376,12 +486,19 @@ public class NetDropStoragePlugin extends Plugin {
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
             values.put(MediaStore.MediaColumns.IS_PENDING, 1);
             return resolver.insert(collection, values);
-        } catch (Exception ignored) {
+        } catch (Exception exc) {
+            if (errOut != null && errOut.length() == 0) {
+                errOut.append(exc.getMessage() != null ? exc.getMessage() : exc.getClass().getSimpleName());
+            }
             return null;
         }
     }
 
     private void finalizeMediaStore(ContentResolver resolver, Uri uri, String mimeType) {
+        finalizeMediaStore(resolver, uri, mimeType, "");
+    }
+
+    private void finalizeMediaStore(ContentResolver resolver, Uri uri, String mimeType, String displayPath) {
         if (uri == null) {
             return;
         }
@@ -393,18 +510,28 @@ public class NetDropStoragePlugin extends Plugin {
             } catch (Exception ignored) {
             }
         }
-        // Scanner aussi le chemin réel si accessible pour apparition immédiate dans la Galerie / Google Photos
+        String scannedAbs = "";
         try (Cursor c = resolver.query(uri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(MediaStore.MediaColumns.DATA);
                 if (idx >= 0) {
                     String absPath = c.getString(idx);
                     if (absPath != null && !absPath.trim().isEmpty()) {
+                        scannedAbs = absPath;
                         scanFileForGallery(new File(absPath), mimeType);
                     }
                 }
             }
         } catch (Exception ignored) {
+        }
+        if (displayPath != null && !displayPath.trim().isEmpty()) {
+            try {
+                File pubFile = new File(Environment.getExternalStorageDirectory(), displayPath);
+                if (!pubFile.getAbsolutePath().equals(scannedAbs)) {
+                    scanFileForGallery(pubFile, mimeType);
+                }
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -621,37 +748,45 @@ public class NetDropStoragePlugin extends Plugin {
                 String savedPath = "";
                 Uri mediaUri = null;
                 ContentResolver resolver = getContext().getContentResolver();
+                StringBuilder msError = new StringBuilder();
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaTarget target = insertMediaStoreForFile(resolver, finalName, mimeType);
+                    MediaTarget target = insertMediaStoreForFile(resolver, finalName, mimeType, msError);
                     if (target != null) {
                         Uri candidateUri = target.uri;
                         String candidatePath = target.displayPath;
                         try {
                             copyFileToMediaStoreUri(resolver, resultFile, candidateUri);
-                            finalizeMediaStore(resolver, candidateUri, mimeType);
+                            finalizeMediaStore(resolver, candidateUri, mimeType, candidatePath);
                             mediaUri = candidateUri;
                             savedPath = candidatePath;
                         } catch (Exception msErr) {
+                            msError.setLength(0);
+                            msError.append(msErr.getMessage() != null ? msErr.getMessage() : msErr.getClass().getSimpleName());
                             try {
                                 resolver.delete(candidateUri, null, null);
                             } catch (Exception ignored) {
                             }
-                            // Repli MediaStore vers Downloads/NetDrop si Movies/NetDrop a été refusé par le système
+                            // Repli MediaStore public vers Downloads/NetDrop uniquement (jamais Android/data)
+                            Uri dlCol = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
                             Uri dlUri = tryInsertCollection(
                                 resolver,
-                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                dlCol,
                                 finalName,
                                 mimeType,
-                                Environment.DIRECTORY_DOWNLOADS + "/NetDrop"
+                                Environment.DIRECTORY_DOWNLOADS + "/NetDrop",
+                                msError
                             );
                             if (dlUri != null) {
                                 try {
                                     copyFileToMediaStoreUri(resolver, resultFile, dlUri);
-                                    finalizeMediaStore(resolver, dlUri, mimeType);
+                                    String dlPath = "Downloads/NetDrop/" + finalName;
+                                    finalizeMediaStore(resolver, dlUri, mimeType, dlPath);
                                     mediaUri = dlUri;
-                                    savedPath = "Downloads/NetDrop/" + finalName;
+                                    savedPath = dlPath;
                                 } catch (Exception dlErr) {
+                                    msError.setLength(0);
+                                    msError.append(dlErr.getMessage() != null ? dlErr.getMessage() : dlErr.getClass().getSimpleName());
                                     try {
                                         resolver.delete(dlUri, null, null);
                                     } catch (Exception ignored) {
@@ -661,35 +796,26 @@ public class NetDropStoragePlugin extends Plugin {
                             }
                         }
                     }
-                }
-
-                if (mediaUri == null) {
-                    File outDir = null;
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                        File pubDir = getPublicFallbackDirForFile(finalName, mimeType);
-                        if ((pubDir.exists() || pubDir.mkdirs()) && pubDir.canWrite()) {
-                            outDir = pubDir;
-                        }
-                    }
-                    if (outDir == null) {
-                        File extMovies = getContext().getExternalFilesDir(
-                            isVideoFile(finalName, mimeType) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_DOWNLOADS
+                    if (mediaUri == null) {
+                        String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
+                        throw new Exception(
+                            "Impossible d'enregistrer dans la Galerie publique (Movies/NetDrop) : " + detail
+                            + ". Vérifiez les autorisations Fichiers/Médias de NetDrop dans les paramètres Android."
                         );
-                        if (extMovies != null) {
-                            File sub = new File(extMovies, "NetDrop");
-                            if ((sub.exists() || sub.mkdirs()) && sub.canWrite()) {
-                                outDir = sub;
-                            }
-                        }
                     }
-                    if (outDir == null) {
-                        outDir = new File(getContext().getFilesDir(), "downloads");
-                        if (!outDir.exists()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            outDir.mkdirs();
-                        }
+                } else {
+                    if (!hasLegacyWritePermission()) {
+                        throw new Exception(
+                            "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android pour enregistrer dans la Galerie."
+                        );
                     }
-                    File destFile = makeUniqueFile(outDir, finalName);
+                    File pubDir = getPublicFallbackDirForFile(finalName, mimeType);
+                    if ((!pubDir.exists() && !pubDir.mkdirs()) || !pubDir.canWrite()) {
+                        throw new Exception(
+                            "Impossible de créer ou écrire dans le dossier public " + pubDir.getAbsolutePath() + "."
+                        );
+                    }
+                    File destFile = makeUniqueFile(pubDir, finalName);
                     try (InputStream is = new FileInputStream(resultFile);
                          OutputStream os = new FileOutputStream(destFile)) {
                         byte[] buf = new byte[64 * 1024];
@@ -761,8 +887,9 @@ public class NetDropStoragePlugin extends Plugin {
                 }
                 String fileName = extractFilenameFromHeaders(conn.getURL().toString(), conn);
 
+                StringBuilder msError = new StringBuilder();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType);
+                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
                     if (target != null) {
                         mediaUri = target.uri;
                         savedPath = target.displayPath;
@@ -775,14 +902,22 @@ public class NetDropStoragePlugin extends Plugin {
                             mediaUri = null;
                         }
                     }
-                }
-                if (os == null) {
-                    File dir = (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
-                        ? getPublicFallbackDirForFile(fileName, mimeType)
-                        : new File(getContext().getFilesDir(), "downloads");
-                    if (!dir.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        dir.mkdirs();
+                    if (os == null) {
+                        String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
+                        throw new Exception(
+                            "Impossible d'enregistrer dans le stockage public (" + detail
+                            + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
+                        );
+                    }
+                } else {
+                    if (!hasLegacyWritePermission()) {
+                        throw new Exception(
+                            "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
+                        );
+                    }
+                    File dir = getPublicFallbackDirForFile(fileName, mimeType);
+                    if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
+                        throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
                     }
                     fallbackFile = makeUniqueFile(dir, fileName);
                     savedPath = fallbackFile.getAbsolutePath();
@@ -823,7 +958,7 @@ public class NetDropStoragePlugin extends Plugin {
                 os = null;
 
                 if (isMediaStore && mediaUri != null) {
-                    finalizeMediaStore(resolver, mediaUri, mimeType);
+                    finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
                 } else if (fallbackFile != null) {
                     scanFileForGallery(fallbackFile, mimeType);
                 }
@@ -1055,10 +1190,11 @@ public class NetDropStoragePlugin extends Plugin {
 
         String handleId = UUID.randomUUID().toString();
 
-        // Niveau 1 : Android 10+ MediaStore (Movies/NetDrop, Pictures/NetDrop, Music/NetDrop, Downloads/NetDrop)
+        // Android 10+ : écriture stricte dans le stockage public via MediaStore
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContext().getContentResolver();
-            MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType);
+            StringBuilder msError = new StringBuilder();
+            MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
             if (target != null) {
                 Uri uri = target.uri;
                 String savedPath = target.displayPath;
@@ -1076,59 +1212,43 @@ public class NetDropStoragePlugin extends Plugin {
                         return;
                     }
                     resolver.delete(uri, null, null);
-                } catch (Exception ignored) {
+                } catch (Exception exc) {
+                    msError.setLength(0);
+                    msError.append(exc.getMessage() != null ? exc.getMessage() : exc.getClass().getSimpleName());
                     try {
                         resolver.delete(uri, null, null);
                     } catch (Exception ignored2) {
                     }
                 }
             }
+            String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
+            call.reject("Impossible d'écrire dans le stockage public (Galerie/NetDrop) : " + detail);
+            return;
         }
 
-        // Niveau 2 : Android <= 9 dossiers publics (Movies/Pictures/Music/Downloads/NetDrop)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            try {
-                File netdropDir = getPublicFallbackDirForFile(fileName, mimeType);
-                if ((netdropDir.exists() || netdropDir.mkdirs()) && netdropDir.canWrite()) {
-                    File target = makeUniqueFile(netdropDir, fileName);
-                    OutputStream os = new BufferedOutputStream(new FileOutputStream(target), 256 * 1024);
-                    String savedPath = target.getAbsolutePath();
-                    handles.put(handleId, new OpenHandle(os, null, target, savedPath, "downloads", false));
-                    JSObject res = new JSObject();
-                    res.put("handleId", handleId);
-                    res.put("savedPath", savedPath);
-                    res.put("contentUri", "");
-                    res.put("storageTier", "downloads");
-                    call.resolve(res);
-                    return;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-
-        // Niveau 3 : Stockage privé garanti (aucune permission requise, streaming direct disque O(1) RAM)
+        // Android <= 9 : dossiers publics (Movies/Pictures/Music/Downloads/NetDrop)
         try {
-            File baseDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (baseDir == null) {
-                baseDir = getContext().getFilesDir();
+            if (!hasLegacyWritePermission()) {
+                call.reject("Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android.");
+                return;
             }
-            File netdropDir = new File(baseDir, "NetDrop");
-            if (!netdropDir.exists() && !netdropDir.mkdirs()) {
-                netdropDir = getContext().getFilesDir();
+            File netdropDir = getPublicFallbackDirForFile(fileName, mimeType);
+            if ((netdropDir.exists() || netdropDir.mkdirs()) && netdropDir.canWrite()) {
+                File target = makeUniqueFile(netdropDir, fileName);
+                OutputStream os = new BufferedOutputStream(new FileOutputStream(target), 256 * 1024);
+                String savedPath = target.getAbsolutePath();
+                handles.put(handleId, new OpenHandle(os, null, target, savedPath, "downloads", false));
+                JSObject res = new JSObject();
+                res.put("handleId", handleId);
+                res.put("savedPath", savedPath);
+                res.put("contentUri", "");
+                res.put("storageTier", "downloads");
+                call.resolve(res);
+                return;
             }
-            File target = makeUniqueFile(netdropDir, fileName);
-            OutputStream os = new BufferedOutputStream(new FileOutputStream(target), 256 * 1024);
-            String savedPath = target.getAbsolutePath();
-            handles.put(handleId, new OpenHandle(os, null, target, savedPath, "app_data", false));
-
-            JSObject res = new JSObject();
-            res.put("handleId", handleId);
-            res.put("savedPath", savedPath);
-            res.put("contentUri", "");
-            res.put("storageTier", "app_data");
-            call.resolve(res);
+            call.reject("Impossible de créer ou écrire dans le dossier public " + netdropDir.getAbsolutePath() + ".");
         } catch (Exception exc) {
-            call.reject("Erreur d'ouverture stockage disque : " + exc.getMessage(), exc);
+            call.reject("Erreur d'ouverture stockage public : " + exc.getMessage(), exc);
         }
     }
 
@@ -1176,7 +1296,7 @@ public class NetDropStoragePlugin extends Plugin {
                 if (abort) {
                     resolver.delete(handle.mediaUri, null, null);
                 } else {
-                    finalizeMediaStore(resolver, handle.mediaUri, guessMimeFromName(handle.savedPath));
+                    finalizeMediaStore(resolver, handle.mediaUri, guessMimeFromName(handle.savedPath), handle.savedPath);
                 }
             } else if (abort && handle.file != null && handle.file.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -1211,15 +1331,18 @@ public class NetDropStoragePlugin extends Plugin {
                 byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentResolver resolver = getContext().getContentResolver();
-                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType);
+                    StringBuilder msError = new StringBuilder();
+                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
                     if (target != null) {
                         try (OutputStream os = resolver.openOutputStream(target.uri, "w")) {
                             if (os != null) {
                                 os.write(bytes);
                                 os.flush();
+                            } else {
+                                throw new Exception("Flux MediaStore null.");
                             }
                         }
-                        finalizeMediaStore(resolver, target.uri, mimeType);
+                        finalizeMediaStore(resolver, target.uri, mimeType, target.displayPath);
                         JSObject res = new JSObject();
                         res.put("ok", true);
                         res.put("savedPath", target.displayPath);
@@ -1227,16 +1350,25 @@ public class NetDropStoragePlugin extends Plugin {
                         call.resolve(res);
                         return;
                     }
+                    String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
+                    call.reject("Impossible d'enregistrer dans le stockage public : " + detail);
+                    return;
                 }
-                File dlDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                if (dlDir == null) dlDir = getContext().getFilesDir();
-                File netdropDir = new File(dlDir, "NetDrop");
-                if (!netdropDir.exists()) netdropDir.mkdirs();
+                if (!hasLegacyWritePermission()) {
+                    call.reject("Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android.");
+                    return;
+                }
+                File netdropDir = getPublicFallbackDirForFile(fileName, mimeType);
+                if ((!netdropDir.exists() && !netdropDir.mkdirs()) || !netdropDir.canWrite()) {
+                    call.reject("Impossible de créer ou écrire dans " + netdropDir.getAbsolutePath());
+                    return;
+                }
                 File target = makeUniqueFile(netdropDir, fileName);
                 try (OutputStream os = new FileOutputStream(target)) {
                     os.write(bytes);
                     os.flush();
                 }
+                scanFileForGallery(target, mimeType);
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("savedPath", target.getAbsolutePath());
@@ -1257,23 +1389,15 @@ public class NetDropStoragePlugin extends Plugin {
                 return;
             }
 
-            // Copier depuis un fichier privé (app_data) vers MediaStore sur Android 10+
+            // Copier vers MediaStore public sur Android 10+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && savedPath != null && !savedPath.isEmpty()) {
                 File src = new File(savedPath);
                 if (src.exists() && src.isFile()) {
                     ContentResolver resolver = getContext().getContentResolver();
                     MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType);
                     if (target != null) {
-                        try (InputStream is = new FileInputStream(src);
-                             OutputStream os = resolver.openOutputStream(target.uri, "w")) {
-                            byte[] buf = new byte[32768];
-                            int n;
-                            while ((n = is.read(buf)) != -1) {
-                                os.write(buf, 0, n);
-                            }
-                            os.flush();
-                        }
-                        finalizeMediaStore(resolver, target.uri, mimeType);
+                        copyFileToMediaStoreUri(resolver, src, target.uri);
+                        finalizeMediaStore(resolver, target.uri, mimeType, target.displayPath);
                         JSObject res = new JSObject();
                         res.put("ok", true);
                         res.put("savedPath", target.displayPath);

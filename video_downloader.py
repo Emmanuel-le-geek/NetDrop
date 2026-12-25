@@ -71,7 +71,7 @@ YOUTUBE_PLAYER_CLIENT_PROFILES: list[list[str]] = [
     ["web_safari", "web_embedded", "-tv_downgraded"],
     ["android_vr"],
 ]
-PROGRESS_EMIT_INTERVAL = 0.18
+PROGRESS_EMIT_INTERVAL = 0.15
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\u00b7\r\n\t\x00-\x1f]')
@@ -1405,6 +1405,7 @@ class DownloadManager:
         limiter: _SharedRateLimiter,
     ) -> None:
         dest_path = Path(dest_dir).expanduser()
+        run_started_at = time.monotonic()
         try:
             dest_path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -1466,6 +1467,8 @@ class DownloadManager:
             if final_size <= 0:
                 raise RuntimeError("Le fichier téléchargé est vide ou introuvable.")
 
+            elapsed_total = max(0.05, time.monotonic() - run_started_at)
+            avg_speed_mbps = (final_size / (1024.0 * 1024.0)) / elapsed_total
             final_title = saved.name
             self._emit({
                 "type": "download_progress",
@@ -1476,10 +1479,15 @@ class DownloadManager:
                 "progress": 1.0,
                 "downloaded_bytes": final_size,
                 "total_bytes": final_size,
-                "speed_mbps": 0.0,
+                "speed_mbps": avg_speed_mbps,
                 "eta_seconds": 0.0,
                 "can_resume": True,
-                "segments": [],
+                "segments": [{
+                    "id": 1,
+                    "downloaded": final_size,
+                    "total": final_size,
+                    "status": "Terminé",
+                }],
                 "saved_path": str(saved),
                 "error": "",
                 "mode": mode,
@@ -1634,6 +1642,7 @@ class DownloadManager:
             eff_format = fmt_override if fmt_override is not None else format_spec
             last_emit = 0.0
             last_downloaded = 0
+            attempt_started_at = time.monotonic()
             captured_files: list[Path] = []
             partial_files: set[Path] = set()
             current_title = display_title
@@ -1643,7 +1652,7 @@ class DownloadManager:
                 frag_cnt = int(d.get("fragment_count") or 0)
                 if frag_cnt > 0:
                     num = min(4, frag_cnt)
-                    per_slot = max(1, total // num) if total > 0 else 1
+                    per_slot = max(1, (total or downloaded or 1) // num)
                     segs = []
                     for i in range(num):
                         slot_frac = max(0.0, min(1.0, (frag_idx / frag_cnt) * num - i))
@@ -1651,16 +1660,13 @@ class DownloadManager:
                         st = "Terminé" if slot_frac >= 1.0 else ("Réception des données…" if slot_frac > 0 else "En attente…")
                         segs.append({"id": i + 1, "downloaded": slot_done, "total": per_slot, "status": st})
                     return segs
-                num = 4
-                per = max(1, total // num) if total > 0 else max(1, downloaded)
-                segs = []
-                rem = downloaded
-                for i in range(num):
-                    got = min(per, max(0, rem))
-                    rem -= got
-                    st = "Terminé" if (total > 0 and got >= per) else ("Réception des données…" if got > 0 else "Connexion…")
-                    segs.append({"id": i + 1, "downloaded": got, "total": per, "status": st})
-                return segs
+                eff_total = max(1, total or downloaded or 1)
+                return [{
+                    "id": 1,
+                    "downloaded": downloaded,
+                    "total": eff_total,
+                    "status": "Terminé" if (total > 0 and downloaded >= total) else "Réception des données…",
+                }]
 
             def _progress_hook(d: dict[str, Any]) -> None:
                 nonlocal last_emit, last_downloaded, current_title
@@ -1688,13 +1694,28 @@ class DownloadManager:
                     if delta > 0:
                         rate_lim.throttle(delta, cancel_ev, pause_flag)
                     now = time.monotonic()
-                    if now - last_emit < PROGRESS_EMIT_INTERVAL:
+                    if last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
                         return
                     last_emit = now
                     total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                    frag_idx = int(d.get("fragment_index") or 0)
+                    frag_cnt = int(d.get("fragment_count") or 0)
                     speed_bps = float(d.get("speed") or 0.0)
-                    eta = d.get("eta")
-                    frac = (downloaded / total) if total > 0 else 0.0
+                    if speed_bps <= 0.0 and downloaded > 0:
+                        speed_bps = downloaded / max(0.05, now - attempt_started_at)
+                    eta_raw = d.get("eta")
+                    if eta_raw is not None:
+                        eta_val: Optional[float] = float(eta_raw)
+                    elif total > downloaded and speed_bps > 1.0:
+                        eta_val = (total - downloaded) / speed_bps
+                    else:
+                        eta_val = None
+                    if total > 0:
+                        frac = downloaded / total
+                    elif frag_cnt > 0:
+                        frac = frag_idx / frag_cnt
+                    else:
+                        frac = 0.0
                     self._emit({
                         "type": "download_progress",
                         "download_id": download_id,
@@ -1705,7 +1726,7 @@ class DownloadManager:
                         "downloaded_bytes": downloaded,
                         "total_bytes": total,
                         "speed_mbps": speed_bps / (1024 * 1024),
-                        "eta_seconds": float(eta) if eta is not None else None,
+                        "eta_seconds": eta_val,
                         "can_resume": True,
                         "segments": _make_ytdlp_segments(downloaded, total, d),
                         "saved_path": "",
@@ -1724,7 +1745,7 @@ class DownloadManager:
                         "progress": 0.99,
                         "downloaded_bytes": total,
                         "total_bytes": total,
-                        "speed_mbps": 0.0,
+                        "speed_mbps": (total / (1024.0 * 1024.0)) / max(0.05, last_emit - attempt_started_at) if total > 0 else 0.0,
                         "eta_seconds": 0.0,
                         "can_resume": True,
                         "segments": _make_ytdlp_segments(total, total, d),
@@ -1882,6 +1903,7 @@ class DownloadManager:
             eff_format = fmt_override if fmt_override is not None else format_spec
             cmd: list[str] = [
                 str(ext_bin),
+                "--progress",
                 "--newline",
                 "--no-color",
                 "--no-playlist",
@@ -1889,6 +1911,8 @@ class DownloadManager:
                 "--continue",
                 "--concurrent-fragments", "4",
                 "--socket-timeout", "30",
+                "--progress-template",
+                "download:NETDROP_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
                 "-f", eff_format,
                 "-o", outtmpl,
                 "--print", "after_move:NETDROP_FILE:%(filepath)s",
@@ -1912,6 +1936,9 @@ class DownloadManager:
             cmd.append(url)
 
             before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+            cli_started_at = time.monotonic()
+            proc_env = dict(os.environ)
+            proc_env["PYTHONUNBUFFERED"] = "1"
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1919,6 +1946,7 @@ class DownloadManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=proc_env,
                 **_win_subprocess_kwargs(),
             )
             last_emit = 0.0
@@ -1945,6 +1973,52 @@ class DownloadManager:
                         continue
                     if line.startswith("ERROR:"):
                         last_err_line = line[6:].strip()
+                        continue
+
+                    if line.startswith("NETDROP_PROG:"):
+                        now = time.monotonic()
+                        if last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
+                            continue
+                        parts = line.split("NETDROP_PROG:", 1)[1].split("|")
+                        if len(parts) >= 7:
+                            def _to_float(v: str) -> float:
+                                try:
+                                    return float(v) if v not in ("", "NA", "None") else 0.0
+                                except ValueError:
+                                    return 0.0
+                            dl_b = int(_to_float(parts[0]))
+                            tot_b = int(_to_float(parts[1]) or _to_float(parts[2]))
+                            spd_bps = _to_float(parts[3])
+                            if spd_bps <= 0.0 and dl_b > 0:
+                                spd_bps = dl_b / max(0.05, now - cli_started_at)
+                            eta_raw = _to_float(parts[4])
+                            eta_val: Optional[float] = eta_raw if eta_raw > 0 else ((tot_b - dl_b) / spd_bps if (tot_b > dl_b and spd_bps > 1.0) else None)
+                            frag_idx = int(_to_float(parts[5]))
+                            frag_cnt = int(_to_float(parts[6]))
+                            frac = (dl_b / tot_b) if tot_b > 0 else ((frag_idx / frag_cnt) if frag_cnt > 0 else 0.0)
+                            last_emit = now
+                            self._emit({
+                                "type": "download_progress",
+                                "download_id": download_id,
+                                "title": display_title,
+                                "url": url,
+                                "status": "downloading",
+                                "progress": max(0.0, min(1.0, frac)),
+                                "downloaded_bytes": dl_b,
+                                "total_bytes": tot_b,
+                                "speed_mbps": spd_bps / (1024 * 1024),
+                                "eta_seconds": eta_val,
+                                "can_resume": True,
+                                "segments": [{
+                                    "id": 1,
+                                    "downloaded": dl_b,
+                                    "total": max(1, tot_b or dl_b),
+                                    "status": "Réception des données…",
+                                }],
+                                "saved_path": "",
+                                "error": "",
+                                "mode": "ytdlp",
+                            })
                         continue
 
                     if "[Merger]" in line or "[ExtractAudio]" in line:
@@ -2452,7 +2526,8 @@ class BrowserBridgeServer:
             def _send_cors_headers(self) -> None:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+                self.send_header("Access-Control-Max-Age", "86400")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
 
             def _send_json(self, status: int, body: dict[str, Any]) -> None:
@@ -2525,25 +2600,35 @@ class BrowserBridgeServer:
     def start(self) -> bool:
         if self._server is not None:
             return True
+        last_exc: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                self._server = _LocalBridgeHTTPServer((self.host, self.port), self._make_handler())
+                self.bound_port = int(self._server.server_address[1])
+                self.running = True
+                self.last_error = ""
+                self._thread = threading.Thread(
+                    target=self._server.serve_forever,
+                    name="NetDropBrowserBridge",
+                    daemon=True,
+                )
+                self._thread.start()
+                logger.info("Pont HTTP extension navigateur actif sur http://%s:%d", self.host, self.bound_port)
+                return True
+            except OSError as exc:
+                last_exc = exc
+                self._server = None
+                if attempt < 2:
+                    time.sleep(0.25)
+        self.running = False
+        self.last_error = str(last_exc or "Port déjà utilisé")
+        msg = f"[NetDrop] ERREUR pont extension navigateur sur http://{self.host}:{self.port} : {self.last_error}"
+        logger.error(msg)
         try:
-            self._server = _LocalBridgeHTTPServer((self.host, self.port), self._make_handler())
-            self.bound_port = int(self._server.server_address[1])
-            self.running = True
-            self.last_error = ""
-            self._thread = threading.Thread(
-                target=self._server.serve_forever,
-                name="NetDropBrowserBridge",
-                daemon=True,
-            )
-            self._thread.start()
-            logger.info("Pont HTTP extension navigateur actif sur http://%s:%d", self.host, self.bound_port)
-            return True
-        except OSError as exc:
-            self.running = False
-            self.last_error = str(exc)
-            logger.error("Pont HTTP navigateur impossible sur %s:%d (%s)", self.host, self.port, exc)
-            self._server = None
-            return False
+            print(msg, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        return False
 
     def stop(self) -> None:
         self.running = False
