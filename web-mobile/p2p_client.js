@@ -2312,6 +2312,144 @@
     }
   };
 
+  NetDropP2PClient.prototype.sendRemoteDownloadRequest = function (peerId, payload) {
+    var self = this;
+    var targetId = String(peerId || "").trim();
+    var url = String((payload && payload.url) || "").trim();
+    var quality = String((payload && payload.quality) || "best").trim().toLowerCase();
+    var sendBack = !!(payload && payload.sendBack);
+
+    if (!targetId) {
+      return Promise.reject(new Error("Aucun PC cible sélectionné."));
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      return Promise.reject(new Error("URL http:// ou https:// invalide."));
+    }
+    if (!this._ws || this._ws.readyState !== 1) {
+      return Promise.reject(new Error("Serveur non connecté — impossible de joindre le PC."));
+    }
+
+    var transferId = "fs:dl-" + randomHex32();
+    var reqId = "dl-" + randomHex32().slice(0, 12);
+    var pc = this._createPc();
+    var tx = {
+      transferId: transferId,
+      pc: pc,
+      pendingCandidates: [],
+      localCandTypes: [],
+      remoteCandTypes: [],
+      onAnswer: null
+    };
+    this._outgoing.set(transferId, tx);
+
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        finish(false, new Error("Délai dépassé : le PC n'a pas répondu."));
+      }, 25000);
+
+      function finish(ok, value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        self._outgoing.delete(transferId);
+        try {
+          self._closePc(pc);
+        } catch (_e) {}
+        if (ok) resolve(value);
+        else reject(value);
+      }
+
+      var channel = pc.createDataChannel("netdrop-fs", { ordered: true });
+      channel.onopen = function () {
+        try {
+          channel.send(JSON.stringify({
+            type: "dl_video",
+            req_id: reqId,
+            url: url,
+            quality: quality,
+            send_back: sendBack
+          }));
+        } catch (err) {
+          finish(false, err);
+        }
+      };
+      channel.onmessage = function (ev) {
+        if (typeof ev.data !== "string") return;
+        try {
+          var resp = JSON.parse(ev.data);
+          if (resp && resp.type === "fs_response" && (!resp.req_id || resp.req_id === reqId)) {
+            if (resp.ok) finish(true, resp);
+            else finish(false, new Error(resp.error || "Requête refusée par le PC."));
+          }
+        } catch (err) {
+          finish(false, err);
+        }
+      };
+      channel.onerror = function () {
+        finish(false, new Error("Erreur DataChannel vers le PC."));
+      };
+
+      pc.onicecandidate = function (ev) {
+        if (!ev.candidate) return;
+        if (ev.candidate.candidate) {
+          tx.localCandTypes.push(classifyCandidate(ev.candidate.candidate));
+        }
+        self._sendSignaling({
+          type: "ice_candidate",
+          to: targetId,
+          transfer_id: transferId,
+          payload: {
+            candidate: ensureCandidatePrefix(ev.candidate.candidate),
+            sdpMid: ev.candidate.sdpMid,
+            sdpMLineIndex: ev.candidate.sdpMLineIndex
+          }
+        });
+      };
+
+      tx.onAnswer = function (ansMsg) {
+        if (ansMsg && ansMsg.error) {
+          finish(false, new Error(ansMsg.error));
+          return;
+        }
+        var p = ansMsg && ansMsg.payload;
+        if (!p || !p.sdp) {
+          finish(false, new Error("Réponse WebRTC invalide."));
+          return;
+        }
+        pc.setRemoteDescription({ type: p.type || "answer", sdp: p.sdp })
+          .then(function () {
+            self._flushPendingCandidates(pc, tx.pendingCandidates);
+          })
+          .catch(function (err) {
+            finish(false, err);
+          });
+      };
+
+      pc.createOffer()
+        .then(function (offer) {
+          return pc.setLocalDescription(offer);
+        })
+        .then(function () {
+          return self._waitIceGathering(pc, ICE_GATHER_WAIT_MS, tx.localCandTypes);
+        })
+        .then(function () {
+          self._sendSignaling({
+            type: "offer",
+            to: targetId,
+            transfer_id: transferId,
+            payload: {
+              sdp: pc.localDescription.sdp,
+              type: pc.localDescription.type
+            }
+          });
+        })
+        .catch(function (err) {
+          finish(false, err);
+        });
+    });
+  };
+
   if (typeof root !== "undefined") {
     root.NetDropP2PClient = NetDropP2PClient;
     root.NetDropProtocol = {

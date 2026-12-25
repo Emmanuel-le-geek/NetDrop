@@ -80,6 +80,7 @@ jobs:
             --icon assets/netdrop.icns \
             --osx-bundle-identifier com.netdrop.app \
             --add-data "assets:assets" \
+            --add-data "browser-extension:browser-extension" \
             --collect-all customtkinter \
             --collect-all pylibsrtp \
             --collect-binaries av \

@@ -24,6 +24,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     --distpath $DistDir `
     --icon assets/netdrop.ico `
     --add-data "assets;assets" `
+    --add-data "browser-extension;browser-extension" `
     --collect-all customtkinter `
     --collect-all tkinterdnd2 `
     --collect-all pylibsrtp `

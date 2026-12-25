@@ -37,12 +37,16 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,8 +75,276 @@ public class NetDropStoragePlugin extends Plugin {
     }
 
     private final Map<String, OpenHandle> handles = new ConcurrentHashMap<>();
+    private final Map<String, AtomicBoolean> directDownloadCancels = new ConcurrentHashMap<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private static final String IDENTITY_FILENAME = "netdrop_identity.json";
+    private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+", Pattern.CASE_INSENSITIVE);
+    private static volatile String pendingSharedUrl = null;
+    private static volatile NetDropStoragePlugin activeInstance = null;
+
+    @Override
+    public void load() {
+        super.load();
+        activeInstance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    public static String extractFirstUrl(String rawText) {
+        if (rawText == null) {
+            return "";
+        }
+        Matcher m = URL_PATTERN.matcher(rawText.trim());
+        if (m.find()) {
+            String candidate = m.group().trim();
+            // Retirer la ponctuation finale fréquente dans les textes partagés
+            while (!candidate.isEmpty() && ".,);]\"'".indexOf(candidate.charAt(candidate.length() - 1)) >= 0) {
+                candidate = candidate.substring(0, candidate.length() - 1);
+            }
+            return candidate;
+        }
+        return "";
+    }
+
+    public static void handleSharedIntentText(String rawText) {
+        String url = extractFirstUrl(rawText);
+        if (url.isEmpty()) {
+            return;
+        }
+        pendingSharedUrl = url;
+        NetDropStoragePlugin inst = activeInstance;
+        if (inst != null) {
+            JSObject data = new JSObject();
+            data.put("url", url);
+            try {
+                inst.notifyListeners("sharedUrlReceived", data, true);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @PluginMethod
+    public void getPendingSharedUrl(PluginCall call) {
+        String url = pendingSharedUrl;
+        pendingSharedUrl = null;
+        JSObject res = new JSObject();
+        res.put("url", url != null ? url : "");
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void readClipboard(PluginCall call) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            String text = "";
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence seq = clip.getItemAt(0).coerceToText(getContext());
+                    if (seq != null) {
+                        text = seq.toString();
+                    }
+                }
+            }
+            JSObject res = new JSObject();
+            res.put("text", text);
+            call.resolve(res);
+        } catch (Exception exc) {
+            JSObject res = new JSObject();
+            res.put("text", "");
+            call.resolve(res);
+        }
+    }
+
+    private static String extractFilenameFromHeaders(String urlStr, HttpURLConnection conn) {
+        String cd = conn.getHeaderField("Content-Disposition");
+        if (cd != null && !cd.isEmpty()) {
+            Matcher mStar = Pattern.compile("filename\\*\\s*=\\s*[^']*'[^']*'([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE).matcher(cd);
+            if (mStar.find()) {
+                try {
+                    return sanitizeName(URLDecoder.decode(mStar.group(1).trim().replace("\"", ""), "UTF-8"));
+                } catch (Exception ignored) {
+                }
+            }
+            Matcher mStd = Pattern.compile("filename\\s*=\\s*\"([^\"]+)\"|filename\\s*=\\s*([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE).matcher(cd);
+            if (mStd.find()) {
+                String raw = mStd.group(1) != null ? mStd.group(1) : mStd.group(2);
+                if (raw != null && !raw.trim().isEmpty()) {
+                    try {
+                        return sanitizeName(URLDecoder.decode(raw.trim(), "UTF-8"));
+                    } catch (Exception ignored) {
+                        return sanitizeName(raw.trim());
+                    }
+                }
+            }
+        }
+        try {
+            String path = new URL(urlStr).getPath();
+            if (path != null && !path.isEmpty()) {
+                int slash = path.lastIndexOf('/');
+                String base = slash >= 0 ? path.substring(slash + 1) : path;
+                if (!base.trim().isEmpty()) {
+                    return sanitizeName(URLDecoder.decode(base.trim(), "UTF-8"));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "telechargement_" + System.currentTimeMillis() + ".mp4";
+    }
+
+    @PluginMethod
+    public void cancelDirectDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        AtomicBoolean flag = directDownloadCancels.get(downloadId);
+        if (flag != null) {
+            flag.set(true);
+        }
+        call.resolve(new JSObject().put("ok", true));
+    }
+
+    @PluginMethod
+    public void downloadDirectUrl(PluginCall call) {
+        String urlStr = call.getString("url", "");
+        String downloadId = call.getString("downloadId", UUID.randomUUID().toString());
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            call.reject("URL manquante.");
+            return;
+        }
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        directDownloadCancels.put(downloadId, cancelled);
+
+        downloadExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            OutputStream os = null;
+            Uri mediaUri = null;
+            File fallbackFile = null;
+            ContentResolver resolver = getContext().getContentResolver();
+            boolean isMediaStore = false;
+            String savedPath = "";
+            try {
+                conn = openWithRedirects(urlStr.trim(), 6);
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new Exception("Erreur HTTP " + code);
+                }
+                long total = conn.getContentLengthLong();
+                String mimeType = conn.getContentType();
+                if (mimeType == null || mimeType.trim().isEmpty()) {
+                    mimeType = "application/octet-stream";
+                } else if (mimeType.contains(";")) {
+                    mimeType = mimeType.substring(0, mimeType.indexOf(';')).trim();
+                }
+                String fileName = extractFilenameFromHeaders(conn.getURL().toString(), conn);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    mediaUri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+                    savedPath = "Downloads/NetDrop/" + fileName;
+                    if (mediaUri == null) {
+                        mediaUri = tryInsertMediaStore(resolver, fileName, mimeType, Environment.DIRECTORY_DOWNLOADS);
+                        savedPath = "Downloads/" + fileName;
+                    }
+                    if (mediaUri != null) {
+                        OutputStream rawOs = resolver.openOutputStream(mediaUri, "w");
+                        if (rawOs != null) {
+                            os = new BufferedOutputStream(rawOs, 256 * 1024);
+                            isMediaStore = true;
+                        } else {
+                            resolver.delete(mediaUri, null, null);
+                            mediaUri = null;
+                        }
+                    }
+                }
+                if (os == null) {
+                    File dir = new File(getContext().getFilesDir(), "downloads");
+                    if (!dir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                    }
+                    fallbackFile = makeUniqueFile(dir, fileName);
+                    savedPath = fallbackFile.getAbsolutePath();
+                    os = new BufferedOutputStream(new FileOutputStream(fallbackFile), 256 * 1024);
+                }
+
+                long downloaded = 0L;
+                long startedAt = System.currentTimeMillis();
+                long lastEmit = 0L;
+                byte[] buf = new byte[64 * 1024];
+                try (InputStream is = conn.getInputStream()) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        if (cancelled.get()) {
+                            throw new Exception("CANCELLED");
+                        }
+                        os.write(buf, 0, n);
+                        downloaded += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 200) {
+                            lastEmit = now;
+                            double elapsedSec = Math.max(0.001, (now - startedAt) / 1000.0);
+                            double speedMbps = (downloaded / (1024.0 * 1024.0)) / elapsedSec;
+                            int pct = total > 0 ? (int) Math.min(100, Math.round((downloaded * 100.0) / total)) : 0;
+                            JSObject ev = new JSObject();
+                            ev.put("downloadId", downloadId);
+                            ev.put("fileName", fileName);
+                            ev.put("downloaded", downloaded);
+                            ev.put("total", Math.max(0L, total));
+                            ev.put("pct", pct);
+                            ev.put("speedMbps", speedMbps);
+                            notifyListeners("directDownloadProgress", ev);
+                        }
+                    }
+                }
+                os.flush();
+                os.close();
+                os = null;
+
+                if (isMediaStore && mediaUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(mediaUri, cv, null, null);
+                }
+
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("downloadId", downloadId);
+                res.put("fileName", fileName);
+                res.put("savedPath", savedPath);
+                res.put("contentUri", mediaUri != null ? mediaUri.toString() : "");
+                res.put("size", downloaded);
+                res.put("mimeType", mimeType);
+                call.resolve(res);
+            } catch (Exception exc) {
+                if (os != null) {
+                    try { os.close(); } catch (Exception ignored) {}
+                }
+                if (isMediaStore && mediaUri != null) {
+                    try { resolver.delete(mediaUri, null, null); } catch (Exception ignored) {}
+                }
+                if (fallbackFile != null && fallbackFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    fallbackFile.delete();
+                }
+                String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur de téléchargement";
+                if ("CANCELLED".equals(msg)) {
+                    call.reject("Téléchargement annulé.");
+                } else {
+                    call.reject("Échec téléchargement direct : " + msg, exc);
+                }
+            } finally {
+                directDownloadCancels.remove(downloadId);
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
 
     private static String sanitizeName(String raw) {
         if (raw == null || raw.trim().isEmpty()) {

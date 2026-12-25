@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import hashlib
+import http.server
 import json
 import logging
 import os
@@ -1595,3 +1596,148 @@ class DownloadManager:
         except _DownloadCancelled:
             shutil.rmtree(resume_dir, ignore_errors=True)
             raise
+
+
+# ---------------------------------------------------------------------------
+# Pont HTTP local strictement sur 127.0.0.1:47895 pour l'extension navigateur
+# ---------------------------------------------------------------------------
+
+BROWSER_BRIDGE_HOST = "127.0.0.1"
+BROWSER_BRIDGE_PORT = 47895
+
+
+class _LocalBridgeHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # Sous Windows, empêche deux instances de binder le même port
+    allow_reuse_address = sys.platform != "win32"
+
+
+class BrowserBridgeServer:
+    """Mini serveur HTTP local permettant à l'extension navigateur d'envoyer des vidéos à NetDrop PC."""
+
+    def __init__(
+        self,
+        app_version: str,
+        on_enqueue: Callable[[dict[str, Any]], None],
+        host: str = BROWSER_BRIDGE_HOST,
+        port: int = BROWSER_BRIDGE_PORT,
+    ) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("Le pont HTTP navigateur doit écouter STRICTEMENT sur 127.0.0.1.")
+        self.app_version = str(app_version)
+        self._on_enqueue = on_enqueue
+        self.host = host
+        self.port = int(port)
+        self._server: Optional[_LocalBridgeHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.bound_port: int = 0
+
+    def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
+        bridge = self
+
+        class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._send_cors_headers()
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(204)
+                self._send_cors_headers()
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+                if path == "/status":
+                    self._send_json(200, {
+                        "ok": True,
+                        "app": "netdrop",
+                        "version": bridge.app_version,
+                    })
+                    return
+                self._send_json(404, {"ok": False, "error": "Endpoint introuvable."})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+                if path != "/enqueue":
+                    self._send_json(404, {"ok": False, "error": "Endpoint introuvable."})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Content-Length invalide."})
+                    return
+                if length <= 0 or length > 64 * 1024:
+                    self._send_json(400, {"ok": False, "error": "Corps JSON invalide ou trop volumineux."})
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "JSON malformé."})
+                    return
+                url = str(payload.get("url") or "").strip()
+                if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+                    self._send_json(400, {"ok": False, "error": "URL http:// ou https:// requise."})
+                    return
+                title = str(payload.get("title") or "").strip()
+                source = str(payload.get("source") or "browser_ext").strip()
+                try:
+                    bridge._on_enqueue({
+                        "type": "browser_enqueue",
+                        "url": url,
+                        "title": title,
+                        "source": source,
+                    })
+                except Exception as exc:
+                    logger.warning("Erreur callback browser_enqueue: %s", exc)
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "queued": True, "url": url})
+
+        return _BridgeHandler
+
+    def start(self) -> bool:
+        if self._server is not None:
+            return True
+        try:
+            self._server = _LocalBridgeHTTPServer((self.host, self.port), self._make_handler())
+            self.bound_port = int(self._server.server_address[1])
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                name="NetDropBrowserBridge",
+                daemon=True,
+            )
+            self._thread.start()
+            logger.info("Pont HTTP extension navigateur actif sur http://%s:%d", self.host, self.bound_port)
+            return True
+        except OSError as exc:
+            logger.warning("Pont HTTP navigateur impossible sur %s:%d (%s)", self.host, self.port, exc)
+            self._server = None
+            return False
+
+    def stop(self) -> None:
+        srv = self._server
+        self._server = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        self._thread = None

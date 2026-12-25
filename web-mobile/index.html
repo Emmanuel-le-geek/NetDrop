@@ -14,11 +14,11 @@
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-text">
           <div class="brand-title">NetDrop</div>
-          <div class="brand-sub" id="lbl-version">v1.7.0 • P2P WebRTC</div>
+          <div class="brand-sub" id="lbl-version">v1.8.0 • P2P WebRTC</div>
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.7.0 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.8.0 • MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -110,6 +110,51 @@
         </div>
       </section>
 
+      <!-- ONGLET TÉLÉCHARGER -->
+      <section class="tab-panel" id="tab-download">
+        <div class="card">
+          <h2 class="card-title">Télécharger une vidéo ou un fichier</h2>
+          <label class="field-label" for="input-dl-url">Lien vidéo ou fichier direct</label>
+          <div class="input-with-btn">
+            <input type="url" id="input-dl-url" class="input" placeholder="https://youtube.com/..., TikTok, lien .mp4…" autocomplete="off" />
+            <button class="btn btn-secondary btn-sm" id="btn-dl-paste" type="button">Coller</button>
+          </div>
+
+          <label class="field-label" for="select-dl-quality">Qualité / Format</label>
+          <select id="select-dl-quality" class="select-input">
+            <option value="best">Meilleure qualité (MP4)</option>
+            <option value="1080p">1080p MP4</option>
+            <option value="720p">720p MP4</option>
+            <option value="480p">480p MP4</option>
+            <option value="mp3">Audio MP3 (320 kbps)</option>
+          </select>
+
+          <label class="field-label" for="select-dl-pc">PC distant (pour YouTube, TikTok, Instagram…)</label>
+          <select id="select-dl-pc" class="select-input">
+            <option value="">Aucun PC en ligne</option>
+          </select>
+
+          <label class="checkbox-row" for="chk-dl-sendback">
+            <input type="checkbox" id="chk-dl-sendback" checked />
+            <span>Me renvoyer la vidéo sur mon téléphone</span>
+          </label>
+
+          <button class="btn btn-green btn-block" id="btn-dl-start" type="button">
+            ⬇ Télécharger
+          </button>
+          <div class="dl-mode-hint" id="dl-mode-hint">
+            Lien direct (.mp4, .mp3, .pdf…) → enregistré ici dans Downloads/NetDrop. Plateforme vidéo → téléchargé par votre PC NetDrop en ligne.
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 class="card-title">Téléchargements en cours &amp; récents</h2>
+          <div id="dl-list" class="transfers-list">
+            <div class="empty-state">Aucun téléchargement pour le moment.</div>
+          </div>
+        </div>
+      </section>
+
       <!-- ONGLET APPAREILS -->
       <section class="tab-panel" id="tab-devices">
         <div class="card">
@@ -184,11 +229,15 @@
       </section>
     </main>
 
-    <!-- Barre de navigation inférieure (3 onglets) -->
+    <!-- Barre de navigation inférieure (4 onglets) -->
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="tab-send" type="button">
         <span class="tab-icon">📤</span>
         <span>Envoyer</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-download" type="button">
+        <span class="tab-icon">⬇</span>
+        <span>Télécharger</span>
       </button>
       <button class="tab-btn" data-tab="tab-devices" type="button">
         <span class="tab-icon">💻</span>

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.7.0"
+  #define AppVersion "1.8.0"
 #endif
 
 [Setup]
@@ -38,6 +38,7 @@ Name: "autostart"; Description: "Lancer NetDrop automatiquement au démarrage de
 
 [Files]
 Source: "dist\NetDrop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\NetDrop"; Filename: "{app}\NetDrop.exe"

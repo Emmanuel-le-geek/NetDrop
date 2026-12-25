@@ -3440,6 +3440,34 @@ class P2PEngine:
         def _reply(body: dict[str, Any]) -> None:
             self._safe_dc_send(channel, {"type": "fs_response", "req_id": req_id, **body})
 
+        if action == "dl_video":
+            if sender_id not in self._watched_peers:
+                _reply({"ok": False, "error": "Cet appareil n'est pas appairé sur ce PC.", "code": "denied"})
+                return
+            url = str(req.get("url") or "").strip()
+            if not url or not url.lower().startswith(("http://", "https://")):
+                _reply({"ok": False, "error": "URL http:// ou https:// invalide.", "code": "invalid"})
+                return
+            quality = str(req.get("quality") or "best").strip().lower()
+            send_back = bool(req.get("send_back", False))
+            self._emit(
+                {
+                    "type": "remote_dl_request",
+                    "req_id": req_id,
+                    "peer_id": sender_id,
+                    "peer_name": self._peer_names.get(sender_id) or sender_name,
+                    "url": url,
+                    "quality": quality,
+                    "send_back": send_back,
+                }
+            )
+            _reply({
+                "ok": True,
+                "accepted": True,
+                "message": "Téléchargement lancé sur le PC.",
+            })
+            return
+
         deny = self._check_fs_authorized(sender_id, require_delete=(action == "fs_delete"))
         if deny:
             _reply({"ok": False, "error": deny, "code": "denied"})

@@ -55,6 +55,7 @@ from p2p_engine import (
     list_local_drives,
 )
 from video_downloader import (
+    BrowserBridgeServer,
     DownloadManager,
     analyze_url,
     default_quality_options,
@@ -69,7 +70,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -495,6 +496,29 @@ def format_eta(seconds: Optional[float]) -> str:
         return f"{minutes}m {secs:02d}s"
     hours, mins = divmod(minutes, 60)
     return f"{hours}h {mins:02d}m"
+
+
+def get_extension_dir() -> Path:
+    """Localise (ou extrait de façon persistante) le dossier browser-extension/."""
+    import shutil
+
+    # 1) Dossier installé à côté de NetDrop.exe (Inno Setup)
+    exe_ext = Path(sys.executable).resolve().parent / "browser-extension"
+    if (exe_ext / "manifest.json").is_file():
+        return exe_ext
+
+    # 2) Mode développement
+    dev_ext = Path(__file__).resolve().parent / "browser-extension"
+    if (dev_ext / "manifest.json").is_file():
+        return dev_ext
+
+    # 3) Extrait depuis le bundle PyInstaller vers un dossier utilisateur persistant
+    persistent = get_config_path().parent / "browser-extension"
+    bundled = resource_path("browser-extension")
+    if (bundled / "manifest.json").is_file():
+        persistent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(bundled, persistent, dirs_exist_ok=True)
+    return persistent
 
 
 def open_file_default(target_path: str) -> None:
@@ -1173,6 +1197,7 @@ class NetDropApp(_BaseWindow):
         self._dl_analyzing = False
         self._dl_installing_ffmpeg = False
         self._dl_updating_ytdlp = False
+        self._remote_dl_sendback: dict[str, dict[str, str]] = {}
         self.event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._tray_icon: Any = None
         self._quitting = False
@@ -1239,6 +1264,8 @@ class NetDropApp(_BaseWindow):
         )
         self.engine.start()
         self.downloader = DownloadManager(on_event=self.event_queue.put)
+        self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
+        self.browser_bridge.start()
 
         # Icône dans la barre des tâches Windows (System Tray)
         self._setup_tray()
@@ -2414,6 +2441,20 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_update_ytdlp.pack(side="left", padx=(4, 0))
 
+        self.btn_open_extension = ctk.CTkButton(
+            tools_bar,
+            text="Extension navigateur",
+            width=146,
+            height=26,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=self._dl_open_extension_folder,
+        )
+        self.btn_open_extension.pack(side="left", padx=(6, 0))
+
         input_row = ctk.CTkFrame(url_card, fg_color="transparent")
         input_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
@@ -2755,6 +2796,24 @@ class NetDropApp(_BaseWindow):
             return
         self._add_phone_selected_paths([saved_path])
         self.tabs.set("Téléphone")
+
+    def _dl_open_extension_folder(self) -> None:
+        ext_dir = get_extension_dir()
+        if not (ext_dir / "manifest.json").is_file():
+            messagebox.showwarning(
+                "Extension introuvable",
+                f"Le dossier browser-extension est introuvable :\n{ext_dir}",
+            )
+            return
+        open_in_explorer(str(ext_dir))
+        messagebox.showinfo(
+            "Installer l'extension NetDrop (Chrome / Edge / Brave)",
+            "Pour activer le bouton flottant « Télécharger avec NetDrop » sur vos vidéos :\n\n"
+            "1. Ouvrez chrome://extensions (ou edge://extensions / brave://extensions).\n"
+            "2. Activez « Mode développeur » en haut à droite.\n"
+            "3. Cliquez sur « Charger l'extension non empaquetée » et sélectionnez :\n"
+            f"{ext_dir}",
+        )
 
     def _dl_install_ffmpeg_clicked(self) -> None:
         if self._dl_installing_ffmpeg:
@@ -4425,10 +4484,66 @@ class NetDropApp(_BaseWindow):
             return
 
         if etype == "download_completed":
+            did = str(event.get("download_id") or "")
+            saved_path = str(event.get("saved_path") or "")
+            t_name = str(event.get("title") or "Fichier")
+            sz = format_bytes(int(event.get("total_bytes") or 0))
             if self.config_data.get("notifications_enabled", True):
-                t_name = str(event.get("title") or "Fichier")
-                sz = format_bytes(int(event.get("total_bytes") or 0))
                 self._notify(title="NetDrop — Téléchargement terminé", message=f"{t_name} ({sz}) est prêt.")
+            sendback = self._remote_dl_sendback.pop(did, None)
+            if sendback and saved_path and Path(saved_path).is_file():
+                pid = sendback["peer_id"]
+                pname = sendback["peer_name"]
+                try:
+                    self.engine.send_paths([saved_path], [pid], peer_names={pid: pname})
+                    self._notify(
+                        title="NetDrop — Renvoi vers le téléphone",
+                        message=f"{t_name} est en cours d'envoi vers {pname}.",
+                    )
+                except Exception as exc:
+                    logger.warning("Impossible de renvoyer %s vers %s: %s", t_name, pname, exc)
+            return
+
+        if etype == "browser_enqueue":
+            url = str(event.get("url") or "").strip()
+            title = str(event.get("title") or "").strip()
+            if not url:
+                return
+            self._show_window()
+            self.tabs.set("Télécharger")
+            self.entry_dl_url.delete(0, tk.END)
+            self.entry_dl_url.insert(0, url)
+            if title:
+                self.lbl_dl_title.configure(text=title, text_color=TEXT_PRIMARY)
+            self._dl_analyze_clicked()
+            return
+
+        if etype == "remote_dl_request":
+            url = str(event.get("url") or "").strip()
+            quality_id = str(event.get("quality") or "best").strip().lower()
+            send_back = bool(event.get("send_back", False))
+            peer_id = str(event.get("peer_id") or "").strip()
+            peer_name = str(event.get("peer_name") or peer_id).strip()
+            if not url:
+                return
+            q_opts = default_quality_options()
+            chosen_q = next((q for q in q_opts if q["id"] == quality_id), q_opts[0])
+            dest_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
+            did = self.downloader.start_download(
+                url=url,
+                quality=chosen_q,
+                dest_dir=dest_dir,
+                title=f"[{peer_name}] {url}",
+                mode="ytdlp",
+            )
+            if send_back and peer_id:
+                self._remote_dl_sendback[did] = {"peer_id": peer_id, "peer_name": peer_name}
+            self.tabs.set("Télécharger")
+            if self.config_data.get("notifications_enabled", True):
+                self._notify(
+                    title="NetDrop — Téléchargement distant",
+                    message=f"{peer_name} a demandé le téléchargement d'une vidéo ({chosen_q['label']}).",
+                )
             return
 
         if etype == "ytdlp_version_info":
@@ -5419,6 +5534,10 @@ class NetDropApp(_BaseWindow):
             self.downloader.shutdown()
         except Exception:
             pass
+        try:
+            self.browser_bridge.stop()
+        except Exception:
+            pass
         os._exit(0)
 
     def _open_update_download(self) -> None:
@@ -5531,6 +5650,10 @@ class NetDropApp(_BaseWindow):
             pass
         try:
             self.downloader.shutdown()
+        except Exception:
+            pass
+        try:
+            self.browser_bridge.stop()
         except Exception:
             pass
         if self._tray_icon is not None:
