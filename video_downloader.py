@@ -169,8 +169,13 @@ def is_youtube_bot_error(err: str) -> bool:
     )
 
 
+def is_format_unavailable_error(err: str) -> bool:
+    low = (err or "").lower()
+    return "requested format is not available" in low or "format is not available" in low
+
+
 def is_youtube_retryable_error(err: str) -> bool:
-    return is_youtube_bot_error(err) or is_youtube_reload_error(err)
+    return is_youtube_bot_error(err) or is_youtube_reload_error(err) or is_format_unavailable_error(err)
 
 
 def is_cookie_db_locked_error(err: str) -> bool:
@@ -707,28 +712,28 @@ def default_quality_options() -> list[dict[str, Any]]:
         {
             "id": "best",
             "label": "Meilleure qualité (MP4)",
-            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "1080p",
             "label": "1080p MP4",
-            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "720p",
             "label": "720p MP4",
-            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         },
         {
             "id": "480p",
             "label": "480p MP4",
-            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480][ext=mp4]/best[height<=480]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         },
@@ -766,7 +771,7 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "id": "best",
             "label": "Meilleure qualité (MP4)",
-            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "format_spec": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         }
@@ -776,7 +781,7 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
         options.append({
             "id": "2160p",
             "label": "4K (2160p MP4)",
-            "format_spec": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+            "format_spec": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160][ext=mp4]/best[height<=2160]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         })
@@ -784,7 +789,7 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
         options.append({
             "id": "1080p",
             "label": "1080p MP4",
-            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "format_spec": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         })
@@ -792,7 +797,7 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
         options.append({
             "id": "720p",
             "label": "720p MP4",
-            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "format_spec": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         })
@@ -800,7 +805,7 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
         options.append({
             "id": "480p",
             "label": "480p MP4",
-            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "format_spec": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480][ext=mp4]/best[height<=480]/best[ext=mp4]/best",
             "is_audio": False,
             "ext": "mp4",
         })
@@ -1490,7 +1495,8 @@ class DownloadManager:
                 return str(dest_dir / f"{stem}.%(ext)s")
             return str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_attempt(player_clients: Optional[list[str]]) -> Path:
+        def _run_attempt(player_clients: Optional[list[str]], fmt_override: Optional[str] = None) -> Path:
+            eff_format = fmt_override if fmt_override is not None else format_spec
             last_emit = 0.0
             last_downloaded = 0
             captured_files: list[Path] = []
@@ -1603,7 +1609,7 @@ class DownloadManager:
                             captured_files.append(Path(str(fp)))
 
             ydl_opts: dict[str, Any] = {
-                "format": format_spec,
+                "format": eff_format,
                 "outtmpl": _build_outtmpl(),
                 "noplaylist": True,
                 "quiet": True,
@@ -1666,6 +1672,17 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 last_exc = exc
+                if is_format_unavailable_error(str(exc)) and format_spec != "best":
+                    logger.info("Format indisponible (%s), repli automatique sur format='best'...", format_spec)
+                    try:
+                        return _run_attempt(player_clients=profile, fmt_override="best")
+                    except (_DownloadCancelled, _DownloadPaused):
+                        raise
+                    except Exception as best_exc:
+                        last_exc = best_exc
+                        if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
+                            continue
+                        raise best_exc
                 if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
                     logger.info(
                         "YouTube fallback téléchargement (%s -> %s) suite à : %s",
@@ -1703,7 +1720,8 @@ class DownloadManager:
         else:
             outtmpl = str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_cli(player_clients: Optional[list[str]]) -> Path:
+        def _run_cli(player_clients: Optional[list[str]], fmt_override: Optional[str] = None) -> Path:
+            eff_format = fmt_override if fmt_override is not None else format_spec
             cmd: list[str] = [
                 str(ext_bin),
                 "--newline",
@@ -1713,7 +1731,7 @@ class DownloadManager:
                 "--continue",
                 "--concurrent-fragments", "4",
                 "--socket-timeout", "30",
-                "-f", format_spec,
+                "-f", eff_format,
                 "-o", outtmpl,
                 "--print", "after_move:NETDROP_FILE:%(filepath)s",
             ]
@@ -1859,6 +1877,16 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 last_exc = exc
+                if is_format_unavailable_error(str(exc)) and format_spec != "best":
+                    try:
+                        return _run_cli(player_clients=profile, fmt_override="best")
+                    except (_DownloadCancelled, _DownloadPaused):
+                        raise
+                    except Exception as best_exc:
+                        last_exc = best_exc
+                        if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
+                            continue
+                        raise best_exc
                 if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
                     continue
                 raise
@@ -2234,6 +2262,8 @@ class BrowserBridgeServer:
         self._server: Optional[_LocalBridgeHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.bound_port: int = 0
+        self.running: bool = False
+        self.last_error: str = ""
 
     def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
         bridge = self
@@ -2253,12 +2283,15 @@ class BrowserBridgeServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
                 self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(raw)
 
             def do_OPTIONS(self) -> None:  # noqa: N802
                 self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self._send_cors_headers()
                 self.end_headers()
 
@@ -2318,6 +2351,8 @@ class BrowserBridgeServer:
         try:
             self._server = _LocalBridgeHTTPServer((self.host, self.port), self._make_handler())
             self.bound_port = int(self._server.server_address[1])
+            self.running = True
+            self.last_error = ""
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
                 name="NetDropBrowserBridge",
@@ -2327,11 +2362,14 @@ class BrowserBridgeServer:
             logger.info("Pont HTTP extension navigateur actif sur http://%s:%d", self.host, self.bound_port)
             return True
         except OSError as exc:
-            logger.warning("Pont HTTP navigateur impossible sur %s:%d (%s)", self.host, self.port, exc)
+            self.running = False
+            self.last_error = str(exc)
+            logger.error("Pont HTTP navigateur impossible sur %s:%d (%s)", self.host, self.port, exc)
             self._server = None
             return False
 
     def stop(self) -> None:
+        self.running = False
         srv = self._server
         self._server = None
         if srv is not None:

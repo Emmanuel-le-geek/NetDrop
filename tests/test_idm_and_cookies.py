@@ -137,7 +137,12 @@ def test_youtube_cookies_and_bot_errors() -> None:
         ["web_safari", "web_embedded", "-tv_downgraded"],
         ["android_vr"],
     ], f"Séquence fallback inattendue: {seen_profiles}"
-    print("[PASS] YouTube cookies, DB lock message & 3-tier player_client fallback OK")
+
+    # Vérifier le repli format='best' sur 'Requested format is not available'
+    fmt_err = "ERROR: [youtube] xyz: Requested format is not available. Use --list-formats for a list of available formats"
+    assert vd.is_format_unavailable_error(fmt_err) is True
+    assert vd.is_youtube_retryable_error(fmt_err) is True
+    print("[PASS] YouTube cookies, DB lock message, format='best' & 3-tier player_client fallback OK")
 
 
 def test_pause_resume_queue_segments_and_limiter() -> None:

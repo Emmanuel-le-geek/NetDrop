@@ -154,15 +154,30 @@
           notifyOnFail: true,
         },
         (resp) => {
-          if (chrome.runtime.lastError || !resp || !resp.ok) {
+          const lastErr = chrome.runtime.lastError;
+          if (lastErr) {
+            const msg = String(lastErr.message || "");
+            if (/context invalidated/i.test(msg)) {
+              setButtonFeedback("Actualisez la page", "nd-error");
+            } else {
+              setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+            }
+            return;
+          }
+          if (!resp || !resp.ok) {
             setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
             return;
           }
           setButtonFeedback("Envoyé ✓", "nd-sent");
         }
       );
-    } catch (_err) {
-      setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+    } catch (err) {
+      const msg = String((err && err.message) || err || "");
+      if (/context invalidated/i.test(msg)) {
+        setButtonFeedback("Actualisez la page", "nd-error");
+      } else {
+        setButtonFeedback("Ouvrez NetDrop PC", "nd-error");
+      }
     }
   }
 

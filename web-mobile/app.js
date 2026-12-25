@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.9.1";
+  var APP_VERSION = "1.9.2";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -1732,7 +1732,7 @@
                 saveReceivedMeta(receivedItems);
                 renderReceived();
               }
-              showToast("Enregistré dans Téléchargements/NetDrop ✓");
+              showToast("Vidéo/fichier enregistré dans la Galerie / NetDrop ✓");
             })
             .catch(function (err) {
               var item = mobileDownloads.get(dlId);
@@ -1815,7 +1815,7 @@
               saveReceivedMeta(receivedItems);
               renderReceived();
             }
-            showToast("Vidéo enregistrée dans Downloads/NetDrop ✓");
+            showToast("Vidéo enregistrée dans Movies/NetDrop (Galerie) ✓");
           })
           .catch(function (err) {
             var item = mobileDownloads.get(dlId);

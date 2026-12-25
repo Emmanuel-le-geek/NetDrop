@@ -1,6 +1,6 @@
 "use strict";
 
-const BRIDGE_BASE = "http://127.0.0.1:47895";
+const BRIDGE_BASES = ["http://127.0.0.1:47895", "http://localhost:47895"];
 const MENU_ID = "netdrop-download-media";
 
 function notifyUser(title, message) {
@@ -27,59 +27,76 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
 }
 
 async function checkBridgeStatus() {
-  try {
-    const resp = await fetchWithTimeout(`${BRIDGE_BASE}/status`, { method: "GET" }, 2000);
-    if (!resp.ok) {
-      return { ok: false, connected: false, version: "" };
+  let lastErr = "";
+  for (const base of BRIDGE_BASES) {
+    try {
+      const resp = await fetchWithTimeout(`${base}/status`, { method: "GET", cache: "no-store" }, 2500);
+      if (!resp.ok) {
+        lastErr = `HTTP ${resp.status} sur ${base}`;
+        continue;
+      }
+      const data = await resp.json();
+      if (data && data.ok) {
+        return {
+          ok: true,
+          connected: true,
+          version: String(data.version || ""),
+          base,
+          detail: "",
+        };
+      }
+      lastErr = `Réponse inattendue de ${base}`;
+    } catch (err) {
+      lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
     }
-    const data = await resp.json();
-    return {
-      ok: Boolean(data && data.ok),
-      connected: Boolean(data && data.ok),
-      version: String((data && data.version) || ""),
-    };
-  } catch (_err) {
-    return { ok: false, connected: false, version: "" };
   }
+  return { ok: false, connected: false, version: "", base: "", detail: lastErr };
 }
 
 async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFail = true) {
   const cleanUrl = String(url || "").trim();
   if (!/^https?:\/\//i.test(cleanUrl)) {
-    return { ok: false, error: "URL invalide (http:// ou https:// requis)." };
+    return { ok: false, error: "URL invalide (http:// ou https:// requis).", detail: "URL non http/https" };
   }
-  try {
-    const resp = await fetchWithTimeout(
-      `${BRIDGE_BASE}/enqueue`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: cleanUrl,
-          title: String(title || "").trim(),
-          source: String(source || "browser_ext"),
-        }),
-      },
-      4000
-    );
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) {
-      return { ok: false, error: data.error || `Erreur HTTP ${resp.status}` };
-    }
-    return { ok: true, queued: true, url: cleanUrl };
-  } catch (_err) {
-    if (showNotifOnFail) {
-      notifyUser(
-        "NetDrop PC non détecté",
-        "Ouvrez NetDrop sur votre PC pour lancer le téléchargement."
+  let lastErr = "";
+  const body = JSON.stringify({
+    url: cleanUrl,
+    title: String(title || "").trim(),
+    source: String(source || "browser_ext"),
+  });
+  for (const base of BRIDGE_BASES) {
+    try {
+      const resp = await fetchWithTimeout(
+        `${base}/enqueue`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          cache: "no-store",
+        },
+        4500
       );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok) {
+        return { ok: true, queued: true, url: cleanUrl, base };
+      }
+      lastErr = data.error || `HTTP ${resp.status} sur ${base}`;
+    } catch (err) {
+      lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
     }
-    return {
-      ok: false,
-      offline: true,
-      error: "Ouvrez NetDrop sur votre PC pour lancer le téléchargement.",
-    };
   }
+  if (showNotifOnFail) {
+    notifyUser(
+      "NetDrop PC non détecté",
+      "Ouvrez NetDrop sur votre PC pour lancer le téléchargement."
+    );
+  }
+  return {
+    ok: false,
+    offline: true,
+    error: "Ouvrez NetDrop sur votre PC pour lancer le téléchargement.",
+    detail: lastErr,
+  };
 }
 
 chrome.runtime.onInstalled.addListener(() => {

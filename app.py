@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1330,7 +1330,13 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_file") or ""),
         )
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
-        self.browser_bridge.start()
+        bridge_ok = self.browser_bridge.start()
+        if not bridge_ok and hasattr(self, "lbl_bridge_warn"):
+            self.lbl_bridge_warn.configure(
+                text=f"⚠ Pont extension (port 47895) indisponible : {self.browser_bridge.last_error}",
+                text_color=ORANGE,
+            )
+            self.lbl_bridge_warn.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 8))
 
         # Icône dans la barre des tâches Windows (System Tray)
         self._setup_tray()
@@ -2579,6 +2585,14 @@ class NetDropApp(_BaseWindow):
             command=self._dl_toggle_popups,
         )
         self.chk_show_dl_popups.grid(row=0, column=3, sticky="e")
+
+        self.lbl_bridge_warn = ctk.CTkLabel(
+            url_card,
+            text="",
+            font=ctk.CTkFont(size=10),
+            text_color=ORANGE,
+            anchor="w",
+        )
 
         input_row = ctk.CTkFrame(url_card, fg_color="transparent")
         input_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
