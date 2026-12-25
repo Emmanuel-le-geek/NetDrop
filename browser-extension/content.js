@@ -176,8 +176,8 @@
               setButtonFeedback("Actualisez la page", "nd-error");
               return;
             }
-            if (retryCount < 1 && /could not establish connection|receiving end does not exist|message port closed/i.test(msg)) {
-              setTimeout(() => sendCurrentVideo(retryCount + 1), 250);
+            if (retryCount < 2 && /could not establish connection|receiving end does not exist|message port closed/i.test(msg)) {
+              setTimeout(() => sendCurrentVideo(retryCount + 1), 400);
               return;
             }
             if (mainBtn) mainBtn.title = `Erreur extension : ${msg}`;
@@ -187,7 +187,11 @@
           }
           if (!resp || !resp.ok) {
             const detail = (resp && resp.detail) ? String(resp.detail) : "";
-            const label = (resp && resp.offline) ? "Ouvrez NetDrop PC" : "Erreur pont local";
+            if (retryCount < 1 && !(resp && resp.offline)) {
+              setTimeout(() => sendCurrentVideo(retryCount + 1), 400);
+              return;
+            }
+            const label = (resp && resp.offline) ? "Ouvrez NetDrop PC" : "Réessayez";
             if (mainBtn) mainBtn.title = detail ? `NetDrop : ${detail}` : ((resp && resp.error) || label);
             console.warn("[NetDrop] enqueue failed:", resp);
             setButtonFeedback(label, "nd-error");

@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -50,9 +51,113 @@ DIRECT_BINARY_EXTENSIONS = {
 }
 
 MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
-MAX_CONNECTIONS = 6
+MAX_CONNECTIONS = 8
 PROGRESS_THROTTLE_SECONDS = 0.2
-HTTP_CHUNK_SIZE = 256 * 1024  # 256 KiB
+HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
+DISK_WRITE_BUFFER_SIZE = 1024 * 1024  # 1 MiB
+YTDLP_HTTP_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MiB
+
+_route_cache_lock = threading.Lock()
+_route_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def diagnose_network_route(host: str = "www.youtube.com", port: int = 443, force_refresh: bool = False) -> dict[str, Any]:
+    """Micro-diagnostic IPv4 vs IPv6 (mis en cache 5 min) pour choisir la route la plus rapide."""
+    now = time.monotonic()
+    with _route_cache_lock:
+        if not force_refresh and _route_cache["data"] is not None and (now - _route_cache["ts"]) < 300.0:
+            return dict(_route_cache["data"])
+
+    def _tcp_probe(family: int) -> Optional[float]:
+        t0 = time.monotonic()
+        try:
+            infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            if not infos:
+                return None
+            sock = socket.create_connection(infos[0][4][:2], timeout=2.0)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            sock.close()
+            return round(dt_ms, 1)
+        except OSError:
+            return None
+
+    v4_ms = _tcp_probe(socket.AF_INET)
+    v6_ms = _tcp_probe(socket.AF_INET6)
+
+    if v4_ms is not None and (v6_ms is None or v4_ms <= v6_ms * 1.15):
+        family = "ipv4"
+        source_address = "0.0.0.0"
+        best_ms = v4_ms
+    elif v6_ms is not None:
+        family = "ipv6"
+        source_address = "::"
+        best_ms = v6_ms
+    else:
+        family = "ipv4"
+        source_address = "0.0.0.0"
+        best_ms = None
+
+    if best_ms is None or best_ms > 450:
+        rec_conns = 4
+    elif best_ms <= 160:
+        rec_conns = 8
+    else:
+        rec_conns = 6
+
+    result = {
+        "family": family,
+        "source_address": source_address,
+        "ipv4_ms": v4_ms,
+        "ipv6_ms": v6_ms,
+        "recommended_connections": rec_conns,
+    }
+    with _route_cache_lock:
+        _route_cache["ts"] = now
+        _route_cache["data"] = dict(result)
+    logger.info(
+        "Diagnostic réseau : route=%s (source=%s, IPv4=%s ms, IPv6=%s ms, conns=%d)",
+        family,
+        source_address,
+        v4_ms,
+        v6_ms,
+        rec_conns,
+    )
+    return result
+
+
+def _probe_stream_speed(
+    url: str,
+    headers: Optional[dict[str, str]] = None,
+    probe_bytes: int = 256 * 1024,
+    timeout: float = 4.5,
+) -> dict[str, Any]:
+    """Vérifie qu'un flux HTTPS répond HTTP 206 sans 403 et mesure son débit initial."""
+    req_hdrs = dict(headers or {})
+    req_hdrs.setdefault("User-Agent", USER_AGENT)
+    req_hdrs["Range"] = f"bytes=0-{max(1024, probe_bytes) - 1}"
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(url, headers=req_hdrs, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", resp.getcode()))
+            data = resp.read(probe_bytes)
+            dt = max(0.005, time.monotonic() - t0)
+            mbps = (len(data) / (1024.0 * 1024.0)) / dt
+            return {
+                "ok": status in (200, 206) and len(data) > 0,
+                "status": status,
+                "bytes": len(data),
+                "speed_mbps": round(mbps, 2),
+                "error": "",
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": getattr(exc, "code", 0),
+            "bytes": 0,
+            "speed_mbps": 0.0,
+            "error": str(exc),
+        }
 
 # URLs de téléchargement officiel des outils
 FFMPEG_WIN_URLS = [
@@ -1472,6 +1577,7 @@ class DownloadManager:
         self._specs: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._last_progress_snap: dict[str, dict[str, Any]] = {}
+        self._route_info: dict[str, dict[str, Any]] = {}
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
         self._cookies_file: str = ""
@@ -1776,6 +1882,8 @@ class DownloadManager:
             if final_size <= 0:
                 raise RuntimeError("Le fichier téléchargé est vide ou introuvable.")
 
+            with self._lock:
+                rinfo = dict(self._route_info.pop(download_id, {}))
             elapsed_total = max(0.05, time.monotonic() - run_started_at)
             avg_speed_mbps = (final_size / (1024.0 * 1024.0)) / elapsed_total
             final_title = saved.name
@@ -1798,6 +1906,7 @@ class DownloadManager:
                     "status": "Terminé",
                 }],
                 "saved_path": str(saved),
+                "route_info": rinfo,
                 "error": "",
                 "mode": mode,
             })
@@ -1807,6 +1916,8 @@ class DownloadManager:
                 "title": final_title,
                 "saved_path": str(saved),
                 "total_bytes": final_size,
+                "speed_mbps": avg_speed_mbps,
+                "route_info": rinfo,
                 "mode": mode,
             })
             self._cleanup_task(download_id, keep_spec=False)
@@ -1904,6 +2015,437 @@ class DownloadManager:
                 self._last_progress_snap.pop(download_id, None)
 
     # ------------------------------------------------------------------
+    # Voie rapide multi-connexions adaptative (4 à 8 segments, 8->4->2->1)
+    # ------------------------------------------------------------------
+
+    def _download_url_adaptive_segments(
+        self,
+        download_id: str,
+        url: str,
+        out_path: Path,
+        resume_dir: Path,
+        title: str,
+        total_bytes: int,
+        headers: Optional[dict[str, str]],
+        max_connections: int,
+        cancel_ev: threading.Event,
+        pause_ev: threading.Event,
+        limiter: _SharedRateLimiter,
+        progress_offset: int = 0,
+        combined_total: int = 0,
+    ) -> tuple[Path, int]:
+        """Télécharge un flux HTTP(S) Range en 4–8 segments avec repli adaptatif (8->4->2->1) sur 403/erreur."""
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        eff_hdrs = dict(headers or {})
+        eff_hdrs.setdefault("User-Agent", USER_AGENT)
+
+        if total_bytes <= 0:
+            probe = _probe_stream_speed(url, eff_hdrs, probe_bytes=16 * 1024, timeout=6.0)
+            if not probe.get("ok"):
+                raise RuntimeError(probe.get("error") or f"Flux inaccessible (HTTP {probe.get('status')})")
+            try:
+                req_h = urllib.request.Request(url, headers=eff_hdrs, method="HEAD")
+                with urllib.request.urlopen(req_h, timeout=8) as r:
+                    total_bytes = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                total_bytes = 0
+        if total_bytes <= 0:
+            raise RuntimeError("Taille totale du flux inconnue pour la segmentation Range.")
+
+        if total_bytes >= 250 * 1024 * 1024:
+            target_segs = 8
+        elif total_bytes >= 100 * 1024 * 1024:
+            target_segs = 6
+        else:
+            target_segs = 4
+        num_segs = max(2, min(target_segs, max(1, int(max_connections))))
+        if total_bytes < 2 * 1024 * 1024:
+            num_segs = 1
+
+        seg_size = total_bytes // num_segs
+        segments: list[tuple[int, int, int]] = []
+        for idx in range(num_segs):
+            s = idx * seg_size
+            e = (total_bytes - 1) if idx == num_segs - 1 else (s + seg_size - 1)
+            segments.append((idx, s, e))
+
+        seg_done = [0] * num_segs
+        seg_total = [e - s + 1 for _, s, e in segments]
+        seg_status = ["Connexion…"] * num_segs
+        initial_done = 0
+        for idx, s, e in segments:
+            pf = resume_dir / f"part.{idx}"
+            expected = e - s + 1
+            if pf.is_file():
+                sz = pf.stat().st_size
+                if sz > expected:
+                    pf.unlink(missing_ok=True)
+                else:
+                    seg_done[idx] = sz
+                    initial_done += sz
+                    if sz >= expected:
+                        seg_status[idx] = "Terminé"
+
+        lock = threading.Lock()
+        downloaded_bytes = initial_done
+        last_emit = 0.0
+        started_at = time.monotonic()
+        eff_combined_total = combined_total if combined_total > 0 else total_bytes
+
+        def _report(force: bool = False, status: str = "downloading") -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if not force and last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
+                return
+            last_emit = now
+            with lock:
+                done_now = downloaded_bytes
+                snap = [
+                    {
+                        "id": idx + 1,
+                        "downloaded": seg_done[idx],
+                        "total": seg_total[idx],
+                        "status": seg_status[idx],
+                    }
+                    for idx in range(num_segs)
+                ]
+            elapsed = max(0.05, now - started_at)
+            session_bytes = max(0, done_now - initial_done)
+            speed_bps = session_bytes / elapsed
+            disp_done = progress_offset + done_now
+            remaining = max(0, eff_combined_total - disp_done)
+            eta = (remaining / speed_bps) if speed_bps > 1.0 else None
+            frac = (disp_done / eff_combined_total) if eff_combined_total > 0 else 0.0
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": title,
+                "url": url,
+                "status": status,
+                "progress": max(0.0, min(0.99, frac)),
+                "downloaded_bytes": disp_done,
+                "total_bytes": eff_combined_total,
+                "speed_mbps": speed_bps / (1024.0 * 1024.0),
+                "eta_seconds": eta,
+                "can_resume": True,
+                "segments": snap,
+                "saved_path": "",
+                "error": "",
+                "mode": "direct_multi",
+            })
+
+        def _fetch_one(idx: int, s: int, e: int) -> None:
+            nonlocal downloaded_bytes
+            pf = resume_dir / f"part.{idx}"
+            expected = e - s + 1
+            existing = pf.stat().st_size if pf.is_file() else 0
+            if existing >= expected:
+                with lock:
+                    seg_status[idx] = "Terminé"
+                return
+            req_start = s + existing
+            hdrs = dict(eff_hdrs)
+            hdrs["Range"] = f"bytes={req_start}-{e}"
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            mode_open = "ab" if existing > 0 else "wb"
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                code = int(getattr(resp, "status", resp.getcode()))
+                if code not in (200, 206):
+                    raise RuntimeError(f"HTTP Error {code}")
+                if code == 200 and req_start > 0:
+                    raise RuntimeError("Le serveur a ignoré l'en-tête Range.")
+                with lock:
+                    seg_status[idx] = "Réception des données…"
+                with open(pf, mode_open, buffering=DISK_WRITE_BUFFER_SIZE) as f:
+                    while True:
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set():
+                            with lock:
+                                seg_status[idx] = "En pause"
+                            raise _DownloadPaused()
+                        chunk = resp.read(HTTP_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        limiter.throttle(len(chunk), cancel_ev, pause_ev)
+                        f.write(chunk)
+                        with lock:
+                            seg_done[idx] += len(chunk)
+                            downloaded_bytes += len(chunk)
+                        _report(force=False)
+                with lock:
+                    seg_status[idx] = "Terminé"
+
+        worker_tiers = [w for w in (num_segs, 4, 2, 1) if w <= num_segs]
+        dedup_tiers: list[int] = []
+        for w in worker_tiers:
+            if w not in dedup_tiers:
+                dedup_tiers.append(w)
+
+        _report(force=True, status="downloading")
+        last_err: Optional[Exception] = None
+        final_workers_used = num_segs
+        for pass_idx in range(10):
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+            if pause_ev.is_set():
+                raise _DownloadPaused()
+
+            pending = [
+                (idx, s, e) for idx, s, e in segments
+                if not ((resume_dir / f"part.{idx}").is_file() and (resume_dir / f"part.{idx}").stat().st_size >= (e - s + 1))
+            ]
+            if not pending:
+                break
+
+            cur_workers = dedup_tiers[min(pass_idx, len(dedup_tiers) - 1)]
+            final_workers_used = cur_workers
+            pass_err: Optional[Exception] = None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=cur_workers) as pool:
+                futs = [pool.submit(_fetch_one, idx, s, e) for idx, s, e in pending]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        fut.result()
+                    except (_DownloadCancelled, _DownloadPaused):
+                        raise
+                    except Exception as exc:
+                        pass_err = exc
+                        last_err = exc
+                        if is_http_403_error(str(exc)):
+                            break
+            if pass_err is None:
+                continue
+            # Conserver les octets déjà écrits et réduire le parallélisme avant reprise
+            next_w = dedup_tiers[min(pass_idx + 1, len(dedup_tiers) - 1)]
+            logger.warning(
+                "Erreur segment (%s) — reprise adaptative %d -> %d connexion(s) (essai %d/10)",
+                pass_err,
+                cur_workers,
+                next_w,
+                pass_idx + 1,
+            )
+            time.sleep(min(2.0, 0.35 * (pass_idx + 1)))
+
+        # Vérifier l'intégralité de tous les segments
+        for idx, s, e in segments:
+            pf = resume_dir / f"part.{idx}"
+            expected = e - s + 1
+            if not pf.is_file() or pf.stat().st_size != expected:
+                raise last_err or RuntimeError(f"Segment {idx + 1} incomplet après 10 tentatives.")
+
+        tmp_out = out_path.with_suffix(out_path.suffix + ".ndtmp")
+        with open(tmp_out, "wb", buffering=DISK_WRITE_BUFFER_SIZE) as out:
+            for idx, _, _ in segments:
+                pf = resume_dir / f"part.{idx}"
+                with open(pf, "rb", buffering=DISK_WRITE_BUFFER_SIZE) as src:
+                    shutil.copyfileobj(src, out, length=DISK_WRITE_BUFFER_SIZE)
+        os.replace(tmp_out, out_path)
+        shutil.rmtree(resume_dir, ignore_errors=True)
+        return out_path, final_workers_used
+
+    def _try_fast_youtube_direct_download(
+        self,
+        download_id: str,
+        url: str,
+        quality: dict[str, Any],
+        stage_dir: Path,
+        display_title: str,
+        custom_filename: str,
+        cookies_mode: str,
+        cookies_file: str,
+        ffmpeg_path: str,
+        route: dict[str, Any],
+        cancel_ev: threading.Event,
+        pause_ev: threading.Event,
+        limiter: _SharedRateLimiter,
+    ) -> Optional[Path]:
+        """Extrait les flux HTTPS avc1+mp4a et les télécharge en multi-connexions adaptatif + fusion ffmpeg."""
+        import yt_dlp
+
+        q_id = str(quality.get("id") or "best")
+        max_h_map = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}
+        max_h = max_h_map.get(q_id)
+
+        info = None
+        chosen_profile: Optional[list[str]] = None
+        for profile in YOUTUBE_PLAYER_CLIENT_PROFILES:
+            opts: dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "skip_download": True,
+                "source_address": route.get("source_address", "0.0.0.0"),
+                "socket_timeout": 20,
+            }
+            _apply_cookies_to_ydl_opts(opts, cookies_mode, cookies_file, player_clients=profile)
+            try:
+                with _suppress_windows_console_popups():
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        cand = ydl.extract_info(url, download=False)
+                if isinstance(cand, dict) and cand.get("formats"):
+                    info = cand
+                    chosen_profile = profile
+                    break
+            except Exception as exc:
+                logger.debug("Fast-path info %s échoué: %s", profile, exc)
+                if is_http_403_error(str(exc)):
+                    _clear_ytdlp_cache()
+        if not info:
+            return None
+
+        formats = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+        v_cands = [
+            f for f in formats
+            if f.get("protocol") == "https"
+            and (f.get("vcodec") or "").startswith("avc1")
+            and f.get("url")
+            and (f.get("filesize") or f.get("filesize_approx") or 0) > 2 * 1024 * 1024
+            and (max_h is None or (f.get("height") or 0) <= max_h)
+        ]
+        a_cands = [
+            f for f in formats
+            if f.get("protocol") == "https"
+            and f.get("vcodec") == "none"
+            and (f.get("acodec") or "").startswith("mp4a")
+            and f.get("url")
+        ]
+        if not v_cands or not a_cands:
+            return None
+
+        # Préférer la plus haute résolution avc1 HTTPS correspondant à la qualité demandée
+        v_cands.sort(key=lambda x: (int(x.get("height") or 0), float(x.get("fps") or 0), float(x.get("tbr") or 0)), reverse=True)
+        a_cands.sort(key=lambda x: (float(x.get("abr") or x.get("tbr") or 0)), reverse=True)
+        best_a = a_cands[0]
+
+        best_v = None
+        best_probe: Optional[dict[str, Any]] = None
+        for cand_v in v_cands[:3]:
+            probe = _probe_stream_speed(str(cand_v["url"]), cand_v.get("http_headers"))
+            if probe.get("ok"):
+                best_v = cand_v
+                best_probe = probe
+                break
+        if best_v is None or best_probe is None:
+            return None
+
+        v_size = int(best_v.get("filesize") or best_v.get("filesize_approx") or 0)
+        a_size = int(best_a.get("filesize") or best_a.get("filesize_approx") or 0)
+        combined = v_size + a_size
+        raw_title = str(info.get("title") or display_title or "video")
+        clean_title = custom_filename or f"{sanitize_filename(raw_title)}.mp4"
+        max_conns = int(route.get("recommended_connections") or 6)
+
+        v_out = stage_dir / "fast_video.mp4"
+        a_out = stage_dir / "fast_audio.m4a"
+        v_res = stage_dir / ".segs_v"
+        a_res = stage_dir / ".segs_a"
+
+        logger.info(
+            "Fast HTTPS multi-conn activé : route=%s, client=%s, video=%s (%sp, %.1f Mo, sonde %.2f Mo/s), audio=%s, max_conns=%d",
+            route.get("family"),
+            chosen_profile,
+            best_v.get("format_id"),
+            best_v.get("height"),
+            v_size / (1024 * 1024),
+            best_probe.get("speed_mbps", 0.0),
+            best_a.get("format_id"),
+            max_conns,
+        )
+
+        _, v_workers = self._download_url_adaptive_segments(
+            download_id=download_id,
+            url=str(best_v["url"]),
+            out_path=v_out,
+            resume_dir=v_res,
+            title=clean_title,
+            total_bytes=v_size,
+            headers=best_v.get("http_headers"),
+            max_connections=max_conns,
+            cancel_ev=cancel_ev,
+            pause_ev=pause_ev,
+            limiter=limiter,
+            progress_offset=0,
+            combined_total=combined,
+        )
+        _, a_workers = self._download_url_adaptive_segments(
+            download_id=download_id,
+            url=str(best_a["url"]),
+            out_path=a_out,
+            resume_dir=a_res,
+            title=clean_title,
+            total_bytes=a_size,
+            headers=best_a.get("http_headers"),
+            max_connections=min(4, max_conns),
+            cancel_ev=cancel_ev,
+            pause_ev=pause_ev,
+            limiter=limiter,
+            progress_offset=v_out.stat().st_size if v_out.is_file() else v_size,
+            combined_total=combined,
+        )
+
+        with self._lock:
+            self._route_info[download_id] = {
+                **route,
+                "protocol": "https_adaptive",
+                "player_client": chosen_profile,
+                "video_format": str(best_v.get("format_id")),
+                "video_height": int(best_v.get("height") or 0),
+                "audio_format": str(best_a.get("format_id")),
+                "connections": v_workers,
+                "audio_connections": a_workers,
+                "probe_speed_mbps": best_probe.get("speed_mbps", 0.0),
+            }
+
+        self._emit({
+            "type": "download_progress",
+            "download_id": download_id,
+            "title": clean_title,
+            "url": url,
+            "status": "merging",
+            "progress": 0.99,
+            "downloaded_bytes": combined,
+            "total_bytes": combined,
+            "speed_mbps": 0.0,
+            "eta_seconds": 0.0,
+            "can_resume": False,
+            "segments": [{
+                "id": 1,
+                "downloaded": combined,
+                "total": max(1, combined),
+                "status": "Fusion audio/vidéo (ffmpeg)…",
+            }],
+            "saved_path": "",
+            "error": "",
+            "mode": "direct_multi",
+        })
+
+        stem = Path(sanitize_filename(clean_title)).stem
+        merged_mp4 = stage_dir / f"{stem}.mp4"
+        cmd = [
+            ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(v_out),
+            "-i", str(a_out),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(merged_mp4),
+        ]
+        with _suppress_windows_console_popups():
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                **_win_subprocess_kwargs(),
+            )
+        if proc.returncode != 0 or not merged_mp4.is_file() or merged_mp4.stat().st_size <= 0:
+            raise RuntimeError(f"Fusion ffmpeg échouée: {proc.stderr or proc.stdout}")
+        v_out.unlink(missing_ok=True)
+        a_out.unlink(missing_ok=True)
+        return merged_mp4
+
+    # ------------------------------------------------------------------
     # Téléchargement via yt-dlp (librairie embarquée ou binaire externe)
     # ------------------------------------------------------------------
 
@@ -1945,6 +2487,9 @@ class DownloadManager:
         stage_dir = dest_dir / f".netdrop_yt_{download_id[:10]}"
         stage_dir.mkdir(parents=True, exist_ok=True)
         keep_stage = False
+        route = diagnose_network_route()
+        with self._lock:
+            self._route_info[download_id] = dict(route)
 
         def _finalize_from_stage(cand_path: Path) -> Path:
             eff_cand = cand_path
@@ -1982,6 +2527,38 @@ class DownloadManager:
             final_dest = make_unique_path(dest_dir, desired_name)
             shutil.move(str(eff_cand), str(final_dest))
             return final_dest
+
+        # Voie rapide : pour les vidéos avec ffmpeg, extraire les flux HTTPS directs (avc1 + mp4a)
+        # et les télécharger en multi-connexions adaptatif (4 à 8 segments, repli 4 -> 2 -> 1 sur 403)
+        if not is_audio and ffmpeg_path and is_youtube_url(url):
+            try:
+                fast_cand = self._try_fast_youtube_direct_download(
+                    download_id=download_id,
+                    url=url,
+                    quality=quality,
+                    stage_dir=stage_dir,
+                    display_title=display_title,
+                    custom_filename=custom_filename,
+                    cookies_mode=cookies_mode,
+                    cookies_file=cookies_file,
+                    ffmpeg_path=ffmpeg_path,
+                    route=route,
+                    cancel_ev=cancel_ev,
+                    pause_ev=pause_flag,
+                    limiter=rate_lim,
+                )
+                if fast_cand is not None and fast_cand.is_file():
+                    res_path = _finalize_from_stage(fast_cand)
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    return res_path
+            except (_DownloadCancelled, _DownloadPaused) as ctrl:
+                if isinstance(ctrl, _DownloadPaused):
+                    keep_stage = True
+                else:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+            except Exception as fast_exc:
+                logger.info("Voie rapide multi-connexions ignorée, bascule yt-dlp : %s", fast_exc)
 
         ext_bin = find_external_ytdlp()
         if ext_bin is not None:
@@ -2151,7 +2728,7 @@ class DownloadManager:
 
             ydl_opts: dict[str, Any] = {
                 "format": eff_format,
-                "format_sort": ["vcodec:h264", "ext:mp4:m4a", "acodec:m4a"],
+                "format_sort": ["vcodec:h264", "proto:https", "ext:mp4:m4a", "acodec:m4a"],
                 "outtmpl": _build_outtmpl(),
                 "noplaylist": True,
                 "quiet": True,
@@ -2159,6 +2736,9 @@ class DownloadManager:
                 "nocolor": True,
                 "continuedl": not clear_cache,
                 "concurrent_fragment_downloads": 1,
+                "http_chunk_size": YTDLP_HTTP_CHUNK_SIZE,
+                "buffersize": DISK_WRITE_BUFFER_SIZE,
+                "source_address": route.get("source_address", "0.0.0.0"),
                 "socket_timeout": 30,
                 "retries": 10,
                 "fragment_retries": 10,
@@ -2350,7 +2930,10 @@ class DownloadManager:
                 "--socket-timeout", "30",
                 "--progress-template",
                 "download:NETDROP_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
-                "-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a",
+                "-S", "vcodec:h264,proto:https,ext:mp4:m4a,acodec:m4a",
+                "--http-chunk-size", str(YTDLP_HTTP_CHUNK_SIZE),
+                "--buffer-size", str(DISK_WRITE_BUFFER_SIZE),
+                "--force-ipv4",
                 "-f", eff_format,
                 "-o", outtmpl,
                 "--print", "after_move:NETDROP_FILE:%(filepath)s",
@@ -2842,7 +3425,7 @@ class DownloadManager:
                     raise RuntimeError("Le serveur a ignoré l'en-tête Range lors de la reprise.")
                 with downloaded_lock:
                     seg_status[idx] = "Réception des données…"
-                with open(part_file, mode_open) as f:
+                with open(part_file, mode_open, buffering=DISK_WRITE_BUFFER_SIZE) as f:
                     while True:
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
@@ -2927,7 +3510,7 @@ class DownloadManager:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 if total_bytes <= 0:
                     total_bytes = int(resp.headers.get("Content-Length") or 0)
-                with open(part_file, "wb") as f:
+                with open(part_file, "wb", buffering=DISK_WRITE_BUFFER_SIZE) as f:
                     while True:
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
@@ -2987,8 +3570,7 @@ BROWSER_BRIDGE_PORT = 47895
 
 class _LocalBridgeHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
-    # Sous Windows, empêche deux instances de binder le même port
-    allow_reuse_address = sys.platform != "win32"
+    allow_reuse_address = True
 
 
 class BrowserBridgeServer:
@@ -3098,7 +3680,7 @@ class BrowserBridgeServer:
         if self._server is not None:
             return True
         last_exc: Optional[OSError] = None
-        for attempt in range(3):
+        for attempt in range(8):
             try:
                 self._server = _LocalBridgeHTTPServer((self.host, self.port), self._make_handler())
                 self.bound_port = int(self._server.server_address[1])
@@ -3110,13 +3692,14 @@ class BrowserBridgeServer:
                     daemon=True,
                 )
                 self._thread.start()
-                logger.info("Pont HTTP extension navigateur actif sur http://%s:%d", self.host, self.bound_port)
+                ok_msg = f"[NetDrop] Pont HTTP local http://{self.host}:{self.bound_port} OK"
+                logger.info(ok_msg)
                 return True
             except OSError as exc:
                 last_exc = exc
                 self._server = None
-                if attempt < 2:
-                    time.sleep(0.25)
+                if attempt < 7:
+                    time.sleep(0.4)
         self.running = False
         self.last_error = str(last_exc or "Port déjà utilisé")
         msg = f"[NetDrop] ERREUR pont extension navigateur sur http://{self.host}:{self.port} : {self.last_error}"

@@ -26,33 +26,40 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
   }
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function checkBridgeStatus() {
   let lastErr = "";
-  for (const base of BRIDGE_BASES) {
-    try {
-      const resp = await fetchWithTimeout(
-        `${base}/status`,
-        { method: "GET", mode: "cors", credentials: "omit", cache: "no-store" },
-        3500
-      );
-      if (!resp.ok) {
-        lastErr = `HTTP ${resp.status} sur ${base}`;
-        continue;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const base of BRIDGE_BASES) {
+      try {
+        const resp = await fetchWithTimeout(
+          `${base}/status`,
+          { method: "GET", mode: "cors", credentials: "omit", cache: "no-store" },
+          3500
+        );
+        if (!resp.ok) {
+          lastErr = `HTTP ${resp.status} sur ${base}`;
+          continue;
+        }
+        const data = await resp.json();
+        if (data && data.ok) {
+          return {
+            ok: true,
+            connected: true,
+            version: String(data.version || ""),
+            base,
+            detail: "",
+          };
+        }
+        lastErr = `Réponse inattendue de ${base}`;
+      } catch (err) {
+        lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
       }
-      const data = await resp.json();
-      if (data && data.ok) {
-        return {
-          ok: true,
-          connected: true,
-          version: String(data.version || ""),
-          base,
-          detail: "",
-        };
-      }
-      lastErr = `Réponse inattendue de ${base}`;
-    } catch (err) {
-      lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
     }
+    if (attempt === 0) await sleepMs(500);
   }
   return { ok: false, connected: false, version: "", base: "", detail: lastErr };
 }
@@ -68,28 +75,31 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
     title: String(title || "").trim(),
     source: String(source || "browser_ext"),
   });
-  for (const base of BRIDGE_BASES) {
-    try {
-      const resp = await fetchWithTimeout(
-        `${base}/enqueue`,
-        {
-          method: "POST",
-          mode: "cors",
-          credentials: "omit",
-          headers: { "Content-Type": "application/json" },
-          body,
-          cache: "no-store",
-        },
-        4500
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.ok) {
-        return { ok: true, queued: true, url: cleanUrl, base };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const base of BRIDGE_BASES) {
+      try {
+        const resp = await fetchWithTimeout(
+          `${base}/enqueue`,
+          {
+            method: "POST",
+            mode: "cors",
+            credentials: "omit",
+            headers: { "Content-Type": "application/json" },
+            body,
+            cache: "no-store",
+          },
+          4500
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok) {
+          return { ok: true, queued: true, url: cleanUrl, base };
+        }
+        lastErr = data.error || `HTTP ${resp.status} sur ${base}`;
+      } catch (err) {
+        lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
       }
-      lastErr = data.error || `HTTP ${resp.status} sur ${base}`;
-    } catch (err) {
-      lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
     }
+    if (attempt === 0) await sleepMs(500);
   }
   const st = await checkBridgeStatus().catch(() => null);
   const exactDetail = (st && st.connected)

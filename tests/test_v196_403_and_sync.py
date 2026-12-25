@@ -73,6 +73,7 @@ def test_http_403_retry_cache_clear_and_options() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         mgr = vd.DownloadManager(on_event=events.append)
         with mock.patch.object(vd, "find_external_ytdlp", return_value=None), \
+             mock.patch.object(mgr, "_try_fast_youtube_direct_download", return_value=None), \
              mock.patch.object(vd, "_clear_ytdlp_cache", side_effect=lambda *a, **k: cache_clears.append(1)), \
              mock.patch.object(vd, "ensure_universal_mp4", side_effect=lambda src, st, emit_status=None: src), \
              mock.patch.dict(sys.modules, {"yt_dlp": fake_mod}):
