@@ -153,8 +153,8 @@ public class NetDropBrowserPlugin extends Plugin {
         + "var v=findVid(),yt=/(?:youtube\\.com\\/watch|youtube\\.com\\/shorts|youtu\\.be\\/)/i.test(location.href);"
         + "if(!v&&!(yt&&isVidHost())){rm();return;}var ex=document.querySelectorAll('#'+BID);if(ex.length>1){for(var k=1;k<ex.length;k++)ex[k].remove();}"
         + "var root=document.getElementById(BID);if(!root){root=document.createElement('div');root.id=BID;"
-        + "root.style.cssText='position:fixed;right:12px;bottom:18px;z-index:2147483647;display:inline-flex;align-items:center;gap:6px;padding:9px 12px;border-radius:999px;background:rgba(15,23,42,0.95);border:1.5px solid #22c55e;box-shadow:0 8px 24px rgba(0,0,0,0.5);color:#f8fafc;font:700 13px sans-serif;';"
-        + "var a=document.createElement('span');a.textContent='⬇ Télécharger';a.onclick=function(ev){ev.preventDefault();ev.stopPropagation();"
+        + "root.style.cssText='position:fixed;right:12px;top:12px;max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;z-index:2147483647;display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:linear-gradient(180deg,rgba(59,130,246,0.96),rgba(37,99,235,0.96));border:1px solid rgba(147,197,253,0.75);box-shadow:0 8px 24px rgba(0,0,0,0.5),0 0 12px rgba(59,130,246,0.35);color:#FFFFFF;font:700 12px sans-serif;';"
+        + "var a=document.createElement('span');a.textContent='Télécharger';a.style.cssText='white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';a.onclick=function(ev){ev.preventDefault();ev.stopPropagation();"
         + "var ds=(v&&(v.currentSrc||v.src)&&/^https?:\\/\\//i.test(v.currentSrc||v.src))?(v.currentSrc||v.src):'';"
         + "if(window.NetDropNative&&NetDropNative.requestDownload)NetDropNative.requestDownload(ds||location.href,document.title||'',location.href);};"
         + "var x=document.createElement('span');x.textContent='×';x.style.cssText='padding:0 4px;color:#94a3b8;font-size:17px;';x.onclick=function(ev){ev.preventDefault();ev.stopPropagation();dismissed=true;rm();};"
@@ -1012,7 +1012,7 @@ public class NetDropBrowserPlugin extends Plugin {
 
         btnStar = makeNavButton("☆", Color.parseColor("#1c2b45"), Color.parseColor("#f59e0b"), 30);
         btnShield = makeNavButton("🛡", Color.parseColor("#14532d"), Color.parseColor("#dcfce7"), 44);
-        Button btnDownload = makeNavButton("⬇", Color.parseColor("#22c55e"), Color.parseColor("#052e16"), 32);
+        Button btnDownload = makeNavButton("↓", Color.parseColor("#3B82F6"), Color.parseColor("#FFFFFF"), 34);
         Button btnClose = makeNavButton("✕", Color.parseColor("#7f1d1d"), Color.parseColor("#f8fafc"), 30);
         ((LinearLayout.LayoutParams) btnClose.getLayoutParams()).rightMargin = 0;
 

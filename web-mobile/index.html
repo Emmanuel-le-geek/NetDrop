@@ -7,13 +7,33 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
+    <defs>
+      <linearGradient id="ndGradBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#60A5FA"/>
+        <stop offset="100%" stop-color="#2563EB"/>
+      </linearGradient>
+      <linearGradient id="ndGradCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#38BDF8"/>
+        <stop offset="100%" stop-color="#6366F1"/>
+      </linearGradient>
+      <linearGradient id="ndGradGreen" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#34D399"/>
+        <stop offset="100%" stop-color="#10B981"/>
+      </linearGradient>
+      <linearGradient id="ndGradAmber" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#FDE047"/>
+        <stop offset="100%" stop-color="#F59E0B"/>
+      </linearGradient>
+    </defs>
+  </svg>
   <div class="app-shell">
     <!-- En-tête compact fixe -->
     <header class="app-header">
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.2.0</span>
+        <span class="brand-version-badge" id="lbl-version">v2.3.0</span>
       </div>
       <div class="header-actions">
         <button id="btn-check-update" class="version-pill" type="button" title="Vérifier les mises à jour">MAJ</button>

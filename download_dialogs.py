@@ -26,10 +26,13 @@ import customtkinter as ctk
 from ui_icons import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_LIGHT,
     BG_DARK,
     BORDER,
+    BORDER_LIGHT_TOP,
     CARD_ALT,
     CARD_BG,
+    CARD_TOP,
     CYAN,
     GRAY,
     GREEN,
@@ -43,7 +46,9 @@ from ui_icons import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     TEXT_WHITE,
+    get_accent_icon,
     get_icon,
+    make_3d_button_kwargs,
     style_scrollable_frame,
 )
 
@@ -182,13 +187,21 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._user_edited_path = False
 
         try:
-            # Dissocier de la fenêtre principale pour ne pas la faire surgir depuis le System Tray
+            # Dissocier de la fenêtre principale et passer au-dessus du HWND enfant WebView2
             self.transient(None)  # type: ignore[arg-type]
             self.deiconify()
             self.attributes("-topmost", True)
             self.lift()
             self.focus_force()
-            self.after(350, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    hwnd = int(self.winfo_id())
+                    # HWND_TOPMOST = -1, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW = 0x0043
+                    ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
+                except Exception:
+                    pass
+            self.after(450, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
         except Exception:
             pass
 
@@ -367,7 +380,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self.lbl_type_icon = ctk.CTkLabel(
             icon_badge,
             text="",
-            image=get_icon(icon_for_category(initial_cat), 34, ACCENT),
+            image=get_accent_icon(icon_for_category(initial_cat), 34, glow=True),
         )
         self.lbl_type_icon.place(relx=0.5, rely=0.5, anchor="center")
 
@@ -413,13 +426,9 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             image=get_icon("download", 15, TEXT_WHITE),
             compound="left",
             width=140,
-            height=40,
-            corner_radius=10,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_WHITE,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._handle_start,
+            **make_3d_button_kwargs(active=True, corner_radius=10, height=40),
         )
         self.btn_start.pack(side="left", padx=(0, 8))
 
@@ -534,13 +543,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             cat = guess_category_for_file(fname, is_audio=bool(self._qualities and self._qualities[0].get("is_audio")))
             if cat in self._categories:
                 self.var_category.set(cat)
-                self.lbl_type_icon.configure(image=get_icon(icon_for_category(cat), 34, ACCENT))
+                self.lbl_type_icon.configure(image=get_accent_icon(icon_for_category(cat), 34, glow=True))
             target_dir = self._category_paths.get(cat) or self._default_dir
             self.entry_save_as.delete(0, tk.END)
             self.entry_save_as.insert(0, str(Path(target_dir) / fname))
 
     def _on_category_changed(self, cat: str) -> None:
-        self.lbl_type_icon.configure(image=get_icon(icon_for_category(cat), 34, ACCENT))
+        self.lbl_type_icon.configure(image=get_accent_icon(icon_for_category(cat), 34, glow=True))
         current_path = self.entry_save_as.get().strip()
         filename = Path(current_path).name if current_path else "telechargement.mp4"
         new_dir = self._category_paths.get(cat) or self._default_dir

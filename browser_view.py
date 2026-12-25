@@ -48,20 +48,27 @@ logger = logging.getLogger("netdrop.browser")
 from ui_icons import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_LIGHT,
     ACCENT_SUBTLE,
     BG_DARK,
     BORDER,
+    BORDER_HOVER,
+    BORDER_LIGHT_TOP,
     CARD_ALT,
     CARD_BG,
+    CARD_TOP,
     CYAN,
+    FONT_FAMILY,
     GREEN,
     GREEN_HOVER,
+    GREEN_LIGHT,
     GREEN_SUBTLE,
     HOVER_BG,
     INPUT_BG,
     ORANGE,
     ORANGE_SUBTLE,
     PURPLE,
+    PURPLE_LIGHT,
     PURPLE_SUBTLE,
     RED,
     RED_HOVER,
@@ -69,7 +76,9 @@ from ui_icons import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     TEXT_WHITE,
+    get_accent_icon,
     get_icon,
+    make_3d_button_kwargs,
     style_scrollable_frame,
 )
 
@@ -181,17 +190,23 @@ def build_home_html(private: bool = False) -> str:
   }}
   input:focus {{ border-color: #38bdf8; }}
   button {{
-    padding: 0 22px; border: none; border-radius: 12px;
-    background: #3b82f6; color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
+    padding: 0 22px; border: 1px solid rgba(147,197,253,0.45); border-radius: 12px;
+    background: linear-gradient(180deg, #60A5FA 0%, #3B82F6 45%, #2563EB 100%);
+    color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
+    box-shadow: 0 6px 18px rgba(59,130,246,0.32), inset 0 1px 0 rgba(255,255,255,0.28);
+    transition: transform .12s ease, filter .15s ease;
   }}
-  button:hover {{ background: #2563eb; }}
+  button:hover {{ filter: brightness(1.06); }}
+  button:active {{ transform: translateY(1px); }}
   .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }}
   .card {{
-    display: block; text-decoration: none; color: #f8fafc;
-    background: #162238; border: 1px solid #263653; border-radius: 14px;
-    padding: 20px 12px; transition: transform .12s ease, border-color .12s ease;
+    display: block; text-decoration: none; color: #f1f5f9;
+    background: linear-gradient(180deg, #131D31 0%, #0B1120 100%);
+    border: 1px solid #1E293B; border-top-color: rgba(255,255,255,0.09); border-radius: 14px;
+    padding: 20px 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.06);
+    transition: transform .14s ease, border-color .14s ease;
   }}
-  .card:hover {{ transform: translateY(-2px); border-color: #38bdf8; }}
+  .card:hover {{ transform: translateY(-2px); border-color: #3B82F6; }}
   .icon {{
     width: 44px; height: 44px; border-radius: 12px; margin: 0 auto 9px;
     display: flex; align-items: center; justify-content: center;
@@ -404,11 +419,105 @@ INJECTED_DETECTOR_JS = r"""
   window.__netdropInAppInstalled = true;
 
   var BTN_ID = "netdrop-inapp-float-btn";
+  var TOAST_ID = "netdrop-inapp-toast";
   var dismissed = false;
   var lastHref = location.href;
   var MEDIA_RE = /(?:\.m3u8(?:\?|$|#)|\.mpd(?:\?|$|#)|\/master\.m3u8|\/index[^/?#]*\.m3u8|\.(?:mp4|webm|mov)(?:\?|$|#))/i;
   var IGNORE_RE = /(?:\.ts(?:\?|$|#)|\.m4s(?:\?|$|#)|\/init\.mp4|googlevideo\.com\/videoplayback|doubleclick\.net|googlesyndication|\/ads\/)/i;
   var detectedUrls = new Set();
+
+  function showToast(msg, isError) {
+    try {
+      var old = document.getElementById(TOAST_ID);
+      if (old) old.remove();
+      var el = document.createElement("div");
+      el.id = TOAST_ID;
+      el.textContent = String(msg || "");
+      el.style.cssText = [
+        "position:fixed", "right:12px", "top:56px", "z-index:2147483647",
+        "max-width:260px", "padding:8px 12px", "border-radius:10px",
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
+        "font-size:11.5px", "font-weight:600", "color:#F1F5F9",
+        "background:" + (isError ? "rgba(127,29,29,0.95)" : "rgba(15,23,42,0.95)"),
+        "border:1px solid " + (isError ? "#EF4444" : "#3B82F6"),
+        "box-shadow:0 8px 24px rgba(0,0,0,0.45)"
+      ].join(";");
+      (document.body || document.documentElement).appendChild(el);
+      setTimeout(function() { try { el.remove(); } catch (_e) {} }, 2600);
+    } catch (_e) {}
+  }
+
+  // Pont universel JS -> Natif (fonctionne aussi dans les iframes cross-origin comme ansembed.net)
+  function sendToNative(type, data) {
+    var payload = Object.assign({ __netdrop: true, type: type }, data || {});
+    var sent = false;
+    try {
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage(JSON.stringify(payload));
+        sent = true;
+      }
+    } catch (err) {
+      try { console.error("[NetDrop] webview.postMessage error:", err); } catch (_e) {}
+    }
+    if (!sent) {
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
+          window.webkit.messageHandlers.netdrop.postMessage(payload);
+          sent = true;
+        }
+      } catch (err) {
+        try { console.error("[NetDrop] webkit messageHandler error:", err); } catch (_e) {}
+      }
+    }
+    if (!sent) {
+      try {
+        var api = window.pywebview && window.pywebview.api;
+        if (api) {
+          if (type === "request_download" && api.request_download) {
+            api.request_download(payload.url || "", payload.title || "", payload.page_url || "");
+            sent = true;
+          } else if (type === "report_stream" && api.report_stream) {
+            api.report_stream(payload.url || "", payload.title || "", payload.page_url || "", Boolean(payload.is_master));
+            sent = true;
+          } else if (type === "report_page" && api.report_page) {
+            api.report_page(payload.page_url || "", payload.title || "");
+            sent = true;
+          } else if (type === "report_ad_blocked" && api.report_ad_blocked) {
+            api.report_ad_blocked(payload.url || "");
+            sent = true;
+          } else if (type === "request_new_tab" && api.request_new_tab) {
+            api.request_new_tab(payload.url || "");
+            sent = true;
+          }
+        }
+      } catch (err) {
+        try { console.error("[NetDrop] pywebview.api error:", err); } catch (_e) {}
+      }
+    }
+    if (!sent) {
+      try {
+        if (window.NetDropNative) {
+          if (type === "request_download" && window.NetDropNative.requestDownload) {
+            window.NetDropNative.requestDownload(payload.url || "", payload.title || "", payload.page_url || "");
+            sent = true;
+          } else if (type === "report_stream" && window.NetDropNative.reportStream) {
+            window.NetDropNative.reportStream(payload.url || "", payload.title || "", payload.page_url || "", Boolean(payload.is_master));
+            sent = true;
+          } else if (type === "report_ad_blocked" && window.NetDropNative.reportAdBlocked) {
+            window.NetDropNative.reportAdBlocked(payload.url || "");
+            sent = true;
+          }
+        }
+      } catch (err) {
+        try { console.error("[NetDrop] NetDropNative error:", err); } catch (_e) {}
+      }
+    }
+    if (!sent && type === "request_download") {
+      try { console.error("[NetDrop] Pont natif indisponible pour request_download"); } catch (_e) {}
+      showToast("Pont NetDrop indisponible", true);
+    }
+    return sent;
+  }
 
   function reportStream(url, isMaster) {
     try {
@@ -417,9 +526,12 @@ INJECTED_DETECTOR_JS = r"""
       if (IGNORE_RE.test(url) || !MEDIA_RE.test(url)) return;
       if (detectedUrls.has(url) && !isMaster) return;
       detectedUrls.add(url);
-      if (window.pywebview && window.pywebview.api && window.pywebview.api.report_stream) {
-        window.pywebview.api.report_stream(url, document.title || "", location.href, Boolean(isMaster));
-      }
+      sendToNative("report_stream", {
+        url: url,
+        title: document.title || "",
+        page_url: location.href,
+        is_master: Boolean(isMaster)
+      });
     } catch (_e) {}
   }
 
@@ -504,11 +616,7 @@ INJECTED_DETECTOR_JS = r"""
       lastHref = location.href;
       dismissed = false;
       detectedUrls.clear();
-      try {
-        if (window.pywebview && window.pywebview.api && window.pywebview.api.report_page) {
-          window.pywebview.api.report_page(location.href, document.title || "");
-        }
-      } catch (_e) {}
+      sendToNative("report_page", { page_url: location.href, title: document.title || "" });
     }
     if (dismissed) { removeAllButtons(); return; }
 
@@ -525,31 +633,40 @@ INJECTED_DETECTOR_JS = r"""
       root = document.createElement("div");
       root.id = BTN_ID;
       root.style.cssText = [
-        "position:fixed", "z-index:2147483647", "display:inline-flex",
-        "align-items:center", "gap:6px", "padding:7px 10px 7px 12px",
-        "border-radius:999px", "background:rgba(15,23,42,0.94)",
-        "border:1px solid #38bdf8", "box-shadow:0 8px 24px rgba(0,0,0,0.45)",
-        "color:#f8fafc", "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
-        "font-size:12px", "font-weight:700", "user-select:none", "cursor:pointer"
+        "position:fixed", "right:12px", "top:12px", "max-width:180px",
+        "white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis",
+        "box-sizing:border-box", "z-index:2147483647",
+        "display:inline-flex", "align-items:center", "gap:6px",
+        "padding:7px 10px 7px 12px", "border-radius:999px",
+        "background:linear-gradient(180deg, rgba(59,130,246,0.96) 0%, rgba(37,99,235,0.96) 100%)",
+        "border:1px solid rgba(147,197,253,0.75)",
+        "box-shadow:0 8px 24px rgba(0,0,0,0.5), 0 0 14px rgba(59,130,246,0.35), inset 0 1px 0 rgba(255,255,255,0.28)",
+        "color:#FFFFFF", "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
+        "font-size:12px", "font-weight:700", "user-select:none", "cursor:pointer",
+        "transition:transform 0.14s ease"
       ].join(";");
 
       var dlSpan = document.createElement("span");
-      dlSpan.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:6px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>Télécharger avec NetDrop';
-      dlSpan.style.cssText = "white-space:nowrap;";
+      dlSpan.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-2px;margin-right:5px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg><span>Télécharger</span>';
+      dlSpan.style.cssText = "display:inline-flex;align-items:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
       dlSpan.onclick = function(ev) {
         ev.preventDefault(); ev.stopPropagation();
-        var directSrc = (vid && (vid.currentSrc || vid.src) && /^https?:\/\//i.test(vid.currentSrc || vid.src)) ? (vid.currentSrc || vid.src) : "";
-        try {
-          if (window.pywebview && window.pywebview.api && window.pywebview.api.request_download) {
-            window.pywebview.api.request_download(directSrc || location.href, document.title || "", location.href);
-          }
-        } catch (_e) {}
+        root.style.transform = "translateY(1px) scale(0.97)";
+        setTimeout(function() { try { root.style.transform = ""; } catch (_e) {} }, 150);
+        var curVid = findMainVideo();
+        var directSrc = (curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
+        var ok = sendToNative("request_download", {
+          url: directSrc || location.href,
+          title: document.title || "",
+          page_url: location.href
+        });
+        if (ok) showToast("Ouverture dans NetDrop…", false);
       };
 
       var closeBtn = document.createElement("span");
       closeBtn.textContent = "×";
       closeBtn.title = "Masquer";
-      closeBtn.style.cssText = "padding:0 4px;color:#94a3b8;font-size:15px;line-height:1;";
+      closeBtn.style.cssText = "flex-shrink:0;padding:0 3px;color:rgba(255,255,255,0.85);font-size:15px;line-height:1;";
       closeBtn.onclick = function(ev) {
         ev.preventDefault(); ev.stopPropagation();
         dismissed = true;
@@ -561,14 +678,11 @@ INJECTED_DETECTOR_JS = r"""
       (document.body || document.documentElement).appendChild(root);
     }
 
-    if (vid) {
-      var r = vid.getBoundingClientRect();
-      root.style.top = Math.max(12, Math.min(window.innerHeight - 48, r.top + 12)) + "px";
-      root.style.right = Math.max(12, window.innerWidth - r.right + 12) + "px";
-    } else {
-      root.style.top = "74px";
-      root.style.right = "18px";
-    }
+    // Strictement borné dans la fenêtre visible (jamais coupé sur le bord droit)
+    root.style.top = "12px";
+    root.style.right = "12px";
+    root.style.left = "auto";
+    root.style.maxWidth = "180px";
   }
 
   window.addEventListener("yt-navigate-finish", function() { dismissed = false; setTimeout(ensureButton, 300); });
@@ -949,8 +1063,67 @@ def run_browser_worker(argv: list[str]) -> int:
                             except Exception:
                                 pass
 
+                    def _on_web_message(_s: Any, msg_args: Any) -> None:
+                        try:
+                            raw_msg = str(msg_args.TryGetWebMessageAsString() or "")
+                        except Exception:
+                            return
+                        if not raw_msg or '"__netdrop"' not in raw_msg:
+                            return
+                        try:
+                            data = json.loads(raw_msg)
+                        except Exception:
+                            return
+                        if not isinstance(data, dict) or not data.get("__netdrop"):
+                            return
+                        if tab is None:
+                            return
+                        mtype = str(data.get("type") or "")
+                        if mtype == "request_download":
+                            # Prioriser le titre de la page principale si déjà connu
+                            t_title = tab["tracker"].page_title or str(data.get("title") or "")
+                            t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
+                            payload = tab["tracker"].resolve_download_payload(
+                                explicit_url=str(data.get("url") or ""),
+                                explicit_title=t_title,
+                                explicit_referer=t_page,
+                            )
+                            _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                            if not tab["private"]:
+                                threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
+                        elif mtype == "report_stream":
+                            s_url = str(data.get("url") or "")
+                            ref, ua = tab["req_meta"].get(s_url, (str(data.get("page_url") or tab["tracker"].page_url), ""))
+                            if data.get("title") and not tab["tracker"].page_title:
+                                tab["tracker"].set_page_title(str(data["title"]))
+                            entry = tab["tracker"].record(
+                                s_url,
+                                referer=ref,
+                                user_agent=ua,
+                                is_master=bool(data.get("is_master")),
+                            )
+                            if entry:
+                                _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": entry, "title": tab["tracker"].page_title})
+                        elif mtype == "report_page":
+                            p_url = str(data.get("page_url") or "")
+                            if p_url and p_url != tab["tracker"].page_url:
+                                tab["tracker"].reset_for_page(p_url)
+                            if data.get("title"):
+                                tab["tracker"].set_page_title(str(data["title"]))
+                            _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": p_url, "title": tab["tracker"].page_title})
+                        elif mtype == "report_ad_blocked":
+                            _bump_blocked(tab, str(data.get("url") or ""))
+                        elif mtype == "request_new_tab":
+                            u_new = str(data.get("url") or "").strip()
+                            if u_new and not adblocker.should_block_popup(u_new, tab["tracker"].page_url):
+                                _emit_ipc({"event": "open_new_tab", "tab_id": tab["id"], "url": u_new})
+                            elif u_new:
+                                _bump_blocked(tab, u_new)
+
                     cwv.NavigationStarting += _on_nav_start
                     cwv.NavigationCompleted += _on_nav_done
+                    if hasattr(cwv, "WebMessageReceived"):
+                        cwv.WebMessageReceived += _on_web_message
                     if hasattr(cwv, "IsDocumentPlayingAudioChanged"):
                         cwv.IsDocumentPlayingAudioChanged += _on_audio
                     if hasattr(cwv, "ContainsFullScreenElementChanged"):
@@ -1330,16 +1503,18 @@ def run_browser_worker(argv: list[str]) -> int:
                         pass
                     _emit_ipc({"event": "find_result", "tab_id": tab["id"], "found": found})
                 elif action == "download_current" and tab:
-                    cur_url = str(tab["window"].get_current_url() or "")
-                    cur_title = ""
-                    try:
-                        cur_title = str(tab["window"].evaluate_js("document.title") or "")
-                    except Exception:
-                        pass
+                    req_id = cmd.get("req_id")
+                    cur_url = str(tab["tracker"].page_url or tab["window"].get_current_url() or "")
+                    cur_title = str(tab["tracker"].page_title or "")
+                    if not cur_title:
+                        try:
+                            cur_title = str(tab["window"].evaluate_js("document.title") or "")
+                        except Exception:
+                            pass
                     payload = tab["tracker"].resolve_download_payload(explicit_url=cur_url, explicit_title=cur_title)
-                    _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                    _emit_ipc({"event": "download_request", "tab_id": tab["id"], "req_id": req_id, "payload": payload})
                     if not tab["private"]:
-                        _export_cookies_all(tab["window"], force=True)
+                        threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                 elif action == "export_cookies" and tab:
                     _export_cookies_all(tab["window"], force=True)
                 elif action == "eval_js" and tab:
@@ -1455,63 +1630,79 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._tab_order: list[str] = []
         self._closed_tabs: list[dict[str, Any]] = []
         self._progress_anim_job: Optional[str] = None
+        self._resize_after_id: Optional[str] = None
+        self._dl_fallback_job: Optional[str] = None
+        self._dl_req_seq = 0
+        self._dl_pending_req_id = 0
+        self._spin_job: Optional[str] = None
+        self._pulse_job: Optional[str] = None
+        self._pulse_phase = False
         self._suggest_win: Optional[ctk.CTkToplevel] = None
         self._active_dl_count = 0
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(5, weight=1)
+        self.grid_rowconfigure(4, weight=1)
 
-        # Ligne 0 : Barre d'onglets style Chrome / Arc
+        # Ligne 0 : Barre d'onglets strictement figée (height=38px)
         self.tab_strip = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0, height=38)
         self.tab_strip.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
+        self.tab_strip.grid_propagate(False)
         self.tab_strip.grid_columnconfigure(0, weight=1)
+        self.tab_strip.grid_rowconfigure(0, weight=1)
 
-        self.tab_buttons_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
-        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4), pady=4)
+        self.tab_buttons_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent", height=32)
+        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4))
 
-        strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
-        strip_actions.grid(row=0, column=1, sticky="e", padx=4, pady=4)
+        strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=76, height=30)
+        strip_actions.grid(row=0, column=1, sticky="e", padx=4)
+        strip_actions.pack_propagate(False)
 
         self.btn_new_tab = ctk.CTkButton(
             strip_actions, text="", image=get_icon("plus", 15, TEXT_PRIMARY),
             width=30, height=28, corner_radius=8,
-            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER_LIGHT_TOP,
             command=lambda: self.new_tab(""),
         )
-        self.btn_new_tab.pack(side="left", padx=(0, 4))
+        self.btn_new_tab.pack(side="left", padx=(4, 4), pady=1)
 
         self.btn_new_private_tab = ctk.CTkButton(
-            strip_actions, text="", image=get_icon("incognito", 15, "#DDD6FE"),
+            strip_actions, text="", image=get_accent_icon("incognito", 15, glow=False),
             width=32, height=28, corner_radius=8,
-            fg_color=PURPLE_SUBTLE, hover_color="#2D2454", border_width=1, border_color="#4C3B8B",
+            fg_color=PURPLE_SUBTLE, hover_color="#2D2454", border_width=1, border_color="#5B45B0",
             command=lambda: self.new_tab("", private=True),
         )
-        self.btn_new_private_tab.pack(side="left")
+        self.btn_new_private_tab.pack(side="left", pady=1)
 
-        # Ligne 1 : Barre d'outils principale
-        nav = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER)
-        nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 0))
+        # Ligne 1 : Barre d'outils strictement figée (height=44px) avec relief Glass 3D
+        nav = ctk.CTkFrame(self, fg_color=CARD_TOP, corner_radius=12, border_width=1, border_color=BORDER, height=44)
+        nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(2, 0))
+        nav.grid_propagate(False)
         nav.grid_columnconfigure(5, weight=1)
+        nav.grid_rowconfigure(0, weight=1)
+        self.nav_bar = nav
+
+        # Ligne lumineuse zénithale 1px (relief 3D)
+        tk.Frame(nav, bg=BORDER_LIGHT_TOP, height=1, bd=0, highlightthickness=0).place(relx=0.0, rely=0.0, relwidth=0.94, x=12, y=0)
 
         btn_cfg = {
             "width": 32, "height": 32, "corner_radius": 8,
             "fg_color": "transparent", "hover_color": HOVER_BG,
             "border_width": 0, "text": "",
         }
-        ctk.CTkButton(nav, image=get_icon("arrow_left", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 1), pady=6)
-        ctk.CTkButton(nav, image=get_icon("arrow_right", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1, pady=6)
+        ctk.CTkButton(nav, image=get_icon("arrow_left", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 1))
+        ctk.CTkButton(nav, image=get_icon("arrow_right", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1)
         self.btn_reload_stop = ctk.CTkButton(nav, image=get_icon("refresh", 14, TEXT_PRIMARY), command=self._on_reload_or_stop, **btn_cfg)
-        self.btn_reload_stop.grid(row=0, column=2, padx=1, pady=6)
-        ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4), pady=6)
+        self.btn_reload_stop.grid(row=0, column=2, padx=1)
+        ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4))
 
-        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_icon("lock", 14, TEXT_SECONDARY), width=24)
+        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 14, glow=False), width=24)
         self.lbl_sec.grid(row=0, column=4, padx=(2, 2))
 
         self.entry_url = ctk.CTkEntry(
-            nav, height=34, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
+            nav, height=32, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
             placeholder_text="Rechercher sur Google ou saisir une URL…",
         )
-        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6), pady=6)
+        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6))
         self.entry_url.bind("<Return>", lambda _e: (self._hide_suggestions(), self.navigate(self.entry_url.get())))
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
@@ -1521,56 +1712,76 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
             command=self._toggle_bookmark,
         )
-        self.btn_star.grid(row=0, column=6, padx=2, pady=6)
+        self.btn_star.grid(row=0, column=6, padx=2)
 
+        # Compteur bouclier AdBlock : largeur STRICTEMENT fixe (76px)
         self.btn_adblock = ctk.CTkButton(
-            nav, text="ON", image=get_icon("shield", 14, GREEN), compound="left",
-            width=74, height=32, corner_radius=8,
+            nav, text="ON", image=get_accent_icon("shield", 14, glow=False), compound="left",
+            width=76, height=30, corner_radius=8,
             fg_color=GREEN_SUBTLE, hover_color="#11382C", border_width=1, border_color="#1D5D48",
-            text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_adblock,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), command=self._toggle_adblock,
         )
-        self.btn_adblock.grid(row=0, column=7, padx=2, pady=6)
+        self.btn_adblock.grid(row=0, column=7, padx=2)
         self.btn_adblock.bind("<Button-3>", self._show_adblock_menu)
 
-        ctk.CTkButton(nav, text="", image=get_icon("minus", 13, TEXT_SECONDARY), width=26, height=30, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(4, 1), pady=6)
-        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(size=10, weight="bold"), text_color=TEXT_SECONDARY, width=36)
+        ctk.CTkButton(nav, text="", image=get_icon("minus", 13, TEXT_SECONDARY), width=26, height=28, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(4, 1))
+        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"), text_color=TEXT_SECONDARY, width=38)
         self.lbl_zoom.grid(row=0, column=9, padx=1)
-        ctk.CTkButton(nav, text="", image=get_icon("plus", 13, TEXT_SECONDARY), width=26, height=30, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 4), pady=6)
+        ctk.CTkButton(nav, text="", image=get_icon("plus", 13, TEXT_SECONDARY), width=26, height=28, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 4))
 
-        ctk.CTkButton(nav, text="", image=get_icon("clock", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self._open_history_dialog).grid(row=0, column=11, padx=1, pady=6)
-        ctk.CTkButton(nav, text="", image=get_icon("maximize", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self.toggle_fullscreen).grid(row=0, column=12, padx=1, pady=6)
+        ctk.CTkButton(nav, text="", image=get_icon("clock", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self._open_history_dialog).grid(row=0, column=11, padx=1)
+        ctk.CTkButton(nav, text="", image=get_icon("maximize", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self.toggle_fullscreen).grid(row=0, column=12, padx=1)
 
+        # Raccourci téléchargements : slot STRICTEMENT fixe (58px, 0px shift quand le compteur change)
+        dl_slot = ctk.CTkFrame(nav, width=58, height=32, fg_color="transparent")
+        dl_slot.grid(row=0, column=13, padx=2)
+        dl_slot.grid_propagate(False)
+        dl_slot.grid_columnconfigure(0, weight=1)
+        dl_slot.grid_rowconfigure(0, weight=1)
         self.btn_downloads_shortcut = ctk.CTkButton(
-            nav, text="", image=get_icon("download", 15, TEXT_PRIMARY), compound="left",
-            width=40, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
-            text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"),
+            dl_slot, text="", image=get_accent_icon("download", 14, glow=False), compound="left",
+            width=58, height=30, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._on_open_downloads_clicked,
         )
-        self.btn_downloads_shortcut.grid(row=0, column=13, padx=2, pady=6)
+        self.btn_downloads_shortcut.grid(row=0, column=0, sticky="nsew")
 
-        self.lbl_stream_badge = ctk.CTkLabel(nav, text="", font=ctk.CTkFont(size=11, weight="bold"), text_color=GREEN)
-        self.lbl_stream_badge.grid(row=0, column=14, padx=(3, 4), pady=6)
+        # Pastille HLS : emplacement STRICTEMENT réservé (width=104, border_width=1 permanent -> 0px shift)
+        self.hls_badge_slot = ctk.CTkFrame(nav, width=104, height=26, corner_radius=999, fg_color=CARD_TOP, border_width=1, border_color=CARD_TOP)
+        self.hls_badge_slot.grid(row=0, column=14, padx=(2, 4))
+        self.hls_badge_slot.grid_propagate(False)
+        self.hls_badge_slot.grid_columnconfigure(0, weight=1)
+        self.hls_badge_slot.grid_rowconfigure(0, weight=1)
 
-        self.btn_download_video = ctk.CTkButton(
-            nav, text="Télécharger", image=get_icon("download", 14, TEXT_WHITE), compound="left",
-            height=32, corner_radius=9, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-            text_color=TEXT_WHITE, font=ctk.CTkFont(size=11, weight="bold"), width=116,
-            command=self._on_download_clicked,
+        self.lbl_stream_badge = ctk.CTkLabel(
+            self.hls_badge_slot, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+            text_color=GREEN, width=96,
         )
-        self.btn_download_video.grid(row=0, column=15, padx=(2, 8), pady=6)
+        self.lbl_stream_badge.grid(row=0, column=0)
 
-        # Ligne 2 : Barre de progression fine bleue
-        self.loading_bar = ctk.CTkProgressBar(self, height=3, corner_radius=0, fg_color=BG_DARK, progress_color=ACCENT)
-        self.loading_bar.grid(row=2, column=0, sticky="ew", padx=6, pady=(1, 1))
+        # Bouton primaire 3D biseauté Télécharger
+        dl_3d = make_3d_button_kwargs(active=True, corner_radius=9, height=32)
+        self.btn_download_video = ctk.CTkButton(
+            nav, text="Télécharger", image=get_icon("download", 14, TEXT_WHITE, glow=False), compound="left",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), width=116,
+            command=self._on_download_clicked,
+            **dl_3d,
+        )
+        self.btn_download_video.grid(row=0, column=15, padx=(2, 8))
+
+        # Barre de progression overlay 2px (position absolue en bas de nav_bar -> 0 saut vertical)
+        self.loading_bar = ctk.CTkProgressBar(nav, height=2, corner_radius=0, fg_color=CARD_TOP, progress_color=ACCENT_LIGHT)
         self.loading_bar.set(0.0)
+        self.loading_bar.place(relx=0.0, rely=1.0, relwidth=0.98, x=6, y=-2, anchor="sw")
 
-        # Ligne 3 : Barre de favoris rapide
-        self.bookmarks_bar = ctk.CTkFrame(self, fg_color="transparent", height=28)
-        self.bookmarks_bar.grid(row=3, column=0, sticky="ew", padx=6, pady=(0, 3))
+        # Ligne 2 : Barre de favoris strictement figée (height=30px)
+        self.bookmarks_bar = ctk.CTkFrame(self, fg_color="transparent", height=30)
+        self.bookmarks_bar.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 2))
+        self.bookmarks_bar.pack_propagate(False)
         self._render_bookmarks_bar()
 
-        # Ligne 4 : Barre Ctrl+F (masquée par défaut)
-        self.find_bar = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=8, border_width=1, border_color=BORDER)
+        # Ligne 3 : Barre Ctrl+F (masquée par défaut)
+        self.find_bar = ctk.CTkFrame(self, fg_color=CARD_TOP, corner_radius=8, border_width=1, border_color=BORDER)
         self.entry_find = ctk.CTkEntry(self.find_bar, width=220, height=26, placeholder_text="Rechercher dans la page…")
         self.entry_find.pack(side="left", padx=(8, 4), pady=4)
         self.entry_find.bind("<Return>", lambda _e: self._run_find(backwards=False))
@@ -1581,14 +1792,14 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self.lbl_find_status.pack(side="left", padx=6)
         ctk.CTkButton(self.find_bar, text="", image=get_icon("x", 13, TEXT_SECONDARY), width=26, height=26, fg_color="transparent", hover_color=HOVER_BG, command=self.hide_find_bar).pack(side="left", padx=(2, 6))
 
-        # Ligne 5 : Zone hôte native WebView2
+        # Ligne 4 : Zone hôte native WebView2
         self.host_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=0, bd=0)
-        self.host_frame.grid(row=5, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        self.host_frame.grid(row=4, column=0, sticky="nsew", padx=4, pady=(0, 4))
         self.host_frame.bind("<Configure>", self._on_host_configure)
 
         self.lbl_placeholder = ctk.CTkLabel(
             self.host_frame, text="Chargement du navigateur intégré…",
-            font=ctk.CTkFont(size=14, weight="bold"), text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"), text_color=TEXT_SECONDARY,
         )
         self.lbl_placeholder.place(relx=0.5, rely=0.5, anchor="center")
 
@@ -1617,42 +1828,51 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             if not t:
                 continue
             is_act = (tid == self._active_tab_id)
-            bg = PURPLE_SUBTLE if (t["private"] and is_act) else (SURFACE if is_act else INPUT_BG)
-            border = PURPLE if t["private"] else (ACCENT if is_act else BORDER)
-            pill = ctk.CTkFrame(self.tab_buttons_frame, fg_color=bg, corner_radius=9, border_width=1, border_color=border)
-            pill.pack(side="left", padx=(0, 4))
+            bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
+            border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
+            pill = ctk.CTkFrame(
+                self.tab_buttons_frame, fg_color=bg, corner_radius=9,
+                border_width=1, border_color=border, width=184, height=30,
+            )
+            pill.pack(side="left", padx=(0, 4), pady=1)
+            pill.pack_propagate(False)
 
             ico_name = "incognito" if t["private"] else "globe"
-            ico_col = "#DDD6FE" if t["private"] else (ACCENT if is_act else TEXT_SECONDARY)
-            lbl_icon = ctk.CTkLabel(pill, text="", image=get_icon(ico_name, 13, ico_col))
-            lbl_icon.pack(side="left", padx=(8, 3), pady=3)
+            lbl_icon = ctk.CTkLabel(
+                pill, text="",
+                image=get_accent_icon(ico_name, 13, glow=False) if is_act else get_icon(ico_name, 13, TEXT_SECONDARY),
+                width=18,
+            )
+            lbl_icon.pack(side="left", padx=(7, 2))
             lbl_icon.bind("<Button-1>", lambda _e, x=tid: self.switch_tab(x))
             lbl_icon.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
 
-            short_t = (t["title"] or "Nouvel onglet")[:20]
+            raw_t = (t["title"] or "Nouvel onglet").strip()
+            short_t = (raw_t[:17] + "…") if len(raw_t) > 18 else raw_t
             btn_t = ctk.CTkButton(
-                pill, text=short_t, width=108, height=24, fg_color="transparent",
-                hover_color=HOVER_BG, text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
-                font=ctk.CTkFont(size=11, weight="bold" if is_act else "normal"),
+                pill, text=short_t, width=106 if not (t["playing_audio"] or t["muted"]) else 84, height=24,
+                fg_color="transparent", hover_color=HOVER_BG,
+                text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold" if is_act else "normal"),
                 anchor="w", command=lambda x=tid: self.switch_tab(x),
             )
-            btn_t.pack(side="left", padx=0, pady=1)
+            btn_t.pack(side="left", fill="x", expand=True)
             btn_t.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
 
             if t["playing_audio"] or t["muted"]:
                 a_ico = "volume_x" if t["muted"] else "volume"
-                a_col = TEXT_SECONDARY if t["muted"] else ACCENT
+                a_col = TEXT_SECONDARY if t["muted"] else ACCENT_LIGHT
                 ctk.CTkButton(
                     pill, text="", image=get_icon(a_ico, 12, a_col), width=22, height=22, fg_color="transparent",
                     hover_color=HOVER_BG,
                     command=lambda x=tid: self.toggle_mute_tab(x),
-                ).pack(side="left", padx=0)
+                ).pack(side="left")
 
             ctk.CTkButton(
                 pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=22, height=22, fg_color="transparent",
                 hover_color="#2B1418",
                 command=lambda x=tid: self.close_tab(x),
-            ).pack(side="left", padx=(0, 4))
+            ).pack(side="right", padx=(0, 3))
 
     def _render_bookmarks_bar(self) -> None:
         for child in self.bookmarks_bar.winfo_children():
@@ -1679,43 +1899,107 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self.entry_url.insert(0, url)
         # Indicateur sécurité HTTPS
         if url.lower().startswith("https://"):
-            self.lbl_sec.configure(image=get_icon("lock", 14, GREEN), text="")
+            self.lbl_sec.configure(image=get_accent_icon("lock", 14, glow=False), text="")
         elif url.lower().startswith("http://"):
-            self.lbl_sec.configure(image=get_icon("alert", 14, ORANGE), text="")
+            self.lbl_sec.configure(image=get_accent_icon("alert", 14, glow=False), text="")
         else:
             self.lbl_sec.configure(image=get_icon("globe", 14, TEXT_SECONDARY), text="")
         # Étoile favori
         if self.data_store.is_bookmarked(url):
-            self.btn_star.configure(image=get_icon("star_filled", 15, ORANGE), text="")
+            self.btn_star.configure(image=get_accent_icon("star_filled", 15, glow=False), text="")
         else:
             self.btn_star.configure(image=get_icon("star", 15, TEXT_SECONDARY), text="")
-        # Reload / Stop
+        # Reload / Stop (jamais de texte, toujours icône vectorielle stable)
         self.btn_reload_stop.configure(image=get_icon("x" if t["loading"] else "refresh", 14, TEXT_PRIMARY), text="")
         # Zoom
         self.lbl_zoom.configure(text=f"{int(round(t['zoom'] * 100))}%")
-        # Badge flux vidéo
+        # Pastille HLS : emplacement fixe 96px toujours présent (aucun décalage d'URL)
         st = t.get("stream")
         if st:
             kind = str(st.get("kind") or "").upper()
             badge = "● Master HLS" if st.get("is_master") else f"● {kind or 'Vidéo'}"
-            self.lbl_stream_badge.configure(text=badge, text_color=GREEN)
+            self.lbl_stream_badge.configure(text=badge, text_color=GREEN_LIGHT)
+            self.hls_badge_slot.configure(fg_color=GREEN_SUBTLE, border_color="#1D5D48")
+            self._start_hls_pulse()
         elif is_known_video_platform(url):
             self.lbl_stream_badge.configure(text="● Plateforme", text_color=CYAN)
+            self.hls_badge_slot.configure(fg_color=ACCENT_SUBTLE, border_color="#254A8A")
+            self._stop_hls_pulse()
         else:
             self.lbl_stream_badge.configure(text="")
+            self.hls_badge_slot.configure(fg_color=CARD_TOP, border_color=CARD_TOP)
+            self._stop_hls_pulse()
         self._refresh_adblock_ui()
+
+    def _start_hls_pulse(self) -> None:
+        if self._pulse_job is not None or self._destroyed:
+            return
+
+        def _tick() -> None:
+            if self._destroyed:
+                self._pulse_job = None
+                return
+            t = self._tabs.get(self._active_tab_id)
+            if not t or not t.get("stream"):
+                self._pulse_job = None
+                return
+            self._pulse_phase = not self._pulse_phase
+            self.lbl_stream_badge.configure(text_color=GREEN_LIGHT if self._pulse_phase else GREEN)
+            self.hls_badge_slot.configure(border_color=GREEN if self._pulse_phase else "#1D5D48")
+            self._pulse_job = self.after(750, _tick)
+
+        self._pulse_job = self.after(750, _tick)
+
+    def _stop_hls_pulse(self) -> None:
+        if self._pulse_job is not None:
+            try:
+                self.after_cancel(self._pulse_job)
+            except Exception:
+                pass
+            self._pulse_job = None
+
+    def _animate_refresh_spin(self) -> None:
+        if self._spin_job is not None:
+            try:
+                self.after_cancel(self._spin_job)
+            except Exception:
+                pass
+            self._spin_job = None
+        step = {"deg": 0}
+
+        def _spin() -> None:
+            if self._destroyed:
+                return
+            t = self._tabs.get(self._active_tab_id)
+            if t and t.get("loading"):
+                self.btn_reload_stop.configure(image=get_icon("x", 14, TEXT_PRIMARY), text="")
+                self._spin_job = None
+                return
+            step["deg"] += 72
+            if step["deg"] <= 360:
+                self.btn_reload_stop.configure(image=get_icon("refresh", 14, ACCENT_LIGHT, rotation_deg=step["deg"]), text="")
+                self._spin_job = self.after(32, _spin)
+            else:
+                self.btn_reload_stop.configure(image=get_icon("refresh", 14, TEXT_PRIMARY), text="")
+                self._spin_job = None
+
+        self._spin_job = self.after(10, _spin)
+
+    def _animate_download_bounce(self) -> None:
+        self.btn_download_video.configure(image=get_icon("download", 16, TEXT_WHITE))
+        self.after(130, lambda: self.btn_download_video.configure(image=get_icon("download", 14, TEXT_WHITE)) if not self._destroyed else None)
 
     def _refresh_adblock_ui(self) -> None:
         t = self._tabs.get(self._active_tab_id)
         cnt = int(t.get("blocked") or 0) if t else 0
         url = str(t.get("url") or "") if t else ""
         if not self.adblocker.is_enabled():
-            self.btn_adblock.configure(text="OFF", image=get_icon("shield_off", 14, TEXT_SECONDARY), fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT_SECONDARY)
+            self.btn_adblock.configure(text="OFF", width=76, image=get_icon("shield_off", 14, TEXT_SECONDARY), fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT_SECONDARY)
         elif self.adblocker.is_whitelisted(url):
-            self.btn_adblock.configure(text="Pause", image=get_icon("shield", 14, ORANGE), fg_color=ORANGE_SUBTLE, border_color=ORANGE, text_color="#FDE68A")
+            self.btn_adblock.configure(text="Pause", width=76, image=get_accent_icon("shield", 14, glow=False), fg_color=ORANGE_SUBTLE, border_color=ORANGE, text_color="#FDE68A")
         else:
-            label = str(cnt) if cnt > 0 else "ON"
-            self.btn_adblock.configure(text=label, image=get_icon("shield", 14, GREEN), fg_color=GREEN_SUBTLE, border_color="#1D5D48", text_color=TEXT_PRIMARY)
+            label = f"{cnt}" if cnt > 0 else "ON"
+            self.btn_adblock.configure(text=label, width=76, image=get_accent_icon("shield", 14, glow=False), fg_color=GREEN_SUBTLE, border_color="#1D5D48", text_color=TEXT_PRIMARY)
 
     def _toggle_adblock(self) -> None:
         new_val = not self.adblocker.is_enabled()
@@ -1822,6 +2106,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         if t and t.get("loading"):
             self._send_active({"cmd": "stop"})
         else:
+            self._animate_refresh_spin()
             self._send_active({"cmd": "reload"})
 
     def _adjust_zoom(self, delta: float, reset: bool = False) -> None:
@@ -1843,7 +2128,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._send_to_tab(tab_id, {"cmd": "set_mute", "muted": new_muted})
 
     def show_find_bar(self) -> None:
-        self.find_bar.grid(row=4, column=0, sticky="w", padx=8, pady=(0, 3))
+        self.find_bar.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 3))
         self.entry_find.focus_set()
 
     def hide_find_bar(self) -> None:
@@ -1888,7 +2173,8 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
     def update_active_downloads_count(self, count: int) -> None:
         self._active_dl_count = max(0, int(count or 0))
         txt = f" {self._active_dl_count}" if self._active_dl_count > 0 else ""
-        self.btn_downloads_shortcut.configure(text=txt, width=50 if self._active_dl_count > 0 else 40)
+        # Largeur STRICTEMENT fixe (58px) dans slot figé pour 0px de décalage
+        self.btn_downloads_shortcut.configure(text=txt, width=58)
 
     def _on_open_downloads_clicked(self) -> None:
         if self._on_open_downloads is not None:
@@ -2059,7 +2345,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             loading = bool(msg.get("loading"))
             tab["loading"] = loading
             if tid == self._active_tab_id:
-                self.btn_reload_stop.configure(text="×" if loading else "↻")
+                self.btn_reload_stop.configure(image=get_icon("x" if loading else "refresh", 14, TEXT_PRIMARY), text="")
                 self._start_progress_anim() if loading else self._stop_progress_anim()
         elif ev == "ad_blocked" and tab:
             tab["blocked"] = int(msg.get("count") or 0)
@@ -2090,6 +2376,13 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         elif ev == "find_result":
             self.lbl_find_status.configure(text="Trouvé" if msg.get("found") else "Introuvable")
         elif ev == "download_request":
+            req_id = msg.get("req_id")
+            if req_id and int(req_id) == self._dl_pending_req_id and self._dl_fallback_job is not None:
+                try:
+                    self.after_cancel(self._dl_fallback_job)
+                except Exception:
+                    pass
+                self._dl_fallback_job = None
             payload = dict(msg.get("payload") or {})
             if payload.get("url") and self._on_download_request is not None:
                 self._on_download_request(payload)
@@ -2190,27 +2483,110 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
     def _on_host_configure(self, _event: Any) -> None:
         if not self._started or self._destroyed:
             return
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        # Debounce 50 ms pour éviter tout tremblement WebView2 lors du redimensionnement
+        self._resize_after_id = self.after(50, self._flush_host_resize)
+
+    def _flush_host_resize(self) -> None:
+        self._resize_after_id = None
+        if not self._started or self._destroyed:
+            return
         w = int(self.host_frame.winfo_width() or 0)
         h = int(self.host_frame.winfo_height() or 0)
         if w < 100 or h < 100:
             return
-        if (w, h) != self._last_resize:
+        lw, lh = self._last_resize
+        if lw == 0 or abs(w - lw) >= 2 or abs(h - lh) >= 2:
             self._last_resize = (w, h)
             self._send_all({"cmd": "resize", "width": w, "height": h})
 
+    def _build_fallback_download_payload(self) -> Optional[dict[str, Any]]:
+        t = self._tabs.get(self._active_tab_id) or {}
+        st = t.get("stream") if isinstance(t.get("stream"), dict) else None
+        page_url = str(t.get("url") or self.entry_url.get().strip() or "").strip()
+        if not page_url and not st:
+            return None
+        title = _clean_page_title(str(t.get("title") or ""))
+        if st and st.get("url") and not is_known_video_platform(page_url):
+            hdrs: dict[str, str] = {}
+            ref = str(st.get("referer") or page_url).strip()
+            ua = str(st.get("user_agent") or "").strip()
+            if ref:
+                hdrs["Referer"] = ref
+            if ua:
+                hdrs["User-Agent"] = ua
+            return {
+                "url": str(st["url"]),
+                "master_url": str(st["url"]) if st.get("is_master") else "",
+                "media_url": "" if st.get("is_master") else str(st["url"]),
+                "title": title,
+                "referer": ref,
+                "user_agent": ua,
+                "page_url": page_url,
+                "http_headers": hdrs,
+                "source": "inapp_browser",
+            }
+        hdrs = {"Referer": page_url} if page_url else {}
+        return {
+            "url": normalize_browser_input(page_url),
+            "master_url": "",
+            "media_url": "",
+            "title": title,
+            "referer": page_url,
+            "user_agent": "",
+            "page_url": page_url,
+            "http_headers": hdrs,
+            "source": "inapp_browser",
+        }
+
     def _on_download_clicked(self) -> None:
+        self._animate_download_bounce()
         if not self._started:
-            url = self.entry_url.get().strip()
-            if url:
-                self._on_download_request({"url": normalize_browser_input(url), "title": "", "source": "inapp_browser"})
+            payload = self._build_fallback_download_payload()
+            if payload and payload.get("url"):
+                self._on_download_request(payload)
+            else:
+                logger.info("Bouton Télécharger : aucune page ni vidéo active.")
             return
-        self._send_active({"cmd": "download_current"})
+        self._dl_req_seq += 1
+        req_id = self._dl_req_seq
+        self._dl_pending_req_id = req_id
+        if self._dl_fallback_job is not None:
+            try:
+                self.after_cancel(self._dl_fallback_job)
+            except Exception:
+                pass
+
+        def _fallback() -> None:
+            self._dl_fallback_job = None
+            if self._destroyed or self._dl_pending_req_id != req_id:
+                return
+            fb = self._build_fallback_download_payload()
+            if fb and fb.get("url") and self._on_download_request is not None:
+                logger.info("Fallback téléchargement navigateur activé pour %s", fb["url"])
+                self._on_download_request(fb)
+
+        self._dl_fallback_job = self.after(800, _fallback)
+        self._send_active({"cmd": "download_current", "req_id": req_id})
 
     def shutdown(self) -> None:
         if self._destroyed:
             return
         self._destroyed = True
         self._stop_progress_anim()
+        self._stop_hls_pulse()
+        for jattr in ("_resize_after_id", "_dl_fallback_job", "_spin_job"):
+            job = getattr(self, jattr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, jattr, None)
         self._hide_suggestions()
         for attr in ("_proc", "_priv_proc"):
             proc = getattr(self, attr, None)

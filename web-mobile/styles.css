@@ -53,17 +53,18 @@ html, body {
   overflow-x: hidden;
 }
 
-/* Header compact fixe */
+/* Header compact fixe (Glass 3D) */
 .app-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
-  background: rgba(18, 24, 38, 0.92);
+  background: linear-gradient(180deg, rgba(19, 29, 49, 0.94) 0%, rgba(11, 17, 32, 0.92) 100%);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
   flex-shrink: 0;
   max-width: 100%;
   overflow: hidden;
@@ -155,20 +156,32 @@ html, body {
   display: inline-block;
   flex-shrink: 0;
 }
-.dot-online { background: var(--green); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
+.dot-online {
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22), 0 0 10px rgba(16, 185, 129, 0.55);
+  animation: pulseGlow 2.2s ease-in-out infinite;
+}
+@keyframes pulseGlow {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18), 0 0 8px rgba(16, 185, 129, 0.4); }
+  50% { box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.30), 0 0 14px rgba(52, 211, 153, 0.75); }
+}
+@keyframes iconBounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
 .dot-offline { background: var(--gray); }
 .dot-connecting { background: var(--orange); }
 .dot-error { background: var(--red); }
 
-/* SVG utility */
+/* SVG utility with subtle glow & semantic gradient accents */
 .ui-svg {
   flex-shrink: 0;
   display: inline-block;
   vertical-align: middle;
 }
-.ui-svg.accent { color: var(--accent); }
-.ui-svg.ok { color: var(--green); }
-.ui-svg.warn { color: var(--orange); }
+.ui-svg.accent { stroke: url(#ndGradCyan); filter: drop-shadow(0 0 4px rgba(56, 189, 248, 0.35)); }
+.ui-svg.ok { stroke: url(#ndGradGreen); filter: drop-shadow(0 0 4px rgba(16, 185, 129, 0.35)); }
+.ui-svg.warn { stroke: url(#ndGradAmber); filter: drop-shadow(0 0 4px rgba(245, 158, 11, 0.35)); }
 
 /* Update banner */
 .update-banner {
@@ -259,12 +272,15 @@ html, body {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* Cards */
+/* Cards (Glass 3D relief) */
 .card {
-  background: var(--card);
+  background: linear-gradient(180deg, #131D31 0%, #0B1120 100%);
   border: 1px solid var(--border);
+  border-top-color: rgba(255, 255, 255, 0.09);
+  border-bottom-color: rgba(0, 0, 0, 0.55);
   border-radius: 16px;
   padding: 16px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
@@ -580,11 +596,18 @@ html, body {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: linear-gradient(180deg, #60A5FA 0%, #3B82F6 45%, #2563EB 100%);
+  border: 1px solid rgba(147, 197, 253, 0.45);
+  box-shadow: 0 6px 18px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.28);
   color: var(--white);
 }
 .btn-primary:active {
-  background: var(--accent-hover);
+  background: linear-gradient(180deg, #3B82F6 0%, #2563EB 100%);
+  transform: translateY(1px);
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.btn-primary:active svg {
+  animation: iconBounce 0.25s ease;
 }
 
 .btn-secondary {
@@ -785,14 +808,15 @@ html, body {
 .diag-warn { color: #FCD34D; }
 .diag-error { color: #FCA5A5; font-weight: 600; }
 
-/* Barre de navigation basse native */
+/* Barre de navigation basse native (Glass 3D dépoli) */
 .tab-bar {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  background: rgba(18, 24, 38, 0.88);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-top: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(19, 29, 49, 0.9) 0%, rgba(11, 17, 32, 0.94) 100%);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.45);
   padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
   flex-shrink: 0;
   width: 100%;
@@ -827,7 +851,12 @@ html, body {
 }
 
 .tab-btn.active {
-  color: var(--accent);
+  color: #60A5FA;
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.18) 0%, rgba(37, 99, 235, 0.08) 100%);
+  box-shadow: inset 0 1px 0 rgba(147, 197, 253, 0.22), 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+.tab-btn.active .tab-svg {
+  filter: drop-shadow(0 0 6px rgba(96, 165, 250, 0.55));
 }
 
 .tab-btn.active::before {

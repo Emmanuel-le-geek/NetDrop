@@ -76,17 +76,21 @@ from video_downloader import (
 from ui_icons import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_LIGHT,
     ACCENT_SUBTLE,
     BG_DARK,
     BORDER,
     BORDER_HOVER,
+    BORDER_LIGHT_TOP,
     CARD_ALT,
     CARD_BG,
+    CARD_TOP,
     CYAN,
     FONT_FAMILY,
     GRAY,
     GREEN,
     GREEN_HOVER,
+    GREEN_LIGHT,
     GREEN_SUBTLE,
     HOVER_BG,
     INPUT_BG,
@@ -98,13 +102,17 @@ from ui_icons import (
     RED_SUBTLE,
     SCROLLBAR,
     SCROLLBAR_HOVER,
+    SIDEBAR_BG,
     SURFACE,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     TEXT_WHITE,
     DashedDropZone,
+    GlassCard,
+    get_accent_icon,
     get_icon,
+    make_3d_button_kwargs,
     set_scrollbar_visible,
     style_scrollable_frame,
 )
@@ -114,7 +122,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1434,18 +1442,18 @@ class SidebarTabView:
             row_box, indicator, btn, icon_name = self._items[tname]
             if tname == name:
                 frame.grid(row=0, column=0, sticky="nsew")
-                row_box.configure(fg_color=ACCENT_SUBTLE)
-                indicator.configure(fg_color=ACCENT)
+                row_box.configure(fg_color=ACCENT_SUBTLE, border_width=1, border_color=BORDER_LIGHT_TOP)
+                indicator.configure(fg_color=ACCENT_LIGHT)
                 btn.configure(
                     fg_color="transparent",
                     hover_color=ACCENT_SUBTLE,
                     text_color=TEXT_PRIMARY,
-                    image=get_icon(icon_name, 17, ACCENT),
+                    image=get_accent_icon(icon_name, 17, glow=True),
                     font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
                 )
             else:
                 frame.grid_forget()
-                row_box.configure(fg_color="transparent")
+                row_box.configure(fg_color="transparent", border_width=0)
                 indicator.configure(fg_color="transparent")
                 btn.configure(
                     fg_color="transparent",
@@ -1620,10 +1628,10 @@ class NetDropApp(_BaseWindow):
         self.grid_columnconfigure(2, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Barre latérale fixe (220px)
+        # Barre latérale fixe (220px) effet verre dépoli sombre
         self.sidebar = ctk.CTkFrame(
             self,
-            fg_color=SURFACE,
+            fg_color=SIDEBAR_BG,
             corner_radius=0,
             width=220,
         )
@@ -2120,13 +2128,9 @@ class NetDropApp(_BaseWindow):
             image=get_icon("send", 15, TEXT_MUTED),
             compound="left",
             width=168,
-            height=40,
-            corner_radius=10,
-            fg_color=BORDER,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_MUTED,
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             command=self._on_send_clicked,
+            **make_3d_button_kwargs(active=False, corner_radius=10, height=40),
         )
         self.btn_send.grid(row=0, column=2, padx=(0, 12), pady=10)
 
@@ -3208,13 +3212,9 @@ class NetDropApp(_BaseWindow):
             image=get_icon("download", 15, TEXT_WHITE),
             compound="left",
             width=158,
-            height=40,
-            corner_radius=10,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_WHITE,
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             command=self._dl_start_clicked,
+            **make_3d_button_kwargs(active=True, corner_radius=10, height=40),
         )
         self.btn_dl_start.pack()
 
@@ -3437,12 +3437,23 @@ class NetDropApp(_BaseWindow):
         analysis: Optional[dict[str, Any]] = None,
         http_headers: Optional[dict[str, str]] = None,
         master_url: str = "",
+        source: str = "",
     ) -> DownloadInfoDialog:
         qualities = list((analysis or {}).get("qualities") or default_quality_options())
         default_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
         mode = str((analysis or {}).get("mode") or "ytdlp")
         fsize = int((analysis or {}).get("filesize") or 0)
         eff_headers = dict(http_headers or {})
+        eff_ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
+        eff_ck_file = str(self.config_data.get("yt_cookies_file") or "")
+        if source == "inapp_browser" and eff_ck_mode == "none":
+            try:
+                from browser_view import get_browser_cookies_txt_path
+                ck_path = get_browser_cookies_txt_path()
+                if ck_path.is_file() and ck_path.stat().st_size > 100:
+                    eff_ck_mode = "netdrop"
+            except Exception:
+                pass
         direct_info = None
         if analysis and mode == "direct":
             direct_info = {
@@ -3505,14 +3516,11 @@ class NetDropApp(_BaseWindow):
         if analysis:
             dlg.apply_analysis(analysis)
         else:
-            ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
-            ck_file = str(self.config_data.get("yt_cookies_file") or "")
-
             def _bg_analyze() -> None:
                 res = analyze_url(
                     url,
-                    cookies_mode=ck_mode,
-                    cookies_file=ck_file,
+                    cookies_mode=eff_ck_mode,
+                    cookies_file=eff_ck_file,
                     http_headers=eff_headers or None,
                     title_hint=initial_title,
                     master_url=master_url,
@@ -4014,38 +4022,30 @@ class NetDropApp(_BaseWindow):
             if n == 0:
                 self.lbl_send_footer_count.configure(text="0 fichier sélectionné", text_color=TEXT_SECONDARY)
                 self.btn_send.configure(
-                    fg_color=BORDER,
-                    hover_color=BORDER_HOVER,
-                    text_color=TEXT_MUTED,
                     image=get_icon("send", 15, TEXT_MUTED),
+                    **make_3d_button_kwargs(active=False, corner_radius=10, height=40),
                 )
             else:
                 lbl = "fichier sélectionné" if n == 1 else "fichiers sélectionnés"
                 self.lbl_send_footer_count.configure(text=f"{n} {lbl}", text_color=TEXT_PRIMARY)
                 self.btn_send.configure(
-                    fg_color=ACCENT,
-                    hover_color=ACCENT_HOVER,
-                    text_color=TEXT_WHITE,
                     image=get_icon("send", 15, TEXT_WHITE),
+                    **make_3d_button_kwargs(active=True, corner_radius=10, height=40),
                 )
         if hasattr(self, "btn_send_phone") and hasattr(self, "lbl_phone_footer_count"):
             pn = len(self.phone_selected_paths)
             if pn == 0:
                 self.lbl_phone_footer_count.configure(text="0 fichier sélectionné", text_color=TEXT_SECONDARY)
                 self.btn_send_phone.configure(
-                    fg_color=BORDER,
-                    hover_color=BORDER_HOVER,
-                    text_color=TEXT_MUTED,
                     image=get_icon("send", 15, TEXT_MUTED),
+                    **make_3d_button_kwargs(active=False, corner_radius=10, height=40),
                 )
             else:
                 lbl = "fichier sélectionné" if pn == 1 else "fichiers sélectionnés"
                 self.lbl_phone_footer_count.configure(text=f"{pn} {lbl}", text_color=TEXT_PRIMARY)
                 self.btn_send_phone.configure(
-                    fg_color=ACCENT,
-                    hover_color=ACCENT_HOVER,
-                    text_color=TEXT_WHITE,
                     image=get_icon("send", 15, TEXT_WHITE),
+                    **make_3d_button_kwargs(active=True, corner_radius=10, height=40),
                 )
 
     def _refresh_selected_files_ui(self) -> None:
@@ -4537,13 +4537,9 @@ class NetDropApp(_BaseWindow):
             image=get_icon("send", 15, TEXT_MUTED),
             compound="left",
             width=168,
-            height=40,
-            corner_radius=10,
-            fg_color=BORDER,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_MUTED,
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             command=self._on_send_phone_clicked,
+            **make_3d_button_kwargs(active=False, corner_radius=10, height=40),
         )
         self.btn_send_phone.grid(row=0, column=2, padx=(0, 12), pady=10)
 
@@ -5396,9 +5392,20 @@ class NetDropApp(_BaseWindow):
 
         if etype == "signaling_status":
             status = event.get("status")
+            self._sig_connected = (status == "connected")
             if status == "connected":
                 self.sig_dot.configure(text_color=GREEN)
                 self.sig_label.configure(text="Serveur connecté", text_color=TEXT_PRIMARY)
+                if not getattr(self, "_sig_pulse_job", None):
+                    def _sig_pulse() -> None:
+                        if self._quitting or not getattr(self, "_sig_connected", False):
+                            self._sig_pulse_job = None
+                            return
+                        p = not getattr(self, "_sig_pulse_phase", False)
+                        self._sig_pulse_phase = p
+                        self.sig_dot.configure(text_color=GREEN_LIGHT if p else GREEN)
+                        self._sig_pulse_job = self.after(950, _sig_pulse)
+                    self._sig_pulse_job = self.after(950, _sig_pulse)
             elif status == "reconnecting":
                 self.sig_dot.configure(text_color=ORANGE)
                 self.sig_label.configure(text="Reconnexion...", text_color=TEXT_SECONDARY)
@@ -5673,6 +5680,7 @@ class NetDropApp(_BaseWindow):
                     analysis=None,
                     http_headers=http_headers,
                     master_url=master_url,
+                    source=source,
                 )
             else:
                 self._show_window()

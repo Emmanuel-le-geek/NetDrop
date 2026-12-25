@@ -13,28 +13,35 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 # ---------------------------------------------------------------------------
-# Palette commune PC / Mac / Android
+# Palette commune PC / Mac / Android (Glass 3D / Neumorphic Dark)
 # ---------------------------------------------------------------------------
 BG_DARK = "#0B0F17"
 SURFACE = "#121826"
+SIDEBAR_BG = "#0D1424"
 CARD_BG = "#121826"
+CARD_TOP = "#0F172A"
+CARD_BOTTOM = "#0B1120"
 CARD_ALT = "#161E2E"
 HOVER_BG = "#1C2538"
 INPUT_BG = "#0E1420"
 BORDER = "#1E293B"
 BORDER_HOVER = "#243047"
+BORDER_LIGHT_TOP = "#2A3A54"
+BORDER_DARK_BOT = "#060911"
 SCROLLBAR = "#243047"
 SCROLLBAR_HOVER = "#334155"
 
 ACCENT = "#3B82F6"
+ACCENT_LIGHT = "#60A5FA"
 ACCENT_HOVER = "#2563EB"
 ACCENT_SUBTLE = "#16223A"
 CYAN = "#38BDF8"
 
 GREEN = "#10B981"
+GREEN_LIGHT = "#34D399"
 GREEN_HOVER = "#059669"
 GREEN_SUBTLE = "#0D2820"
 
@@ -43,10 +50,12 @@ RED_HOVER = "#DC2626"
 RED_SUBTLE = "#2B1418"
 
 ORANGE = "#F59E0B"
+ORANGE_LIGHT = "#FBBF24"
 ORANGE_SUBTLE = "#2A1F0D"
 
 GRAY = "#64748B"
 PURPLE = "#8B5CF6"
+PURPLE_LIGHT = "#A78BFA"
 PURPLE_SUBTLE = "#1F1938"
 
 TEXT_PRIMARY = "#F1F5F9"
@@ -54,13 +63,41 @@ TEXT_SECONDARY = "#94A3B8"
 TEXT_MUTED = "#64748B"
 TEXT_WHITE = "#FFFFFF"
 
+# Dégradés sémantiques colorés (début, fin) pour les icônes dynamiques
+ICON_GRADIENTS: dict[str, tuple[str, str]] = {
+    "send": ("#60A5FA", "#2563EB"),
+    "smartphone": ("#38BDF8", "#6366F1"),
+    "download": ("#60A5FA", "#2563EB"),
+    "upload": ("#38BDF8", "#3B82F6"),
+    "globe": ("#38BDF8", "#6366F1"),
+    "folder": ("#FBBF24", "#F59E0B"),
+    "monitor": ("#60A5FA", "#6366F1"),
+    "settings": ("#94A3B8", "#64748B"),
+    "radar": ("#38BDF8", "#10B981"),
+    "shield": ("#34D399", "#10B981"),
+    "shield_off": ("#94A3B8", "#64748B"),
+    "incognito": ("#A78BFA", "#7C3AED"),
+    "lock": ("#34D399", "#10B981"),
+    "alert": ("#FBBF24", "#EF4444"),
+    "star_filled": ("#FDE047", "#F59E0B"),
+    "video": ("#60A5FA", "#6366F1"),
+    "music": ("#A78BFA", "#EC4899"),
+    "archive": ("#FBBF24", "#F97316"),
+    "file": ("#60A5FA", "#38BDF8"),
+    "hard_drive": ("#38BDF8", "#3B82F6"),
+    "zap": ("#FBBF24", "#38BDF8"),
+    "update": ("#60A5FA", "#2563EB"),
+    "check": ("#34D399", "#10B981"),
+}
+
 FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else ("SF Pro Display" if sys.platform == "darwin" else "Helvetica")
 MONO_FAMILY = "Consolas" if sys.platform == "win32" else ("SF Mono" if sys.platform == "darwin" else "monospace")
 
 # Cache des images : _PIL_CACHE indépendant du root Tk.
 # Chaque CTkImage est léger et créé frais pour éviter tout TclError `pyimageN doesn't exist`
 # si plusieurs fenêtres racines Tk sont créées/détruites dans le même processus.
-_PIL_CACHE: dict[tuple[str, int, str], Image.Image] = {}
+_PIL_CACHE: dict[tuple[str, int, str, str, bool, int], Image.Image] = {}
+_GRADIENT_CACHE: dict[tuple[int, str, str], Image.Image] = {}
 
 
 def _resource_path(relative_path: str) -> Path:
@@ -301,21 +338,137 @@ def _draw_vector_icon(name: str, px: int, color: str) -> Image.Image:
     return img
 
 
-def get_pil_icon(name: str, size: int = 18, color: str = TEXT_PRIMARY) -> Image.Image:
-    key = (name, int(size), str(color).upper())
+def _make_linear_gradient(px: int, start_hex: str, end_hex: str) -> Image.Image:
+    key = (px, start_hex.upper(), end_hex.upper())
+    cached = _GRADIENT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    c1 = _hex_to_rgba(start_hex)
+    c2 = _hex_to_rgba(end_hex)
+    grad = Image.new("RGBA", (px, px))
+    pix = grad.load()
+    denom = max(1, (px - 1) * 2)
+    for y in range(px):
+        for x in range(px):
+            t = (x + y) / denom
+            pix[x, y] = (
+                int(c1[0] + (c2[0] - c1[0]) * t),
+                int(c1[1] + (c2[1] - c1[1]) * t),
+                int(c1[2] + (c2[2] - c1[2]) * t),
+                255,
+            )
+    _GRADIENT_CACHE[key] = grad
+    return grad
+
+
+def get_pil_icon(
+    name: str,
+    size: int = 18,
+    color: str = TEXT_PRIMARY,
+    color_end: Optional[str] = None,
+    glow: bool = False,
+    rotation_deg: float = 0.0,
+) -> Image.Image:
+    rot_i = int(round(rotation_deg)) % 360
+    end_key = (color_end or "").upper()
+    key = (name, int(size), str(color).upper(), end_key, bool(glow), rot_i)
     cached = _PIL_CACHE.get(key)
     if cached is not None:
         return cached
     scale = 4 if size <= 48 else 2
-    hi = _draw_vector_icon(name, max(24, int(size) * scale), color)
+    hi_px = max(24, int(size) * scale)
+    if color_end and name != "logo":
+        mask_img = _draw_vector_icon(name, hi_px, "#FFFFFF")
+        alpha = mask_img.getchannel("A")
+        grad = _make_linear_gradient(hi_px, color, color_end)
+        hi = grad.copy()
+        hi.putalpha(alpha)
+    else:
+        hi = _draw_vector_icon(name, hi_px, color)
+    if glow and name != "logo":
+        pad = max(2, hi_px // 8)
+        canvas = Image.new("RGBA", (hi_px + pad * 2, hi_px + pad * 2), (0, 0, 0, 0))
+        glow_layer = hi.copy()
+        g_alpha = glow_layer.getchannel("A").point(lambda a: int(a * 0.55))
+        glow_layer.putalpha(g_alpha)
+        canvas.paste(glow_layer, (pad, pad), glow_layer)
+        canvas = canvas.filter(ImageFilter.GaussianBlur(radius=max(1.5, hi_px * 0.08)))
+        canvas.alpha_composite(hi, (pad, pad))
+        hi = canvas
+    if rot_i != 0:
+        hi = hi.rotate(-rot_i, resample=Image.BICUBIC, expand=False)
     out = hi.resize((int(size), int(size)), Image.LANCZOS)
     _PIL_CACHE[key] = out
     return out
 
 
-def get_icon(name: str, size: int = 18, color: str = TEXT_PRIMARY) -> ctk.CTkImage:
-    pil_img = get_pil_icon(name, size=size, color=color)
+def get_icon(
+    name: str,
+    size: int = 18,
+    color: str = TEXT_PRIMARY,
+    color_end: Optional[str] = None,
+    glow: bool = False,
+    rotation_deg: float = 0.0,
+) -> ctk.CTkImage:
+    pil_img = get_pil_icon(
+        name, size=size, color=color, color_end=color_end, glow=glow, rotation_deg=rotation_deg
+    )
     return ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(int(size), int(size)))
+
+
+def get_accent_icon(name: str, size: int = 18, glow: bool = True, rotation_deg: float = 0.0) -> ctk.CTkImage:
+    """Retourne une icône colorée avec le dégradé sémantique (et halo doux optionnel)."""
+    start_c, end_c = ICON_GRADIENTS.get(name, (ACCENT_LIGHT, ACCENT_HOVER))
+    return get_icon(name, size=size, color=start_c, color_end=end_c, glow=glow, rotation_deg=rotation_deg)
+
+
+# ---------------------------------------------------------------------------
+# Helpers Glass 3D / Neumorphic Dark (0 GPU dédié requis)
+# ---------------------------------------------------------------------------
+class GlassCard(ctk.CTkFrame):
+    """Carte avec relief Glass 3D : fine lumière zénithale en haut et bordure basse profonde."""
+
+    def __init__(self, master: Any, corner_radius: int = 14, fg_color: str = CARD_TOP, **kwargs: Any) -> None:
+        kwargs.pop("border_width", None)
+        kwargs.pop("border_color", None)
+        super().__init__(
+            master,
+            fg_color=fg_color,
+            corner_radius=corner_radius,
+            border_width=1,
+            border_color=BORDER,
+            **kwargs,
+        )
+        # Fine lueur zénithale supérieure (1px) pour donner un relief 3D épuré
+        self._top_highlight = tk.Frame(self, bg=BORDER_LIGHT_TOP, height=1, bd=0, highlightthickness=0)
+        self._top_highlight.place(relx=0.0, rely=0.0, relwidth=0.92, x=corner_radius, y=0)
+
+
+def make_3d_button_kwargs(
+    active: bool = True,
+    corner_radius: int = 10,
+    height: int = 40,
+) -> dict[str, Any]:
+    """Paramètres visuels biseautés 3D pour boutons primaires (Envoyer, Télécharger, Démarrer)."""
+    if active:
+        return {
+            "height": height,
+            "corner_radius": corner_radius,
+            "fg_color": ACCENT,
+            "hover_color": ACCENT_HOVER,
+            "border_width": 1,
+            "border_color": ACCENT_LIGHT,
+            "text_color": TEXT_WHITE,
+        }
+    return {
+        "height": height,
+        "corner_radius": corner_radius,
+        "fg_color": BORDER,
+        "hover_color": BORDER_HOVER,
+        "border_width": 1,
+        "border_color": BORDER_HOVER,
+        "text_color": TEXT_MUTED,
+    }
 
 
 # ---------------------------------------------------------------------------

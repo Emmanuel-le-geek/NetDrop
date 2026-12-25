@@ -280,7 +280,7 @@ def test_2_real_webview2_hls_intercept_unique_button_and_6conn_download() -> Non
 
 def test_3_pc_ui_and_android_integration() -> None:
     print("[Test 3] Intégration UI PC, Android NetDropBrowserPlugin, CSS & version 2.0.0...")
-    assert app.APP_VERSION == "2.2.0"
+    assert app.APP_VERSION == "2.3.0"
 
     # Utilitaires browser_view
     assert bv.normalize_browser_input("https://example.com") == "https://example.com"
@@ -312,7 +312,7 @@ def test_3_pc_ui_and_android_integration() -> None:
     for token in ("shouldInterceptRequest", "CookieManager", "MediaStore", "browserDownloadRequested", "getHistory", "clearHistory"):
         assert token in plugin_java or token in (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropStoragePlugin.java").read_text(encoding="utf-8"), token
     index_html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
-    assert 'id="tab-browser"' in index_html and 'data-tab="tab-browser"' in index_html and "v2.2.0" in index_html
+    assert 'id="tab-browser"' in index_html and 'data-tab="tab-browser"' in index_html and "v2.3.0" in index_html
     styles_css = (ROOT / "web-mobile" / "styles.css").read_text(encoding="utf-8")
     assert ("grid-template-columns: repeat(5, 1fr);" in styles_css or "grid-template-columns: repeat(5, minmax(0, 1fr));" in styles_css) and "overflow-x: hidden;" in styles_css
     proc = subprocess.run(["node", "--check", str(ROOT / "web-mobile" / "app.js")], capture_output=True, text=True, timeout=10)
