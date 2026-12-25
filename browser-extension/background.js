@@ -353,7 +353,7 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
     }
   }
   const body = JSON.stringify(payload);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     for (const base of BRIDGE_BASES) {
       try {
         const resp = await fetchWithTimeout(
@@ -366,7 +366,7 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
             body,
             cache: "no-store",
           },
-          4500
+          5000
         );
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && data.ok) {
@@ -377,7 +377,7 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
         lastErr = String((err && err.message) || err || `Connexion refusée sur ${base}`);
       }
     }
-    if (attempt === 0) await sleepMs(500);
+    if (attempt < 2) await sleepMs(400);
   }
   const st = await checkBridgeStatus().catch(() => null);
   const exactDetail = (st && st.connected)
@@ -395,6 +395,13 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
     error: st && st.connected ? "Erreur d'envoi vers NetDrop PC." : "Ouvrez NetDrop sur votre PC pour lancer le téléchargement.",
     detail: exactDetail,
   };
+}
+
+function cleanPageTitle(rawTitle) {
+  let t = String(rawTitle || "").trim();
+  t = t.replace(/^\(\d+\)\s*/, "").trim();
+  if (/^(?:embed|player|video|index|master|playlist)$/i.test(t)) return "";
+  return t;
 }
 
 async function resolveEnqueueTarget(message, sender) {
@@ -423,6 +430,7 @@ async function resolveEnqueueTarget(message, sender) {
   const rawUrl = String(message.url || "").trim();
   const isKnownPlatform = isKnownVideoPlatformUrl(tabUrl) || isKnownVideoPlatformUrl(rawUrl);
   const bestStream = !isKnownPlatform ? getBestStreamForTab(tabId) : null;
+  const bestTitle = cleanPageTitle(tabTitle) || cleanPageTitle(message.title) || tabTitle || message.title || "";
 
   if (bestStream && bestStream.url) {
     const referer = bestStream.referer || message.referer || tabUrl || "";
@@ -432,7 +440,7 @@ async function resolveEnqueueTarget(message, sender) {
     if (userAgent && !headers["User-Agent"]) headers["User-Agent"] = userAgent;
     return {
       url: bestStream.url,
-      title: tabTitle || message.title || "",
+      title: bestTitle,
       meta: {
         referer,
         user_agent: userAgent,
@@ -447,7 +455,7 @@ async function resolveEnqueueTarget(message, sender) {
   if (fallbackRef) fallbackHeaders.Referer = fallbackRef;
   return {
     url: rawUrl,
-    title: String(message.title || tabTitle || "").trim(),
+    title: bestTitle,
     meta: {
       referer: fallbackRef,
       page_url: tabUrl || rawUrl,

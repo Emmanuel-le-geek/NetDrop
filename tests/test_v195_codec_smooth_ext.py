@@ -232,7 +232,7 @@ def test_persistent_extension_and_bridge_restart() -> None:
     cs = (ext_dir / "content.js").read_text(encoding="utf-8")
     assert "__NETDROP_CLEANUP__" in cs
     assert "context invalidated" in cs.lower()
-    assert "retryCount < 1" in cs
+    assert "retryCount < 2" in cs
 
     for js_file in [ext_dir / "background.js", ext_dir / "content.js", ext_dir / "popup.js", ROOT / "web-mobile/app.js"]:
         proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
@@ -240,7 +240,7 @@ def test_persistent_extension_and_bridge_restart() -> None:
 
     # Vérifier redémarrage propre du pont HTTP 127.0.0.1:47895 (stop -> start -> /status & /enqueue)
     events: list[dict] = []
-    b = vd.BrowserBridgeServer(app_version="1.9.9", on_enqueue=events.append, host="127.0.0.1", port=47895)
+    b = vd.BrowserBridgeServer(app_version="1.10.0", on_enqueue=events.append, host="127.0.0.1", port=47895)
     assert b.start() is True
     try:
         with urllib.request.urlopen("http://127.0.0.1:47895/status", timeout=3) as r:
@@ -248,7 +248,7 @@ def test_persistent_extension_and_bridge_restart() -> None:
         b.stop()
         assert b.start() is True
         with urllib.request.urlopen("http://127.0.0.1:47895/status", timeout=3) as r:
-            assert r.status == 200 and json.loads(r.read())["version"] == "1.9.9"
+            assert r.status == 200 and json.loads(r.read())["version"] == "1.10.0"
         req = urllib.request.Request(
             "http://127.0.0.1:47895/enqueue",
             data=json.dumps({"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "source": "browser_ext"}).encode("utf-8"),

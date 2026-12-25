@@ -262,6 +262,21 @@ def is_hls_url(url: str) -> bool:
     return bool(re.search(r"\.m3u8(?:[?#]|$)", low))
 
 
+_GENERIC_MEDIA_TITLES = {
+    "", "video", "telechargement", "index", "master", "playlist",
+    "embed", "player", "index-v1-a1", "chunklist",
+}
+
+
+def _is_generic_media_title(title: str) -> bool:
+    raw = str(title or "").strip()
+    if not raw:
+        return True
+    stem = os.path.splitext(raw)[0].strip().lower()
+    stem = re.sub(r"^\(\d+\)\s*", "", stem).strip(" _-.")
+    return stem in _GENERIC_MEDIA_TITLES or bool(re.fullmatch(r"index[-_a-z0-9]*", stem))
+
+
 def _sanitize_http_headers(extra_headers: Optional[dict[str, Any]]) -> dict[str, str]:
     clean: dict[str, str] = {}
     if not isinstance(extra_headers, dict):
@@ -1820,6 +1835,7 @@ def analyze_url(
     cookies_mode: str = "none",
     cookies_file: str = "",
     http_headers: Optional[dict[str, Any]] = None,
+    title_hint: str = "",
 ) -> dict[str, Any]:
     """Analyse une URL vidéo (HLS .m3u8 natif, yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
@@ -1834,16 +1850,23 @@ def analyze_url(
     if is_hls_url(clean_url):
         hls = _fetch_and_parse_hls(clean_url, headers=http_headers)
         if hls.get("ok"):
-            parsed_path = urllib.parse.urlparse(clean_url).path
-            base_name = os.path.basename(urllib.parse.unquote(parsed_path)) or "video.mp4"
-            if base_name.lower().endswith(".m3u8"):
-                base_name = "video.mp4"
+            hint_clean = re.sub(r"^\(\d+\)\s*", "", str(title_hint or "").strip()).strip()
+            if hint_clean and not _is_generic_media_title(hint_clean):
+                resolved_title = sanitize_filename(Path(hint_clean).stem if hint_clean.lower().endswith((".mp4", ".m3u8")) else hint_clean)
+            else:
+                parsed_path = urllib.parse.urlparse(clean_url).path
+                base_name = os.path.basename(urllib.parse.unquote(parsed_path)) or ""
+                if base_name.lower().endswith(".m3u8") or _is_generic_media_title(base_name):
+                    # Laisser vide pour que DownloadInfoDialog conserve document.title / tab.title
+                    resolved_title = ""
+                else:
+                    resolved_title = sanitize_filename(base_name)
             dur = float(hls.get("total_duration") or 0.0) or None
             return {
                 "ok": True,
                 "mode": "hls",
                 "url": clean_url,
-                "title": base_name,
+                "title": resolved_title,
                 "duration": dur,
                 "duration_str": format_duration(dur),
                 "uploader": "",
@@ -2025,6 +2048,7 @@ class DownloadManager:
         self._specs: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._last_progress_snap: dict[str, dict[str, Any]] = {}
+        self._max_progress: dict[str, float] = {}
         self._route_info: dict[str, dict[str, Any]] = {}
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
@@ -2046,9 +2070,16 @@ class DownloadManager:
             if st in ("downloading", "merging", "converting", "starting"):
                 with self._lock:
                     prev = self._last_progress_snap.get(did) or {}
+                    raw_prog = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+                    if st in ("downloading", "merging", "converting"):
+                        mono_prog = max(self._max_progress.get(did, 0.0), raw_prog)
+                        self._max_progress[did] = mono_prog
+                        event["progress"] = mono_prog
+                    else:
+                        mono_prog = self._max_progress.get(did, raw_prog)
                     dl_b = max(int(event.get("downloaded_bytes") or 0), int(prev.get("downloaded_bytes") or 0))
                     tot_b = max(int(event.get("total_bytes") or 0), int(prev.get("total_bytes") or 0))
-                    prog = max(float(event.get("progress") or 0.0), float(prev.get("progress") or 0.0))
+                    prog = max(mono_prog, float(prev.get("progress") or 0.0))
                     segs = list(event.get("segments") or prev.get("segments") or [])
                     self._last_progress_snap[did] = {
                         "downloaded_bytes": dl_b,
@@ -2056,6 +2087,12 @@ class DownloadManager:
                         "progress": prog,
                         "segments": segs,
                     }
+            elif st == "completed":
+                with self._lock:
+                    self._max_progress[did] = 1.0
+            elif st == "cancelled":
+                with self._lock:
+                    self._max_progress.pop(did, None)
         try:
             self._on_event(event)
         except Exception as exc:
@@ -2141,6 +2178,10 @@ class DownloadManager:
         with self._lock:
             self._cancel_events[did] = cancel_ev
             self._pause_events[did] = pause_ev
+            if download_id is None:
+                self._max_progress[did] = 0.0
+            else:
+                self._max_progress.setdefault(did, 0.0)
             limiter = self._rate_limiters.get(did)
             if limiter is None:
                 limiter = _SharedRateLimiter(rate_limit_bps)
@@ -2248,6 +2289,7 @@ class DownloadManager:
     def cancel_download(self, download_id: str) -> None:
         with self._lock:
             ev = self._cancel_events.get(download_id)
+            self._max_progress.pop(download_id, None)
         if ev is not None:
             ev.set()
 
@@ -2525,6 +2567,7 @@ class DownloadManager:
                 self._specs.pop(download_id, None)
                 self._rate_limiters.pop(download_id, None)
                 self._last_progress_snap.pop(download_id, None)
+                self._max_progress.pop(download_id, None)
 
     # ------------------------------------------------------------------
     # Téléchargeur HLS (.m3u8) natif multi-connexions (6–8 threads parallèles)
@@ -2585,11 +2628,36 @@ class DownloadManager:
         stage_dir = dest_dir / f".netdrop_yt_{download_id[:10]}"
         stage_dir.mkdir(parents=True, exist_ok=True)
 
-        clean_base = custom_filename or display_title or "video.mp4"
-        clean_stem = Path(sanitize_filename(clean_base)).stem
-        if not clean_stem or clean_stem.lower() in ("index", "master", "playlist"):
+        clean_base = custom_filename or display_title or ""
+        clean_base = re.sub(r"^\(\d+\)\s*", "", str(clean_base).strip()).strip()
+        if _is_generic_media_title(clean_base):
             clean_stem = f"video_{key_hash[:6]}"
+        else:
+            clean_stem = Path(sanitize_filename(clean_base)).stem
+            if _is_generic_media_title(clean_stem):
+                clean_stem = f"video_{key_hash[:6]}"
         clean_title = f"{clean_stem}.mp4"
+
+        # Pool HTTP Keep-Alive partagé (requests.Session + HTTPAdapter 8 connexions)
+        http_session: Any = None
+        try:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            http_session = requests.Session()
+            adapter = HTTPAdapter(
+                pool_connections=HLS_MAX_CONNECTIONS,
+                pool_maxsize=HLS_MAX_CONNECTIONS,
+                max_retries=0,
+            )
+            http_session.mount("http://", adapter)
+            http_session.mount("https://", adapter)
+            http_session.headers.update(eff_headers)
+            http_session.headers["Connection"] = "keep-alive"
+            logger.info("Pool HTTP Keep-Alive activé pour HLS (%d connexions max).", HLS_MAX_CONNECTIONS)
+        except Exception as exc:
+            logger.debug("requests.Session indisponible, repli urllib : %s", exc)
+            http_session = None
 
         # Précharger les clés AES-128 éventuelles (1 seule requête par URI unique)
         key_cache: dict[str, bytes] = {}
@@ -2599,9 +2667,14 @@ class DownloadManager:
             with key_lock:
                 if key_uri in key_cache:
                     return key_cache[key_uri]
-            req_k = urllib.request.Request(key_uri, headers=eff_headers, method="GET")
-            with urllib.request.urlopen(req_k, timeout=20) as resp:
-                kbytes = resp.read(64)
+            if http_session is not None:
+                with http_session.get(key_uri, headers=eff_headers, timeout=(10, 20)) as resp:
+                    resp.raise_for_status()
+                    kbytes = resp.content[:64]
+            else:
+                req_k = urllib.request.Request(key_uri, headers=eff_headers, method="GET")
+                with urllib.request.urlopen(req_k, timeout=20) as resp:
+                    kbytes = resp.read(64)
             if len(kbytes) != 16:
                 raise RuntimeError(f"Clé AES-128 invalide ({len(kbytes)} octets).")
             with key_lock:
@@ -2637,7 +2710,11 @@ class DownloadManager:
 
         started_at = time.monotonic()
         last_emit = 0.0
-        speed_samples: deque[tuple[float, int]] = deque(maxlen=40)
+        last_byte_time = started_at
+        last_nonzero_speed_bps = 0.0
+        smoothed_total_bytes = 0.0
+        max_frac_local = 0.0
+        speed_samples: deque[tuple[float, int]] = deque(maxlen=60)
         speed_samples.append((started_at, initial_done))
 
         def _estimate_total_bytes(
@@ -2646,13 +2723,21 @@ class DownloadManager:
             c_bytes: int,
             c_dur: float,
         ) -> int:
+            nonlocal smoothed_total_bytes
             if c_count <= 0 or c_bytes <= 0:
                 return 0
             if total_duration > 0.0 and c_dur > 0.0:
-                est = int(round((c_bytes / c_dur) * total_duration))
+                raw_est = (c_bytes / c_dur) * total_duration
             else:
-                est = int(round((c_bytes / c_count) * total_segments))
-            return max(dl_now, est)
+                raw_est = (c_bytes / c_count) * total_segments
+            if smoothed_total_bytes <= 0.0 or c_count < 4:
+                smoothed_total_bytes = float(raw_est)
+            elif c_count < 10:
+                smoothed_total_bytes = 0.5 * smoothed_total_bytes + 0.5 * float(raw_est)
+            else:
+                # Moyenne exponentielle lente (EMA) après 10 segments pour stabiliser la taille totale
+                smoothed_total_bytes = 0.9 * smoothed_total_bytes + 0.1 * float(raw_est)
+            return max(dl_now, int(round(smoothed_total_bytes)))
 
         def _build_worker_rows(est_total: int, default_status: Optional[str] = None) -> list[dict[str, Any]]:
             rows: list[dict[str, Any]] = []
@@ -2672,7 +2757,7 @@ class DownloadManager:
             return rows
 
         def _report(force: bool = False, status: str = "downloading", row_override: Optional[str] = None) -> None:
-            nonlocal last_emit
+            nonlocal last_emit, last_nonzero_speed_bps, max_frac_local
             now = time.monotonic()
             if not force and last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
                 return
@@ -2683,24 +2768,35 @@ class DownloadManager:
                 c_bytes = completed_seg_bytes
                 c_dur = completed_seg_dur
                 inflight = sum(worker_inflight_frac)
+                lbt = last_byte_time
                 speed_samples.append((now, dl_now))
-                # Calcul de vitesse lissé sur fenêtre glissante ~4s
-                cutoff = now - 4.0
+                # Vitesse lissée sur fenêtre glissante de 3 secondes
+                cutoff = now - 3.0
                 while len(speed_samples) > 2 and speed_samples[0][0] < cutoff:
                     speed_samples.popleft()
                 t_old, b_old = speed_samples[0]
                 dt_win = now - t_old
-                if dt_win >= 0.25 and dl_now >= b_old:
+                if dt_win >= 0.25 and dl_now > b_old:
                     speed_bps = (dl_now - b_old) / dt_win
                 else:
                     speed_bps = max(0, dl_now - initial_done) / max(0.05, now - started_at)
+                # Maintenir la dernière vitesse valide lors d'une micro-pause < 1,5 s entre segments
+                if speed_bps <= 0.0 and (now - lbt) < 1.5 and last_nonzero_speed_bps > 0.0:
+                    speed_bps = last_nonzero_speed_bps
+                elif speed_bps > 0.0:
+                    last_nonzero_speed_bps = speed_bps
                 est_total = _estimate_total_bytes(dl_now, c_count, c_bytes, c_dur)
                 rows = _build_worker_rows(est_total, default_status=row_override)
 
-            if total_segments > 0:
-                frac = min(0.99, max(0.0, (c_count + inflight) / total_segments))
-            else:
-                frac = 0.0
+                if total_segments > 0:
+                    raw_frac = min(0.99, max(0.0, (c_count + inflight) / total_segments))
+                else:
+                    raw_frac = 0.0
+                # Progression strictement monotone (ne recule jamais)
+                if raw_frac > max_frac_local:
+                    max_frac_local = raw_frac
+                frac = max_frac_local
+
             if est_total > dl_now and speed_bps > 1.0:
                 eta: Optional[float] = (est_total - dl_now) / speed_bps
             else:
@@ -2728,29 +2824,51 @@ class DownloadManager:
             br = seg.get("byte_range")
             if br is not None:
                 hdrs["Range"] = f"bytes={br[0]}-{br[1]}"
-            req = urllib.request.Request(seg["url"], headers=hdrs, method="GET")
             chunks: list[bytes] = []
             seg_got = 0
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                clen = int(resp.headers.get("Content-Length") or 0)
-                with lock:
-                    worker_status[worker_idx] = "Réception des données…"
-                while True:
-                    if cancel_ev.is_set():
-                        raise _DownloadCancelled()
-                    if pause_ev.is_set():
-                        raise _DownloadPaused()
-                    chunk = resp.read(HTTP_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    limiter.throttle(len(chunk), cancel_ev, pause_ev)
-                    chunks.append(chunk)
-                    seg_got += len(chunk)
+            if http_session is not None:
+                with http_session.get(seg["url"], headers=hdrs, stream=True, timeout=(10, 25)) as resp:
+                    resp.raise_for_status()
+                    clen = int(resp.headers.get("Content-Length") or 0)
                     with lock:
-                        worker_done[worker_idx] += len(chunk)
-                        downloaded_bytes_nonlocal_update(len(chunk))
-                        worker_inflight_frac[worker_idx] = min(0.95, seg_got / clen) if clen > 0 else 0.5
-                    _report(force=False)
+                        worker_status[worker_idx] = "Réception des données…"
+                    for chunk in resp.iter_content(chunk_size=HTTP_CHUNK_SIZE):
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set():
+                            raise _DownloadPaused()
+                        if not chunk:
+                            continue
+                        limiter.throttle(len(chunk), cancel_ev, pause_ev)
+                        chunks.append(chunk)
+                        seg_got += len(chunk)
+                        with lock:
+                            worker_done[worker_idx] += len(chunk)
+                            downloaded_bytes_nonlocal_update(len(chunk))
+                            worker_inflight_frac[worker_idx] = min(0.95, seg_got / clen) if clen > 0 else 0.5
+                        _report(force=False)
+            else:
+                req = urllib.request.Request(seg["url"], headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    clen = int(resp.headers.get("Content-Length") or 0)
+                    with lock:
+                        worker_status[worker_idx] = "Réception des données…"
+                    while True:
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set():
+                            raise _DownloadPaused()
+                        chunk = resp.read(HTTP_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        limiter.throttle(len(chunk), cancel_ev, pause_ev)
+                        chunks.append(chunk)
+                        seg_got += len(chunk)
+                        with lock:
+                            worker_done[worker_idx] += len(chunk)
+                            downloaded_bytes_nonlocal_update(len(chunk))
+                            worker_inflight_frac[worker_idx] = min(0.95, seg_got / clen) if clen > 0 else 0.5
+                        _report(force=False)
             data = b"".join(chunks)
             key_meta = seg.get("key")
             if key_meta and key_meta.get("method") == "AES-128":
@@ -2765,8 +2883,10 @@ class DownloadManager:
             return data
 
         def downloaded_bytes_nonlocal_update(delta: int) -> None:
-            nonlocal downloaded_bytes
+            nonlocal downloaded_bytes, last_byte_time
             downloaded_bytes += delta
+            if delta > 0:
+                last_byte_time = time.monotonic()
 
         def _worker_run(worker_idx: int, sl: list[dict[str, Any]]) -> None:
             nonlocal downloaded_bytes, completed_seg_count, completed_seg_bytes, completed_seg_dur
@@ -2867,9 +2987,14 @@ class DownloadManager:
                 hdrs_m = dict(eff_headers)
                 if init_map_range is not None:
                     hdrs_m["Range"] = f"bytes={init_map_range[0]}-{init_map_range[1]}"
-                req_m = urllib.request.Request(init_map_url, headers=hdrs_m, method="GET")
-                with urllib.request.urlopen(req_m, timeout=20) as resp:
-                    init_map_bytes = resp.read()
+                if http_session is not None:
+                    with http_session.get(init_map_url, headers=hdrs_m, timeout=(10, 20)) as resp:
+                        resp.raise_for_status()
+                        init_map_bytes = resp.content
+                else:
+                    req_m = urllib.request.Request(init_map_url, headers=hdrs_m, method="GET")
+                    with urllib.request.urlopen(req_m, timeout=20) as resp:
+                        init_map_bytes = resp.read()
 
             # Phase d'assemblage et remux MP4 universel H.264/AAC
             with lock:
@@ -2964,6 +3089,11 @@ class DownloadManager:
             keep_resume = False
             raise
         finally:
+            if http_session is not None:
+                try:
+                    http_session.close()
+                except Exception:
+                    pass
             shutil.rmtree(stage_dir, ignore_errors=True)
             if not keep_resume:
                 shutil.rmtree(resume_dir, ignore_errors=True)

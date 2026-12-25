@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import os
+import re
 import tkinter as tk
+from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Callable, Optional
@@ -92,9 +94,24 @@ def icon_for_category(category: str) -> str:
     }.get(category, "📁")
 
 
+_GENERIC_TITLES = {
+    "", "video", "telechargement", "index", "master", "playlist",
+    "embed", "player", "index-v1-a1", "chunklist",
+}
+
+
+def _is_generic_title(title: str) -> bool:
+    raw = str(title or "").strip()
+    if not raw:
+        return True
+    stem = os.path.splitext(raw)[0].strip().lower()
+    stem = re.sub(r"^\(\d+\)\s*", "", stem).strip(" _-.")
+    return stem in _GENERIC_TITLES or bool(re.fullmatch(r"index[-_a-z0-9]*", stem))
+
+
 def _safe_filename_from_title(title: str, ext: str = "mp4") -> str:
-    bad = '<>:"/\\|?*\x00-\x1f'
-    cleaned = "".join("_" if ch in bad else ch for ch in (title or "").strip()).strip(" .")
+    raw = re.sub(r"^\(\d+\)\s*", "", (title or "").strip()).strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
     if not cleaned:
         cleaned = "telechargement"
     if len(cleaned) > 120:
@@ -398,7 +415,9 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             return
 
         self._mode = str(res.get("mode") or self._mode)
-        self._title = str(res.get("title") or self._title)
+        incoming_title = str(res.get("title") or "").strip()
+        if incoming_title and (not _is_generic_title(incoming_title) or _is_generic_title(self._title)):
+            self._title = incoming_title
         self._filesize = int(res.get("filesize") or 0)
         if self._mode == "direct":
             self._direct_info = {
@@ -576,10 +595,16 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._is_finished = False
         self._details_visible = True
         self._last_ui_update = 0.0
+        self._last_text_update = 0.0
         self._last_status = ""
         self._target_progress = 0.0
         self._display_progress = 0.0
+        self._max_progress = 0.0
+        self._max_percent = 0
         self._smooth_speed = 0.0
+        self._speed_window: deque[tuple[float, float]] = deque(maxlen=40)
+        self._last_nonzero_speed = 0.0
+        self._last_nonzero_speed_at = 0.0
         self._last_downloaded_bytes = 0
         self._last_total_bytes = 0
         self._last_progress = 0.0
@@ -596,8 +621,8 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._on_close = on_close
 
         self.title(f"0% • {filename}")
-        self.geometry("670x510")
-        self.minsize(580, 340)
+        self.geometry("680x580")
+        self.minsize(590, 360)
         self.configure(fg_color=BG_DARK)
 
         try:
@@ -792,7 +817,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         ctk.CTkLabel(hdr, text="Téléchargé", width=110, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=1, padx=6, pady=2)
         ctk.CTkLabel(hdr, text="Info", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=2, sticky="w", padx=6, pady=2)
 
-        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=110)
+        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=180)
         self.seg_rows_scroll.grid(row=1, column=0, sticky="nsew")
         self.seg_rows_scroll.grid_columnconfigure(2, weight=1)
         self._seg_row_widgets: dict[int, tuple[ctk.CTkLabel, ctk.CTkLabel, ctk.CTkLabel]] = {}
@@ -926,11 +951,11 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         if self._details_visible:
             self.details_frame.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
             self.btn_toggle_details.configure(text="<< Cacher les détails")
-            self.geometry("670x510")
+            self.geometry("680x580")
         else:
             self.details_frame.grid_forget()
             self.btn_toggle_details.configure(text="Afficher les détails >>")
-            self.geometry("670x315")
+            self.geometry("680x315")
 
     def _toggle_pause(self) -> None:
         if self._is_finished:
@@ -1020,12 +1045,13 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.main_progress.set(val)
         else:
             diff = self._target_progress - self._display_progress
-            if abs(diff) < 0.002:
-                self._display_progress = self._target_progress
-            else:
-                self._display_progress += diff * 0.22
+            if diff > 0:
+                if abs(diff) < 0.002:
+                    self._display_progress = self._target_progress
+                else:
+                    self._display_progress = max(self._display_progress, self._display_progress + diff * 0.22)
             self.main_progress.set(max(0.0, min(1.0, self._display_progress)))
-        self._anim_after_id = self.after(30, self._animate_progress)
+        self._anim_after_id = self.after(33, self._animate_progress)
 
     def destroy(self) -> None:
         self._stop_progress_anim()
@@ -1055,26 +1081,64 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         raw_total = int(event.get("total_bytes") or 0)
         raw_progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
 
+        if status == "queued" or (status == "starting" and self._last_status == "cancelled" and raw_downloaded == 0):
+            self._max_progress = 0.0
+            self._max_percent = 0
+            self._display_progress = 0.0
+            self._speed_window.clear()
+            self._last_nonzero_speed = 0.0
+            self._last_nonzero_speed_at = 0.0
+            self._last_text_update = 0.0
+
         if status in ("error", "cancelled", "paused"):
             downloaded = raw_downloaded or seg_sum or self._last_downloaded_bytes
             total = raw_total or (seg_tot if seg_tot > 1 else 0) or self._last_total_bytes
-            progress = raw_progress or self._last_progress
+            progress = max(self._max_progress, raw_progress or self._last_progress)
         else:
-            downloaded = max(raw_downloaded, seg_sum)
+            downloaded = max(raw_downloaded, seg_sum, self._last_downloaded_bytes)
             total = max(raw_total, seg_tot) if (raw_total == 0 and seg_tot > 1) else raw_total
             progress = raw_progress
             if total > 0:
                 progress = max(progress, min(1.0, downloaded / total))
+            # Progression strictement monotone : la barre et le % ne reculent jamais
+            if status in ("downloading", "merging", "converting"):
+                progress = max(self._max_progress, progress)
+                self._max_progress = progress
+            elif status == "completed":
+                progress = 1.0
+                self._max_progress = 1.0
 
         self._last_downloaded_bytes = downloaded
         self._last_total_bytes = total
         self._last_progress = progress
 
-        pct = int(round(progress * 100))
+        raw_pct = int(round(progress * 100))
+        if status in ("downloading", "merging", "converting"):
+            pct = max(self._max_percent, raw_pct)
+            self._max_percent = pct
+        elif status == "completed":
+            pct = 100
+            self._max_percent = 100
+        else:
+            pct = max(self._max_percent, raw_pct)
+
         raw_speed = float(event.get("speed_mbps") or 0.0)
-        if raw_speed > 0:
-            self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
-        speed = self._smooth_speed if raw_speed > 0 or status == "downloading" else raw_speed
+        if raw_speed > 0.0:
+            self._speed_window.append((now, raw_speed))
+            cutoff = now - 2.5
+            while len(self._speed_window) > 2 and self._speed_window[0][0] < cutoff:
+                self._speed_window.popleft()
+            win_avg = sum(v for _, v in self._speed_window) / len(self._speed_window)
+            self._smooth_speed = win_avg if self._smooth_speed <= 0 else (0.35 * win_avg + 0.65 * self._smooth_speed)
+            self._last_nonzero_speed = self._smooth_speed
+            self._last_nonzero_speed_at = now
+            speed = self._smooth_speed
+        elif status == "downloading" and self._last_nonzero_speed > 0.0 and (now - self._last_nonzero_speed_at) < 1.5:
+            # Maintenir la vitesse affichée lors d'une micro-pause < 1,5 s entre segments
+            speed = self._last_nonzero_speed
+        else:
+            speed = self._smooth_speed if status == "downloading" else raw_speed
+
         eta = event.get("eta_seconds")
         can_resume = bool(event.get("can_resume", True))
         saved = str(event.get("saved_path") or "")
@@ -1096,8 +1160,11 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)}")
         else:
             self.lbl_downloaded.configure(text="0 o (0%)")
-        self.lbl_speed.configure(text=f"{speed:.2f} Mo/s".replace(".", ","))
-        self.lbl_eta.configure(text=format_eta_fr(eta))
+        # Rafraîchir les libellés vitesse / ETA toutes les 500 ms pendant le téléchargement
+        if status != "downloading" or self._last_text_update == 0.0 or (now - self._last_text_update) >= 0.5:
+            self._last_text_update = now
+            self.lbl_speed.configure(text=f"{speed:.2f} Mo/s".replace(".", ","))
+            self.lbl_eta.configure(text=format_eta_fr(eta))
         self.lbl_resume.configure(text="Oui" if can_resume else "Non", text_color=GREEN if can_resume else ORANGE)
 
         seg_info_color = CYAN

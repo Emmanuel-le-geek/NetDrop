@@ -259,11 +259,13 @@
 
   function sendCurrentVideo(retryCount = 0) {
     const targetUrl = resolveTargetUrl(activeVideo);
-    setButtonFeedback("Envoi…", "");
+    if (retryCount === 0) {
+      setButtonFeedback("Envoi…", "");
+    }
     try {
       if (!chrome || !chrome.runtime || !chrome.runtime.id) {
-        if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
-        setButtonFeedback("Actualisez la page", "nd-error");
+        if (mainBtn) mainBtn.title = "Actualisez la page (F5)";
+        setButtonFeedback("Actualisez (F5)", "nd-error");
         return;
       }
       chrome.runtime.sendMessage(
@@ -280,11 +282,11 @@
           if (lastErr) {
             const msg = String(lastErr.message || "");
             if (/context invalidated/i.test(msg)) {
-              if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
-              setButtonFeedback("Actualisez la page", "nd-error");
+              if (mainBtn) mainBtn.title = "Actualisez la page (F5)";
+              setButtonFeedback("Actualisez (F5)", "nd-error");
               return;
             }
-            if (retryCount < 2 && /could not establish connection|receiving end does not exist|message port closed/i.test(msg)) {
+            if (retryCount < 2) {
               setTimeout(() => sendCurrentVideo(retryCount + 1), 400);
               return;
             }
@@ -295,7 +297,7 @@
           }
           if (!resp || !resp.ok) {
             const detail = (resp && resp.detail) ? String(resp.detail) : "";
-            if (retryCount < 1 && !(resp && resp.offline)) {
+            if (retryCount < 2 && !(resp && resp.offline)) {
               setTimeout(() => sendCurrentVideo(retryCount + 1), 400);
               return;
             }
@@ -312,8 +314,10 @@
     } catch (err) {
       const msg = String((err && err.message) || err || "");
       if (/context invalidated/i.test(msg)) {
-        if (mainBtn) mainBtn.title = "Extension rechargée — actualisez cet onglet.";
-        setButtonFeedback("Actualisez la page", "nd-error");
+        if (mainBtn) mainBtn.title = "Actualisez la page (F5)";
+        setButtonFeedback("Actualisez (F5)", "nd-error");
+      } else if (retryCount < 2) {
+        setTimeout(() => sendCurrentVideo(retryCount + 1), 400);
       } else {
         if (mainBtn) mainBtn.title = `Erreur extension : ${msg}`;
         setButtonFeedback("Réessayez", "nd-error");

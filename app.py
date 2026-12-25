@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.9"
+APP_VERSION = "1.10.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -840,7 +840,12 @@ class DownloadCard(ctk.CTkFrame):
         self._last_status = ""
         self._target_progress = 0.0
         self._display_progress = 0.0
+        self._max_progress = 0.0
+        self._max_percent = 0
         self._smooth_speed = 0.0
+        self._last_nonzero_speed = 0.0
+        self._last_nonzero_speed_at = 0.0
+        self._last_text_update = 0.0
         self._anim_after_id: Optional[str] = None
         self._anim_active = False
         self._pulse_phase = 0.0
@@ -1025,12 +1030,13 @@ class DownloadCard(ctk.CTkFrame):
             self.progress.set(val)
         else:
             diff = self._target_progress - self._display_progress
-            if abs(diff) < 0.002:
-                self._display_progress = self._target_progress
-            else:
-                self._display_progress += diff * 0.22
+            if diff > 0:
+                if abs(diff) < 0.002:
+                    self._display_progress = self._target_progress
+                else:
+                    self._display_progress = max(self._display_progress, self._display_progress + diff * 0.22)
             self.progress.set(max(0.0, min(1.0, self._display_progress)))
-        self._anim_after_id = self.after(30, self._animate_progress)
+        self._anim_after_id = self.after(33, self._animate_progress)
 
     def destroy(self) -> None:
         self._stop_progress_anim()
@@ -1049,13 +1055,31 @@ class DownloadCard(ctk.CTkFrame):
             self.title_text = title
             self.lbl_title.configure(text=f"↓  {title}")
 
-        progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+        raw_progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+        if status == "queued" or (status == "cancelled"):
+            self._max_progress = 0.0
+            self._max_percent = 0
+            progress = raw_progress
+        elif status in ("downloading", "merging", "converting"):
+            progress = max(self._max_progress, raw_progress)
+            self._max_progress = progress
+        elif status == "completed":
+            progress = 1.0
+            self._max_progress = 1.0
+        else:
+            progress = max(self._max_progress, raw_progress)
         downloaded = int(event.get("downloaded_bytes") or 0)
         total = int(event.get("total_bytes") or 0)
         raw_speed = float(event.get("speed_mbps") or 0.0)
         if raw_speed > 0:
             self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
-        speed = self._smooth_speed if raw_speed > 0 or status == "downloading" else raw_speed
+            self._last_nonzero_speed = self._smooth_speed
+            self._last_nonzero_speed_at = now
+            speed = self._smooth_speed
+        elif status == "downloading" and self._last_nonzero_speed > 0.0 and (now - self._last_nonzero_speed_at) < 1.5:
+            speed = self._last_nonzero_speed
+        else:
+            speed = self._smooth_speed if status == "downloading" else raw_speed
         eta = event.get("eta_seconds")
         error = str(event.get("error") or "")
         saved = str(event.get("saved_path") or "")
@@ -1065,8 +1089,16 @@ class DownloadCard(ctk.CTkFrame):
             self.saved_path = saved
 
         self._target_progress = progress
-        pct = int(round(progress * 100))
-        mode_tag = "⚡ Multi-connexions • " if mode == "direct_multi" else ""
+        raw_pct = int(round(progress * 100))
+        if status in ("downloading", "merging", "converting"):
+            pct = max(self._max_percent, raw_pct)
+            self._max_percent = pct
+        elif status == "completed":
+            pct = 100
+            self._max_percent = 100
+        else:
+            pct = raw_pct
+        mode_tag = "⚡ Multi-connexions • " if mode in ("direct_multi", "hls") else ""
 
         if status == "queued":
             self._stop_progress_anim()
@@ -1095,11 +1127,13 @@ class DownloadCard(ctk.CTkFrame):
             self.btn_resume.pack_forget()
             self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
             self.progress.configure(progress_color=ACCENT)
-            total_txt = format_bytes(total) if total > 0 else "—"
-            self.lbl_meta.configure(
-                text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
-                f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
-            )
+            if self._last_text_update == 0.0 or (now - self._last_text_update) >= 0.5:
+                self._last_text_update = now
+                total_txt = format_bytes(total) if total > 0 else "—"
+                self.lbl_meta.configure(
+                    text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                    f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
+                )
             self._start_progress_anim()
         elif status == "merging":
             self.lbl_status.configure(text="Finalisation / Fusion...", text_color=ORANGE)
@@ -3126,6 +3160,7 @@ class NetDropApp(_BaseWindow):
                     cookies_mode=ck_mode,
                     cookies_file=ck_file,
                     http_headers=eff_headers or None,
+                    title_hint=initial_title,
                 )
                 self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
 
@@ -6165,6 +6200,12 @@ class NetDropApp(_BaseWindow):
             pass
 
     def _hide_to_tray(self) -> None:
+        # Toujours maintenir le pont HTTP local 127.0.0.1:47895 actif en arrière-plan
+        if hasattr(self, "browser_bridge") and not self.browser_bridge.running and not self._quitting:
+            try:
+                self.browser_bridge.start()
+            except Exception:
+                pass
         if self._tray_icon is not None:
             self.withdraw()
         else:
@@ -6192,9 +6233,7 @@ class NetDropApp(_BaseWindow):
         self.after(0, self.shutdown)
 
     def _on_close_requested(self) -> None:
-        if self.config_data.get("minimize_to_tray", True) and (
-            self._tray_icon is not None or sys.platform == "darwin"
-        ):
+        if self.config_data.get("minimize_to_tray", True):
             self._hide_to_tray()
         else:
             self.shutdown()
