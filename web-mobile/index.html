@@ -33,14 +33,16 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.4.0</span>
+        <span class="brand-version-badge" id="lbl-version">v2.5.0</span>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" type="button" title="Vérifier les mises à jour">MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
         </div>
+        <button id="btn-open-settings" class="header-gear-btn" type="button" title="Paramètres" aria-label="Paramètres">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
       </div>
     </header>
 
@@ -58,9 +60,9 @@
       </div>
     </div>
 
-    <!-- Contenu principal -->
+    <!-- Contenu principal (3 onglets alignés sur le PC) -->
     <main class="tab-content">
-      <!-- ONGLET ENVOYER -->
+      <!-- ONGLET 1 : ENVOYER (unifié : fichiers + appareils + transferts & fichiers reçus) -->
       <section class="tab-panel active" id="tab-send">
         <div class="card">
           <h2 class="card-title">Fichiers à envoyer</h2>
@@ -81,29 +83,11 @@
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title card-title-icon">
-              <svg class="ui-svg accent" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              Mode local rapide (Wi-Fi)
-            </h2>
-            <label class="toggle-inline">
-              <input type="checkbox" id="chk-lan-mode" checked />
-              <span>Actif</span>
-            </label>
-          </div>
-          <div class="input-with-btn">
-            <input type="text" id="input-lan-ip" class="input" placeholder="IP du PC (ex. 192.168.1.42)" inputmode="decimal" />
-            <button class="btn btn-secondary btn-sm" id="btn-lan-ping" type="button">Tester IP</button>
-          </div>
-          <div class="lan-actions-row">
-            <button class="btn btn-secondary btn-sm" id="btn-lan-scan" type="button">Scanner le Wi-Fi</button>
-            <span class="lan-status-text" id="lan-status-text">Découverte locale prête</span>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">PC destinataires</h2>
-            <button class="btn-link" id="btn-select-online" type="button">En ligne</button>
+            <h2 class="card-title">Appareils &amp; PC</h2>
+            <div class="inline-actions">
+              <button class="btn btn-primary btn-sm" id="btn-open-add-device" type="button">+ Ajouter un appareil</button>
+              <button class="btn-link" id="btn-select-online" type="button">En ligne</button>
+            </div>
           </div>
           <div id="send-peers-list" class="peer-list"></div>
           <button class="btn btn-primary btn-block" id="btn-send" type="button">
@@ -113,28 +97,27 @@
         </div>
 
         <div class="card">
-          <h2 class="card-title">Transferts en cours &amp; récents</h2>
-          <div id="transfers-list" class="transfers-list">
-            <div class="empty-state">Aucun transfert pour le moment.</div>
-          </div>
-        </div>
-
-        <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">Diagnostic WebRTC</h2>
-            <div class="diag-actions">
-              <button class="btn-link" id="btn-diag-toggle" type="button">Afficher</button>
-              <button class="btn-link" id="btn-diag-copy" type="button">Copier</button>
-              <button class="btn-link" id="btn-diag-clear" type="button">Effacer</button>
-            </div>
+            <h2 class="card-title">
+              Transferts &amp; Fichiers reçus
+              <span class="section-badge hidden" id="received-count-badge">0</span>
+            </h2>
+            <button class="btn-link" id="btn-clear-received" type="button">Vider reçus</button>
           </div>
-          <div class="diag-console hidden" id="diag-console">
-            <div class="empty-state">Aucun événement enregistré.</div>
+          <div id="transfers-list" class="transfers-list">
+            <div class="empty-state">Aucun transfert en cours.</div>
+          </div>
+          <div class="subsection-divider"></div>
+          <div class="hint-text" style="margin-bottom:8px;">
+            Fichiers enregistrés automatiquement dans <strong>Téléchargements/NetDrop</strong> ou <strong>Movies/NetDrop</strong> (SHA-256).
+          </div>
+          <div id="received-list" class="received-list">
+            <div class="empty-state">Aucun fichier reçu pour le moment.</div>
           </div>
         </div>
       </section>
 
-      <!-- ONGLET TÉLÉCHARGER -->
+      <!-- ONGLET 2 : TÉLÉCHARGER -->
       <section class="tab-panel" id="tab-download">
         <div class="card">
           <h2 class="card-title">Télécharger une vidéo ou un fichier</h2>
@@ -144,12 +127,13 @@
             <button class="btn btn-secondary btn-sm" id="btn-dl-paste" type="button">Coller</button>
           </div>
 
-          <label class="field-label" for="select-dl-quality">Qualité / Format</label>
+          <label class="field-label" for="select-dl-quality">Qualité préférée (demandée à chaque lien)</label>
           <select id="select-dl-quality" class="select-input">
             <option value="best">Meilleure qualité (MP4)</option>
-            <option value="1080p">1080p MP4</option>
-            <option value="720p">720p MP4</option>
-            <option value="480p">480p MP4</option>
+            <option value="1080p">1080p MP4 (H.264)</option>
+            <option value="720p">720p MP4 (H.264)</option>
+            <option value="480p">480p MP4 (H.264)</option>
+            <option value="360p">360p MP4 (H.264)</option>
             <option value="mp3">Audio MP3 (320 kbps)</option>
           </select>
 
@@ -173,7 +157,7 @@
 
           <button class="btn btn-primary btn-block" id="btn-dl-start" type="button" style="margin-top:14px;">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Télécharger</span>
+            <span>Choisir la qualité &amp; Télécharger</span>
           </button>
           <div class="dl-mode-hint" id="dl-mode-hint">
             Vidéos → <strong>Movies/NetDrop (Galerie)</strong> • Images → <strong>Pictures/NetDrop</strong> • Autres → <strong>Downloads/NetDrop</strong>.
@@ -188,7 +172,7 @@
         </div>
       </section>
 
-      <!-- ONGLET NAVIGATEUR -->
+      <!-- ONGLET 3 : NAVIGATEUR -->
       <section class="tab-panel" id="tab-browser">
         <div class="card">
           <h2 class="card-title card-title-icon">
@@ -196,7 +180,7 @@
             Navigateur intégré NetDrop
           </h2>
           <div class="hint-text">
-            Ouvrez YouTube, Facebook, TikTok ou tout site vidéo : un bouton flottant <strong>Télécharger</strong> apparaît automatiquement pour enregistrer en <strong>H.264/AAC</strong> dans <strong>Movies/NetDrop</strong>.
+            Ouvrez YouTube, Facebook, TikTok ou tout site vidéo : le bouton <strong>Télécharger</strong> devient vert dès qu'une vidéo est détectée et ouvre le choix de qualité.
           </div>
           <label class="field-label" for="input-browser-url">URL ou recherche Google</label>
           <div class="input-with-btn">
@@ -240,107 +224,152 @@
           </div>
         </div>
       </section>
-
-      <!-- ONGLET APPAREILS -->
-      <section class="tab-panel" id="tab-devices">
-        <div class="card">
-          <h2 class="card-title">Mon téléphone</h2>
-          <div class="id-box">
-            <div class="id-meta">
-              <div class="field-label" style="margin-top:0">Identifiant unique (ID)</div>
-              <div class="my-id" id="my-device-id">ND-XXXX-XXXX</div>
-            </div>
-            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier</button>
-          </div>
-
-          <label class="field-label" for="input-device-name">Nom du téléphone</label>
-          <div class="input-with-btn">
-            <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
-            <button class="btn btn-secondary btn-sm" id="btn-copy-name" type="button">Copier</button>
-          </div>
-
-          <button class="btn btn-primary btn-block" id="btn-save-identity" type="button">
-            Enregistrer &amp; reconnecter
-          </button>
-          <div class="feedback" id="identity-feedback"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header-row">
-            <h2 class="card-title card-title-icon">
-              <svg class="ui-svg accent" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
-              À proximité
-            </h2>
-            <button class="btn btn-secondary btn-sm" id="btn-scan-nearby" type="button">Analyser</button>
-          </div>
-          <div class="hint-text" id="nearby-status-text">
-            Détection automatique sur le même Wi-Fi ou réseau (sans taper d’ID).
-          </div>
-          <div id="nearby-devices-list" class="peer-list">
-            <div class="empty-state">Aucun appareil détecté pour le moment.</div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2 class="card-title">Ajouter un PC distant</h2>
-          <label class="field-label" for="input-peer-id">ID du PC (ex. ND-AB12-CD34)</label>
-          <input type="text" id="input-peer-id" class="input" placeholder="ND-XXXX-XXXX" autocapitalize="characters" />
-
-          <label class="field-label" for="input-peer-name">Nom personnalisé</label>
-          <input type="text" id="input-peer-name" class="input" placeholder="Ex. PC Bureau" />
-
-          <button class="btn btn-primary btn-block" id="btn-add-peer" type="button">
-            Ajouter cet appareil
-          </button>
-          <div class="feedback" id="add-peer-feedback"></div>
-        </div>
-
-        <div class="card">
-          <h2 class="card-title">PC appairés</h2>
-          <div id="devices-peers-list" class="peer-list"></div>
-        </div>
-      </section>
-
-      <!-- ONGLET RÉCEPTION -->
-      <section class="tab-panel" id="tab-received">
-        <div class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">Fichiers reçus</h2>
-            <button class="btn-link" id="btn-clear-received" type="button">Vider la liste</button>
-          </div>
-          <div class="hint-text">
-            Sous Android, les fichiers sont enregistrés automatiquement dans <strong>Téléchargements/NetDrop</strong> avec vérification SHA-256.
-          </div>
-          <div id="received-list" class="received-list">
-            <div class="empty-state">Aucun fichier reçu pour le moment.</div>
-          </div>
-        </div>
-      </section>
     </main>
 
-    <!-- Barre de navigation basse moderne (style app native) -->
+    <!-- Barre de navigation basse simplifiée (3 onglets alignés sur le PC) -->
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="tab-send" type="button">
-        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        <span class="tab-icon-wrap">
+          <svg class="tab-svg" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          <span class="nav-badge hidden" id="nav-received-badge">0</span>
+        </span>
         <span>Envoyer</span>
       </button>
       <button class="tab-btn" data-tab="tab-download" type="button">
-        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <svg class="tab-svg" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>Télécharger</span>
       </button>
       <button class="tab-btn" data-tab="tab-browser" type="button">
-        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <svg class="tab-svg" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         <span>Navigateur</span>
       </button>
-      <button class="tab-btn" data-tab="tab-devices" type="button">
-        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <span>Appareils</span>
-      </button>
-      <button class="tab-btn" data-tab="tab-received" type="button">
-        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
-        <span>Réception</span>
-      </button>
     </nav>
+  </div>
+
+  <!-- Bottom Sheet tactile : Choix de qualité avant téléchargement -->
+  <div class="sheet-backdrop hidden" id="quality-sheet-backdrop">
+    <div class="quality-sheet" id="quality-sheet" role="dialog" aria-modal="true" aria-labelledby="qs-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <div class="sheet-header-text">
+          <h3 class="card-title dl-wrap-text" id="qs-title" style="margin-bottom:2px;">Choisir la qualité</h3>
+          <div class="sheet-subtitle" id="qs-subtitle">Préparation…</div>
+        </div>
+        <button class="icon-btn" id="btn-qs-close" type="button" aria-label="Fermer">×</button>
+      </div>
+      <div id="qs-loading" class="qs-loading">
+        <div class="spinner-ring"></div>
+        <span>Analyse des qualités…</span>
+      </div>
+      <div id="qs-options-list" class="qs-options-list hidden"></div>
+      <div class="sheet-actions">
+        <button class="btn btn-secondary" id="btn-qs-cancel" type="button">Annuler</button>
+        <button class="btn btn-primary" id="btn-qs-confirm" type="button" disabled>Télécharger</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modale : Ajouter / gérer un appareil -->
+  <div class="modal-backdrop hidden" id="add-device-modal">
+    <div class="modal modal-scroll">
+      <div class="card-header-row">
+        <h3 class="card-title">Ajouter &amp; gérer les appareils</h3>
+        <button class="icon-btn" id="btn-close-add-device" type="button" aria-label="Fermer">×</button>
+      </div>
+
+      <div class="card-header-row" style="margin-top:6px;">
+        <div class="field-label" style="margin:0;">À proximité (Wi-Fi)</div>
+        <button class="btn btn-secondary btn-sm" id="btn-scan-nearby" type="button">Analyser</button>
+      </div>
+      <div class="hint-text" id="nearby-status-text">
+        Détection automatique sur le même Wi-Fi ou réseau (sans taper d’ID).
+      </div>
+      <div id="nearby-devices-list" class="peer-list" style="margin-bottom:12px;">
+        <div class="empty-state">Aucun appareil détecté pour le moment.</div>
+      </div>
+
+      <div class="subsection-divider"></div>
+      <label class="field-label" for="input-peer-id">Ajouter manuellement par ID (ND-XXXX-XXXX)</label>
+      <input type="text" id="input-peer-id" class="input" placeholder="ND-XXXX-XXXX" autocapitalize="characters" />
+
+      <label class="field-label" for="input-peer-name">Nom personnalisé</label>
+      <input type="text" id="input-peer-name" class="input" placeholder="Ex. PC Bureau" />
+
+      <button class="btn btn-primary btn-block" id="btn-add-peer" type="button">
+        Ajouter cet appareil
+      </button>
+      <div class="feedback" id="add-peer-feedback"></div>
+
+      <div class="subsection-divider"></div>
+      <div class="field-label" style="margin-top:0;">PC appairés</div>
+      <div id="devices-peers-list" class="peer-list"></div>
+    </div>
+  </div>
+
+  <!-- Modale : Paramètres (accessible via l'icône engrenage dans l'en-tête) -->
+  <div class="modal-backdrop hidden" id="settings-modal">
+    <div class="modal modal-scroll">
+      <div class="card-header-row">
+        <h3 class="card-title">Paramètres</h3>
+        <button class="icon-btn" id="btn-close-settings" type="button" aria-label="Fermer">×</button>
+      </div>
+
+      <div class="card-header-row" style="margin-bottom:8px;">
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.5.0</strong></div>
+        <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
+      </div>
+
+      <div class="subsection-divider"></div>
+      <div class="field-label" style="margin-top:0;">Mon téléphone</div>
+      <div class="id-box">
+        <div class="id-meta">
+          <div class="field-label" style="margin-top:0">Identifiant unique (ID)</div>
+          <div class="my-id" id="my-device-id">ND-XXXX-XXXX</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier</button>
+      </div>
+
+      <label class="field-label" for="input-device-name">Nom du téléphone</label>
+      <div class="input-with-btn">
+        <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
+        <button class="btn btn-secondary btn-sm" id="btn-copy-name" type="button">Copier</button>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="btn-save-identity" type="button">
+        Enregistrer &amp; reconnecter
+      </button>
+      <div class="feedback" id="identity-feedback"></div>
+
+      <div class="subsection-divider"></div>
+      <div class="card-header-row">
+        <div class="field-label" style="margin:0;">Mode local rapide (Wi-Fi)</div>
+        <label class="toggle-inline">
+          <input type="checkbox" id="chk-lan-mode" checked />
+          <span>Actif</span>
+        </label>
+      </div>
+      <div class="input-with-btn" style="margin-top:6px;">
+        <input type="text" id="input-lan-ip" class="input" placeholder="IP du PC (ex. 192.168.1.42)" inputmode="decimal" />
+        <button class="btn btn-secondary btn-sm" id="btn-lan-ping" type="button">Tester IP</button>
+      </div>
+      <div class="lan-actions-row">
+        <button class="btn btn-secondary btn-sm" id="btn-lan-scan" type="button">Scanner le Wi-Fi</button>
+        <span class="lan-status-text" id="lan-status-text">Découverte locale prête</span>
+      </div>
+
+      <div class="subsection-divider"></div>
+      <div class="card-header-row">
+        <div class="field-label" style="margin:0;">Diagnostic WebRTC</div>
+        <div class="diag-actions">
+          <button class="btn-link" id="btn-diag-toggle" type="button">Afficher</button>
+          <button class="btn-link" id="btn-diag-copy" type="button">Copier</button>
+          <button class="btn-link" id="btn-diag-clear" type="button">Effacer</button>
+        </div>
+      </div>
+      <div class="diag-console hidden" id="diag-console">
+        <div class="empty-state">Aucun événement enregistré.</div>
+      </div>
+    </div>
   </div>
 
   <!-- Modale de renommage -->

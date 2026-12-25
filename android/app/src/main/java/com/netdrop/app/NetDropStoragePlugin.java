@@ -21,6 +21,7 @@ import android.util.Base64;
 import android.view.WindowManager;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -33,6 +34,13 @@ import com.yausername.ffmpeg.FFmpeg;
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLException;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
+import com.yausername.youtubedl_android.YoutubeDLResponse;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.TreeMap;
 import kotlin.Unit;
 import kotlin.jvm.functions.Function3;
 import java.io.BufferedOutputStream;
@@ -110,6 +118,355 @@ public class NetDropStoragePlugin extends Plugin {
     private static final Pattern YTDLP_SIZE_PATTERN = Pattern.compile("of\\s+(~?\\s*)([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)", Pattern.CASE_INSENSITIVE);
     private static final Pattern YTDLP_SPEED_PATTERN = Pattern.compile("at\\s+([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)/s", Pattern.CASE_INSENSITIVE);
     private static final Pattern YTDLP_FRAG_PATTERN = Pattern.compile("\\(frag\\s+([0-9]+)\\s*/\\s*([0-9]+)\\)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HEIGHT_OPT_PATTERN = Pattern.compile("^(\\d{3,4})p$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U8_RES_PATTERN = Pattern.compile("RESOLUTION\\s*=\\s*(\\d+)x(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U8_AVG_BW_PATTERN = Pattern.compile("AVERAGE-BANDWIDTH\\s*=\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U8_BW_PATTERN = Pattern.compile("(?:^|[,:\\s])BANDWIDTH\\s*=\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U8_EXTINF_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DIRECT_MEDIA_PATH_PATTERN = Pattern.compile("\\.(?:mp4|mov|webm|m4v|mkv|mp3|m4a|wav|ogg|flac)(?:[?#]|$)", Pattern.CASE_INSENSITIVE);
+
+    private static String formatSizeFr(long bytes) {
+        if (bytes <= 0) return "";
+        if (bytes < 1024L * 1024L) {
+            return String.format(java.util.Locale.FRANCE, "~ %.0f Ko", bytes / 1024.0);
+        }
+        if (bytes < 1024L * 1024L * 1024L) {
+            return String.format(java.util.Locale.FRANCE, "~ %.0f Mo", bytes / (1024.0 * 1024.0));
+        }
+        return String.format(java.util.Locale.FRANCE, "~ %.2f Go", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    private static String fetchHttpText(String targetUrl, String referer, String ua, String cookie, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            if (referer != null && !referer.trim().isEmpty()) conn.setRequestProperty("Referer", referer.trim());
+            if (ua != null && !ua.trim().isEmpty()) conn.setRequestProperty("User-Agent", ua.trim());
+            if (cookie != null && !cookie.trim().isEmpty()) conn.setRequestProperty("Cookie", cookie.trim());
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return "";
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                int total = 0;
+                while ((line = br.readLine()) != null && total < 512 * 1024) {
+                    sb.append(line).append('\n');
+                    total += line.length();
+                }
+                return sb.toString();
+            }
+        } catch (Exception ignored) {
+            return "";
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static long fetchHeadContentLength(String targetUrl, String referer, String ua, String cookie, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setRequestMethod("HEAD");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            if (referer != null && !referer.trim().isEmpty()) conn.setRequestProperty("Referer", referer.trim());
+            if (ua != null && !ua.trim().isEmpty()) conn.setRequestProperty("User-Agent", ua.trim());
+            if (cookie != null && !cookie.trim().isEmpty()) conn.setRequestProperty("Cookie", cookie.trim());
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 400) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    return Math.max(0L, conn.getContentLengthLong());
+                }
+                return Math.max(0L, conn.getContentLength());
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return 0L;
+    }
+
+    private static double computeM3u8Duration(String mediaPlaylist) {
+        double sum = 0.0;
+        if (mediaPlaylist == null || mediaPlaylist.isEmpty()) return 0.0;
+        Matcher m = M3U8_EXTINF_PATTERN.matcher(mediaPlaylist);
+        while (m.find()) {
+            try {
+                sum += Double.parseDouble(m.group(1));
+            } catch (Exception ignored) {}
+        }
+        return sum;
+    }
+
+    private static List<String> extractM3u8Segments(String mediaPlaylist, String baseUrl) {
+        List<String> segs = new ArrayList<>();
+        if (mediaPlaylist == null || mediaPlaylist.isEmpty()) return segs;
+        for (String rawLine : mediaPlaylist.split("\\r?\\n")) {
+            String ln = rawLine.trim();
+            if (ln.isEmpty() || ln.startsWith("#")) continue;
+            try {
+                segs.add(new URL(new URL(baseUrl), ln).toString());
+            } catch (Exception ignored) {
+                if (ln.startsWith("http")) segs.add(ln);
+            }
+        }
+        return segs;
+    }
+
+    private static JSObject makeQualityOption(String id, String label, int height, long sizeBytes, String streamUrl, boolean isAudio) {
+        JSObject o = new JSObject();
+        o.put("id", id);
+        o.put("label", label);
+        o.put("height", height);
+        o.put("sizeBytes", Math.max(0L, sizeBytes));
+        o.put("sizeText", formatSizeFr(sizeBytes));
+        o.put("streamUrl", streamUrl == null ? "" : streamUrl);
+        o.put("isAudio", isAudio);
+        return o;
+    }
+
+    @PluginMethod
+    public void analyzeMediaUrl(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String rawMaster = call.getString("masterUrl", "");
+        String rawTitle = call.getString("title", "");
+        String referer = call.getString("referer", "");
+        String ua = call.getString("userAgent", "");
+        String cookie = call.getString("cookie", "");
+
+        final String url = rawUrl == null ? "" : rawUrl.trim();
+        final String masterHint = rawMaster == null ? "" : rawMaster.trim();
+        if (url.isEmpty() && masterHint.isEmpty()) {
+            call.reject("URL manquante.");
+            return;
+        }
+
+        downloadExecutor.execute(() -> {
+            String primaryUrl = !masterHint.isEmpty() ? masterHint : url;
+            String title = rawTitle == null ? "" : rawTitle.trim();
+            double durationSec = 0.0;
+            JSArray options = new JSArray();
+            String lower = primaryUrl.toLowerCase(java.util.Locale.ROOT);
+
+            try {
+                if (lower.contains(".m3u8")) {
+                    String playlistUrl = primaryUrl;
+                    String text = fetchHttpText(playlistUrl, referer, ua, cookie, 4000);
+                    // Si ce n'est pas un master.m3u8, tenter de remonter vers master.m3u8 au même chemin parent
+                    if ((text.isEmpty() || !text.contains("#EXT-X-STREAM-INF"))
+                            && lower.matches(".*(?:/index[^/?#]*|/chunklist[^/?#]*)\\.m3u8.*")) {
+                        try {
+                            int qIdx = playlistUrl.indexOf('?');
+                            String query = qIdx >= 0 ? playlistUrl.substring(qIdx) : "";
+                            String noQ = qIdx >= 0 ? playlistUrl.substring(0, qIdx) : playlistUrl;
+                            int slash = noQ.lastIndexOf('/');
+                            if (slash > 8) {
+                                String candMaster = noQ.substring(0, slash + 1) + "master.m3u8" + query;
+                                String candText = fetchHttpText(candMaster, referer, ua, cookie, 2500);
+                                if (candText.contains("#EXT-X-STREAM-INF")) {
+                                    playlistUrl = candMaster;
+                                    text = candText;
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+
+                    if (text.contains("#EXT-X-STREAM-INF")) {
+                        String[] lines = text.split("\\r?\\n");
+                        TreeMap<Integer, long[]> byHeight = new TreeMap<>(Comparator.reverseOrder());
+                        TreeMap<Integer, String> urlByHeight = new TreeMap<>(Comparator.reverseOrder());
+                        String firstSubUrl = "";
+                        for (int i = 0; i < lines.length; i++) {
+                            String ln = lines[i].trim();
+                            if (!ln.startsWith("#EXT-X-STREAM-INF")) continue;
+                            int h = 0;
+                            long bw = 0L;
+                            Matcher mr = M3U8_RES_PATTERN.matcher(ln);
+                            if (mr.find()) {
+                                try { h = Integer.parseInt(mr.group(2)); } catch (Exception ignored) {}
+                            }
+                            Matcher mab = M3U8_AVG_BW_PATTERN.matcher(ln);
+                            if (mab.find()) {
+                                try { bw = Long.parseLong(mab.group(1)); } catch (Exception ignored) {}
+                            } else {
+                                Matcher mb = M3U8_BW_PATTERN.matcher(ln);
+                                if (mb.find()) {
+                                    try { bw = Long.parseLong(mb.group(1)); } catch (Exception ignored) {}
+                                }
+                            }
+                            String subUrl = "";
+                            for (int j = i + 1; j < lines.length; j++) {
+                                String nxt = lines[j].trim();
+                                if (nxt.isEmpty()) continue;
+                                if (nxt.startsWith("#")) break;
+                                try {
+                                    subUrl = new URL(new URL(playlistUrl), nxt).toString();
+                                } catch (Exception ignored) {
+                                    subUrl = nxt;
+                                }
+                                break;
+                            }
+                            if (subUrl.isEmpty()) continue;
+                            if (firstSubUrl.isEmpty()) firstSubUrl = subUrl;
+                            if (h <= 0) h = 720;
+                            long[] prev = byHeight.get(h);
+                            if (prev == null || bw > prev[0]) {
+                                byHeight.put(h, new long[]{bw});
+                                urlByHeight.put(h, subUrl);
+                            }
+                        }
+                        if (!firstSubUrl.isEmpty()) {
+                            String subTxt = fetchHttpText(firstSubUrl, referer, ua, cookie, 3500);
+                            durationSec = computeM3u8Duration(subTxt);
+                        }
+                        for (Map.Entry<Integer, long[]> e : byHeight.entrySet()) {
+                            int h = e.getKey();
+                            long bw = e.getValue()[0];
+                            long estBytes = (bw > 0 && durationSec > 0) ? Math.round((bw / 8.0) * durationSec) : 0L;
+                            String label = h + "p MP4 (H.264)";
+                            options.put(makeQualityOption(h + "p", label, h, estBytes, urlByHeight.get(h), false));
+                        }
+                    } else if (!text.isEmpty()) {
+                        durationSec = computeM3u8Duration(text);
+                        List<String> segs = extractM3u8Segments(text, playlistUrl);
+                        long estBytes = 0L;
+                        if (!segs.isEmpty()) {
+                            int[] idxs = new int[]{
+                                Math.max(0, (int) Math.floor(segs.size() * 0.15)),
+                                Math.max(0, (int) Math.floor(segs.size() * 0.50)),
+                                Math.max(0, (int) Math.floor(segs.size() * 0.85))
+                            };
+                            long sumSample = 0L;
+                            int cntSample = 0;
+                            for (int idx : idxs) {
+                                if (idx >= segs.size()) continue;
+                                long cl = fetchHeadContentLength(segs.get(idx), referer, ua, cookie, 2200);
+                                if (cl > 0) {
+                                    sumSample += cl;
+                                    cntSample++;
+                                }
+                            }
+                            if (cntSample > 0) {
+                                estBytes = Math.round(((double) sumSample / cntSample) * segs.size());
+                            }
+                        }
+                        int detH = 0;
+                        Matcher mh = Pattern.compile("(?:^|[^0-9])(2160|1440|1080|720|480|360)p?(?:[^0-9]|$)", Pattern.CASE_INSENSITIVE).matcher(playlistUrl);
+                        if (mh.find()) {
+                            try { detH = Integer.parseInt(mh.group(1)); } catch (Exception ignored) {}
+                        }
+                        String label = detH > 0 ? (detH + "p MP4 (H.264)") : "Meilleure qualité MP4 (H.264)";
+                        String oid = detH > 0 ? (detH + "p") : "best";
+                        options.put(makeQualityOption(oid, label, detH, estBytes, playlistUrl, false));
+                    }
+                    long estAudio = durationSec > 0 ? Math.round((320_000.0 / 8.0) * durationSec) : 0L;
+                    if (options.length() > 0) {
+                        options.put(makeQualityOption("mp3", "Audio MP3 (320 kbps)", 0, estAudio, primaryUrl, true));
+                    }
+                } else if (DIRECT_MEDIA_PATH_PATTERN.matcher(lower).find()) {
+                    long cl = fetchHeadContentLength(primaryUrl, referer, ua, cookie, 3500);
+                    options.put(makeQualityOption("best", "Qualité originale (MP4)", 0, cl, primaryUrl, false));
+                    if (!lower.matches(".*\\.(?:mp3|m4a|wav|ogg|flac)(?:[?#]|$).*")) {
+                        options.put(makeQualityOption("mp3", "Audio MP3 (320 kbps)", 0, 0L, primaryUrl, true));
+                    }
+                } else {
+                    ensureYoutubeDlInit();
+                    String[] ytProfiles = isYoutubeUrlString(primaryUrl)
+                        ? new String[]{"default,web_embedded,-tv_downgraded", "web_safari,web_embedded,-tv_downgraded", "android_vr"}
+                        : new String[]{""};
+                    String jsonStr = "";
+                    for (String prof : ytProfiles) {
+                        try {
+                            YoutubeDLRequest req = new YoutubeDLRequest(primaryUrl);
+                            req.addOption("--dump-single-json");
+                            req.addOption("--no-playlist");
+                            req.addOption("--skip-download");
+                            req.addOption("--no-warnings");
+                            if (!prof.isEmpty()) req.addOption("--extractor-args", "youtube:player_client=" + prof);
+                            if (referer != null && !referer.trim().isEmpty()) req.addOption("--referer", referer.trim());
+                            if (ua != null && !ua.trim().isEmpty()) req.addOption("--user-agent", ua.trim());
+                            if (cookie != null && !cookie.trim().isEmpty()) req.addOption("--add-header", "Cookie:" + cookie.trim());
+                            YoutubeDLResponse resp = YoutubeDL.getInstance().execute(req);
+                            if (resp != null && resp.getOut() != null && resp.getOut().trim().startsWith("{")) {
+                                jsonStr = resp.getOut().trim();
+                                break;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (!jsonStr.isEmpty()) {
+                        JSONObject info = new JSONObject(jsonStr);
+                        if (title.isEmpty()) title = info.optString("title", "");
+                        durationSec = info.optDouble("duration", 0.0);
+                        JSONArray formats = info.optJSONArray("formats");
+                        TreeMap<Integer, Long> sizeByH = new TreeMap<>(Comparator.reverseOrder());
+                        long bestAudioBytes = 0L;
+                        if (formats != null) {
+                            for (int i = 0; i < formats.length(); i++) {
+                                JSONObject f = formats.optJSONObject(i);
+                                if (f == null) continue;
+                                String vcodec = f.optString("vcodec", "none");
+                                String acodec = f.optString("acodec", "none");
+                                int h = f.optInt("height", 0);
+                                long sz = f.optLong("filesize", 0L);
+                                if (sz <= 0) sz = f.optLong("filesize_approx", 0L);
+                                if (sz <= 0 && durationSec > 0) {
+                                    double tbr = f.optDouble("tbr", 0.0);
+                                    if (tbr > 0) sz = Math.round(((tbr * 1000.0) / 8.0) * durationSec);
+                                }
+                                if ("none".equals(vcodec) && !"none".equals(acodec)) {
+                                    if (sz > bestAudioBytes) bestAudioBytes = sz;
+                                    continue;
+                                }
+                                if (h >= 144 && !"none".equals(vcodec)) {
+                                    Long prev = sizeByH.get(h);
+                                    boolean isH264 = vcodec.startsWith("avc1") || vcodec.startsWith("h264");
+                                    if (prev == null || (isH264 && sz > 0) || (sz > prev && prev == 0)) {
+                                        sizeByH.put(h, sz);
+                                    }
+                                }
+                            }
+                        }
+                        int[] stdHeights = new int[]{2160, 1440, 1080, 720, 480, 360, 240};
+                        for (int sh : stdHeights) {
+                            if (sizeByH.containsKey(sh)) {
+                                long vidBytes = sizeByH.get(sh);
+                                long tot = vidBytes > 0 ? vidBytes + (bestAudioBytes > 0 && vidBytes < 1_800_000_000L ? bestAudioBytes / 3 : 0L) : 0L;
+                                options.put(makeQualityOption(sh + "p", sh + "p MP4 (H.264)", sh, tot, primaryUrl, false));
+                            }
+                        }
+                        if (options.length() == 0 && !sizeByH.isEmpty()) {
+                            int topH = sizeByH.firstKey();
+                            options.put(makeQualityOption(topH + "p", topH + "p MP4 (H.264)", topH, sizeByH.get(topH), primaryUrl, false));
+                        }
+                        long estMp3 = durationSec > 0 ? Math.round((320_000.0 / 8.0) * durationSec) : bestAudioBytes;
+                        options.put(makeQualityOption("mp3", "Audio MP3 (320 kbps)", 0, estMp3, primaryUrl, true));
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            if (options.length() == 0) {
+                options.put(makeQualityOption("best", "Meilleure qualité MP4 (H.264)", 0, 0L, primaryUrl, false));
+                options.put(makeQualityOption("720p", "720p MP4 (H.264)", 720, 0L, primaryUrl, false));
+                options.put(makeQualityOption("480p", "480p MP4 (H.264)", 480, 0L, primaryUrl, false));
+                options.put(makeQualityOption("mp3", "Audio MP3 (320 kbps)", 0, 0L, primaryUrl, true));
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("url", primaryUrl);
+            res.put("title", title);
+            res.put("duration", Math.max(0.0, durationSec));
+            res.put("options", options);
+            call.resolve(res);
+        });
+    }
 
     private static long toBytes(String numStr, String unit) {
         try {
@@ -665,21 +1022,15 @@ public class NetDropStoragePlugin extends Plugin {
                     req.addOption("--fragment-retries", "10");
                     req.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
 
+                    Matcher hm = HEIGHT_OPT_PATTERN.matcher(effQuality);
                     if ("mp3".equals(effQuality)) {
                         req.addOption("-x");
                         req.addOption("--audio-format", "mp3");
                         req.addOption("--audio-quality", "0");
-                    } else if ("1080p".equals(effQuality)) {
+                    } else if (hm.find()) {
+                        String resH = hm.group(1);
                         req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                        req.addOption("-f", "best[height<=1080][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=1080][ext=mp4][vcodec^=avc1]/best[height<=1080][ext=mp4]/best[height<=1080]/best");
-                        req.addOption("--merge-output-format", "mp4");
-                    } else if ("720p".equals(effQuality)) {
-                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                        req.addOption("-f", "best[height<=720][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=720][ext=mp4][vcodec^=avc1]/best[height<=720][ext=mp4]/best[height<=720]/best");
-                        req.addOption("--merge-output-format", "mp4");
-                    } else if ("480p".equals(effQuality)) {
-                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                        req.addOption("-f", "best[height<=480][ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=480][ext=mp4][vcodec^=avc1]/best[height<=480][ext=mp4]/best[height<=480]/best");
+                        req.addOption("-f", "bestvideo[vcodec^=avc1][height<=" + resH + "]+bestaudio[acodec^=mp4a]/best[ext=mp4][vcodec^=avc1][height<=" + resH + "]/bestvideo[height<=" + resH + "]+bestaudio/best[height<=" + resH + "]/best");
                         req.addOption("--merge-output-format", "mp4");
                     } else {
                         req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");

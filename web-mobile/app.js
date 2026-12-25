@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.4.0";
+  var APP_VERSION = "2.5.0";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -276,6 +276,29 @@
 
   var receivedList = document.getElementById("received-list");
   var btnClearReceived = document.getElementById("btn-clear-received");
+  var navReceivedBadge = document.getElementById("nav-received-badge");
+  var receivedCountBadge = document.getElementById("received-count-badge");
+  var unreadReceivedCount = 0;
+
+  var btnOpenSettings = document.getElementById("btn-open-settings");
+  var btnCloseSettings = document.getElementById("btn-close-settings");
+  var settingsModal = document.getElementById("settings-modal");
+  var settingsVersionLabel = document.getElementById("settings-version-label");
+
+  var btnOpenAddDevice = document.getElementById("btn-open-add-device");
+  var btnCloseAddDevice = document.getElementById("btn-close-add-device");
+  var addDeviceModal = document.getElementById("add-device-modal");
+
+  var qualitySheetBackdrop = document.getElementById("quality-sheet-backdrop");
+  var qsTitle = document.getElementById("qs-title");
+  var qsSubtitle = document.getElementById("qs-subtitle");
+  var qsLoading = document.getElementById("qs-loading");
+  var qsOptionsList = document.getElementById("qs-options-list");
+  var btnQsClose = document.getElementById("btn-qs-close");
+  var btnQsCancel = document.getElementById("btn-qs-cancel");
+  var btnQsConfirm = document.getElementById("btn-qs-confirm");
+  var qsPendingCtx = null;
+  var qsSelectedOption = null;
 
   var renameModal = document.getElementById("rename-modal");
   var renameInput = document.getElementById("rename-input");
@@ -285,7 +308,8 @@
   var toastTimer = null;
 
   lblVersion.textContent = "v" + APP_VERSION;
-  btnCheckUpdate.textContent = "MAJ";
+  if (settingsVersionLabel) settingsVersionLabel.textContent = "v" + APP_VERSION;
+  if (btnCheckUpdate) btnCheckUpdate.textContent = "Vérifier MAJ";
   myDeviceIdEl.textContent = config.deviceId;
   inputDeviceName.value = config.deviceName;
   if (chkLanMode) chkLanMode.checked = lanModeEnabled;
@@ -407,7 +431,20 @@
   var dlListEl = document.getElementById("dl-list");
   var mobileDownloads = new Map();
 
-  // Navigation par onglets
+  function updateReceivedBadges() {
+    var show = unreadReceivedCount > 0;
+    var txt = unreadReceivedCount > 99 ? "99+" : String(unreadReceivedCount);
+    if (navReceivedBadge) {
+      navReceivedBadge.textContent = txt;
+      navReceivedBadge.classList.toggle("hidden", !show);
+    }
+    if (receivedCountBadge) {
+      receivedCountBadge.textContent = txt;
+      receivedCountBadge.classList.toggle("hidden", !show);
+    }
+  }
+
+  // Navigation par onglets (3 onglets alignés sur le PC)
   function switchToTab(targetId) {
     Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (b) {
       b.classList.toggle("active", b.getAttribute("data-tab") === targetId);
@@ -415,6 +452,10 @@
     Array.prototype.forEach.call(document.querySelectorAll(".tab-panel"), function (p) {
       p.classList.toggle("active", p.id === targetId);
     });
+    if (targetId === "tab-send") {
+      unreadReceivedCount = 0;
+      updateReceivedBadges();
+    }
   }
 
   Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (btn) {
@@ -422,6 +463,32 @@
       switchToTab(btn.getAttribute("data-tab"));
     });
   });
+
+  if (btnOpenSettings && settingsModal) {
+    btnOpenSettings.addEventListener("click", function () { settingsModal.classList.remove("hidden"); });
+  }
+  if (btnCloseSettings && settingsModal) {
+    btnCloseSettings.addEventListener("click", function () { settingsModal.classList.add("hidden"); });
+  }
+  if (settingsModal) {
+    settingsModal.addEventListener("click", function (ev) {
+      if (ev.target === settingsModal) settingsModal.classList.add("hidden");
+    });
+  }
+  if (btnOpenAddDevice && addDeviceModal) {
+    btnOpenAddDevice.addEventListener("click", function () {
+      addDeviceModal.classList.remove("hidden");
+      runNearbyScan(false);
+    });
+  }
+  if (btnCloseAddDevice && addDeviceModal) {
+    btnCloseAddDevice.addEventListener("click", function () { addDeviceModal.classList.add("hidden"); });
+  }
+  if (addDeviceModal) {
+    addDeviceModal.addEventListener("click", function (ev) {
+      if (ev.target === addDeviceModal) addDeviceModal.classList.add("hidden");
+    });
+  }
 
   // Initialisation du moteur P2P WebRTC
   var client = new window.NetDropP2PClient({
@@ -582,6 +649,11 @@
         contentUri: ev.content_uri || "",
         timestamp: ev.timestamp
       });
+      var sendPanel = document.getElementById("tab-send");
+      if (!sendPanel || !sendPanel.classList.contains("active")) {
+        unreadReceivedCount += 1;
+        updateReceivedBadges();
+      }
       saveReceivedMeta(receivedItems);
       renderReceived();
       showToast("Fichier reçu : " + ev.file_name);
@@ -1769,19 +1841,251 @@
     }
   }
 
+  function parseMasterM3u8Manifest(text, baseUrl, durationSec) {
+    var content = String(text || "");
+    if (!/#EXT-X-STREAM-INF/i.test(content)) return [];
+    var lines = content.split(/\r?\n/);
+    var byHeight = new Map();
+    var dur = Number(durationSec || 0);
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].trim();
+      if (!/^#EXT-X-STREAM-INF/i.test(ln)) continue;
+      var mr = ln.match(/RESOLUTION\s*=\s*(\d+)x(\d+)/i);
+      var h = mr ? parseInt(mr[2], 10) : 720;
+      var mab = ln.match(/AVERAGE-BANDWIDTH\s*=\s*(\d+)/i);
+      var mb = ln.match(/(?:^|[,:\s])BANDWIDTH\s*=\s*(\d+)/i);
+      var bw = mab ? parseInt(mab[1], 10) : (mb ? parseInt(mb[1], 10) : 0);
+      var subUrl = "";
+      for (var j = i + 1; j < lines.length; j++) {
+        var nxt = lines[j].trim();
+        if (!nxt) continue;
+        if (nxt.charAt(0) === "#") break;
+        try { subUrl = baseUrl ? new URL(nxt, baseUrl).href : nxt; } catch (_e) { subUrl = nxt; }
+        break;
+      }
+      if (!subUrl) continue;
+      var prev = byHeight.get(h);
+      if (!prev || bw > prev.bw) {
+        byHeight.set(h, { h: h, bw: bw, url: subUrl });
+      }
+    }
+    var sorted = Array.from(byHeight.values()).sort(function (a, b) { return b.h - a.h; });
+    var opts = sorted.map(function (it) {
+      var sz = (it.bw > 0 && dur > 0) ? Math.round((it.bw / 8) * dur) : 0;
+      return {
+        id: it.h + "p",
+        label: it.h + "p MP4 (H.264)",
+        height: it.h,
+        sizeBytes: sz,
+        sizeText: sz > 0 ? "~ " + formatBytes(sz).replace(".", ",") : "",
+        streamUrl: it.url,
+        isAudio: false
+      };
+    });
+    if (opts.length) {
+      var audioSz = dur > 0 ? Math.round((320000 / 8) * dur) : 0;
+      opts.push({
+        id: "mp3",
+        label: "Audio MP3 (320 kbps)",
+        height: 0,
+        sizeBytes: audioSz,
+        sizeText: audioSz > 0 ? "~ " + formatBytes(audioSz).replace(".", ",") : "",
+        streamUrl: baseUrl || sorted[0].url,
+        isAudio: true
+      });
+    }
+    return opts;
+  }
+
+  function closeQualitySheet() {
+    if (qualitySheetBackdrop) qualitySheetBackdrop.classList.add("hidden");
+    qsPendingCtx = null;
+    qsSelectedOption = null;
+  }
+
+  function renderQualitySheetOptions(options) {
+    if (!qsOptionsList) return;
+    qsOptionsList.innerHTML = "";
+    qsSelectedOption = options && options.length ? options[0] : null;
+    (options || []).forEach(function (opt, idx) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "quality-option" + (idx === 0 ? " selected" : "");
+      var left = document.createElement("div");
+      left.className = "quality-option-left";
+      var radio = document.createElement("span");
+      radio.className = "quality-radio";
+      var lbl = document.createElement("span");
+      lbl.className = "quality-label";
+      lbl.textContent = opt.label || opt.id;
+      left.appendChild(radio);
+      left.appendChild(lbl);
+      btn.appendChild(left);
+      if (opt.sizeText) {
+        var sz = document.createElement("span");
+        sz.className = "quality-size";
+        sz.textContent = opt.sizeText;
+        btn.appendChild(sz);
+      }
+      btn.addEventListener("click", function () {
+        qsSelectedOption = opt;
+        Array.prototype.forEach.call(qsOptionsList.querySelectorAll(".quality-option"), function (el) {
+          el.classList.remove("selected");
+        });
+        btn.classList.add("selected");
+      });
+      qsOptionsList.appendChild(btn);
+    });
+    if (qsLoading) qsLoading.classList.add("hidden");
+    qsOptionsList.classList.remove("hidden");
+    if (btnQsConfirm) btnQsConfirm.disabled = !qsSelectedOption;
+  }
+
+  function formatDurationFr(sec) {
+    var s = Math.round(Number(sec || 0));
+    if (!isFinite(s) || s <= 0) return "";
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var rem = s % 60;
+    if (h > 0) return h + "h " + ("0" + m).slice(-2) + "min";
+    return m + "min " + ("0" + rem).slice(-2) + "s";
+  }
+
+  function openQualitySheet(ctx) {
+    var url = String((ctx && ctx.url) || "").trim();
+    if (!/^https?:\/\//i.test(url)) {
+      showToast("Saisissez une URL valide (http:// ou https://).");
+      return;
+    }
+    qsPendingCtx = {
+      url: url,
+      masterUrl: String((ctx && ctx.masterUrl) || "").trim(),
+      title: String((ctx && ctx.title) || "").trim(),
+      referer: String((ctx && ctx.referer) || "").trim(),
+      userAgent: String((ctx && ctx.userAgent) || "").trim(),
+      cookie: String((ctx && ctx.cookie) || "").trim()
+    };
+    qsSelectedOption = null;
+    if (qsTitle) qsTitle.textContent = qsPendingCtx.title || "Choisir la qualité";
+    if (qsSubtitle) qsSubtitle.textContent = "Analyse des qualités…";
+    if (qsLoading) qsLoading.classList.remove("hidden");
+    if (qsOptionsList) {
+      qsOptionsList.classList.add("hidden");
+      qsOptionsList.innerHTML = "";
+    }
+    if (btnQsConfirm) btnQsConfirm.disabled = true;
+    if (qualitySheetBackdrop) qualitySheetBackdrop.classList.remove("hidden");
+
+    var reqCtx = qsPendingCtx;
+    var nativePlugin =
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
+
+    var analyzePromise;
+    if (nativePlugin && typeof nativePlugin.analyzeMediaUrl === "function") {
+      analyzePromise = nativePlugin.analyzeMediaUrl({
+        url: reqCtx.url,
+        masterUrl: reqCtx.masterUrl,
+        title: reqCtx.title,
+        referer: reqCtx.referer,
+        userAgent: reqCtx.userAgent,
+        cookie: reqCtx.cookie
+      });
+    } else if (/\.m3u8(?:[?#]|$)/i.test(reqCtx.masterUrl || reqCtx.url)) {
+      var mUrl = reqCtx.masterUrl || reqCtx.url;
+      analyzePromise = fetch(mUrl)
+        .then(function (r) { return r.ok ? r.text() : ""; })
+        .then(function (txt) {
+          var parsed = parseMasterM3u8Manifest(txt, mUrl, 0);
+          return { ok: true, url: mUrl, title: reqCtx.title, duration: 0, options: parsed };
+        })
+        .catch(function () { return { ok: true, url: mUrl, title: reqCtx.title, duration: 0, options: [] }; });
+    } else {
+      analyzePromise = Promise.resolve({
+        ok: true,
+        url: reqCtx.url,
+        title: reqCtx.title,
+        duration: 0,
+        options: [
+          { id: "best", label: "Meilleure qualité MP4 (H.264)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "720p", label: "720p MP4 (H.264)", height: 720, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "480p", label: "480p MP4 (H.264)", height: 480, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "mp3", label: "Audio MP3 (320 kbps)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: true }
+        ]
+      });
+    }
+
+    analyzePromise
+      .then(function (res) {
+        if (qsPendingCtx !== reqCtx) return;
+        if (res && res.title && qsTitle) qsTitle.textContent = String(res.title);
+        var durTxt = res && res.duration ? formatDurationFr(res.duration) : "";
+        if (qsSubtitle) qsSubtitle.textContent = durTxt ? ("Durée : " + durTxt + " • Choisissez une qualité") : "Sélectionnez la qualité souhaitée";
+        var opts = (res && Array.isArray(res.options) && res.options.length) ? res.options : [
+          { id: "best", label: "Meilleure qualité MP4 (H.264)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "720p", label: "720p MP4 (H.264)", height: 720, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "480p", label: "480p MP4 (H.264)", height: 480, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "mp3", label: "Audio MP3 (320 kbps)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: true }
+        ];
+        renderQualitySheetOptions(opts);
+      })
+      .catch(function () {
+        if (qsPendingCtx !== reqCtx) return;
+        if (qsSubtitle) qsSubtitle.textContent = "Sélection manuelle de la qualité";
+        renderQualitySheetOptions([
+          { id: "best", label: "Meilleure qualité MP4 (H.264)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "720p", label: "720p MP4 (H.264)", height: 720, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "480p", label: "480p MP4 (H.264)", height: 480, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: false },
+          { id: "mp3", label: "Audio MP3 (320 kbps)", height: 0, sizeBytes: 0, sizeText: "", streamUrl: reqCtx.url, isAudio: true }
+        ]);
+      });
+  }
+
+  if (btnQsClose) btnQsClose.addEventListener("click", closeQualitySheet);
+  if (btnQsCancel) btnQsCancel.addEventListener("click", closeQualitySheet);
+  if (qualitySheetBackdrop) {
+    qualitySheetBackdrop.addEventListener("click", function (ev) {
+      if (ev.target === qualitySheetBackdrop) closeQualitySheet();
+    });
+  }
+  if (btnQsConfirm) {
+    btnQsConfirm.addEventListener("click", function () {
+      if (!qsPendingCtx || !qsSelectedOption) return;
+      var ctx = qsPendingCtx;
+      var opt = qsSelectedOption;
+      if (selectDlQuality && opt.id) selectDlQuality.value = opt.id;
+      if (inputDlUrl && opt.streamUrl && !opt.isAudio) {
+        inputDlUrl.value = opt.streamUrl;
+      } else if (inputDlUrl) {
+        inputDlUrl.value = ctx.url;
+      }
+      closeQualitySheet();
+      startMobileDownload({
+        referer: ctx.referer,
+        userAgent: ctx.userAgent,
+        cookie: ctx.cookie,
+        qualityOverride: opt.id,
+        urlOverride: opt.streamUrl || ctx.url
+      });
+    });
+  }
+
   function startMobileDownload(extraHeaders) {
     if (!inputDlUrl) return;
-    var url = inputDlUrl.value.trim();
+    var hdrs = extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {};
+    var url = String(hdrs.urlOverride || inputDlUrl.value || "").trim();
     if (!/^https?:\/\//i.test(url)) {
       showToast("Saisissez une URL valide (http:// ou https://).");
       return;
     }
 
-    var quality = selectDlQuality ? selectDlQuality.value : "best";
+    var quality = hdrs.qualityOverride || (selectDlQuality ? selectDlQuality.value : "best");
     var dlMode = selectDlMode ? selectDlMode.value : "phone";
     var sendBack = chkDlSendBack ? chkDlSendBack.checked : true;
     var dlId = "mdl-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
-    var hdrs = extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {};
 
     var nativePlugin =
       window.Capacitor &&
@@ -2047,7 +2351,15 @@
     });
   }
   if (btnDlStart) {
-    btnDlStart.addEventListener("click", function () { startMobileDownload(); });
+    btnDlStart.addEventListener("click", function () {
+      var dlMode = selectDlMode ? selectDlMode.value : "phone";
+      if (dlMode === "pc") {
+        startMobileDownload();
+        return;
+      }
+      var raw = inputDlUrl ? inputDlUrl.value.trim() : "";
+      openQualitySheet({ url: raw });
+    });
   }
 
   // Onglet Navigateur intégré (plugin natif NetDropBrowser)
@@ -2177,12 +2489,15 @@
       if (!ev || !ev.url) return;
       switchToTab("tab-download");
       if (selectDlMode) selectDlMode.value = "phone";
+      var bestUrl = String(ev.masterUrl || ev.url || "").trim();
       if (inputDlUrl) {
-        inputDlUrl.value = String(ev.masterUrl || ev.url || "").trim();
+        inputDlUrl.value = bestUrl;
         updateDlModeHint();
       }
-      showToast("Flux détecté : lancement du téléchargement…");
-      startMobileDownload({
+      openQualitySheet({
+        url: String(ev.url || bestUrl).trim(),
+        masterUrl: String(ev.masterUrl || "").trim(),
+        title: String(ev.title || "").trim(),
         referer: ev.referer || ev.pageUrl || "",
         userAgent: ev.userAgent || "",
         cookie: ev.cookie || ""

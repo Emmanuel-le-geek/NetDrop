@@ -664,6 +664,8 @@ INJECTED_DETECTOR_JS = r"""
       root.id = BTN_ID;
       root.setAttribute("role", "button");
       root.setAttribute("tabindex", "0");
+      root.draggable = false;
+      root.addEventListener("dragstart", function(ev) { ev.preventDefault(); ev.stopPropagation(); });
       root.style.cssText = [
         "position:fixed", "right:12px", "top:12px", "max-width:180px",
         "white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis",
@@ -811,6 +813,28 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
     return out
 
 
+def _win32_get_client_size(parent_hwnd: int, fallback_w: int, fallback_h: int) -> tuple[int, int]:
+    if sys.platform == "win32" and parent_hwnd:
+        try:
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            rect = _RECT()
+            if ctypes.windll.user32.GetClientRect(parent_hwnd, ctypes.byref(rect)):
+                cw = int(rect.right - rect.left)
+                ch = int(rect.bottom - rect.top)
+                if cw >= 100 and ch >= 100:
+                    return cw, ch
+        except Exception:
+            pass
+    return max(100, int(fallback_w)), max(100, int(fallback_h))
+
+
 def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> bool:
     if sys.platform != "win32" or not child_hwnd or not parent_hwnd:
         return False
@@ -830,6 +854,7 @@ def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height
         SWP_NOZORDER = 0x0004
         SWP_SHOWWINDOW = 0x0040
 
+        w, h = _win32_get_client_size(parent_hwnd, width, height)
         parent_style = user32.GetWindowLongW(parent_hwnd, GWL_STYLE)
         user32.SetWindowLongW(parent_hwnd, GWL_STYLE, parent_style | WS_CLIPCHILDREN)
         style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
@@ -837,21 +862,62 @@ def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height
         style |= WS_CHILD | WS_VISIBLE
         user32.SetWindowLongW(child_hwnd, GWL_STYLE, style)
         user32.SetParent(child_hwnd, parent_hwnd)
-        user32.SetWindowPos(child_hwnd, 0, 0, 0, int(width), int(height), SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
-        user32.MoveWindow(child_hwnd, 0, 0, int(width), int(height), True)
+        user32.SetWindowPos(child_hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
         return True
     except Exception as exc:
         logger.warning("Reparentage Win32 WebView2 échoué : %s", exc)
         return False
 
 
-def _win32_resize_child(child_hwnd: int, width: int, height: int) -> None:
+def _win32_resize_child(child_hwnd: int, width: int, height: int, parent_hwnd: int = 0) -> None:
     if sys.platform != "win32" or not child_hwnd:
         return
     try:
-        ctypes.windll.user32.MoveWindow(child_hwnd, 0, 0, max(100, int(width)), max(100, int(height)), True)
+        w, h = _win32_get_client_size(parent_hwnd, width, height) if parent_hwnd else (max(100, int(width)), max(100, int(height)))
+        ctypes.windll.user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
     except Exception:
         pass
+
+
+def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: int, fallback_h: int) -> None:
+    if sys.platform != "win32":
+        return
+    child_hwnd = int(tab.get("child_hwnd") or 0)
+    if not child_hwnd:
+        return
+    w, h = _win32_get_client_size(parent_hwnd, fallback_w, fallback_h) if parent_hwnd else (max(100, int(fallback_w)), max(100, int(fallback_h)))
+    try:
+        ctypes.windll.user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
+    except Exception:
+        pass
+    form = tab.get("form")
+    if form is not None:
+        try:
+            from System import Action  # type: ignore
+            from System.Drawing import Point, Rectangle, Size  # type: ignore
+            import System.Windows.Forms as WinForms  # type: ignore
+
+            def _apply_bounds() -> None:
+                try:
+                    form.Location = Point(0, 0)
+                    form.ClientSize = Size(w, h)
+                    wv = tab.get("wv_ctrl")
+                    if wv is not None:
+                        wv.Dock = WinForms.DockStyle.Fill
+                        wv.Bounds = Rectangle(0, 0, w, h)
+                        try:
+                            ctrl = getattr(wv, "Controller", None)
+                            if ctrl is not None:
+                                ctrl.Bounds = Rectangle(0, 0, w, h)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            form.BeginInvoke(Action(_apply_bounds))
+        except Exception:
+            pass
 
 
 def _win32_set_visible(child_hwnd: int, visible: bool) -> None:
@@ -1017,6 +1083,23 @@ def run_browser_worker(argv: list[str]) -> int:
     if sys.platform == "win32":
         try:
             from webview.platforms import edgechromium as ec
+            from webview.platforms import winforms as wf
+
+            # Verrouillage absolu : interdit tout déplacement de la fenêtre enfant WebView2 (easy_drag / pywebviewMoveWindow)
+            if opts["parent_hwnd"]:
+                try:
+                    def _locked_wf_move(self_bv: Any, x: Any, y: Any) -> None:
+                        try:
+                            from System.Drawing import Point  # type: ignore
+                            self_bv.Location = Point(0, 0)
+                        except Exception:
+                            pass
+                        return None
+
+                    if hasattr(wf.BrowserView, "BrowserForm") and hasattr(wf.BrowserView.BrowserForm, "move"):
+                        wf.BrowserView.BrowserForm.move = _locked_wf_move
+                except Exception as move_exc:
+                    logger.debug("Patch BrowserForm.move ignoré : %s", move_exc)
 
             _orig_on_new_window = ec.EdgeChrome.on_new_window_request
             _orig_on_req = ec.EdgeChrome.on_web_resource_request
@@ -1075,6 +1158,7 @@ def run_browser_worker(argv: list[str]) -> int:
                 tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
                 if tab is not None:
                     tab["cwv"] = cwv
+                    tab["wv_ctrl"] = sender
                 try:
                     shield_js = (
                         f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
@@ -1375,6 +1459,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     pass
                 _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
                 _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": cur_url, "title": tab["tracker"].page_title})
+                if sys.platform == "win32" and opts["parent_hwnd"]:
+                    _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
                 if not private_tab:
                     threading.Thread(target=lambda: _export_cookies_all(win, force=False), daemon=True).start()
             except Exception:
@@ -1388,6 +1474,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     if form is not None:
                         hwnd = int(form.Handle.ToInt64())
                         tab["child_hwnd"] = hwnd
+                        tab["form"] = form
                         if opts["parent_hwnd"]:
                             from System import Action  # type: ignore
 
@@ -1395,6 +1482,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                 tab["reparented"] = _win32_reparent_window(
                                     hwnd, opts["parent_hwnd"], state["width"], state["height"]
                                 )
+                                _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
                                 is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
                                 _win32_set_visible(hwnd, is_vis)
 
@@ -1417,6 +1505,9 @@ def run_browser_worker(argv: list[str]) -> int:
             "width": state["width"],
             "height": state["height"],
             "frameless": bool(opts["parent_hwnd"]),
+            "easy_drag": False,
+            "zoomable": False,
+            "draggable": False,
             "hidden": not is_active and bool(opts["parent_hwnd"]),
             "background_color": BG_DARK,
             "js_api": api,
@@ -1439,18 +1530,20 @@ def run_browser_worker(argv: list[str]) -> int:
             first_win = webview.create_window(
                 "Navigateur NetDrop", url=first_url, width=state["width"], height=state["height"],
                 background_color=BG_DARK, js_api=t_api, text_select=True,
+                easy_drag=False, zoomable=False, draggable=False,
             )
         else:
             first_win = webview.create_window(
                 "Navigateur NetDrop", html=build_home_html(private=is_private),
                 width=state["width"], height=state["height"], background_color=BG_DARK,
                 js_api=t_api, text_select=True,
+                easy_drag=False, zoomable=False, draggable=False,
             )
         _wire_tab_window(state["active_tab_id"], first_win, is_private)
     else:
         anchor = webview.create_window(
             "NetDrop Browser Host", html="<html><body style='background:#0b1220'></body></html>",
-            width=100, height=100, hidden=True, frameless=True, background_color=BG_DARK,
+            width=100, height=100, hidden=True, frameless=True, easy_drag=False, background_color=BG_DARK,
         )
         state["anchor_window"] = anchor
 
@@ -1462,7 +1555,7 @@ def run_browser_worker(argv: list[str]) -> int:
             if t["child_hwnd"]:
                 _win32_set_visible(t["child_hwnd"], is_act)
                 if is_act:
-                    _win32_resize_child(t["child_hwnd"], state["width"], state["height"])
+                    _win32_lock_child_bounds(t, opts["parent_hwnd"], state["width"], state["height"])
             else:
                 try:
                     t["window"].show() if is_act else t["window"].hide()

@@ -622,9 +622,75 @@ DOCUMENT_START_SHIELD_JS = r"""
     } catch (_e) {}
   }, true);
 
+  // Verrouillage permanent de la page (indépendant d'AdBlock) :
+  // empêche le déplacement, l'édition accidentelle et les bandes noires latérales
+  var PAGE_LOCK_STYLE_ID = "netdrop-page-lock-css";
+  function applyPageLock() {
+    try {
+      document.designMode = "off";
+      if (document.documentElement && document.documentElement.contentEditable === "true") {
+        document.documentElement.contentEditable = "false";
+      }
+      if (document.body && document.body.contentEditable === "true") {
+        document.body.contentEditable = "false";
+      }
+    } catch (_e) {}
+    try {
+      if (!document.getElementById(PAGE_LOCK_STYLE_ID)) {
+        var lockSt = document.createElement("style");
+        lockSt.id = PAGE_LOCK_STYLE_ID;
+        lockSt.textContent = [
+          "html, body {",
+          "  overscroll-behavior: none !important;",
+          "  overflow-x: hidden !important;",
+          "  max-width: 100vw !important;",
+          "  box-sizing: border-box !important;",
+          "}",
+          "iframe, video {",
+          "  max-width: 100% !important;",
+          "}"
+        ].join("\n");
+        (document.head || document.documentElement).appendChild(lockSt);
+      }
+    } catch (_e) {}
+  }
+
+  // Empêcher le glisser-déposer accidentel sur <iframe>, <video>, lecteurs & bouton flottant
+  // (sans jamais bloquer les clics simples Lecture/Pause ni les barres de progression)
+  document.addEventListener("dragstart", function(ev) {
+    try {
+      var t = ev.target;
+      if (!t || t.nodeType !== 1) return;
+      var tag = (t.tagName || "").toUpperCase();
+      if (tag === "IFRAME" || tag === "VIDEO" || (t.id && t.id.indexOf("netdrop") >= 0) ||
+          (typeof t.closest === "function" && t.closest("video,iframe,.video-js,.jwplayer,.plyr,#netdrop-inapp-float-btn"))) {
+        ev.preventDefault();
+      }
+    } catch (_e) {}
+  }, true);
+
+  // Bloquer l'auto-scroll pan au bouton central de la souris (hors liens)
+  document.addEventListener("mousedown", function(ev) {
+    try {
+      if (ev.button === 1) {
+        var a = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("a[href]") : null;
+        if (!a) ev.preventDefault();
+      }
+    } catch (_e) {}
+  }, true);
+
+  // Bloquer le zoom involontaire Ctrl+molette qui décale la vue
+  window.addEventListener("wheel", function(ev) {
+    if (ev.ctrlKey) {
+      ev.preventDefault();
+    }
+  }, { passive: false });
+
+  applyPageLock();
   applyAdblockCss();
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", function() {
+      applyPageLock();
       applyAdblockCss();
       neutralizeVideoOverlays();
     });
