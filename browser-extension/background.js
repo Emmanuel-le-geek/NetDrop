@@ -23,6 +23,19 @@ const tabMediaStreams = new Map();
 const requestHeadersByReqId = new Map();
 // Map<tabId, {frameId, isTop, hasVideo, area, ts}>
 const activeButtonFrameByTab = new Map();
+// Set<`${tabId}|${url}`> pour éviter de re-sniffer la même playlist HLS
+const masterSniffedUrls = new Set();
+
+function isMasterUrlByPattern(url) {
+  return /\/(?:master|playlist)\.m3u8/i.test(String(url || ""));
+}
+
+function clearMasterSniffCacheForTab(tabId) {
+  const prefix = `${tabId}|`;
+  for (const key of Array.from(masterSniffedUrls)) {
+    if (key.startsWith(prefix)) masterSniffedUrls.delete(key);
+  }
+}
 
 function notifyUser(title, message) {
   try {
@@ -87,10 +100,10 @@ function detectStreamKind(url, contentType = "") {
   return "";
 }
 
-function scoreMediaStream(url, kind) {
+function scoreMediaStream(url, kind, isMaster = false) {
   const low = String(url || "").toLowerCase();
   if (kind === "hls" || /\.m3u8(?:[?#]|$)/i.test(low)) {
-    if (/\/(?:master|playlist)\.m3u8/i.test(low)) return 105;
+    if (isMaster || isMasterUrlByPattern(low)) return 110;
     if (/\/(?:index[^/?#]*|chunklist[^/?#]*)\.m3u8/i.test(low)) return 100;
     return 90;
   }
@@ -107,7 +120,7 @@ function getHlsPairForTab(tabId) {
   let media = null;
   for (const item of list) {
     if (!item || item.kind !== "hls") continue;
-    if (/\/(?:master|playlist)\.m3u8/i.test(String(item.url || ""))) {
+    if (Boolean(item.isMaster) || isMasterUrlByPattern(item.url)) {
       if (!master || item.timestamp >= master.timestamp) master = item;
     } else {
       if (!media || item.timestamp >= media.timestamp) media = item;
@@ -137,8 +150,6 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
 
   const effKind = kind || detectStreamKind(url, meta.contentType || "");
   if (!effKind) return;
-  const score = scoreMediaStream(url, effKind);
-  if (score <= 0) return;
 
   const referer = String(meta.referer || "").trim();
   const origin = String(meta.origin || "").trim();
@@ -153,11 +164,18 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
 
   const now = Date.now();
   const existingIdx = list.findIndex((item) => item.url === url);
+  const urlIsMaster = effKind === "hls" && isMasterUrlByPattern(url);
+  const prevIsMaster = existingIdx >= 0 ? Boolean(list[existingIdx].isMaster) : false;
+  const isMaster = Boolean(meta.isMaster || urlIsMaster || prevIsMaster);
+  const score = scoreMediaStream(url, effKind, isMaster);
+  if (score <= 0) return;
+
   if (existingIdx >= 0) {
     const prev = list[existingIdx];
     list[existingIdx] = {
       url,
       kind: effKind,
+      isMaster,
       score: Math.max(prev.score, score),
       referer: referer || prev.referer || "",
       origin: origin || prev.origin || "",
@@ -171,6 +189,7 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
   list.push({
     url,
     kind: effKind,
+    isMaster,
     score,
     referer,
     origin,
@@ -229,6 +248,38 @@ function handleBeforeSendHeaders(details) {
   }
 }
 
+async function probeIfMasterM3u8(tabId, url) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  if (isMasterUrlByPattern(url)) return;
+  const list = tabMediaStreams.get(tabId);
+  if (list) {
+    const existing = list.find((item) => item.url === url);
+    if (existing && existing.isMaster) return;
+  }
+  const cacheKey = `${tabId}|${url}`;
+  if (masterSniffedUrls.has(cacheKey)) return;
+  if (masterSniffedUrls.size > 500) {
+    const keys = Array.from(masterSniffedUrls).slice(0, 250);
+    for (const k of keys) masterSniffedUrls.delete(k);
+  }
+  masterSniffedUrls.add(cacheKey);
+  try {
+    const resp = await fetchWithTimeout(
+      url,
+      { method: "GET", credentials: "omit", cache: "no-store" },
+      1500
+    );
+    if (!resp || !resp.ok) return;
+    const text = await resp.text();
+    if (/#EXT-X-STREAM-INF/i.test(text || "")) {
+      recordMediaStream(tabId, url, "hls", { isMaster: true });
+    }
+  } catch (_err) {
+    // Ignore CORS / timeout / réseau
+  }
+}
+
 function handleWebRequestCompleted(details) {
   if (!details || typeof details.url !== "string") return;
   const saved = details.requestId ? requestHeadersByReqId.get(details.requestId) : null;
@@ -258,6 +309,9 @@ function handleWebRequestCompleted(details) {
       userAgent,
       contentType,
     });
+    if (kind === "hls" && !isMasterUrlByPattern(details.url)) {
+      probeIfMasterM3u8(tabId, details.url).catch(() => {});
+    }
   }
 }
 
@@ -584,6 +638,7 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     tabMediaStreams.delete(tabId);
     activeButtonFrameByTab.delete(tabId);
+    clearMasterSniffCacheForTab(tabId);
   });
 }
 
@@ -593,6 +648,7 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
       if (changeInfo.url) {
         tabMediaStreams.delete(tabId);
         activeButtonFrameByTab.delete(tabId);
+        clearMasterSniffCacheForTab(tabId);
       } else if (changeInfo.status === "loading") {
         activeButtonFrameByTab.delete(tabId);
       }

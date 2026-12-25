@@ -342,6 +342,59 @@ def _fetch_text_url(url: str, headers: dict[str, str], timeout: float = 20.0) ->
     return final_url, raw.decode("utf-8", errors="replace")
 
 
+def _discover_sibling_master_m3u8(
+    media_url: str,
+    headers: Optional[dict[str, Any]] = None,
+    timeout: float = 2.0,
+) -> Optional[dict[str, Any]]:
+    """Tente de trouver un master.m3u8 frère ou parent à partir d'une sous-playlist HLS.
+
+    Préserve intégralement la query string (ex. ?t=sig123) et respecte un budget court (~2,2 s).
+    """
+    raw = (media_url or "").strip()
+    if not raw or not is_hls_url(raw):
+        return None
+    parts = urllib.parse.urlsplit(raw)
+    path = parts.path or "/"
+    basename = os.path.basename(path).lower()
+    if basename in ("master.m3u8", "playlist.m3u8"):
+        return None
+
+    parent_dir = path.rsplit("/", 1)[0] if "/" in path else ""
+    candidate_paths: list[str] = []
+    same_dir_path = f"{parent_dir}/master.m3u8" if parent_dir else "/master.m3u8"
+    candidate_paths.append(same_dir_path)
+    if parent_dir and "/" in parent_dir:
+        grandparent_dir = parent_dir.rsplit("/", 1)[0]
+        up_dir_path = f"{grandparent_dir}/master.m3u8" if grandparent_dir else "/master.m3u8"
+        if up_dir_path != same_dir_path:
+            candidate_paths.append(up_dir_path)
+
+    eff_headers = _build_request_headers(headers)
+    deadline = time.monotonic() + max(timeout, 2.2)
+
+    for cand_path in candidate_paths:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        cand_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, cand_path, parts.query, ""))
+        req_timeout = max(0.5, min(timeout, remaining))
+        try:
+            final_url, text = _fetch_text_url(cand_url, eff_headers, timeout=req_timeout)
+        except Exception as exc:
+            logger.debug("Probe master.m3u8 frère échoué (%s) : %s", cand_url, exc)
+            continue
+        if not text or "#EXTM3U" not in text[:256] or "#EXT-X-STREAM-INF:" not in text:
+            continue
+        parsed = _fetch_and_parse_hls(final_url, headers=eff_headers, timeout=max(1.5, timeout))
+        if parsed.get("ok") and parsed.get("variants"):
+            logger.info("master.m3u8 frère découvert automatiquement : %s (%d variante(s))", final_url, len(parsed["variants"]))
+            out = dict(parsed)
+            out["discovered_master_url"] = final_url
+            return out
+    return None
+
+
 def _probe_hls_size_and_resolution(
     segments: list[dict[str, Any]],
     headers: Optional[dict[str, Any]],
@@ -349,119 +402,130 @@ def _probe_hls_size_and_resolution(
     probe_resolution: bool = True,
     timeout: float = 2.0,
 ) -> tuple[int, int]:
-    """Estime la taille totale (HEAD / 2–3 segments .ts, budget ~2,5 s) et la hauteur vidéo réelle via ffprobe."""
+    """Estime la taille totale via 4 segments répartis (10 %, 35 %, 60 %, 85 %) en parallèle
+    et détecte la hauteur vidéo réelle via ffprobe sur le premier segment échantillonné.
+    """
     if not segments:
         return 0, 0
     eff_headers = _build_request_headers(headers)
-    sample_indices: list[int] = [0]
-    if len(segments) >= 2:
-        sample_indices.append(1)
-    if len(segments) >= 4:
-        mid = len(segments) // 2
-        if mid not in sample_indices:
-            sample_indices.append(mid)
+    n = len(segments)
+    if n <= 4:
+        sample_indices = list(range(n))
+    else:
+        sample_indices = []
+        for frac in (0.10, 0.35, 0.60, 0.85):
+            idx = max(0, min(n - 1, int(n * frac)))
+            if idx not in sample_indices:
+                sample_indices.append(idx)
 
     deadline = time.monotonic() + 2.8
-    probed_bytes = 0
-    probed_dur = 0.0
-    probed_count = 0
-    seg0_bytes = b""
+    first_idx = sample_indices[0]
 
-    session: Any = None
-    try:
-        import requests
-        session = requests.Session()
-        session.headers.update(eff_headers)
-    except Exception:
-        session = None
+    def _probe_one(idx: int) -> tuple[int, int, float, bytes]:
+        if time.monotonic() > deadline:
+            return idx, 0, 0.0, b""
+        seg = segments[idx]
+        seg_url = str(seg.get("url") or "")
+        if not seg_url:
+            return idx, 0, 0.0, b""
+        hdrs = dict(eff_headers)
+        br = seg.get("byte_range")
+        if br is not None:
+            hdrs["Range"] = f"bytes={br[0]}-{br[1]}"
 
-    def _head_len(seg_url: str, req_hdrs: dict[str, str]) -> int:
-        if session is not None:
-            r = session.head(seg_url, headers=req_hdrs, timeout=(1.5, timeout), allow_redirects=True)
-            if r.status_code < 400:
+        session: Any = None
+        try:
+            import requests
+            session = requests.Session()
+            session.headers.update(eff_headers)
+        except Exception:
+            session = None
+
+        def _head_len() -> int:
+            if session is not None:
+                r = session.head(seg_url, headers=hdrs, timeout=(1.5, timeout), allow_redirects=True)
+                if r.status_code < 400:
+                    return int(r.headers.get("Content-Length") or 0)
+                return 0
+            req = urllib.request.Request(seg_url, headers=hdrs, method="HEAD")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return int(r.headers.get("Content-Length") or 0)
-            return 0
-        req = urllib.request.Request(seg_url, headers=req_hdrs, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return int(r.headers.get("Content-Length") or 0)
 
-    def _get_bytes(seg_url: str, req_hdrs: dict[str, str], max_read: int = 8 * 1024 * 1024) -> tuple[int, bytes]:
-        if session is not None:
-            with session.get(seg_url, headers=req_hdrs, stream=True, timeout=(1.5, timeout)) as r:
-                r.raise_for_status()
+        def _get_bytes(max_read: int) -> tuple[int, bytes]:
+            if session is not None:
+                with session.get(seg_url, headers=hdrs, stream=True, timeout=(1.5, timeout)) as r:
+                    r.raise_for_status()
+                    clen = int(r.headers.get("Content-Length") or 0)
+                    buf = bytearray()
+                    for chunk in r.iter_content(chunk_size=128 * 1024):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) >= max_read or time.monotonic() > deadline:
+                            break
+                    eff_len = clen if clen > len(buf) else len(buf)
+                    return eff_len, bytes(buf)
+            req = urllib.request.Request(seg_url, headers=hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 clen = int(r.headers.get("Content-Length") or 0)
-                if clen > 0 and max_read <= 0:
-                    return clen, b""
-                buf = bytearray()
-                for chunk in r.iter_content(chunk_size=128 * 1024):
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) >= max_read or time.monotonic() > deadline:
-                        break
-                eff_len = clen if clen > len(buf) else len(buf)
-                return eff_len, bytes(buf)
-        req = urllib.request.Request(seg_url, headers=req_hdrs, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            clen = int(r.headers.get("Content-Length") or 0)
-            data = r.read(max_read)
-            eff_len = clen if clen > len(data) else len(data)
-            return eff_len, data
+                data = r.read(max_read)
+                eff_len = clen if clen > len(data) else len(data)
+                return eff_len, data
 
-    try:
-        for idx in sample_indices:
-            if time.monotonic() > deadline:
-                break
-            seg = segments[idx]
-            seg_url = str(seg.get("url") or "")
-            if not seg_url:
-                continue
-            hdrs = dict(eff_headers)
-            br = seg.get("byte_range")
-            if br is not None:
-                hdrs["Range"] = f"bytes={br[0]}-{br[1]}"
-            seg_len = 0
-            got_data = b""
-            need_bytes_for_probe = probe_resolution and idx == 0 and not seg.get("key")
+        seg_len = 0
+        got_data = b""
+        need_bytes_for_probe = probe_resolution and idx == first_idx and not seg.get("key")
+        try:
             if not need_bytes_for_probe:
                 try:
-                    seg_len = _head_len(seg_url, hdrs)
+                    seg_len = _head_len()
                 except Exception:
                     seg_len = 0
             if seg_len <= 0 or need_bytes_for_probe:
                 try:
-                    cap = 4 * 1024 * 1024 if need_bytes_for_probe else 2 * 1024 * 1024
-                    seg_len, got_data = _get_bytes(seg_url, hdrs, max_read=cap)
+                    cap = 4 * 1024 * 1024 if need_bytes_for_probe else 4 * 1024 * 1024
+                    seg_len, got_data = _get_bytes(max_read=cap)
                 except Exception:
                     seg_len = 0
-            if seg_len > 0:
-                probed_bytes += seg_len
-                probed_dur += float(seg.get("duration") or 0.0)
-                probed_count += 1
-            if idx == 0 and got_data:
-                seg0_bytes = got_data
-    finally:
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+        return idx, seg_len, float(seg.get("duration") or 0.0), got_data
+
+    probed_bytes = 0
+    probed_dur = 0.0
+    probed_count = 0
+    seg_probe_bytes = b""
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(sample_indices))) as pool:
+        results = list(pool.map(_probe_one, sample_indices))
+
+    for idx, seg_len, seg_dur, got_data in results:
+        if seg_len > 0:
+            probed_bytes += seg_len
+            probed_dur += seg_dur
+            probed_count += 1
+        if idx == first_idx and got_data:
+            seg_probe_bytes = got_data
 
     est_bytes = 0
     if probed_count > 0 and probed_bytes > 0:
         if total_duration > 0.0 and probed_dur > 0.0:
             est_bytes = int(round((probed_bytes / probed_dur) * total_duration))
         else:
-            est_bytes = int(round((probed_bytes / probed_count) * len(segments)))
+            est_bytes = int(round((probed_bytes / probed_count) * n))
 
     detected_height = 0
-    if probe_resolution and seg0_bytes:
+    if probe_resolution and seg_probe_bytes:
         ffprobe = find_ffprobe()
         if ffprobe:
             tmp_ts = None
             try:
                 with tempfile.NamedTemporaryFile(suffix=".ts", delete=False) as tf:
-                    tf.write(seg0_bytes)
+                    tf.write(seg_probe_bytes)
                     tmp_ts = Path(tf.name)
                 proc = subprocess.run(
                     [
@@ -2045,15 +2109,22 @@ def analyze_url(
             "error": "Veuillez saisir une URL valide commençant par http:// ou https://",
         }
 
-    # Si flux HLS (.m3u8), analyser directement (master prioritaire) avec estimation réelle de taille & qualités
+    # Si flux HLS (.m3u8), analyser directement (master prioritaire + découverte frère) avec estimation réelle
     if is_hls_url(clean_url) or (master_url and is_hls_url(master_url)):
         hls = None
+        resolved_master_url = ""
         if master_url and is_hls_url(master_url):
             cand_m = _fetch_and_parse_hls(master_url, headers=http_headers)
             if cand_m.get("ok"):
                 hls = cand_m
+                resolved_master_url = master_url
         if hls is None and is_hls_url(clean_url):
             hls = _fetch_and_parse_hls(clean_url, headers=http_headers)
+        if hls and hls.get("ok") and not hls.get("variants") and is_hls_url(clean_url):
+            discovered = _discover_sibling_master_m3u8(clean_url, hls.get("headers"), timeout=2.0)
+            if discovered is not None:
+                hls = discovered
+                resolved_master_url = str(discovered.get("discovered_master_url") or "")
         if hls and hls.get("ok"):
             hint_clean = re.sub(r"^\(\d+\)\s*", "", str(title_hint or "").strip()).strip()
             if hint_clean and not _is_generic_media_title(hint_clean):
@@ -2072,11 +2143,11 @@ def analyze_url(
             sel_var = hls.get("selected_variant") or {}
             detected_height = int(sel_var.get("height") or 0)
 
-            # Méthode 1 : BANDWIDTH / AVERAGE-BANDWIDTH du master.m3u8 * durée
+            # Méthode 1 : AVERAGE-BANDWIDTH / BANDWIDTH du master.m3u8 * durée
             eff_bw = int(sel_var.get("avg_bandwidth") or sel_var.get("bandwidth") or 0)
             est_bytes = int(round((eff_bw / 8.0) * total_dur)) if (eff_bw > 0 and total_dur > 0.0) else 0
 
-            # Méthode 2 (fallback rapide) : HEAD ou 2–3 premiers segments .ts + hauteur ffprobe
+            # Méthode 2 (fallback rapide) : 4 segments répartis (10 %, 35 %, 60 %, 85 %) + hauteur ffprobe
             if est_bytes <= 0 or (not variants and detected_height == 0):
                 probe_size, probe_h = _probe_hls_size_and_resolution(
                     list(hls.get("segments") or []),
@@ -2099,7 +2170,7 @@ def analyze_url(
             return {
                 "ok": True,
                 "mode": "hls",
-                "url": master_url if (master_url and is_hls_url(master_url) and variants) else clean_url,
+                "url": resolved_master_url if (resolved_master_url and variants) else clean_url,
                 "title": resolved_title,
                 "duration": dur,
                 "duration_str": format_duration(dur),

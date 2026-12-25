@@ -32,7 +32,7 @@ import video_downloader as vd
 def test_extension_prefers_master_and_forwards_pair() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.10.2"
+    assert manifest["version"] == "1.10.3"
 
     for fname in ("background.js", "content.js", "popup.js"):
         proc = subprocess.run(["node", "--check", str(ext_dir / fname)], capture_output=True, text=True)
@@ -138,7 +138,7 @@ def _start_hls_info_server(master_text: str, media_text: str, seg_bytes: bytes):
                 self._send(404, b"", "text/plain", head_only=True)
         def do_GET(self):
             p = self.path.split("?", 1)[0]
-            if p.endswith("master.m3u8"):
+            if p == "/master.m3u8":
                 self._send(200, master_text.encode("utf-8"), "application/vnd.apple.mpegurl")
             elif p.endswith(".m3u8"):
                 self._send(200, media_text.encode("utf-8"), "application/vnd.apple.mpegurl")
@@ -222,8 +222,8 @@ def test_22m55_master_and_single_track_dialog() -> None:
             assert abs(res_m["filesize"] - exp_1080) < 2000, f"{res_m['filesize']} vs {exp_1080}"
             assert res_m["filesize_is_estimate"] is True
 
-            # --- Cas B : index-v1-a1.m3u8 mono-piste (Méthode 2 : HEAD/GET + ffprobe hauteur) ---
-            res_s = vd.analyze_url(f"{base}/index-v1-a1.m3u8", title_hint="Firefly Wedding - Episode 1")
+            # --- Cas B : index-v1-a1.m3u8 mono-piste isolé (sans master.m3u8 frère/parent -> HEAD/GET + ffprobe hauteur) ---
+            res_s = vd.analyze_url(f"{base}/solo/sub/index-v1-a1.m3u8", title_hint="Firefly Wedding - Episode 1")
             assert res_s["ok"] and res_s["mode"] == "hls", res_s
             assert res_s["duration_str"] == "22:55"
             assert res_s["filesize"] > 800 * 1024 * 1024, f"Estimation trop basse: {res_s['filesize']}"
