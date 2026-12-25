@@ -18,7 +18,7 @@
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.10.5 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v2.0.0 • MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -163,6 +163,37 @@
         </div>
       </section>
 
+      <!-- ONGLET NAVIGATEUR -->
+      <section class="tab-panel" id="tab-browser">
+        <div class="card">
+          <h2 class="card-title">🌐 Navigateur intégré NetDrop</h2>
+          <div class="hint-text">
+            Ouvrez YouTube, Facebook, TikTok ou tout site vidéo : un bouton flottant <strong>⬇ Télécharger</strong> apparaît automatiquement pour enregistrer en <strong>H.264/AAC</strong> dans <strong>Movies/NetDrop (Galerie)</strong>.
+          </div>
+          <label class="field-label" for="input-browser-url">URL ou recherche Google</label>
+          <div class="input-with-btn">
+            <input type="text" id="input-browser-url" class="input" placeholder="https://… ou rechercher sur Google" autocomplete="off" />
+            <button class="btn btn-primary btn-sm" id="btn-browser-open" type="button">Ouvrir</button>
+          </div>
+          <div class="browser-shortcuts">
+            <button class="shortcut-chip" data-url="https://www.youtube.com" type="button">▶ YouTube</button>
+            <button class="shortcut-chip" data-url="https://www.facebook.com" type="button">f Facebook</button>
+            <button class="shortcut-chip" data-url="https://www.tiktok.com" type="button">♪ TikTok</button>
+            <button class="shortcut-chip" data-url="https://www.google.com" type="button">G Google</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Historique récent</h2>
+            <button class="btn-link" id="btn-browser-clear-history" type="button">Effacer</button>
+          </div>
+          <div id="browser-history-list" class="transfers-list">
+            <div class="empty-state">Aucune page visitée pour le moment.</div>
+          </div>
+        </div>
+      </section>
+
       <!-- ONGLET APPAREILS -->
       <section class="tab-panel" id="tab-devices">
         <div class="card">
@@ -237,7 +268,7 @@
       </section>
     </main>
 
-    <!-- Barre de navigation inférieure (4 onglets) -->
+    <!-- Barre de navigation inférieure (5 onglets) -->
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="tab-send" type="button">
         <span class="tab-icon">📤</span>
@@ -246,6 +277,10 @@
       <button class="tab-btn" data-tab="tab-download" type="button">
         <span class="tab-icon">⬇</span>
         <span>Télécharger</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-browser" type="button">
+        <span class="tab-icon">🌐</span>
+        <span>Navigateur</span>
       </button>
       <button class="tab-btn" data-tab="tab-devices" type="button">
         <span class="tab-icon">💻</span>

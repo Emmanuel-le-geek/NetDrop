@@ -1100,6 +1100,54 @@ def _try_copy_chromium_cookies_profile(browser: str) -> Optional[Path]:
         return None
 
 
+def get_browser_profile_dir() -> Path:
+    """Retourne le dossier de profil persistant du navigateur intégré NetDrop."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop" / "browser_profile"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "NetDrop" / "browser_profile") if appdata else (Path.home() / ".netdrop" / "browser_profile")
+    else:
+        base = Path.home() / ".netdrop" / "browser_profile"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_browser_cookies_txt_path() -> Path:
+    """Retourne le chemin du fichier cookies Netscape exporté par le navigateur intégré."""
+    return get_browser_profile_dir() / "netdrop_cookies.txt"
+
+
+def write_netscape_cookies_file(cookies: list[dict[str, Any]], dest_path: Optional[Path] = None) -> str:
+    """Écrit de façon atomique une liste de cookies au format Netscape HTTP Cookie File."""
+    target = Path(dest_path) if dest_path is not None else get_browser_cookies_txt_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Netscape HTTP Cookie File", "# Exported automatically by NetDrop"]
+    for ck in cookies:
+        if not isinstance(ck, dict):
+            continue
+        domain = str(ck.get("domain") or "").strip()
+        name = str(ck.get("name") or "").strip()
+        if not domain or not name:
+            continue
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        path = str(ck.get("path") or "/").strip() or "/"
+        secure = "TRUE" if ck.get("secure") else "FALSE"
+        try:
+            expires_val = int(float(ck.get("expires") or 0))
+            if expires_val < 0:
+                expires_val = 0
+        except (TypeError, ValueError):
+            expires_val = 0
+        value = str(ck.get("value") or "").replace("\r", "").replace("\n", "").replace("\t", "")
+        lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{expires_val}\t{name}\t{value}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    tmp = target.with_name(f"{target.name}.tmp")
+    tmp.write_bytes(payload)
+    os.replace(tmp, target)
+    return str(target)
+
+
 def _apply_cookies_to_ydl_opts(
     opts: dict[str, Any],
     cookies_mode: str = "none",
@@ -1113,6 +1161,13 @@ def _apply_cookies_to_ydl_opts(
         opts["cookiesfrombrowser"] = (mode, cookies_profile) if cookies_profile else (mode,)
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         opts["cookiefile"] = str(cookies_file)
+    elif mode in ("netdrop", "none"):
+        nd_ck = get_browser_cookies_txt_path()
+        try:
+            if nd_ck.is_file() and nd_ck.stat().st_size > 64:
+                opts["cookiefile"] = str(nd_ck)
+        except OSError:
+            pass
     chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
     if chosen_clients:
         opts["extractor_args"] = {"youtube": {"player_client": chosen_clients}}
@@ -1247,6 +1302,13 @@ def _apply_cookies_to_cli_cmd(
         cmd.extend(["--cookies-from-browser", browser_arg])
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         cmd.extend(["--cookies", str(cookies_file)])
+    elif mode in ("netdrop", "none"):
+        nd_ck = get_browser_cookies_txt_path()
+        try:
+            if nd_ck.is_file() and nd_ck.stat().st_size > 64:
+                cmd.extend(["--cookies", str(nd_ck)])
+        except OSError:
+            pass
     chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
     if chosen_clients:
         clients_csv = ",".join(chosen_clients)

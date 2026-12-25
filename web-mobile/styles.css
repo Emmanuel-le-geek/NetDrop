@@ -667,11 +667,13 @@ html, body {
 /* Bottom navigation bar */
 .tab-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   background: var(--surface);
   border-top: 1px solid var(--border);
   padding-bottom: env(safe-area-inset-bottom);
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .tab-btn {
@@ -680,12 +682,16 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  padding: 10px 4px;
+  padding: 9px 2px;
   background: transparent;
   border: none;
   color: var(--text-sec);
-  font-size: 11px;
+  font-size: 9.5px;
   font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
   cursor: pointer;
 }
 
@@ -859,4 +865,66 @@ html, body {
   font-size: 11.5px;
   color: var(--cyan);
   line-height: 1.35;
+}
+
+/* Onglet Navigateur intégré */
+.browser-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.shortcut-chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.shortcut-chip:active {
+  border-color: var(--cyan);
+  background: var(--card-alt);
+}
+
+.browser-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.browser-history-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.browser-history-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-history-url {
+  font-size: 10.5px;
+  color: var(--text-sec);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

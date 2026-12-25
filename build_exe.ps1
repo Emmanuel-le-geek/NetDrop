@@ -34,6 +34,10 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     --collect-all yt_dlp `
     --collect-data certifi `
     --hidden-import certifi `
+    --collect-all webview `
+    --collect-submodules clr_loader `
+    --collect-submodules pythonnet `
+    --hidden-import browser_view `
     --hidden-import websockets.asyncio.server `
     --hidden-import websockets.asyncio.client `
     app.py

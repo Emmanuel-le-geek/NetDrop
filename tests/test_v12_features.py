@@ -88,7 +88,7 @@ class EventCollector:
 
 
 def test_version_and_autostart_registry() -> None:
-    assert app.APP_VERSION == "1.10.5"
+    assert app.APP_VERSION == "2.0.0"
     cmd = app.get_autostart_command()
     assert "--minimized" in cmd, cmd
 
@@ -269,7 +269,7 @@ def test_ui_v12_features() -> None:
 
         # Vérifier badge MAJ dans l'en-tête
         ui.config_data["auto_update"] = False
-        assert "1.10.5" in ui.btn_header_update.cget("text")
+        assert "2.0.0" in ui.btn_header_update.cget("text")
         ui._handle_update_check_result({
             "manual": False,
             "ok": True,
@@ -284,7 +284,7 @@ def test_ui_v12_features() -> None:
                 "asset_size": 1000,
             },
         })
-        assert "1.10.5" in ui.btn_header_update.cget("text")
+        assert "2.0.0" in ui.btn_header_update.cget("text")
 
         # Vérifier multi-fichiers additif + suppression individuelle
         ui._add_selected_paths([str(fa), str(fb)])

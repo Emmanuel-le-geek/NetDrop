@@ -60,6 +60,7 @@ from download_dialogs import (
     DownloadInfoDialog,
     DownloadProgressDialog,
 )
+from browser_view import EmbeddedBrowserFrame
 from video_downloader import (
     BrowserBridgeServer,
     DownloadManager,
@@ -77,7 +78,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.10.5"
+APP_VERSION = "2.0.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1625,16 +1626,48 @@ class NetDropApp(_BaseWindow):
         self.tab_send = self.tabs.add("Envoyer")
         self.tab_phone = self.tabs.add("Téléphone")
         self.tab_download = self.tabs.add("Télécharger")
+        self.tab_browser = self.tabs.add("Navigateur")
         self.tab_explorer = self.tabs.add("Explorateur")
         self.tab_devices = self.tabs.add("Appareils")
         self.tab_settings = self.tabs.add("Paramètres")
+        self.tabs.configure(command=self._on_tab_changed)
 
         self._build_send_tab()
         self._build_phone_tab()
         self._build_download_tab()
+        self._build_browser_tab()
         self._build_explorer_tab()
         self._build_devices_tab()
         self._build_settings_tab()
+
+    def _build_browser_tab(self) -> None:
+        self.tab_browser.grid_columnconfigure(0, weight=1)
+        self.tab_browser.grid_rowconfigure(0, weight=1)
+        self.browser_view = EmbeddedBrowserFrame(
+            self.tab_browser,
+            on_download_request=self._on_inapp_browser_download,
+        )
+        self.browser_view.grid(row=0, column=0, sticky="nsew")
+
+    def _on_tab_changed(self) -> None:
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.set_visible(self.tabs.get() == "Navigateur")
+            except Exception:
+                pass
+
+    def _on_inapp_browser_download(self, payload: dict[str, Any]) -> None:
+        if not payload or not payload.get("url"):
+            return
+        self.event_queue.put({
+            "type": "browser_enqueue",
+            "url": str(payload.get("url") or ""),
+            "title": str(payload.get("title") or ""),
+            "source": "inapp_browser",
+            "http_headers": dict(payload.get("http_headers") or {}),
+            "master_url": str(payload.get("master_url") or ""),
+            "media_url": str(payload.get("media_url") or ""),
+        })
 
     def _build_send_tab(self) -> None:
         self.tab_send.grid_columnconfigure(0, weight=1)
@@ -2678,6 +2711,7 @@ class NetDropApp(_BaseWindow):
 
         cookie_label_map = {
             "none": "Aucun (Auto)",
+            "netdrop": "Navigateur intégré NetDrop",
             "chrome": "Chrome",
             "edge": "Edge",
             "brave": "Brave",
@@ -2688,9 +2722,9 @@ class NetDropApp(_BaseWindow):
         self.var_yt_cookies = tk.StringVar(value=cookie_label_map.get(cur_ck_mode, "Aucun (Auto)"))
         self.menu_yt_cookies = ctk.CTkOptionMenu(
             dl_prefs_row,
-            values=["Aucun (Auto)", "Chrome", "Edge", "Brave", "Firefox", "Importer cookies.txt…"],
+            values=["Aucun (Auto)", "Navigateur intégré NetDrop", "Chrome", "Edge", "Brave", "Firefox", "Importer cookies.txt…"],
             variable=self.var_yt_cookies,
-            width=172,
+            width=204,
             height=28,
             fg_color=CARD_ALT,
             button_color=ACCENT,
@@ -2981,6 +3015,7 @@ class NetDropApp(_BaseWindow):
     def _dl_on_cookies_changed(self, label: str) -> None:
         mapping = {
             "Aucun (Auto)": "none",
+            "Navigateur intégré NetDrop": "netdrop",
             "Chrome": "chrome",
             "Edge": "edge",
             "Brave": "brave",
@@ -2993,7 +3028,15 @@ class NetDropApp(_BaseWindow):
             )
             if not chosen:
                 cur_mode = str(self.config_data.get("yt_cookies_mode") or "none")
-                inv = {"none": "Aucun (Auto)", "chrome": "Chrome", "edge": "Edge", "brave": "Brave", "firefox": "Firefox", "file": "Fichier cookies.txt"}
+                inv = {
+                    "none": "Aucun (Auto)",
+                    "netdrop": "Navigateur intégré NetDrop",
+                    "chrome": "Chrome",
+                    "edge": "Edge",
+                    "brave": "Brave",
+                    "firefox": "Firefox",
+                    "file": "Fichier cookies.txt",
+                }
                 self.var_yt_cookies.set(inv.get(cur_mode, "Aucun (Auto)"))
                 return
             self.config_data["yt_cookies_mode"] = "file"
@@ -5121,7 +5164,7 @@ class NetDropApp(_BaseWindow):
             master_url = str(event.get("master_url") or "").strip()
             if not url:
                 return
-            is_browser_source = source in ("browser_ext", "popup", "context_menu")
+            is_browser_source = source in ("browser_ext", "popup", "context_menu", "inapp_browser")
             if is_browser_source and self.config_data.get("show_download_popups", True):
                 # Ouvrir UNIQUEMENT la petite pop-up IDM indépendante, sans afficher la grande fenêtre principale
                 self._open_download_info_dialog(
@@ -6158,6 +6201,11 @@ class NetDropApp(_BaseWindow):
         except Exception:
             pass
         try:
+            if hasattr(self, "browser_view"):
+                self.browser_view.shutdown()
+        except Exception:
+            pass
+        try:
             self.browser_bridge.stop()
         except Exception:
             pass
@@ -6280,6 +6328,11 @@ class NetDropApp(_BaseWindow):
         except Exception:
             pass
         try:
+            if hasattr(self, "browser_view"):
+                self.browser_view.shutdown()
+        except Exception:
+            pass
+        try:
             self.browser_bridge.stop()
         except Exception:
             pass
@@ -6292,6 +6345,10 @@ class NetDropApp(_BaseWindow):
 
 
 def main() -> None:
+    if "--browser-worker" in sys.argv:
+        from browser_view import run_browser_worker
+        sys.exit(run_browser_worker([a for a in sys.argv[1:] if a != "--browser-worker"]))
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

@@ -43,7 +43,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          python -c "import tkinter, customtkinter, aiortc, websockets, PIL, yt_dlp; print('Core imports OK')"
+          python -c "import tkinter, customtkinter, aiortc, websockets, PIL, yt_dlp, webview; print('Core imports OK')"
 
       - name: Generate macOS .icns icon
         run: |
@@ -88,6 +88,8 @@ jobs:
             --collect-all yt_dlp \
             --collect-data certifi \
             --hidden-import certifi \
+            --collect-all webview \
+            --hidden-import browser_view \
             --hidden-import websockets.asyncio.server \
             --hidden-import websockets.asyncio.client \
             "${EXTRA_ARGS[@]}" \

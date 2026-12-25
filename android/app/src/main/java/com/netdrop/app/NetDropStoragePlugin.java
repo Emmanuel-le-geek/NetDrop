@@ -587,6 +587,9 @@ public class NetDropStoragePlugin extends Plugin {
         String urlStr = call.getString("url", "");
         String quality = call.getString("quality", "best");
         String downloadId = call.getString("downloadId", UUID.randomUUID().toString());
+        String refererHdr = call.getString("referer", "");
+        String userAgentHdr = call.getString("userAgent", "");
+        String cookieHdr = call.getString("cookie", "");
         if (urlStr == null || urlStr.trim().isEmpty()) {
             call.reject("URL manquante.");
             return;
@@ -664,6 +667,15 @@ public class NetDropStoragePlugin extends Plugin {
 
                     if (!ytProfiles[attempt].isEmpty()) {
                         req.addOption("--extractor-args", "youtube:player_client=" + ytProfiles[attempt]);
+                    }
+                    if (refererHdr != null && !refererHdr.trim().isEmpty()) {
+                        req.addOption("--referer", refererHdr.trim());
+                    }
+                    if (userAgentHdr != null && !userAgentHdr.trim().isEmpty()) {
+                        req.addOption("--user-agent", userAgentHdr.trim());
+                    }
+                    if (cookieHdr != null && !cookieHdr.trim().isEmpty()) {
+                        req.addOption("--add-header", "Cookie:" + cookieHdr.trim());
                     }
 
                     Function3<Float, Long, String, Unit> cb = (progress, etaInSeconds, line) -> {
@@ -862,6 +874,9 @@ public class NetDropStoragePlugin extends Plugin {
     public void downloadDirectUrl(PluginCall call) {
         String urlStr = call.getString("url", "");
         String downloadId = call.getString("downloadId", UUID.randomUUID().toString());
+        String refererHdr = call.getString("referer", "");
+        String userAgentHdr = call.getString("userAgent", "");
+        String cookieHdr = call.getString("cookie", "");
         if (urlStr == null || urlStr.trim().isEmpty()) {
             call.reject("URL manquante.");
             return;
@@ -878,7 +893,7 @@ public class NetDropStoragePlugin extends Plugin {
             boolean isMediaStore = false;
             String savedPath = "";
             try {
-                conn = openWithRedirects(urlStr.trim(), 6);
+                conn = openWithRedirects(urlStr.trim(), 6, refererHdr, userAgentHdr, cookieHdr);
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     throw new Exception("Erreur HTTP " + code);
@@ -1494,13 +1509,30 @@ public class NetDropStoragePlugin extends Plugin {
     }
 
     private HttpURLConnection openWithRedirects(String urlStr, int maxRedirects) throws Exception {
+        return openWithRedirects(urlStr, maxRedirects, "", "", "");
+    }
+
+    private HttpURLConnection openWithRedirects(
+        String urlStr,
+        int maxRedirects,
+        String refererHdr,
+        String userAgentHdr,
+        String cookieHdr
+    ) throws Exception {
         String current = urlStr;
         for (int i = 0; i <= maxRedirects; i++) {
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(60000);
-            conn.setRequestProperty("User-Agent", "NetDrop-Android");
+            String ua = (userAgentHdr != null && !userAgentHdr.trim().isEmpty()) ? userAgentHdr.trim() : "NetDrop-Android";
+            conn.setRequestProperty("User-Agent", ua);
+            if (refererHdr != null && !refererHdr.trim().isEmpty()) {
+                conn.setRequestProperty("Referer", refererHdr.trim());
+            }
+            if (cookieHdr != null && !cookieHdr.trim().isEmpty()) {
+                conn.setRequestProperty("Cookie", cookieHdr.trim());
+            }
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM
                 || code == HttpURLConnection.HTTP_MOVED_TEMP

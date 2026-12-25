@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.10.5";
+  var APP_VERSION = "2.0.0";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -1674,7 +1674,7 @@
     }
   }
 
-  function startMobileDownload() {
+  function startMobileDownload(extraHeaders) {
     if (!inputDlUrl) return;
     var url = inputDlUrl.value.trim();
     if (!/^https?:\/\//i.test(url)) {
@@ -1686,6 +1686,7 @@
     var dlMode = selectDlMode ? selectDlMode.value : "phone";
     var sendBack = chkDlSendBack ? chkDlSendBack.checked : true;
     var dlId = "mdl-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
+    var hdrs = extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {};
 
     var nativePlugin =
       window.Capacitor &&
@@ -1715,7 +1716,13 @@
         if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
           if (btnDlStart) btnDlStart.disabled = true;
           ensurePermPromise.then(function () {
-            return nativePlugin.downloadDirectUrl({ url: url, downloadId: dlId });
+            return nativePlugin.downloadDirectUrl({
+              url: url,
+              downloadId: dlId,
+              referer: hdrs.referer || "",
+              userAgent: hdrs.userAgent || "",
+              cookie: hdrs.cookie || ""
+            });
           })
             .then(function (res) {
               var item = mobileDownloads.get(dlId);
@@ -1800,7 +1807,14 @@
       if (nativePlugin && typeof nativePlugin.downloadPlatformUrl === "function") {
         if (btnDlStart) btnDlStart.disabled = true;
         ensurePermPromise.then(function () {
-          return nativePlugin.downloadPlatformUrl({ url: url, quality: quality, downloadId: dlId });
+          return nativePlugin.downloadPlatformUrl({
+            url: url,
+            quality: quality,
+            downloadId: dlId,
+            referer: hdrs.referer || "",
+            userAgent: hdrs.userAgent || "",
+            cookie: hdrs.cookie || ""
+          });
         })
           .then(function (res) {
             var item = mobileDownloads.get(dlId);
@@ -1938,8 +1952,127 @@
     });
   }
   if (btnDlStart) {
-    btnDlStart.addEventListener("click", startMobileDownload);
+    btnDlStart.addEventListener("click", function () { startMobileDownload(); });
   }
+
+  // Onglet Navigateur intégré (plugin natif NetDropBrowser)
+  var inputBrowserUrl = document.getElementById("input-browser-url");
+  var btnBrowserOpen = document.getElementById("btn-browser-open");
+  var btnBrowserClearHistory = document.getElementById("btn-browser-clear-history");
+  var browserHistoryList = document.getElementById("browser-history-list");
+
+  function getBrowserPlugin() {
+    return (
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropBrowser
+    ) || null;
+  }
+
+  function normalizeBrowserUrl(raw) {
+    var s = String(raw || "").trim();
+    if (!s) return "https://www.google.com";
+    if (/^https?:\/\//i.test(s)) return s;
+    if (s.indexOf(" ") === -1 && s.indexOf(".") !== -1) return "https://" + s;
+    return "https://www.google.com/search?q=" + encodeURIComponent(s);
+  }
+
+  function renderBrowserHistory() {
+    if (!browserHistoryList) return;
+    var bp = getBrowserPlugin();
+    if (!bp || typeof bp.getHistory !== "function") {
+      return;
+    }
+    bp.getHistory()
+      .then(function (res) {
+        var items = (res && Array.isArray(res.items)) ? res.items : [];
+        if (!items.length) {
+          browserHistoryList.innerHTML = '<div class="empty-state">Aucune page visitée pour le moment.</div>';
+          return;
+        }
+        browserHistoryList.innerHTML = "";
+        items.slice(0, 15).forEach(function (it) {
+          var row = document.createElement("div");
+          row.className = "browser-history-item";
+          var txt = document.createElement("div");
+          txt.className = "browser-history-text";
+          var t = document.createElement("div");
+          t.className = "browser-history-title";
+          t.textContent = it.title || it.url;
+          var u = document.createElement("div");
+          u.className = "browser-history-url";
+          u.textContent = it.url;
+          txt.appendChild(t);
+          txt.appendChild(u);
+          row.appendChild(txt);
+          row.addEventListener("click", function () { openInAppBrowser(it.url); });
+          browserHistoryList.appendChild(row);
+        });
+      })
+      .catch(function () {});
+  }
+
+  function openInAppBrowser(rawUrl) {
+    var target = normalizeBrowserUrl(rawUrl);
+    if (inputBrowserUrl) inputBrowserUrl.value = target;
+    var bp = getBrowserPlugin();
+    if (bp && typeof bp.open === "function") {
+      bp.open({ url: target })
+        .then(function () { setTimeout(renderBrowserHistory, 800); })
+        .catch(function (err) { showToast("Navigateur indisponible : " + String((err && err.message) || err)); });
+    } else {
+      window.open(target, "_blank");
+    }
+  }
+
+  function setupBrowserListeners() {
+    var bp = getBrowserPlugin();
+    if (!bp || typeof bp.addListener !== "function") return;
+    bp.addListener("browserDownloadRequested", function (ev) {
+      if (!ev || !ev.url) return;
+      switchToTab("tab-download");
+      if (selectDlMode) selectDlMode.value = "phone";
+      if (inputDlUrl) {
+        inputDlUrl.value = String(ev.masterUrl || ev.url || "").trim();
+        updateDlModeHint();
+      }
+      showToast("Flux détecté : lancement du téléchargement…");
+      startMobileDownload({
+        referer: ev.referer || ev.pageUrl || "",
+        userAgent: ev.userAgent || "",
+        cookie: ev.cookie || ""
+      });
+    });
+  }
+
+  if (btnBrowserOpen) {
+    btnBrowserOpen.addEventListener("click", function () {
+      openInAppBrowser(inputBrowserUrl ? inputBrowserUrl.value : "https://www.google.com");
+    });
+  }
+  if (inputBrowserUrl) {
+    inputBrowserUrl.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        openInAppBrowser(inputBrowserUrl.value);
+      }
+    });
+  }
+  if (btnBrowserClearHistory) {
+    btnBrowserClearHistory.addEventListener("click", function () {
+      var bp = getBrowserPlugin();
+      if (bp && typeof bp.clearHistory === "function") {
+        bp.clearHistory().then(renderBrowserHistory).catch(function () {});
+      }
+    });
+  }
+  document.querySelectorAll(".shortcut-chip[data-url]").forEach(function (chip) {
+    chip.addEventListener("click", function () {
+      openInAppBrowser(chip.getAttribute("data-url") || "https://www.google.com");
+    });
+  });
 
   // Démarrage après chargement asynchrone de l'identité persistante
   loadConfigAsync().then(function (loaded) {
@@ -1954,6 +2087,8 @@
     renderNearbyDevices();
     renderReceived();
     setupShareAndDirectDownloadListeners();
+    setupBrowserListeners();
+    renderBrowserHistory();
     client.start();
     sendNativeNearbyAnnounce();
     setInterval(sendNativeNearbyAnnounce, 3000);
