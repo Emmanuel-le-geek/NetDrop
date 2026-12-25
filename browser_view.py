@@ -426,6 +426,13 @@ INJECTED_DETECTOR_JS = r"""
   var IGNORE_RE = /(?:\.ts(?:\?|$|#)|\.m4s(?:\?|$|#)|\/init\.mp4|googlevideo\.com\/videoplayback|doubleclick\.net|googlesyndication|\/ads\/)/i;
   var detectedUrls = new Set();
 
+  var IS_TOP = false;
+  try { IS_TOP = (window === window.top); } catch (_e) { IS_TOP = false; }
+  var btnState = "idle";
+  var btnResetTimer = null;
+  var moTimer = null;
+  var floatLabelEl = null;
+
   function showToast(msg, isError) {
     try {
       var old = document.getElementById(TOAST_ID);
@@ -436,6 +443,7 @@ INJECTED_DETECTOR_JS = r"""
       el.style.cssText = [
         "position:fixed", "right:12px", "top:56px", "z-index:2147483647",
         "max-width:260px", "padding:8px 12px", "border-radius:10px",
+        "pointer-events:none",
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
         "font-size:11.5px", "font-weight:600", "color:#F1F5F9",
         "background:" + (isError ? "rgba(127,29,29,0.95)" : "rgba(15,23,42,0.95)"),
@@ -514,7 +522,7 @@ INJECTED_DETECTOR_JS = r"""
     }
     if (!sent && type === "request_download") {
       try { console.error("[NetDrop] Pont natif indisponible pour request_download"); } catch (_e) {}
-      showToast("Pont NetDrop indisponible", true);
+      showToast("Erreur pont NetDrop : bridge indisponible", true);
     }
     return sent;
   }
@@ -530,7 +538,8 @@ INJECTED_DETECTOR_JS = r"""
         url: url,
         title: document.title || "",
         page_url: location.href,
-        is_master: Boolean(isMaster)
+        is_master: Boolean(isMaster),
+        is_top: IS_TOP
       });
     } catch (_e) {}
   }
@@ -604,11 +613,31 @@ INJECTED_DETECTOR_JS = r"""
     return best;
   }
 
-  function removeAllButtons() {
-    var nodes = document.querySelectorAll("#" + BTN_ID);
-    for (var i = 0; i < nodes.length; i++) {
-      if (nodes[i] && nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
+  function setButtonState(nextState) {
+    btnState = nextState;
+    var root = document.getElementById(BTN_ID);
+    if (!root) return;
+    if (btnResetTimer) {
+      clearTimeout(btnResetTimer);
+      btnResetTimer = null;
     }
+    if (nextState === "opening") {
+      root.style.opacity = "0.95";
+      root.style.background = "linear-gradient(180deg, rgba(37,99,235,0.98) 0%, rgba(29,78,216,0.98) 100%)";
+      if (floatLabelEl) floatLabelEl.textContent = "Ouverture…";
+      btnResetTimer = setTimeout(function() {
+        setButtonState("idle");
+      }, 2500);
+    } else {
+      root.style.opacity = "1";
+      root.style.background = "linear-gradient(180deg, rgba(59,130,246,0.98) 0%, rgba(37,99,235,0.98) 100%)";
+      if (floatLabelEl) floatLabelEl.textContent = "Télécharger";
+    }
+  }
+
+  function hideButton() {
+    var root = document.getElementById(BTN_ID);
+    if (root) root.style.display = "none";
   }
 
   function ensureButton() {
@@ -616,80 +645,108 @@ INJECTED_DETECTOR_JS = r"""
       lastHref = location.href;
       dismissed = false;
       detectedUrls.clear();
-      sendToNative("report_page", { page_url: location.href, title: document.title || "" });
+      setButtonState("idle");
+      sendToNative("report_page", { page_url: location.href, title: document.title || "", is_top: IS_TOP });
     }
-    if (dismissed) { removeAllButtons(); return; }
+    if (dismissed) { hideButton(); return; }
 
     var vid = findMainVideo();
     var isYtWatch = /(?:youtube\.com\/watch|youtube\.com\/shorts|youtu\.be\/)/i.test(location.href);
-    if (!vid && !(isYtWatch && isKnownVideoPage())) { removeAllButtons(); return; }
-
-    var existing = document.querySelectorAll("#" + BTN_ID);
-    if (existing.length > 1) {
-      for (var k = 1; k < existing.length; k++) existing[k].remove();
+    var hasStream = detectedUrls.size > 0;
+    if (!vid && !hasStream && !(isYtWatch && isKnownVideoPage())) {
+      hideButton();
+      return;
     }
+
     var root = document.getElementById(BTN_ID);
     if (!root) {
       root = document.createElement("div");
       root.id = BTN_ID;
+      root.setAttribute("role", "button");
+      root.setAttribute("tabindex", "0");
       root.style.cssText = [
         "position:fixed", "right:12px", "top:12px", "max-width:180px",
         "white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis",
         "box-sizing:border-box", "z-index:2147483647",
+        "pointer-events:auto", "opacity:1",
         "display:inline-flex", "align-items:center", "gap:6px",
         "padding:7px 10px 7px 12px", "border-radius:999px",
-        "background:linear-gradient(180deg, rgba(59,130,246,0.96) 0%, rgba(37,99,235,0.96) 100%)",
-        "border:1px solid rgba(147,197,253,0.75)",
-        "box-shadow:0 8px 24px rgba(0,0,0,0.5), 0 0 14px rgba(59,130,246,0.35), inset 0 1px 0 rgba(255,255,255,0.28)",
+        "background:linear-gradient(180deg, rgba(59,130,246,0.98) 0%, rgba(37,99,235,0.98) 100%)",
+        "border:1px solid rgba(147,197,253,0.85)",
+        "box-shadow:0 8px 24px rgba(0,0,0,0.5), 0 0 14px rgba(59,130,246,0.4), inset 0 1px 0 rgba(255,255,255,0.3)",
         "color:#FFFFFF", "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
         "font-size:12px", "font-weight:700", "user-select:none", "cursor:pointer",
         "transition:transform 0.14s ease"
       ].join(";");
 
       var dlSpan = document.createElement("span");
-      dlSpan.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-2px;margin-right:5px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg><span>Télécharger</span>';
+      dlSpan.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-2px;margin-right:5px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>';
+      floatLabelEl = document.createElement("span");
+      floatLabelEl.textContent = "Télécharger";
+      floatLabelEl.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+      dlSpan.appendChild(floatLabelEl);
       dlSpan.style.cssText = "display:inline-flex;align-items:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
-      dlSpan.onclick = function(ev) {
-        ev.preventDefault(); ev.stopPropagation();
+
+      dlSpan.addEventListener("click", function(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (btnState === "opening") return;
         root.style.transform = "translateY(1px) scale(0.97)";
-        setTimeout(function() { try { root.style.transform = ""; } catch (_e) {} }, 150);
+        setTimeout(function() { try { root.style.transform = ""; } catch (_e) {} }, 140);
+        setButtonState("opening");
         var curVid = findMainVideo();
         var directSrc = (curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
         var ok = sendToNative("request_download", {
           url: directSrc || location.href,
           title: document.title || "",
-          page_url: location.href
+          page_url: location.href,
+          is_top: IS_TOP
         });
-        if (ok) showToast("Ouverture dans NetDrop…", false);
-      };
+        if (ok) {
+          showToast("Ouverture dans NetDrop…", false);
+        } else {
+          setButtonState("idle");
+        }
+      });
 
       var closeBtn = document.createElement("span");
       closeBtn.textContent = "×";
       closeBtn.title = "Masquer";
       closeBtn.style.cssText = "flex-shrink:0;padding:0 3px;color:rgba(255,255,255,0.85);font-size:15px;line-height:1;";
-      closeBtn.onclick = function(ev) {
-        ev.preventDefault(); ev.stopPropagation();
+      closeBtn.addEventListener("click", function(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
         dismissed = true;
-        removeAllButtons();
-      };
+        hideButton();
+      });
 
       root.appendChild(dlSpan);
       root.appendChild(closeBtn);
       (document.body || document.documentElement).appendChild(root);
     }
 
-    // Strictement borné dans la fenêtre visible (jamais coupé sur le bord droit)
+    // Strictement borné et visible en place (jamais détruit/recréé en boucle)
+    root.style.display = "inline-flex";
     root.style.top = "12px";
     root.style.right = "12px";
     root.style.left = "auto";
     root.style.maxWidth = "180px";
+    root.style.pointerEvents = "auto";
   }
 
-  window.addEventListener("yt-navigate-finish", function() { dismissed = false; setTimeout(ensureButton, 300); });
-  window.addEventListener("popstate", function() { dismissed = false; setTimeout(ensureButton, 300); });
-  window.addEventListener("resize", ensureButton, { passive: true });
-  setInterval(ensureButton, 1200);
-  try { new MutationObserver(ensureButton).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
+  function scheduleEnsure() {
+    if (moTimer) return;
+    moTimer = setTimeout(function() {
+      moTimer = null;
+      try { ensureButton(); } catch (_e) {}
+    }, 250);
+  }
+
+  window.addEventListener("yt-navigate-finish", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 300); });
+  window.addEventListener("popstate", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 300); });
+  window.addEventListener("resize", scheduleEnsure, { passive: true });
+  setInterval(ensureButton, 1600);
+  try { new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
   try { ensureButton(); } catch (_e) {}
   setTimeout(ensureButton, 450);
 })();
@@ -1064,10 +1121,19 @@ def run_browser_worker(argv: list[str]) -> int:
                                 pass
 
                     def _on_web_message(_s: Any, msg_args: Any) -> None:
+                        raw_msg = ""
                         try:
                             raw_msg = str(msg_args.TryGetWebMessageAsString() or "")
                         except Exception:
-                            return
+                            raw_msg = ""
+                        if not raw_msg:
+                            try:
+                                raw_json = str(getattr(msg_args, "WebMessageAsJson", "") or "")
+                                if raw_json:
+                                    parsed = json.loads(raw_json)
+                                    raw_msg = parsed if isinstance(parsed, str) else raw_json
+                            except Exception:
+                                return
                         if not raw_msg or '"__netdrop"' not in raw_msg:
                             return
                         try:
@@ -1080,7 +1146,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             return
                         mtype = str(data.get("type") or "")
                         if mtype == "request_download":
-                            # Prioriser le titre de la page principale si déjà connu
+                            # Prioriser le titre & URL de la page principale si déjà connus (iframe cross-origin)
                             t_title = tab["tracker"].page_title or str(data.get("title") or "")
                             t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
                             payload = tab["tracker"].resolve_download_payload(
@@ -1094,7 +1160,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         elif mtype == "report_stream":
                             s_url = str(data.get("url") or "")
                             ref, ua = tab["req_meta"].get(s_url, (str(data.get("page_url") or tab["tracker"].page_url), ""))
-                            if data.get("title") and not tab["tracker"].page_title:
+                            if data.get("title") and (data.get("is_top") is True or not tab["tracker"].page_title):
                                 tab["tracker"].set_page_title(str(data["title"]))
                             entry = tab["tracker"].record(
                                 s_url,
@@ -1105,6 +1171,9 @@ def run_browser_worker(argv: list[str]) -> int:
                             if entry:
                                 _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": entry, "title": tab["tracker"].page_title})
                         elif mtype == "report_page":
+                            # Ne réinitialiser le tracker que pour le document principal (jamais un iframe)
+                            if data.get("is_top") is False:
+                                return
                             p_url = str(data.get("page_url") or "")
                             if p_url and p_url != tab["tracker"].page_url:
                                 tab["tracker"].reset_for_page(p_url)
@@ -1124,6 +1193,15 @@ def run_browser_worker(argv: list[str]) -> int:
                     cwv.NavigationCompleted += _on_nav_done
                     if hasattr(cwv, "WebMessageReceived"):
                         cwv.WebMessageReceived += _on_web_message
+                    if hasattr(cwv, "FrameCreated"):
+                        def _on_frame_created(_s: Any, fc_args: Any) -> None:
+                            try:
+                                frame = getattr(fc_args, "Frame", None)
+                                if frame is not None and hasattr(frame, "WebMessageReceived"):
+                                    frame.WebMessageReceived += _on_web_message
+                            except Exception as exc:
+                                logger.debug("FrameCreated hook: %s", exc)
+                        cwv.FrameCreated += _on_frame_created
                     if hasattr(cwv, "IsDocumentPlayingAudioChanged"):
                         cwv.IsDocumentPlayingAudioChanged += _on_audio
                     if hasattr(cwv, "ContainsFullScreenElementChanged"):
@@ -1748,7 +1826,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
 
         # Pastille HLS : emplacement STRICTEMENT réservé (width=104, border_width=1 permanent -> 0px shift)
         self.hls_badge_slot = ctk.CTkFrame(nav, width=104, height=26, corner_radius=999, fg_color=CARD_TOP, border_width=1, border_color=CARD_TOP)
-        self.hls_badge_slot.grid(row=0, column=14, padx=(2, 4))
+        self.hls_badge_slot.grid(row=0, column=14, padx=(2, 8))
         self.hls_badge_slot.grid_propagate(False)
         self.hls_badge_slot.grid_columnconfigure(0, weight=1)
         self.hls_badge_slot.grid_rowconfigure(0, weight=1)
@@ -1758,16 +1836,6 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             text_color=GREEN, width=96,
         )
         self.lbl_stream_badge.grid(row=0, column=0)
-
-        # Bouton primaire 3D biseauté Télécharger
-        dl_3d = make_3d_button_kwargs(active=True, corner_radius=9, height=32)
-        self.btn_download_video = ctk.CTkButton(
-            nav, text="Télécharger", image=get_icon("download", 14, TEXT_WHITE, glow=False), compound="left",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), width=116,
-            command=self._on_download_clicked,
-            **dl_3d,
-        )
-        self.btn_download_video.grid(row=0, column=15, padx=(2, 8))
 
         # Barre de progression overlay 2px (position absolue en bas de nav_bar -> 0 saut vertical)
         self.loading_bar = ctk.CTkProgressBar(nav, height=2, corner_radius=0, fg_color=CARD_TOP, progress_color=ACCENT_LIGHT)
@@ -1984,10 +2052,6 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                 self._spin_job = None
 
         self._spin_job = self.after(10, _spin)
-
-    def _animate_download_bounce(self) -> None:
-        self.btn_download_video.configure(image=get_icon("download", 16, TEXT_WHITE))
-        self.after(130, lambda: self.btn_download_video.configure(image=get_icon("download", 14, TEXT_WHITE)) if not self._destroyed else None)
 
     def _refresh_adblock_ui(self) -> None:
         t = self._tabs.get(self._active_tab_id)
@@ -2544,7 +2608,6 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         }
 
     def _on_download_clicked(self) -> None:
-        self._animate_download_bounce()
         if not self._started:
             payload = self._build_fallback_download_payload()
             if payload and payload.get("url"):

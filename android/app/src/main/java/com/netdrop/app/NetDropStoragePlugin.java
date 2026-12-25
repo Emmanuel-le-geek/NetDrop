@@ -107,6 +107,25 @@ public class NetDropStoragePlugin extends Plugin {
     private volatile boolean ytDlInitialized = false;
     private static final String IDENTITY_FILENAME = "netdrop_identity.json";
     private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern YTDLP_SIZE_PATTERN = Pattern.compile("of\\s+(~?\\s*)([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern YTDLP_SPEED_PATTERN = Pattern.compile("at\\s+([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)/s", Pattern.CASE_INSENSITIVE);
+    private static final Pattern YTDLP_FRAG_PATTERN = Pattern.compile("\\(frag\\s+([0-9]+)\\s*/\\s*([0-9]+)\\)", Pattern.CASE_INSENSITIVE);
+
+    private static long toBytes(String numStr, String unit) {
+        try {
+            double v = Double.parseDouble(numStr);
+            String u = unit == null ? "B" : unit.toLowerCase(java.util.Locale.ROOT);
+            if (u.equals("kib")) return Math.round(v * 1024.0);
+            if (u.equals("mib")) return Math.round(v * 1024.0 * 1024.0);
+            if (u.equals("gib")) return Math.round(v * 1024.0 * 1024.0 * 1024.0);
+            if (u.equals("kb")) return Math.round(v * 1000.0);
+            if (u.equals("mb")) return Math.round(v * 1000.0 * 1000.0);
+            if (u.equals("gb")) return Math.round(v * 1000.0 * 1000.0 * 1000.0);
+            return Math.round(v);
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
     private static volatile String pendingSharedUrl = null;
     private static volatile NetDropStoragePlugin activeInstance = null;
 
@@ -641,6 +660,9 @@ public class NetDropStoragePlugin extends Plugin {
                     req.addOption("--no-playlist");
                     req.addOption("--no-mtime");
                     req.addOption("--restrict-filenames");
+                    req.addOption("--concurrent-fragments", "6");
+                    req.addOption("--retries", "10");
+                    req.addOption("--fragment-retries", "10");
                     req.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
 
                     if ("mp3".equals(effQuality)) {
@@ -683,16 +705,57 @@ public class NetDropStoragePlugin extends Plugin {
                             return Unit.INSTANCE;
                         }
                         long now = System.currentTimeMillis();
-                        if (now - lastEmitRef[0] < 200 && (progress == null || progress < 99.0f)) {
+                        if (now - lastEmitRef[0] < 250 && (progress == null || progress < 99.0f)) {
                             return Unit.INSTANCE;
                         }
                         lastEmitRef[0] = now;
-                        int pct = progress != null ? Math.max(0, Math.min(100, Math.round(progress))) : 0;
+                        int pct = progress != null ? Math.max(0, Math.min(99, Math.round(progress))) : 0;
+                        long totalBytes = 0L;
+                        long downloadedBytes = 0L;
+                        double speedMbps = 0.0;
+                        int fragCurrent = 0;
+                        int fragTotal = 0;
+                        if (line != null && !line.isEmpty()) {
+                            Matcher mf = YTDLP_FRAG_PATTERN.matcher(line);
+                            if (mf.find()) {
+                                try {
+                                    fragCurrent = Integer.parseInt(mf.group(1));
+                                    fragTotal = Integer.parseInt(mf.group(2));
+                                    if (fragTotal > 0) {
+                                        int fragPct = Math.max(0, Math.min(99, Math.round((fragCurrent * 100.0f) / fragTotal)));
+                                        pct = Math.max(pct, fragPct);
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                            Matcher ms = YTDLP_SIZE_PATTERN.matcher(line);
+                            if (ms.find()) {
+                                boolean approx = ms.group(1) != null && ms.group(1).contains("~");
+                                long est = toBytes(ms.group(2), ms.group(3));
+                                // Ignore les estimations HLS aberrantes sur les tout premiers fragments
+                                if (!(approx && fragCurrent > 0 && fragCurrent < 5 && est > 2500L * 1024L * 1024L)) {
+                                    totalBytes = est;
+                                }
+                            }
+                            Matcher msp = YTDLP_SPEED_PATTERN.matcher(line);
+                            if (msp.find()) {
+                                long bps = toBytes(msp.group(1), msp.group(2));
+                                speedMbps = bps / (1024.0 * 1024.0);
+                            }
+                        }
+                        if (totalBytes > 0 && pct > 0) {
+                            downloadedBytes = Math.round(totalBytes * (pct / 100.0));
+                        }
                         JSObject ev = new JSObject();
                         ev.put("downloadId", downloadId);
                         ev.put("pct", pct);
+                        ev.put("downloaded", downloadedBytes);
+                        ev.put("total", totalBytes);
+                        ev.put("speedMbps", speedMbps);
                         ev.put("eta", etaInSeconds != null ? etaInSeconds : -1L);
-                        ev.put("line", line != null ? line : "");
+                        if (fragTotal > 0) {
+                            ev.put("fragCurrent", fragCurrent);
+                            ev.put("fragTotal", fragTotal);
+                        }
                         notifyListeners("directDownloadProgress", ev);
                         return Unit.INSTANCE;
                     };
@@ -716,6 +779,9 @@ public class NetDropStoragePlugin extends Plugin {
                                 bestReq.addOption("--no-playlist");
                                 bestReq.addOption("--no-mtime");
                                 bestReq.addOption("--restrict-filenames");
+                                bestReq.addOption("--concurrent-fragments", "6");
+                                bestReq.addOption("--retries", "10");
+                                bestReq.addOption("--fragment-retries", "10");
                                 bestReq.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
                                 bestReq.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
                                 bestReq.addOption("-f", "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best");

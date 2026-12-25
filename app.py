@@ -122,7 +122,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1383,15 +1383,26 @@ class SidebarTabView:
         self._footer_parent = footer_parent
         self._tab_dict: dict[str, ctk.CTkFrame] = {}
         self._items: dict[str, tuple[ctk.CTkFrame, ctk.CTkFrame, ctk.CTkButton, str]] = {}
+        self._visible_nav_names: list[str] = []
+        self._hidden_tabs: set[str] = set()
         self._current: str = ""
         self._command: Optional[Any] = None
         self._row_idx = 0
 
-    def add(self, name: str, icon_name: str = "monitor", footer: bool = False) -> ctk.CTkFrame:
+    def get_visible_nav_names(self) -> list[str]:
+        return list(self._visible_nav_names)
+
+    def add(self, name: str, icon_name: str = "monitor", footer: bool = False, show_in_sidebar: bool = True) -> ctk.CTkFrame:
         frame = ctk.CTkFrame(self._content_parent, fg_color=BG_DARK, corner_radius=0)
         frame.grid_columnconfigure(0, weight=1)
         frame.grid_rowconfigure(0, weight=1)
         self._tab_dict[name] = frame
+
+        if not show_in_sidebar:
+            self._hidden_tabs.add(name)
+            if not self._current:
+                self.set(name, trigger=False)
+            return frame
 
         parent = self._footer_parent if (footer and self._footer_parent is not None) else self._nav_parent
         row_box = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=10, height=40)
@@ -1400,6 +1411,7 @@ class SidebarTabView:
         else:
             row_box.grid(row=self._row_idx, column=0, sticky="ew", padx=12, pady=2)
             self._row_idx += 1
+            self._visible_nav_names.append(name)
         row_box.grid_columnconfigure(1, weight=1)
         row_box.grid_propagate(False)
 
@@ -1438,10 +1450,17 @@ class SidebarTabView:
         if name not in self._tab_dict:
             return
         self._current = name
+        highlight_name = "Envoyer" if (name in self._hidden_tabs and "Envoyer" in self._items) else name
         for tname, frame in self._tab_dict.items():
-            row_box, indicator, btn, icon_name = self._items[tname]
             if tname == name:
                 frame.grid(row=0, column=0, sticky="nsew")
+            else:
+                frame.grid_forget()
+            item = self._items.get(tname)
+            if item is None:
+                continue
+            row_box, indicator, btn, icon_name = item
+            if tname == highlight_name:
                 row_box.configure(fg_color=ACCENT_SUBTLE, border_width=1, border_color=BORDER_LIGHT_TOP)
                 indicator.configure(fg_color=ACCENT_LIGHT)
                 btn.configure(
@@ -1452,7 +1471,6 @@ class SidebarTabView:
                     font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
                 )
             else:
-                frame.grid_forget()
                 row_box.configure(fg_color="transparent", border_width=0)
                 indicator.configure(fg_color="transparent")
                 btn.configure(
@@ -1495,6 +1513,7 @@ class NetDropApp(_BaseWindow):
         self.peer_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.phone_checkbox_vars: dict[str, tk.BooleanVar] = {}
         self.peer_status_widgets: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
+        self.peer_explore_buttons: dict[str, ctk.CTkButton] = {}
         self.phone_status_widgets: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         self.device_status_dots: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         self.transfer_cards: dict[str, TransferCard] = {}
@@ -1822,13 +1841,14 @@ class NetDropApp(_BaseWindow):
 
         self.tabs = SidebarTabView(self.sidebar_nav, self.content_host, footer_parent=settings_slot)
 
-        self.tab_send = self.tabs.add("Envoyer", icon_name="send")
-        self.tab_phone = self.tabs.add("Téléphone", icon_name="smartphone")
-        self.tab_download = self.tabs.add("Télécharger", icon_name="download")
-        self.tab_browser = self.tabs.add("Navigateur", icon_name="globe")
-        self.tab_explorer = self.tabs.add("Explorateur", icon_name="folder")
-        self.tab_devices = self.tabs.add("Appareils", icon_name="monitor")
-        self.tab_settings = self.tabs.add("Paramètres", icon_name="settings", footer=True)
+        self.tab_send = self.tabs.add("Envoyer", icon_name="send", show_in_sidebar=True)
+        self.tab_download = self.tabs.add("Télécharger", icon_name="download", show_in_sidebar=True)
+        self.tab_browser = self.tabs.add("Navigateur", icon_name="globe", show_in_sidebar=True)
+        # Sous-vues conservées sans encombrer la sidebar (accessibles depuis Envoyer / cartes appareils)
+        self.tab_phone = self.tabs.add("Téléphone", icon_name="smartphone", show_in_sidebar=False)
+        self.tab_explorer = self.tabs.add("Explorateur", icon_name="folder", show_in_sidebar=False)
+        self.tab_devices = self.tabs.add("Appareils", icon_name="monitor", show_in_sidebar=False)
+        self.tab_settings = self.tabs.add("Paramètres", icon_name="settings", footer=True, show_in_sidebar=True)
         self.tabs.configure(command=self._on_tab_changed)
 
         self._build_send_tab()
@@ -1910,7 +1930,7 @@ class NetDropApp(_BaseWindow):
         self._build_section_header(
             page,
             "Envoyer",
-            "Transférez vos fichiers et dossiers en direct vers vos PC (100 % P2P chiffré).",
+            "Transférez vos fichiers et dossiers en direct vers vos PC et téléphones (100 % P2P chiffré).",
             row=0,
         )
 
@@ -2047,6 +2067,20 @@ class NetDropApp(_BaseWindow):
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
 
+        self.btn_add_device_quick = ctk.CTkButton(
+            peers_header,
+            text="+ Ajouter",
+            width=82,
+            height=28,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self.tabs.set("Appareils"),
+        )
+        self.btn_add_device_quick.grid(row=0, column=1, padx=(0, 6), sticky="e")
+
         ctk.CTkButton(
             peers_header,
             text="Scanner",
@@ -2061,7 +2095,7 @@ class NetDropApp(_BaseWindow):
             border_color=BORDER,
             font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._scan_nearby_devices,
-        ).grid(row=0, column=1, padx=(0, 6), sticky="e")
+        ).grid(row=0, column=2, padx=(0, 6), sticky="e")
 
         ctk.CTkButton(
             peers_header,
@@ -2075,7 +2109,7 @@ class NetDropApp(_BaseWindow):
             border_color=BORDER,
             font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._select_all_online,
-        ).grid(row=0, column=2, sticky="e")
+        ).grid(row=0, column=3, sticky="e")
 
         self.send_peers_scroll = style_scrollable_frame(
             ctk.CTkScrollableFrame(
@@ -2176,12 +2210,26 @@ class NetDropApp(_BaseWindow):
         dev_page.grid_columnconfigure(0, weight=1)
         dev_page.grid_rowconfigure(4, weight=1)
 
-        self._build_section_header(
+        dev_hdr = self._build_section_header(
             dev_page,
             "Appareils",
             "Gérez votre identifiant unique, les détections Wi-Fi et vos PC ou téléphones appairés.",
             row=0,
         )
+        ctk.CTkButton(
+            dev_hdr,
+            text="← Retour à Envoyer",
+            width=142,
+            height=30,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self.tabs.set("Envoyer"),
+        ).grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
 
         # Mon ID
         my_card = ctk.CTkFrame(
@@ -3768,12 +3816,26 @@ class NetDropApp(_BaseWindow):
         exp_page.grid_columnconfigure(0, weight=1)
         exp_page.grid_rowconfigure(3, weight=1)
 
-        self._build_section_header(
+        exp_hdr = self._build_section_header(
             exp_page,
             "Explorateur",
             "Parcourez les dossiers partagés d'un PC distant autorisé et déposez vos fichiers en P2P.",
             row=0,
         )
+        ctk.CTkButton(
+            exp_hdr,
+            text="← Retour à Envoyer",
+            width=142,
+            height=30,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self.tabs.set("Envoyer"),
+        ).grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
 
         # Barre supérieure : choix PC, Retour, Actualiser
         top_bar = ctk.CTkFrame(
@@ -4894,6 +4956,7 @@ class NetDropApp(_BaseWindow):
             for w in self.phone_peers_scroll.winfo_children():
                 w.destroy()
         self.peer_status_widgets.clear()
+        self.peer_explore_buttons.clear()
         self.phone_status_widgets.clear()
         self.device_status_dots.clear()
 
@@ -5019,8 +5082,29 @@ class NetDropApp(_BaseWindow):
                 padx=9,
                 pady=3,
             )
-            st_lbl.grid(row=0, column=3, padx=(8, 12))
+            st_lbl.grid(row=0, column=3, padx=(8, 6 if (not is_mobile and (online or is_lan)) else 12))
             self.peer_status_widgets[pid] = (dot, st_lbl)
+
+            if not is_mobile:
+                exp_btn = ctk.CTkButton(
+                    row,
+                    text="Explorer",
+                    image=get_icon("folder", 12, TEXT_PRIMARY),
+                    compound="left",
+                    width=78,
+                    height=26,
+                    corner_radius=8,
+                    fg_color=CARD_BG,
+                    hover_color=HOVER_BG,
+                    border_width=1,
+                    border_color=BORDER,
+                    text_color=TEXT_PRIMARY,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    command=lambda p=pid: self._open_explorer_for_peer(p),
+                )
+                if online or is_lan:
+                    exp_btn.grid(row=0, column=4, padx=(0, 10))
+                self.peer_explore_buttons[pid] = exp_btn
 
             # Carte appareil dans l'onglet Téléphone (uniquement appareils mobiles)
             if is_mobile and hasattr(self, "phone_peers_scroll"):
@@ -5207,6 +5291,14 @@ class NetDropApp(_BaseWindow):
             dot, lbl = self.peer_status_widgets[peer_id]
             dot.configure(image=get_icon(ico_name, 16, ico_color), text="")
             lbl.configure(text=status_text, text_color=dot_color, fg_color=pill_bg)
+            exp_btn = self.peer_explore_buttons.get(peer_id)
+            if exp_btn is not None and exp_btn.winfo_exists():
+                if not is_mob and is_active:
+                    lbl.grid_configure(padx=(8, 6))
+                    exp_btn.grid(row=0, column=4, padx=(0, 10))
+                else:
+                    lbl.grid_configure(padx=(8, 12))
+                    exp_btn.grid_forget()
         if peer_id in self.phone_status_widgets:
             pdot, plbl = self.phone_status_widgets[peer_id]
             pdot.configure(image=get_icon("smartphone", 16, ico_color), text="")
@@ -5987,6 +6079,16 @@ class NetDropApp(_BaseWindow):
                 return
             self._last_fs_notify_at = now
         self._notify(title="NetDrop — Accès distant", message=f"{peer_name} {desc}.")
+
+    def _open_explorer_for_peer(self, peer_id: str) -> None:
+        self._explorer_peer_id = peer_id
+        self._explorer_current_path = None
+        self._explorer_parent_path = None
+        self._explorer_selected = None
+        self.tabs.set("Explorateur")
+        self._refresh_explorer_peer_menu()
+        if peer_id and self.peer_online.get(peer_id, False):
+            self._explorer_refresh()
 
     def _refresh_explorer_peer_menu(self) -> None:
         if not hasattr(self, "menu_explorer_peer"):

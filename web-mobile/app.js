@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.3.0";
+  var APP_VERSION = "2.4.0";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -1643,6 +1643,98 @@
     showToast("Lien importé dans Télécharger !");
   }
 
+  function formatNumFr(val, dec) {
+    var n = Number(val || 0);
+    if (!isFinite(n)) n = 0;
+    return n.toFixed(dec == null ? 1 : dec).replace(".", ",");
+  }
+
+  function formatEtaFr(seconds) {
+    var s = Number(seconds);
+    if (!isFinite(s) || s <= 0) return "";
+    s = Math.round(s);
+    if (s < 60) return s + " s restantes";
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + " min restantes";
+    var h = Math.floor(m / 60);
+    var remM = m % 60;
+    return h + " h " + (remM < 10 ? "0" : "") + remM + " min restantes";
+  }
+
+  function parseUnitBytes(numStr, unitStr) {
+    var v = parseFloat(String(numStr || "0").replace(",", "."));
+    if (!isFinite(v) || v <= 0) return 0;
+    var u = String(unitStr || "B").toLowerCase();
+    if (u === "kib") return Math.round(v * 1024);
+    if (u === "mib") return Math.round(v * 1024 * 1024);
+    if (u === "gib") return Math.round(v * 1024 * 1024 * 1024);
+    if (u === "kb") return Math.round(v * 1000);
+    if (u === "mb") return Math.round(v * 1000 * 1000);
+    if (u === "gb") return Math.round(v * 1000 * 1000 * 1000);
+    return Math.round(v);
+  }
+
+  function parseYtDlpProgressLine(line) {
+    var txt = String(line || "");
+    var out = { pct: 0, total: 0, downloaded: 0, speedMbps: 0, eta: -1, fragCurrent: 0, fragTotal: 0 };
+    if (!txt) return out;
+    var mPct = txt.match(/([0-9]+(?:\.[0-9]+)?)\s*%/);
+    if (mPct) out.pct = Math.max(0, Math.min(99, Math.round(parseFloat(mPct[1]))));
+    var mFrag = txt.match(/\(frag\s+([0-9]+)\s*\/\s*([0-9]+)\)/i);
+    if (mFrag) {
+      out.fragCurrent = parseInt(mFrag[1], 10) || 0;
+      out.fragTotal = parseInt(mFrag[2], 10) || 0;
+      if (out.fragTotal > 0) {
+        out.pct = Math.max(out.pct, Math.min(99, Math.round((out.fragCurrent * 100) / out.fragTotal)));
+      }
+    }
+    var mSize = txt.match(/of\s+(~?\s*)([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB|KB|MB|GB|B)/i);
+    if (mSize) {
+      var approx = (mSize[1] || "").indexOf("~") >= 0;
+      var est = parseUnitBytes(mSize[2], mSize[3]);
+      if (!(approx && out.fragCurrent > 0 && out.fragCurrent < 5 && est > 2500 * 1024 * 1024)) {
+        out.total = est;
+      }
+    }
+    var mSpd = txt.match(/at\s+([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB|KB|MB|GB|B)\/s/i);
+    if (mSpd) out.speedMbps = parseUnitBytes(mSpd[1], mSpd[2]) / (1024 * 1024);
+    var mEta = txt.match(/ETA\s+([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)/i);
+    if (mEta) {
+      var parts = mEta[1].split(":").map(function (p) { return parseInt(p, 10) || 0; });
+      if (parts.length === 3) out.eta = parts[0] * 3600 + parts[1] * 60 + parts[2];
+      else if (parts.length === 2) out.eta = parts[0] * 60 + parts[1];
+    }
+    if (out.total > 0 && out.pct > 0) out.downloaded = Math.round(out.total * (out.pct / 100));
+    return out;
+  }
+
+  function formatCleanDownloadMeta(ev, prevPct) {
+    var parsed = ev.line ? parseYtDlpProgressLine(ev.line) : { pct: 0, total: 0, downloaded: 0, speedMbps: 0, eta: -1, fragCurrent: 0, fragTotal: 0 };
+    var rawPct = Math.max(Number(ev.pct || 0), parsed.pct);
+    var pct = Math.max(0, Math.min(99, Math.round(rawPct)));
+    if (prevPct && prevPct > 0 && prevPct < 99 && pct > 0) pct = Math.max(prevPct, pct);
+    var total = Number(ev.total || 0) > 0 ? Number(ev.total) : parsed.total;
+    var downloaded = Number(ev.downloaded || 0) > 0 ? Number(ev.downloaded) : parsed.downloaded;
+    if (downloaded === 0 && total > 0 && pct > 0) downloaded = Math.round(total * (pct / 100));
+    var speed = Number(ev.speedMbps || 0) > 0 ? Number(ev.speedMbps) : parsed.speedMbps;
+    var eta = (ev.eta != null && Number(ev.eta) > 0) ? Number(ev.eta) : parsed.eta;
+    var fragCur = Number(ev.fragCurrent || 0) || parsed.fragCurrent;
+    var fragTot = Number(ev.fragTotal || 0) || parsed.fragTotal;
+
+    var parts = [pct + " %"];
+    if (total > 0) {
+      parts.push(formatBytes(downloaded).replace(".", ",") + " / " + formatBytes(total).replace(".", ","));
+    } else if (fragTot > 0) {
+      parts.push("Fragment " + fragCur + "/" + fragTot);
+    }
+    if (speed > 0) {
+      parts.push(formatNumFr(speed, speed < 10 ? 1 : 1) + " Mo/s");
+    }
+    var etaTxt = formatEtaFr(eta);
+    if (etaTxt) parts.push(etaTxt);
+    return { pct: pct, meta: parts.join(" • ") };
+  }
+
   function setupShareAndDirectDownloadListeners() {
     var nativePlugin =
       window.Capacitor &&
@@ -1661,20 +1753,9 @@
         var item = mobileDownloads.get(ev.downloadId);
         if (!item) return;
         item.title = ev.fileName || item.title;
-        var nextPct = Math.max(0, Math.min(100, Number(ev.pct || 0)));
-        if (nextPct >= item.pct || item.pct === 0 || (item.pct < 99 && nextPct > 0)) {
-          item.pct = Math.max(item.pct, nextPct);
-        }
-        if (ev.total != null && Number(ev.total) > 0) {
-          item.meta =
-            item.pct + "% • " +
-            formatBytes(ev.downloaded || 0) + " / " + formatBytes(ev.total) + " • " +
-            Number(ev.speedMbps || 0).toFixed(2) + " Mo/s";
-        } else if (ev.line) {
-          item.meta = item.pct + "% • " + String(ev.line).slice(0, 72);
-        } else {
-          item.meta = item.pct + "%";
-        }
+        var clean = formatCleanDownloadMeta(ev, item.pct);
+        item.pct = clean.pct;
+        item.meta = clean.meta;
         renderMobileDownloads();
       });
     }
@@ -1728,7 +1809,7 @@
         renderMobileDownloads();
 
         if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
-          if (btnDlStart) btnDlStart.disabled = true;
+          if (btnDlStart) { btnDlStart.disabled = true; setTimeout(function () { btnDlStart.disabled = false; }, 500); }
           ensurePermPromise.then(function () {
             return nativePlugin.downloadDirectUrl({
               url: url,
@@ -1819,7 +1900,7 @@
       renderMobileDownloads();
 
       if (nativePlugin && typeof nativePlugin.downloadPlatformUrl === "function") {
-        if (btnDlStart) btnDlStart.disabled = true;
+        if (btnDlStart) { btnDlStart.disabled = true; setTimeout(function () { btnDlStart.disabled = false; }, 500); }
         ensurePermPromise.then(function () {
           return nativePlugin.downloadPlatformUrl({
             url: url,
@@ -2030,16 +2111,18 @@
       .catch(function () {});
   }
 
-  function openInAppBrowser(rawUrl) {
-    var target = normalizeBrowserUrl(rawUrl);
-    if (inputBrowserUrl) inputBrowserUrl.value = target;
+  function openInAppBrowser(rawUrl, resumeOnly) {
+    var shouldResume = Boolean(resumeOnly) || !String(rawUrl || "").trim();
+    var target = shouldResume ? "" : normalizeBrowserUrl(rawUrl);
+    if (!shouldResume && inputBrowserUrl) inputBrowserUrl.value = target;
     var bp = getBrowserPlugin();
     if (bp && typeof bp.open === "function") {
-      bp.open({ url: target })
+      var opts = shouldResume ? { resume: true } : { url: target, resume: false };
+      bp.open(opts)
         .then(function () { setTimeout(renderBrowserHistory, 800); })
         .catch(function (err) { showToast("Navigateur indisponible : " + String((err && err.message) || err)); });
     } else {
-      window.open(target, "_blank");
+      window.open(target || "https://www.google.com", "_blank");
     }
   }
 
@@ -2107,9 +2190,16 @@
     });
   }
 
+  var btnBrowserResume = document.getElementById("btn-browser-resume");
+  if (btnBrowserResume) {
+    btnBrowserResume.addEventListener("click", function () {
+      openInAppBrowser("", true);
+    });
+  }
   if (btnBrowserOpen) {
     btnBrowserOpen.addEventListener("click", function () {
-      openInAppBrowser(inputBrowserUrl ? inputBrowserUrl.value : "https://www.google.com");
+      var raw = inputBrowserUrl ? inputBrowserUrl.value.trim() : "";
+      openInAppBrowser(raw, !raw);
     });
   }
   if (inputBrowserUrl) {

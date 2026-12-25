@@ -76,6 +76,8 @@ public class NetDropBrowserPlugin extends Plugin {
     private static final String KEY_BOOKMARKS = "bookmarks_json";
     private static final String KEY_ADBLOCK_ENABLED = "adblock_enabled";
     private static final String KEY_WHITELIST = "adblock_whitelist_json";
+    private static final String KEY_SAVED_TABS = "saved_tabs_json";
+    private static final String KEY_ACTIVE_TAB_INDEX = "saved_active_tab_index";
     private static final int MAX_HISTORY = 100;
 
     private static final String[] ADBLOCK_DOMAINS = new String[]{
@@ -120,6 +122,10 @@ public class NetDropBrowserPlugin extends Plugin {
         "(?:^|\\.)(?:youtube\\.com|youtu\\.be|tiktok\\.com|facebook\\.com|fb\\.watch|instagram\\.com|vimeo\\.com|twitter\\.com|x\\.com|twitch\\.tv|dailymotion\\.com)$",
         Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern VIDEO_WATCH_RE = Pattern.compile(
+        "(?:youtube\\.com/watch|youtube\\.com/shorts/|youtu\\.be/[^/?#]+|tiktok\\.com/@[^/]+/video/|vimeo\\.com/\\d+|fb\\.watch/|dailymotion\\.com/video/|instagram\\.com/(?:reel|p)/)",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private static final String INJECT_JS =
         "(function(){"
@@ -143,23 +149,27 @@ public class NetDropBrowserPlugin extends Plugin {
         + "try{var of=window.fetch;if(of){window.fetch=function(inp){var u=typeof inp==='string'?inp:(inp&&inp.url||'');if(u)rep(u,false);"
         + "var p=of.apply(this,arguments);if(u&&/\\.m3u8(?:[?#]|$)/i.test(u)){p.then(function(r){try{r.clone().text().then(function(t){if(/#EXT-X-STREAM-INF/i.test(t))rep(u,true);}).catch(function(){});}catch(e){}}).catch(function(){});}return p;};}}catch(e){}"
         + "function isVidHost(){var h=(location.hostname||'').replace(/^www\\./i,'').toLowerCase();return /(?:youtube\\.com|youtu\\.be|tiktok\\.com|facebook\\.com|fb\\.watch|instagram\\.com|vimeo\\.com|twitter\\.com|x\\.com|twitch\\.tv|dailymotion\\.com)$/.test(h);}"
+        + "var lastHasVid=null;"
         + "function findVid(){var vs=document.querySelectorAll('video'),best=null,ba=0;for(var i=0;i<vs.length;i++){var v=vs[i],sc=v.currentSrc||v.src||'';if(sc&&/^https?:\\/\\//i.test(sc))rep(sc,false);var r=v.getBoundingClientRect();if(r.width>=160&&r.height>=90){var a=r.width*r.height;if(a>ba){ba=a;best=v;}}}return best;}"
         + "function killOverlays(){if(!window.__ndAdblock)return;try{var v=findVid();if(!v)return;var vr=v.getBoundingClientRect();var el=document.elementFromPoint(vr.left+vr.width/2,vr.top+vr.height/2);"
-        + "if(!el||el===v||el.contains(v)||(el.id&&el.id.indexOf('netdrop')>=0))return;var cs=getComputedStyle(el);var op=parseFloat(cs.opacity||'1');"
-        + "if((op<=0.12||cs.backgroundColor==='rgba(0, 0, 0, 0)')&&(cs.position==='fixed'||cs.position==='absolute')&&(el.tagName==='A'||el.innerText.trim()==='')){"
+        + "if(!el||el===v||el.contains(v)||(el.id&&el.id.indexOf('netdrop')>=0))return;"
+        + "var mk=(el.id||'')+' '+(el.className||'');var isAdTag=/(?:popunder|clickunder|ad-overlay|exo-ad|adsterra|propeller|exoclick)/i.test(mk);"
+        + "var isAdLink=(el.tagName==='A'&&el.href&&(AD_RE.test(el.href)||Q_RE.test(el.href)||EXT_RE.test(el.href)));"
+        + "if((isAdLink||isAdTag||(el.hasAttribute&&(el.hasAttribute('data-zone-id')||el.hasAttribute('data-ad'))))&&!el.querySelector('video,button,input')){"
         + "el.style.setProperty('pointer-events','none','important');el.style.setProperty('display','none','important');if(window.NetDropNative&&NetDropNative.reportAdBlocked)NetDropNative.reportAdBlocked('overlay');}}catch(e){}}"
-        + "function rm(){var ns=document.querySelectorAll('#'+BID);for(var i=0;i<ns.length;i++)ns[i].remove();}"
-        + "function ensure(){if(location.href!==lastHref){lastHref=location.href;dismissed=false;}killOverlays();if(dismissed){rm();return;}"
-        + "var v=findVid(),yt=/(?:youtube\\.com\\/watch|youtube\\.com\\/shorts|youtu\\.be\\/)/i.test(location.href);"
-        + "if(!v&&!(yt&&isVidHost())){rm();return;}var ex=document.querySelectorAll('#'+BID);if(ex.length>1){for(var k=1;k<ex.length;k++)ex[k].remove();}"
+        + "function rm(){var el=document.getElementById(BID);if(el)el.style.display='none';}"
+        + "function ensure(){if(location.href!==lastHref){lastHref=location.href;dismissed=false;lastHasVid=null;}"
+        + "killOverlays();var v=findVid(),yt=/(?:youtube\\.com\\/watch|youtube\\.com\\/shorts|youtu\\.be\\/)/i.test(location.href);"
+        + "var hasV=!!v||yt;if(hasV!==lastHasVid){lastHasVid=hasV;try{if(window.NetDropNative&&NetDropNative.reportVideoState)NetDropNative.reportVideoState(hasV);}catch(e){}}"
+        + "if(dismissed){rm();return;}if(!hasV){rm();return;}"
         + "var root=document.getElementById(BID);if(!root){root=document.createElement('div');root.id=BID;"
-        + "root.style.cssText='position:fixed;right:12px;top:12px;max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;z-index:2147483647;display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:linear-gradient(180deg,rgba(59,130,246,0.96),rgba(37,99,235,0.96));border:1px solid rgba(147,197,253,0.75);box-shadow:0 8px 24px rgba(0,0,0,0.5),0 0 12px rgba(59,130,246,0.35);color:#FFFFFF;font:700 12px sans-serif;';"
+        + "root.style.cssText='position:fixed;right:12px;top:12px;max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;z-index:2147483647;pointer-events:auto;display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:linear-gradient(180deg,rgba(16,185,129,0.96),rgba(5,150,105,0.96));border:1px solid rgba(110,231,183,0.75);box-shadow:0 8px 24px rgba(0,0,0,0.5),0 0 12px rgba(16,185,129,0.35);color:#FFFFFF;font:700 12px sans-serif;';"
         + "var a=document.createElement('span');a.textContent='Télécharger';a.style.cssText='white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';a.onclick=function(ev){ev.preventDefault();ev.stopPropagation();"
-        + "var ds=(v&&(v.currentSrc||v.src)&&/^https?:\\/\\//i.test(v.currentSrc||v.src))?(v.currentSrc||v.src):'';"
+        + "var cv=findVid();var ds=(cv&&(cv.currentSrc||cv.src)&&/^https?:\\/\\//i.test(cv.currentSrc||cv.src))?(cv.currentSrc||cv.src):'';"
         + "if(window.NetDropNative&&NetDropNative.requestDownload)NetDropNative.requestDownload(ds||location.href,document.title||'',location.href);};"
-        + "var x=document.createElement('span');x.textContent='×';x.style.cssText='padding:0 4px;color:#94a3b8;font-size:17px;';x.onclick=function(ev){ev.preventDefault();ev.stopPropagation();dismissed=true;rm();};"
-        + "root.appendChild(a);root.appendChild(x);(document.body||document.documentElement).appendChild(root);}}"
-        + "setInterval(ensure,1300);try{new MutationObserver(ensure).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}setTimeout(ensure,400);"
+        + "var x=document.createElement('span');x.textContent='×';x.style.cssText='padding:0 4px;color:rgba(255,255,255,0.85);font-size:17px;';x.onclick=function(ev){ev.preventDefault();ev.stopPropagation();dismissed=true;rm();};"
+        + "root.appendChild(a);root.appendChild(x);(document.body||document.documentElement).appendChild(root);}root.style.display='inline-flex';}"
+        + "setInterval(ensure,1500);try{var _moT=null;new MutationObserver(function(){if(_moT)return;_moT=setTimeout(function(){_moT=null;ensure();},250);}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}setTimeout(ensure,400);"
         + "})();";
 
     private static final class StreamEntry {
@@ -186,6 +196,7 @@ public class NetDropBrowserPlugin extends Plugin {
         volatile String url = "https://www.google.com";
         volatile String title = "Nouvel onglet";
         volatile boolean loading = false;
+        volatile boolean hasActiveVideo = false;
         final AtomicInteger blockedCount = new AtomicInteger(0);
         final ConcurrentHashMap<String, StreamEntry> streams = new ConcurrentHashMap<>();
 
@@ -197,7 +208,7 @@ public class NetDropBrowserPlugin extends Plugin {
         }
     }
 
-    private Dialog browserDialog;
+    private LinearLayout browserOverlay;
     private FrameLayout webContainer;
     private LinearLayout tabStripRow;
     private EditText urlEdit;
@@ -206,6 +217,8 @@ public class NetDropBrowserPlugin extends Plugin {
     private Button btnReloadStop;
     private Button btnStar;
     private Button btnShield;
+    private Button btnDownload;
+    private boolean lastDownloadBtnActive = false;
     private ProgressBar loadProgress;
     private final List<BrowserTab> tabs = new ArrayList<>();
     private BrowserTab activeTab;
@@ -371,6 +384,79 @@ public class NetDropBrowserPlugin extends Plugin {
     private static boolean isKnownVideoHost(String url) {
         String host = extractHost(url);
         return !host.isEmpty() && VIDEO_HOST_RE.matcher(host).find();
+    }
+
+    private static boolean isVideoWatchUrl(String url) {
+        return url != null && !url.isEmpty() && VIDEO_WATCH_RE.matcher(url).find();
+    }
+
+    private void updateDownloadButtonState(BrowserTab tab) {
+        if (btnDownload == null) return;
+        boolean videoDetected = tab != null && (
+            getBestStream(tab) != null || tab.hasActiveVideo || isVideoWatchUrl(tab.url)
+        );
+        if (videoDetected) {
+            btnDownload.setEnabled(true);
+            btnDownload.setAlpha(1.0f);
+            btnDownload.setTextColor(Color.WHITE);
+            btnDownload.setBackground(roundedBg(Color.parseColor("#10B981"), Color.parseColor("#34D399"), 8));
+            if (!lastDownloadBtnActive) {
+                btnDownload.animate().scaleX(1.09f).scaleY(1.09f).setDuration(140)
+                    .withEndAction(() -> btnDownload.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140).start())
+                    .start();
+            }
+        } else {
+            btnDownload.setEnabled(false);
+            btnDownload.setAlpha(0.55f);
+            btnDownload.setTextColor(Color.parseColor("#64748B"));
+            btnDownload.setBackground(roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 8));
+        }
+        lastDownloadBtnActive = videoDetected;
+    }
+
+    private void saveOpenTabsState() {
+        try {
+            JSONArray arr = new JSONArray();
+            int activeIdx = 0;
+            for (BrowserTab t : tabs) {
+                if (t.isPrivate) continue;
+                JSONObject o = new JSONObject();
+                o.put("url", t.url == null ? "https://www.google.com" : t.url);
+                o.put("title", t.title == null ? "Nouvel onglet" : t.title);
+                if (t == activeTab) activeIdx = arr.length();
+                arr.put(o);
+            }
+            prefs().edit()
+                .putString(KEY_SAVED_TABS, arr.toString())
+                .putInt(KEY_ACTIVE_TAB_INDEX, activeIdx)
+                .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean restoreOpenTabsState() {
+        try {
+            String raw = prefs().getString(KEY_SAVED_TABS, "");
+            if (raw.isEmpty()) return false;
+            JSONArray arr = new JSONArray(raw);
+            if (arr.length() == 0) return false;
+            int activeIdx = Math.max(0, Math.min(arr.length() - 1, prefs().getInt(KEY_ACTIVE_TAB_INDEX, 0)));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String u = o.optString("url", "https://www.google.com");
+                String title = o.optString("title", "Nouvel onglet");
+                BrowserTab t = createTab(u, false, i == activeIdx);
+                if (t != null && !TextUtils.isEmpty(title)) {
+                    t.title = title;
+                }
+            }
+            renderTabStrip();
+            syncToolbarToActiveTab();
+            return !tabs.isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static String detectKind(String url) {
@@ -579,6 +665,7 @@ public class NetDropBrowserPlugin extends Plugin {
                 streamBadge.setVisibility(View.GONE);
             }
         }
+        updateDownloadButtonState(activeTab);
         refreshShieldUi();
     }
 
@@ -692,6 +779,15 @@ public class NetDropBrowserPlugin extends Plugin {
             }
 
             @JavascriptInterface
+            public void reportVideoState(boolean hasVideo) {
+                tab.hasActiveVideo = hasVideo;
+                Activity a = getActivity();
+                if (a != null && tab == activeTab) {
+                    a.runOnUiThread(() -> updateDownloadButtonState(tab));
+                }
+            }
+
+            @JavascriptInterface
             public void openNewTab(String url) {
                 if (shouldBlockPopup(url, tab.url)) {
                     bumpBlocked(tab);
@@ -797,6 +893,7 @@ public class NetDropBrowserPlugin extends Plugin {
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 tab.loading = true;
+                tab.hasActiveVideo = false;
                 tab.blockedCount.set(0);
                 tab.streams.clear();
                 tab.url = url == null ? "" : url;
@@ -922,14 +1019,36 @@ public class NetDropBrowserPlugin extends Plugin {
         notifyListeners("browserDownloadRequested", ev);
 
         Activity act = getActivity();
-        if (act != null) act.runOnUiThread(this::closeDialogInternal);
+        if (act != null) act.runOnUiThread(this::hideBrowserOverlay);
+    }
+
+    private void hideBrowserOverlay() {
+        try { CookieManager.getInstance().flush(); } catch (Exception ignored) {}
+        saveOpenTabsState();
+        if (browserOverlay != null) {
+            browserOverlay.setVisibility(View.GONE);
+        }
     }
 
     private void closeDialogInternal() {
-        try { CookieManager.getInstance().flush(); } catch (Exception ignored) {}
-        if (browserDialog != null && browserDialog.isShowing()) {
-            try { browserDialog.dismiss(); } catch (Exception ignored) {}
+        hideBrowserOverlay();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        saveOpenTabsState();
+        for (BrowserTab t : tabs) {
+            try {
+                if (t.webView != null) t.webView.destroy();
+            } catch (Exception ignored) {
+            }
         }
+        tabs.clear();
+        if (browserOverlay != null && browserOverlay.getParent() instanceof ViewGroup) {
+            ((ViewGroup) browserOverlay.getParent()).removeView(browserOverlay);
+        }
+        browserOverlay = null;
+        super.handleOnDestroy();
     }
 
     private Button makeNavButton(String text, int bgColor, int textColor, int widthDp) {
@@ -946,30 +1065,28 @@ public class NetDropBrowserPlugin extends Plugin {
         return b;
     }
 
-    private void buildAndShowDialog(String startUrl) {
-        Activity act = getActivity();
-        if (act == null || act.isFinishing()) return;
-        loadPrefs();
-
-        if (browserDialog != null && browserDialog.isShowing()) {
-            createTab(startUrl, false, true);
+    private void ensureBrowserOverlayBuilt(Activity act) {
+        if (browserOverlay != null) {
             return;
         }
-
-        tabs.clear();
-        browserDialog = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-        browserDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        Window win = browserDialog.getWindow();
-        if (win != null) {
-            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            win.setStatusBarColor(Color.parseColor("#0b1220"));
-            win.setNavigationBarColor(Color.parseColor("#0b1220"));
-        }
+        loadPrefs();
 
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0b1220"));
+        root.setClickable(true);
+        root.setFocusableInTouchMode(true);
+        root.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                if (activeTab != null && activeTab.webView != null && activeTab.webView.canGoBack()) {
+                    activeTab.webView.goBack();
+                    return true;
+                }
+                hideBrowserOverlay();
+                return true;
+            }
+            return false;
+        });
 
         // Barre d'onglets horizontale
         HorizontalScrollView tabScroll = new HorizontalScrollView(act);
@@ -1012,7 +1129,9 @@ public class NetDropBrowserPlugin extends Plugin {
 
         btnStar = makeNavButton("☆", Color.parseColor("#1c2b45"), Color.parseColor("#f59e0b"), 30);
         btnShield = makeNavButton("🛡", Color.parseColor("#14532d"), Color.parseColor("#dcfce7"), 44);
-        Button btnDownload = makeNavButton("↓", Color.parseColor("#3B82F6"), Color.parseColor("#FFFFFF"), 34);
+        btnDownload = makeNavButton("↓", Color.parseColor("#1E293B"), Color.parseColor("#64748B"), 34);
+        btnDownload.setEnabled(false);
+        btnDownload.setAlpha(0.55f);
         Button btnClose = makeNavButton("✕", Color.parseColor("#7f1d1d"), Color.parseColor("#f8fafc"), 30);
         ((LinearLayout.LayoutParams) btnClose.getLayoutParams()).rightMargin = 0;
 
@@ -1065,7 +1184,7 @@ public class NetDropBrowserPlugin extends Plugin {
         }
 
         streamBadge = new TextView(act);
-        streamBadge.setTextColor(Color.parseColor("#22c55e"));
+        streamBadge.setTextColor(Color.parseColor("#10B981"));
         streamBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         streamBadge.setPadding(dp(6), dp(3), dp(6), dp(3));
         streamBadge.setVisibility(View.GONE);
@@ -1073,7 +1192,7 @@ public class NetDropBrowserPlugin extends Plugin {
         scScroll.addView(scRow);
         root.addView(scScroll);
 
-        // Conteneur multi-onglets
+        // Conteneur multi-onglets persistant (ne jamais détruire lors du changement d'onglet)
         webContainer = new FrameLayout(act);
         webContainer.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
         root.addView(webContainer);
@@ -1124,7 +1243,7 @@ public class NetDropBrowserPlugin extends Plugin {
         btnDownload.setOnClickListener(v -> {
             if (activeTab != null) emitDownload(activeTab, activeTab.url, activeTab.title, activeTab.url);
         });
-        btnClose.setOnClickListener(v -> closeDialogInternal());
+        btnClose.setOnClickListener(v -> hideBrowserOverlay());
 
         urlEdit.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH
@@ -1137,30 +1256,58 @@ public class NetDropBrowserPlugin extends Plugin {
             return false;
         });
 
-        browserDialog.setOnKeyListener((d, keyCode, event) -> {
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                if (activeTab != null && activeTab.webView != null && activeTab.webView.canGoBack()) {
-                    activeTab.webView.goBack();
-                    return true;
-                }
-                closeDialogInternal();
-                return true;
-            }
-            return false;
-        });
+        ViewGroup contentRoot = act.findViewById(android.R.id.content);
+        if (contentRoot != null) {
+            browserOverlay = root;
+            browserOverlay.setVisibility(View.GONE);
+            contentRoot.addView(browserOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+        }
+    }
 
-        browserDialog.setContentView(root);
-        browserDialog.show();
-        createTab(startUrl, false, true);
+    private void showBrowserOverlay(String startUrl, boolean resumeOnly) {
+        Activity act = getActivity();
+        if (act == null || act.isFinishing()) return;
+        ensureBrowserOverlayBuilt(act);
+        if (browserOverlay == null) return;
+
+        browserOverlay.setVisibility(View.VISIBLE);
+        browserOverlay.bringToFront();
+        browserOverlay.requestFocus();
+
+        if (tabs.isEmpty()) {
+            boolean restored = restoreOpenTabsState();
+            if (!restored) {
+                createTab(TextUtils.isEmpty(startUrl) ? "https://www.google.com" : startUrl, false, true);
+            } else if (!resumeOnly && !TextUtils.isEmpty(startUrl)) {
+                String norm = normalizeInput(startUrl);
+                if (activeTab != null && !norm.equals(activeTab.url)) {
+                    createTab(norm, false, true);
+                }
+            }
+        } else if (!resumeOnly && !TextUtils.isEmpty(startUrl)) {
+            String norm = normalizeInput(startUrl);
+            if (activeTab == null || !norm.equals(activeTab.url)) {
+                if (activeTab != null && activeTab.webView != null) {
+                    activeTab.webView.loadUrl(norm);
+                } else {
+                    createTab(norm, false, true);
+                }
+            }
+        }
+        renderTabStrip();
+        syncToolbarToActiveTab();
     }
 
     @PluginMethod
     public void open(PluginCall call) {
-        String url = call.getString("url", "https://www.google.com");
+        boolean resumeOnly = Boolean.TRUE.equals(call.getBoolean("resume", false));
+        String url = call.getString("url", "");
         Activity act = getActivity();
         if (act == null) { call.reject("Activité Android indisponible."); return; }
         act.runOnUiThread(() -> {
-            buildAndShowDialog(url);
+            showBrowserOverlay(url, resumeOnly);
             JSObject res = new JSObject();
             res.put("ok", true);
             call.resolve(res);
@@ -1170,7 +1317,7 @@ public class NetDropBrowserPlugin extends Plugin {
     @PluginMethod
     public void close(PluginCall call) {
         Activity act = getActivity();
-        if (act != null) act.runOnUiThread(this::closeDialogInternal);
+        if (act != null) act.runOnUiThread(this::hideBrowserOverlay);
         JSObject res = new JSObject();
         res.put("ok", true);
         call.resolve(res);

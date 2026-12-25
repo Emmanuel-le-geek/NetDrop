@@ -496,34 +496,79 @@ DOCUMENT_START_SHIELD_JS = r"""
     } catch (_e) {}
   }
 
-  // Détecte et neutralise les overlays transparents placés par-dessus les lecteurs <video>
+  // Protège strictement les lecteurs vidéo et leurs contrôles (1er clic Lecture/Pause toujours libre)
+  var PLAYER_SELECTOR = "video,audio,button,input,select,label,canvas,.vjs-control-bar,.vjs-big-play-button,.video-js,.plyr,.plyr__controls,.jwplayer,.jw-controls,.jw-overlay,.shaka-controls-container,.html5-video-player,.ytp-chrome-bottom,[class*='player'],[class*='control'],[role='button'],[role='slider'],#netdrop-inapp-float-btn";
+  var EXPLICIT_AD_ATTR_RE = /(?:popunder|clickunder|ad-overlay|exo-ad|adsterra|propeller|exoclick)/i;
+
+  function isProtectedPlayerTarget(el) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || "").toUpperCase();
+      if (tag === "VIDEO" || tag === "AUDIO" || tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "LABEL" || tag === "CANVAS") {
+        return true;
+      }
+      if (el.id && el.id.indexOf("netdrop") >= 0) return true;
+      if (typeof el.closest === "function" && el.closest(PLAYER_SELECTOR)) {
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function isExplicitAdOverlayEl(el, videoHost) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || "").toUpperCase();
+      if (tag === "A") {
+        var href = String(el.getAttribute("href") || el.href || "");
+        if (!href) return false;
+        if (EXT_SCHEME_RE.test(href) || AD_HOST_RE.test(href) || AD_QUERY_RE.test(href)) {
+          return true;
+        }
+        if ((el.getAttribute("target") || "").toLowerCase() === "_blank" && /^https?:\/\//i.test(href)) {
+          try {
+            var ah = new URL(href).hostname.replace(/^www\./i, "").toLowerCase();
+            if (videoHost && ah && ah !== videoHost) return true;
+          } catch (_e) {}
+        }
+        return false;
+      }
+      var marker = String(el.id || "") + " " + String(el.className || "");
+      if (EXPLICIT_AD_ATTR_RE.test(marker)) return true;
+      if (el.hasAttribute && (el.hasAttribute("data-zone-id") || el.hasAttribute("data-ad") || el.hasAttribute("data-popunder"))) {
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  // Détecte et neutralise UNIQUEMENT les vrais overlays publicitaires (jamais les <div> transparents des lecteurs vidéo)
   function neutralizeVideoOverlays() {
     if (!window.__netdropAdblock) return;
     try {
+      var curHost = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
       var vids = document.querySelectorAll("video");
       for (var i = 0; i < vids.length; i++) {
-        var vr = vids[i].getBoundingClientRect();
+        var v = vids[i];
+        var vr = v.getBoundingClientRect();
         if (vr.width < 150 || vr.height < 90) continue;
         var cx = vr.left + vr.width / 2;
         var cy = vr.top + vr.height / 2;
         var topEl = document.elementFromPoint(cx, cy);
-        if (!topEl || topEl === vids[i] || topEl.contains(vids[i])) continue;
-        if (topEl.id && (topEl.id.indexOf("netdrop") >= 0)) continue;
-        var cs = window.getComputedStyle(topEl);
-        var op = parseFloat(cs.opacity || "1");
-        var bg = (cs.backgroundColor || "").replace(/\s+/g, "");
-        var isTransparent = (op <= 0.12) || (bg === "rgba(0,0,0,0)") || (bg === "transparent");
-        var isAbsOrFixed = (cs.position === "fixed" || cs.position === "absolute");
-        var hasNoControls = (topEl.tagName === "A") || (topEl.tagName === "DIV" && (topEl.innerText || "").trim() === "");
-        if (isTransparent && isAbsOrFixed && hasNoControls && !topEl.querySelector("video, button, input")) {
+        if (!topEl || topEl === v || topEl.contains(v)) continue;
+        if (topEl.id && topEl.id.indexOf("netdrop") >= 0) continue;
+        // Ne jamais masquer un élément du lecteur ou sans marqueur pub explicite
+        if (isExplicitAdOverlayEl(topEl, curHost) && !topEl.querySelector("video, button, input")) {
           var er = topEl.getBoundingClientRect();
-          if (er.width >= vr.width * 0.5 && er.height >= vr.height * 0.5) {
+          if (er.width >= vr.width * 0.4 && er.height >= vr.height * 0.4) {
             topEl.setAttribute("data-nd-overlay", "1");
             topEl.style.setProperty("pointer-events", "none", "important");
             topEl.style.setProperty("display", "none", "important");
             notifyBlocked("video-overlay");
           }
+          continue;
         }
+        if (isProtectedPlayerTarget(topEl)) continue;
       }
     } catch (_e) {}
   }
@@ -544,25 +589,35 @@ DOCUMENT_START_SHIELD_JS = r"""
   };
 
   // Bloquer les clics sur liens externes / pubs / target=_blank agressifs
+  // sans jamais intercepter les clics sur <video> ou les contrôles du lecteur
   document.addEventListener("click", function(ev) {
     try {
-      var el = ev.target;
-      while (el && el.tagName !== "A") el = el.parentElement;
-      if (!el || !el.href) return;
-      var href = String(el.href);
-      if (EXT_SCHEME_RE.test(href)) {
-        ev.preventDefault(); ev.stopPropagation();
-        notifyBlocked(href);
+      var rawTarget = ev.target;
+      var anchor = rawTarget;
+      while (anchor && anchor.tagName !== "A") anchor = anchor.parentElement;
+      if (anchor && anchor.href) {
+        var href = String(anchor.href);
+        if (EXT_SCHEME_RE.test(href)) {
+          ev.preventDefault(); ev.stopPropagation();
+          notifyBlocked(href);
+          return;
+        }
+        if (window.__netdropAdblock && (AD_HOST_RE.test(href) || AD_QUERY_RE.test(href))) {
+          ev.preventDefault(); ev.stopPropagation();
+          notifyBlocked(href);
+          return;
+        }
+        if (isProtectedPlayerTarget(rawTarget)) {
+          return;
+        }
+        if (anchor.target === "_blank" && /^https?:\/\//i.test(href)) {
+          ev.preventDefault(); ev.stopPropagation();
+          notifyNewTab(href);
+        }
         return;
       }
-      if (window.__netdropAdblock && (AD_HOST_RE.test(href) || AD_QUERY_RE.test(href))) {
-        ev.preventDefault(); ev.stopPropagation();
-        notifyBlocked(href);
+      if (isProtectedPlayerTarget(rawTarget)) {
         return;
-      }
-      if (el.target === "_blank" && /^https?:\/\//i.test(href)) {
-        ev.preventDefault(); ev.stopPropagation();
-        notifyNewTab(href);
       }
     } catch (_e) {}
   }, true);
