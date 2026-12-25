@@ -32,10 +32,10 @@ def test_http_403_retry_cache_clear_and_options() -> None:
     assert vd.is_http_403_error(err_403) is True
     assert vd.is_youtube_retryable_error(err_403) is True
     assert vd.YOUTUBE_PLAYER_CLIENT_PROFILES == [
-        ["web_embedded", "default", "-tv_downgraded"],
-        ["web_safari", "-tv_downgraded"],
-        ["tv", "web"],
-        ["android"],
+        ["web_embedded", "default", "-tv", "-tv_downgraded"],
+        ["web"],
+        ["web_safari"],
+        ["mweb"],
     ]
 
     seen_clients: list[list[str]] = []
@@ -93,10 +93,10 @@ def test_http_403_retry_cache_clear_and_options() -> None:
     done = [e for e in events if e.get("status") == "completed"]
     assert done, f"Attendu completed après retry 403, reçu: {events[-3:]}"
     assert seen_clients == [
-        ["web_embedded", "default", "-tv_downgraded"],
-        ["web_safari", "-tv_downgraded"],
-        ["tv", "web"],
-        ["android"],
+        ["web_embedded", "default", "-tv", "-tv_downgraded"],
+        ["web"],
+        ["web_safari"],
+        ["mweb"],
     ], f"Ordre clients incorrect: {seen_clients}"
     assert len(cache_clears) >= 3, f"Cache non vidé à chaque 403: {len(cache_clears)}"
     assert partials_existed_at_retry and all(not ex for ex in partials_existed_at_retry), f".part non supprimé: {partials_existed_at_retry}"

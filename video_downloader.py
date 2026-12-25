@@ -174,11 +174,12 @@ YTDLP_MAC_NIGHTLY_URL = "https://github.com/yt-dlp/yt-dlp-nightly-builds/release
 
 YOUTUBE_COOKIE_BROWSERS = ("chrome", "edge", "brave", "firefox")
 YOUTUBE_PLAYER_CLIENT_PROFILES: list[list[str]] = [
-    ["web_embedded", "default", "-tv_downgraded"],
-    ["web_safari", "-tv_downgraded"],
-    ["tv", "web"],
-    ["android"],
+    ["web_embedded", "default", "-tv", "-tv_downgraded"],
+    ["web"],
+    ["web_safari"],
+    ["mweb"],
 ]
+_js_runtime_warned = False
 PROGRESS_EMIT_INTERVAL = 0.15
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -294,12 +295,27 @@ def is_http_403_error(err: str) -> bool:
     ) or ("unable to download video data" in low and "403" in low)
 
 
+def is_drm_protected_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "drm protected",
+            "this video is drm",
+            "protected by drm",
+            "protégée par drm",
+            "protegee par drm",
+        )
+    )
+
+
 def is_youtube_retryable_error(err: str) -> bool:
     return (
         is_youtube_bot_error(err)
         or is_youtube_reload_error(err)
         or is_format_unavailable_error(err)
         or is_http_403_error(err)
+        or is_drm_protected_error(err)
     )
 
 
@@ -387,6 +403,8 @@ def format_ytdlp_error(err: str, cookies_mode: str = "none") -> str:
             "Cliquez sur « Mettre à jour yt-dlp » ou choisissez votre navigateur "
             "(Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies YouTube »."
         )
+    if is_drm_protected_error(raw):
+        return "Cette vidéo est protégée par DRM et ne peut pas être téléchargée."
     return raw
 
 
@@ -482,6 +500,99 @@ def _apply_cookies_to_ydl_opts(
     if chosen_clients:
         opts["extractor_args"] = {"youtube": {"player_client": chosen_clients}}
     return opts
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Détecte les runtimes JavaScript disponibles (deno, node, bun, quickjs) pour les challenges EJS yt-dlp."""
+    global _js_runtime_warned
+    runtimes: dict[str, dict[str, str]] = {}
+    checks: list[tuple[str, list[str], list[Path]]] = [
+        (
+            "deno",
+            ["deno"],
+            [
+                Path.home() / ".deno" / "bin" / "deno.exe",
+                Path.home() / ".deno" / "bin" / "deno",
+                Path("/opt/homebrew/bin/deno"),
+            ],
+        ),
+        (
+            "node",
+            ["node"],
+            [
+                Path(r"C:\Program Files\nodejs\node.exe"),
+                Path(r"C:\Program Files (x86)\nodejs\node.exe"),
+                Path("/opt/homebrew/bin/node"),
+                Path("/usr/local/bin/node"),
+            ],
+        ),
+        (
+            "bun",
+            ["bun"],
+            [
+                Path.home() / ".bun" / "bin" / "bun.exe",
+                Path.home() / ".bun" / "bin" / "bun",
+                Path("/opt/homebrew/bin/bun"),
+            ],
+        ),
+        (
+            "quickjs",
+            ["qjs", "quickjs"],
+            [
+                Path("/opt/homebrew/bin/qjs"),
+                Path("/usr/local/bin/qjs"),
+            ],
+        ),
+    ]
+    for rt_name, bins, extra_paths in checks:
+        found: Optional[str] = None
+        for b in bins:
+            w = shutil.which(b)
+            if w:
+                found = w
+                break
+        if not found:
+            for p in extra_paths:
+                try:
+                    if p.is_file():
+                        found = str(p)
+                        break
+                except OSError:
+                    continue
+        if found:
+            runtimes[rt_name] = {"path": found}
+
+    if not runtimes:
+        if not _js_runtime_warned:
+            _js_runtime_warned = True
+            logger.warning(
+                "Aucun runtime JavaScript (deno/node/bun/quickjs) détecté : "
+                "certains formats YouTube peuvent échouer sur les challenges EJS."
+            )
+    else:
+        logger.info("Runtime(s) JS détecté(s) pour yt-dlp : %s", ", ".join(runtimes.keys()))
+    return runtimes
+
+
+def _apply_js_runtime_to_ydl_opts(opts: dict[str, Any]) -> dict[str, Any]:
+    runtimes = _detect_js_runtimes()
+    if runtimes:
+        opts.setdefault("js_runtimes", runtimes)
+        opts.setdefault("remote_components", ["ejs:github"])
+    return opts
+
+
+def _apply_js_runtime_to_cli_cmd(cmd: list[str]) -> list[str]:
+    runtimes = _detect_js_runtimes()
+    if runtimes:
+        for rt_name, cfg in runtimes.items():
+            rt_path = cfg.get("path") if isinstance(cfg, dict) else ""
+            if rt_path:
+                cmd.extend(["--js-runtimes", f"{rt_name}:{rt_path}"])
+            else:
+                cmd.extend(["--js-runtimes", rt_name])
+        cmd.extend(["--remote-components", "ejs:github"])
+    return cmd
 
 
 def _apply_cookies_to_cli_cmd(
@@ -1320,6 +1431,7 @@ def _extract_ytdlp_info_once(
             "--no-warnings",
             "--socket-timeout", "20",
         ]
+        _apply_js_runtime_to_cli_cmd(cmd)
         _apply_cookies_to_cli_cmd(
             cmd,
             cookies_mode,
@@ -1350,6 +1462,7 @@ def _extract_ytdlp_info_once(
         "socket_timeout": 20,
         "skip_download": True,
     }
+    _apply_js_runtime_to_ydl_opts(opts)
     _apply_cookies_to_ydl_opts(
         opts,
         cookies_mode,
@@ -1464,6 +1577,8 @@ def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") ->
                 break
             except Exception as exc:
                 last_exc = exc
+                if is_http_403_error(str(exc)) or is_drm_protected_error(str(exc)):
+                    _clear_ytdlp_cache()
                 if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
                     logger.info(
                         "YouTube fallback analyse (%s -> %s) suite à : %s",
@@ -1968,7 +2083,12 @@ class DownloadManager:
         dl_b = int(snap.get("downloaded_bytes") or 0)
         tot_b = int(snap.get("total_bytes") or 0)
         prog = float(snap.get("progress") or 0.0)
-        short_err = "Erreur : HTTP 403" if is_http_403_error(error) else f"Erreur : {str(error)[:60]}"
+        if is_http_403_error(error):
+            short_err = "Erreur : HTTP 403"
+        elif is_drm_protected_error(error):
+            short_err = "Erreur : Vidéo protégée par DRM"
+        else:
+            short_err = f"Erreur : {str(error)[:60]}"
         prev_segs = list(snap.get("segments") or [])
         if prev_segs:
             err_segs = [
@@ -2277,6 +2397,7 @@ class DownloadManager:
                 "source_address": route.get("source_address", "0.0.0.0"),
                 "socket_timeout": 20,
             }
+            _apply_js_runtime_to_ydl_opts(opts)
             _apply_cookies_to_ydl_opts(opts, cookies_mode, cookies_file, player_clients=profile)
             try:
                 with _suppress_windows_console_popups():
@@ -2288,7 +2409,7 @@ class DownloadManager:
                     break
             except Exception as exc:
                 logger.debug("Fast-path info %s échoué: %s", profile, exc)
-                if is_http_403_error(str(exc)):
+                if is_http_403_error(str(exc)) or is_drm_protected_error(str(exc)):
                     _clear_ytdlp_cache()
         if not info:
             return None
@@ -2754,6 +2875,7 @@ class DownloadManager:
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 ydl_opts["ratelimit"] = cur_rate
+            _apply_js_runtime_to_ydl_opts(ydl_opts)
             _apply_cookies_to_ydl_opts(
                 ydl_opts,
                 cookies_mode,
@@ -2778,7 +2900,12 @@ class DownloadManager:
             try:
                 with _suppress_windows_console_popups():
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
+                        try:
+                            info = ydl.extract_info(url, download=True)
+                        except Exception as ydl_exc:
+                            if is_http_403_error(str(ydl_exc)) or is_drm_protected_error(str(ydl_exc)):
+                                _clear_ytdlp_cache(ydl)
+                            raise
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
                         if pause_flag.is_set():
@@ -2813,13 +2940,15 @@ class DownloadManager:
                     raise
                 except Exception as exc:
                     last_exc = exc
-                    if is_http_403_error(str(exc)):
+                    if is_http_403_error(str(exc)) or is_drm_protected_error(str(exc)):
                         _clear_ytdlp_cache()
                         _cleanup_stage_partials(stage_dir)
                         next_clear_cache = True
                         if idx + 1 < len(profiles):
+                            reason = "HTTP 403" if is_http_403_error(str(exc)) else "DRM protected"
                             logger.warning(
-                                "HTTP 403 détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                                "%s détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                                reason,
                                 profile,
                                 profiles[idx + 1],
                             )
@@ -2858,7 +2987,7 @@ class DownloadManager:
                             raise
                         except Exception as best_exc:
                             last_exc = best_exc
-                            if is_http_403_error(str(best_exc)):
+                            if is_http_403_error(str(best_exc)) or is_drm_protected_error(str(best_exc)):
                                 _clear_ytdlp_cache()
                                 _cleanup_stage_partials(stage_dir)
                                 next_clear_cache = True
@@ -2946,6 +3075,7 @@ class DownloadManager:
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 cmd.extend(["--limit-rate", str(cur_rate)])
+            _apply_js_runtime_to_cli_cmd(cmd)
             _apply_cookies_to_cli_cmd(
                 cmd,
                 cookies_mode,
@@ -3140,13 +3270,15 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 last_exc = exc
-                if is_http_403_error(str(exc)):
+                if is_http_403_error(str(exc)) or is_drm_protected_error(str(exc)):
                     _clear_ytdlp_cache()
                     _cleanup_stage_partials(dest_dir)
                     next_clear_cache = True
                     if idx + 1 < len(profiles):
+                        reason = "HTTP 403" if is_http_403_error(str(exc)) else "DRM protected"
                         logger.warning(
-                            "HTTP 403 CLI détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                            "%s CLI détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                            reason,
                             profile,
                             profiles[idx + 1],
                         )
@@ -3174,7 +3306,7 @@ class DownloadManager:
                         raise
                     except Exception as best_exc:
                         last_exc = best_exc
-                        if is_http_403_error(str(best_exc)):
+                        if is_http_403_error(str(best_exc)) or is_drm_protected_error(str(best_exc)):
                             _clear_ytdlp_cache()
                             _cleanup_stage_partials(dest_dir)
                             next_clear_cache = True
