@@ -30,7 +30,7 @@ def test_browser_bridge_server() -> None:
     except ValueError:
         pass
 
-    bridge = vd.BrowserBridgeServer(app_version="2.6.2", on_enqueue=events.append, host="127.0.0.1", port=0)
+    bridge = vd.BrowserBridgeServer(app_version="2.6.3", on_enqueue=events.append, host="127.0.0.1", port=0)
     assert bridge.start() is True
     try:
         base = f"http://127.0.0.1:{bridge.bound_port}"
@@ -40,7 +40,7 @@ def test_browser_bridge_server() -> None:
             assert resp.status == 200
             assert resp.headers.get("Access-Control-Allow-Origin") == "*"
             data = json.loads(resp.read().decode("utf-8"))
-            assert data == {"ok": True, "app": "netdrop", "version": "2.6.2"}
+            assert data == {"ok": True, "app": "netdrop", "version": "2.6.3"}
 
         # OPTIONS preflight CORS
         req_opt = urllib.request.Request(f"{base}/enqueue", method="OPTIONS")
@@ -96,7 +96,7 @@ def test_extension_manifest_and_js_syntax() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "2.6.2"
+    assert manifest["version"] == "2.6.3"
     for perm in ("activeTab", "tabs", "contextMenus", "storage"):
         assert perm in manifest["permissions"], f"Permission manquante: {perm}"
     assert "http://127.0.0.1:47895/*" in manifest["host_permissions"]
@@ -242,7 +242,7 @@ def test_android_share_intent_and_mobile_download_wiring() -> None:
     assert 'id="chk-dl-sendback"' in index_html
     assert 'id="select-dl-quality"' in index_html
     # Vérifier le fix du chevauchement de l'en-tête mobile
-    assert 'id="lbl-version">v2.6.2<' in index_html
+    assert 'id="lbl-version">v2.6.3<' in index_html
 
     print("[PASS] Android ACTION_SEND Share Intent, native direct download & mobile tab-download verified")
 

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -224,7 +225,7 @@ def build_home_html(private: bool = False) -> str:
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>{"Onglet privé — NetDrop" if private else "Nouvel onglet — Navigateur NetDrop"}</title>
+<title>{"Onglet privé" if private else "Nouvel onglet"}</title>
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{
@@ -944,7 +945,7 @@ def _win32_resize_child(child_hwnd: int, width: int, height: int, parent_hwnd: i
 
 
 def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: int, fallback_h: int) -> None:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or tab.get("closing") or tab.get("disposed"):
         return
     child_hwnd = int(tab.get("child_hwnd") or 0)
     if not child_hwnd:
@@ -963,10 +964,12 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
 
             def _apply_bounds() -> None:
                 try:
+                    if tab.get("closing") or tab.get("disposed") or getattr(form, "IsDisposed", False):
+                        return
                     form.Location = Point(0, 0)
                     form.ClientSize = Size(w, h)
                     wv = tab.get("wv_ctrl")
-                    if wv is not None:
+                    if wv is not None and not getattr(wv, "IsDisposed", False):
                         wv.Dock = WinForms.DockStyle.Fill
                         wv.Bounds = Rectangle(0, 0, w, h)
                         try:
@@ -976,9 +979,10 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
                         except Exception:
                             pass
                 except Exception:
-                    pass
+                    logger.error("Callback _apply_bounds erreur :\n%s", traceback.format_exc())
 
-            form.BeginInvoke(Action(_apply_bounds))
+            if not getattr(form, "IsDisposed", False):
+                form.BeginInvoke(Action(_apply_bounds))
         except Exception:
             pass
 
@@ -1191,6 +1195,84 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception as move_exc:
                     logger.debug("Patch BrowserForm.move ignoré : %s", move_exc)
 
+            # Patch CRITIQUE : empêcher KeyError: 'child_...' dans pywebview winforms.py BrowserForm.on_close
+            # (qui faisait `del BrowserView.instances[self.uid]` sans garde-fou -> pop-up Microsoft .NET Framework)
+            try:
+                def _safe_wf_on_close(self_bf: Any, *_args: Any) -> None:
+                    try:
+                        def _shutdown() -> None:
+                            try:
+                                if getattr(wf, "is_cef", False):
+                                    wf.CEF.shutdown()
+                                elif getattr(wf, "is_chromium", False):
+                                    self_bf.hide()
+                                    if getattr(self_bf, "browser", None) is not None:
+                                        self_bf.browser.clear_user_data()
+                                wf.WinForms.Application.Exit()
+                            except Exception:
+                                logger.error("Callback _safe_wf_on_close._shutdown erreur :\n%s", traceback.format_exc())
+
+                        if not getattr(wf, "is_cef", False):
+                            try:
+                                br = getattr(self_bf, "browser", None)
+                                sem = getattr(br, "js_result_semaphore", None) if br is not None else None
+                                if sem is not None:
+                                    sem.release()
+                            except Exception:
+                                pass
+                        if getattr(wf, "is_cef", False):
+                            try:
+                                wf.CEF.close_window(self_bf.uid)
+                            except Exception:
+                                pass
+
+                        wf.BrowserView.instances.pop(getattr(self_bf, "uid", None), None)
+
+                        pw = getattr(self_bf, "pywebview_window", None)
+                        if pw is not None and pw in wf.windows:
+                            try:
+                                wf.windows.remove(pw)
+                            except ValueError:
+                                pass
+
+                        try:
+                            cl = getattr(self_bf, "closed", None)
+                            if cl is not None:
+                                cl.set()
+                        except Exception:
+                            pass
+
+                        if len(wf.BrowserView.instances) == 0:
+                            from System import Func, Type  # type: ignore
+                            self_bf.Invoke(Func[Type](_shutdown))
+                    except Exception:
+                        logger.error("Callback BrowserForm.on_close erreur :\n%s", traceback.format_exc())
+
+                def _safe_wf_on_closing(self_bf: Any, _sender: Any, args: Any) -> None:
+                    try:
+                        clg = getattr(self_bf, "closing", None)
+                        should_cancel = clg.set() if clg is not None else False
+                        if should_cancel:
+                            args.Cancel = True
+                        pw = getattr(self_bf, "pywebview_window", None)
+                        if not args.Cancel and pw is not None and getattr(pw, "confirm_close", False):
+                            result = wf.WinForms.MessageBox.Show(
+                                self_bf.localization["global.quitConfirmation"],
+                                self_bf.Text,
+                                wf.WinForms.MessageBoxButtons.OKCancel,
+                                wf.WinForms.MessageBoxIcon.Asterisk,
+                            )
+                            if result == wf.WinForms.DialogResult.Cancel:
+                                args.Cancel = True
+                    except Exception:
+                        logger.error("Callback BrowserForm.on_closing erreur :\n%s", traceback.format_exc())
+
+                if hasattr(wf.BrowserView, "BrowserForm"):
+                    wf.BrowserView.BrowserForm.on_close = _safe_wf_on_close
+                    wf.BrowserView.BrowserForm.on_closing = _safe_wf_on_closing
+            except Exception as oc_exc:
+                logger.warning("Patch BrowserForm.on_close ignoré : %s", oc_exc)
+
             _orig_ec_init = ec.EdgeChrome.__init__
             _orig_on_new_window = ec.EdgeChrome.on_new_window_request
             _orig_on_req = ec.EdgeChrome.on_web_resource_request
@@ -1205,24 +1287,31 @@ def run_browser_worker(argv: list[str]) -> int:
                     return
                 while state["init_queue"]:
                     next_ec, next_wv = state["init_queue"].pop(0)
+                    next_uid = getattr(getattr(next_ec, "pywebview_window", None), "uid", "")
+                    next_tab = _get_tab_by_uid(next_uid)
+                    if next_tab is None or next_tab.get("closing") or next_tab.get("disposed"):
+                        continue
                     try:
                         if getattr(next_wv, "IsDisposed", False) or getattr(next_ec.form, "IsDisposed", False):
                             continue
                     except Exception:
                         continue
                     state["init_in_progress"] = True
+                    state["init_current_uid"] = next_uid
                     try:
                         if getattr(next_wv, "CoreWebView2", None) is not None:
                             state["init_in_progress"] = False
+                            state["init_current_uid"] = ""
                             continue
                         next_wv.EnsureCoreWebView2Async(state["shared_wv2_env"])
                         return
                     except Exception as exc_q:
                         state["init_in_progress"] = False
-                        logger.error("EnsureCoreWebView2Async(shared_env) échoué : %s", _format_hresult(exc_q))
+                        state["init_current_uid"] = ""
+                        logger.error("EnsureCoreWebView2Async(shared_env) échoué : %s\n%s", _format_hresult(exc_q), traceback.format_exc())
                         _emit_ipc({
                             "event": "tab_error",
-                            "tab_id": uid_to_tab_id.get(getattr(next_ec.pywebview_window, "uid", ""), ""),
+                            "tab_id": uid_to_tab_id.get(next_uid, ""),
                             "message": _format_hresult(exc_q),
                         })
 
@@ -1577,25 +1666,32 @@ def run_browser_worker(argv: list[str]) -> int:
                     })
 
             def _patched_new_window(self_ec: Any, sender: Any, args: Any) -> None:
-                args.set_Handled(True)
-                target_uri = str(args.get_Uri() or "")
-                tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
-                page_url = tab["tracker"].page_url if tab else ""
-                if adblocker.should_block_popup(target_uri, page_url):
-                    _bump_blocked(tab, target_uri)
-                    return
-                if target_uri.lower().startswith(("http://", "https://")):
-                    _emit_ipc({
-                        "event": "open_new_tab",
-                        "tab_id": tab["id"] if tab else state["active_tab_id"],
-                        "url": target_uri,
-                    })
+                try:
+                    args.set_Handled(True)
+                    tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
+                    if tab is None or tab.get("closing") or tab.get("disposed"):
+                        return
+                    target_uri = str(args.get_Uri() or "")
+                    page_url = tab["tracker"].page_url
+                    if adblocker.should_block_popup(target_uri, page_url):
+                        _bump_blocked(tab, target_uri)
+                        return
+                    if target_uri.lower().startswith(("http://", "https://")):
+                        _emit_ipc({
+                            "event": "open_new_tab",
+                            "tab_id": tab["id"],
+                            "url": target_uri,
+                        })
+                except Exception:
+                    logger.error("Callback _patched_new_window erreur :\n%s", traceback.format_exc())
 
             def _patched_web_resource_request(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
+                    tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
+                    if tab is None or tab.get("closing") or tab.get("disposed"):
+                        return
                     req_uri = str(args.Request.Uri or "")
-                    tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
-                    page_url = tab["tracker"].page_url if tab else ""
+                    page_url = tab["tracker"].page_url
                     if adblocker.is_ad_url(req_uri, page_url):
                         resp = sender.Environment.CreateWebResourceResponse(
                             None, 403, "Blocked", "Content-Type: text/plain"
@@ -1603,7 +1699,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         args.Response = resp
                         _bump_blocked(tab, req_uri)
                         return
-                    if tab is not None and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower()):
+                    if MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower():
                         ref = ""
                         ua = ""
                         try:
@@ -1618,16 +1714,25 @@ def run_browser_worker(argv: list[str]) -> int:
                         if ref or ua:
                             tab["req_meta"][req_uri] = (ref, ua)
                 except Exception:
-                    pass
-                return _orig_on_req(self_ec, sender, args)
+                    logger.error("Callback _patched_web_resource_request erreur :\n%s", traceback.format_exc())
+                    return
+                try:
+                    return _orig_on_req(self_ec, sender, args)
+                except Exception:
+                    logger.error("Callback _orig_on_req erreur :\n%s", traceback.format_exc())
+                    return
 
             def _patched_on_webview_ready(self_ec: Any, sender: Any, args: Any) -> None:
-                tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
+                tab_uid = getattr(getattr(self_ec, "pywebview_window", None), "uid", "")
+                tab = _get_tab_by_uid(tab_uid)
+                cwv = None
                 try:
+                    if tab is None or tab.get("closing") or tab.get("disposed"):
+                        return
                     if not args.IsSuccess:
                         err_msg = _format_hresult(getattr(args, "InitializationException", None))
-                        logger.error("CoreWebView2InitializationCompleted échoué (tab=%s) : %s", tab["id"] if tab else "anchor", err_msg)
-                        _emit_ipc({"event": "tab_error", "tab_id": tab["id"] if tab else "", "message": err_msg})
+                        logger.error("CoreWebView2InitializationCompleted échoué (tab=%s) : %s", tab["id"], err_msg)
+                        _emit_ipc({"event": "tab_error", "tab_id": tab["id"], "message": err_msg})
                         return
 
                     # Sauvegarder la navigation éventuellement demandée pendant que l'onglet s'initialisait
@@ -1636,18 +1741,15 @@ def run_browser_worker(argv: list[str]) -> int:
                     _orig_on_ready(self_ec, sender, args)
                     self_ec._cwv_ready = True
                     cwv = sender.CoreWebView2
-                    if tab is not None:
-                        tab["cwv"] = cwv
-                        tab["wv_ctrl"] = sender
+                    tab["cwv"] = cwv
+                    tab["wv_ctrl"] = sender
+                    tab["ec"] = self_ec
                     # Si un nouvel ordre de navigation est arrivé avant la fin d'init, l'honorer maintenant
                     if pending_url:
                         _patched_load_url(self_ec, pending_url)
                     elif pending_html:
                         _patched_load_html(self_ec, pending_html, "")
-                    # Ne charger uBOL qu'après que l'ancre cachée ait laissé place au 1er vrai onglet
-                    # (ou sur le 1er onglet avec Profile disponible — protégé par drapeau unique/profil).
-                    if tab is not None:
-                        _ensure_ubol_loaded(cwv, self_ec)
+                    _ensure_ubol_loaded(cwv, self_ec)
                     try:
                         shield_js = (
                             f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
@@ -1658,143 +1760,175 @@ def run_browser_worker(argv: list[str]) -> int:
                         cwv.AddScriptToExecuteOnDocumentCreatedAsync(shield_js)
                     except Exception as exc:
                         logger.debug("AddScriptToExecuteOnDocumentCreatedAsync: %s", exc)
+                except Exception:
+                    logger.error("Callback _patched_on_webview_ready erreur :\n%s", traceback.format_exc())
+                    return
                 finally:
+                    if state.get("init_current_uid") == tab_uid:
+                        state["init_current_uid"] = ""
                     state["init_in_progress"] = False
                     _schedule_drain(getattr(self_ec, "form", None))
 
+                if cwv is None or tab is None or tab.get("closing") or tab.get("disposed"):
+                    return
+
                 try:
                     def _on_nav_start(_s: Any, nav_args: Any) -> None:
-                        u = str(getattr(nav_args, "Uri", "") or "")
-                        if AdBlocker.is_blocked_external_scheme(u):
-                            nav_args.Cancel = True
-                            _bump_blocked(tab, u)
-                            return
-                        if tab is not None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            u = str(getattr(nav_args, "Uri", "") or "")
+                            if AdBlocker.is_blocked_external_scheme(u):
+                                nav_args.Cancel = True
+                                _bump_blocked(tab, u)
+                                return
                             is_local = (not u) or u.startswith(("data:", "about:"))
                             tab["tracker"].reset_for_page("" if is_local else u)
                             tab["blocked_count"] = 0
                             _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": not is_local, "url": "" if is_local else u})
+                        except Exception:
+                            logger.error("Callback _on_nav_start erreur :\n%s", traceback.format_exc())
 
                     def _on_nav_done(_s: Any, _nav_args: Any) -> None:
-                        if tab is not None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                        except Exception:
+                            logger.error("Callback _on_nav_done erreur :\n%s", traceback.format_exc())
 
                     def _on_audio(_s: Any, _a: Any) -> None:
-                        if tab is not None:
-                            try:
-                                playing = bool(cwv.IsDocumentPlayingAudio)
-                                muted = bool(cwv.IsMuted)
-                                _emit_ipc({"event": "audio_changed", "tab_id": tab["id"], "playing": playing, "muted": muted})
-                            except Exception:
-                                pass
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            playing = bool(cwv.IsDocumentPlayingAudio)
+                            muted = bool(cwv.IsMuted)
+                            _emit_ipc({"event": "audio_changed", "tab_id": tab["id"], "playing": playing, "muted": muted})
+                        except Exception:
+                            logger.error("Callback _on_audio erreur :\n%s", traceback.format_exc())
 
                     def _on_fullscreen(_s: Any, _a: Any) -> None:
-                        if tab is not None:
-                            try:
-                                fs = bool(cwv.ContainsFullScreenElement)
-                                _emit_ipc({"event": "fullscreen_changed", "tab_id": tab["id"], "fullscreen": fs})
-                            except Exception:
-                                pass
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            fs = bool(cwv.ContainsFullScreenElement)
+                            _emit_ipc({"event": "fullscreen_changed", "tab_id": tab["id"], "fullscreen": fs})
+                        except Exception:
+                            logger.error("Callback _on_fullscreen erreur :\n%s", traceback.format_exc())
 
                     def _on_web_message(_s: Any, msg_args: Any) -> None:
-                        raw_msg = ""
                         try:
-                            raw_msg = str(msg_args.TryGetWebMessageAsString() or "")
-                        except Exception:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
                             raw_msg = ""
-                        if not raw_msg:
                             try:
-                                raw_json = str(getattr(msg_args, "WebMessageAsJson", "") or "")
-                                if raw_json:
-                                    parsed = json.loads(raw_json)
-                                    raw_msg = parsed if isinstance(parsed, str) else raw_json
+                                raw_msg = str(msg_args.TryGetWebMessageAsString() or "")
+                            except Exception:
+                                raw_msg = ""
+                            if not raw_msg:
+                                try:
+                                    raw_json = str(getattr(msg_args, "WebMessageAsJson", "") or "")
+                                    if raw_json:
+                                        parsed = json.loads(raw_json)
+                                        raw_msg = parsed if isinstance(parsed, str) else raw_json
+                                except Exception:
+                                    return
+                            if not raw_msg or '"__netdrop"' not in raw_msg:
+                                return
+                            try:
+                                data = json.loads(raw_msg)
                             except Exception:
                                 return
-                        if not raw_msg or '"__netdrop"' not in raw_msg:
-                            return
-                        try:
-                            data = json.loads(raw_msg)
-                        except Exception:
-                            return
-                        if not isinstance(data, dict) or not data.get("__netdrop"):
-                            return
-                        if tab is None:
-                            return
-                        mtype = str(data.get("type") or "")
-                        if mtype == "request_download":
-                            # Prioriser le titre & URL de la page principale si déjà connus (iframe cross-origin)
-                            t_title = tab["tracker"].page_title or str(data.get("title") or "")
-                            t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
-                            payload = tab["tracker"].resolve_download_payload(
-                                explicit_url=str(data.get("url") or ""),
-                                explicit_title=t_title,
-                                explicit_referer=t_page,
-                            )
-                            _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
-                            if not tab["private"]:
-                                threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
-                        elif mtype == "report_stream":
-                            s_url = str(data.get("url") or "")
-                            ref, ua = tab["req_meta"].get(s_url, (str(data.get("page_url") or tab["tracker"].page_url), ""))
-                            if data.get("title") and (data.get("is_top") is True or not tab["tracker"].page_title):
-                                tab["tracker"].set_page_title(str(data["title"]))
-                            entry = tab["tracker"].record(
-                                s_url,
-                                referer=ref,
-                                user_agent=ua,
-                                is_master=bool(data.get("is_master")),
-                            )
-                            if entry:
-                                _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": entry, "title": tab["tracker"].page_title})
-                        elif mtype == "report_page":
-                            # Ne réinitialiser le tracker que pour le document principal (jamais un iframe)
-                            if data.get("is_top") is False:
+                            if not isinstance(data, dict) or not data.get("__netdrop"):
                                 return
-                            p_url = str(data.get("page_url") or "")
-                            if p_url and p_url != tab["tracker"].page_url:
-                                tab["tracker"].reset_for_page(p_url)
-                            if data.get("title"):
-                                tab["tracker"].set_page_title(str(data["title"]))
-                            _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": p_url, "title": tab["tracker"].page_title})
-                        elif mtype == "report_ad_blocked":
-                            _bump_blocked(tab, str(data.get("url") or ""))
-                        elif mtype == "request_new_tab":
-                            u_new = str(data.get("url") or "").strip()
-                            if u_new and not adblocker.should_block_popup(u_new, tab["tracker"].page_url):
-                                _emit_ipc({"event": "open_new_tab", "tab_id": tab["id"], "url": u_new})
-                            elif u_new:
-                                _bump_blocked(tab, u_new)
-                        elif mtype == "shortcut":
-                            _emit_ipc({
-                                "event": "shortcut",
-                                "tab_id": tab["id"],
-                                "key": str(data.get("key") or ""),
-                                "shift": bool(data.get("shift")),
-                            })
+                            mtype = str(data.get("type") or "")
+                            if mtype == "request_download":
+                                t_title = tab["tracker"].page_title or str(data.get("title") or "")
+                                t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
+                                payload = tab["tracker"].resolve_download_payload(
+                                    explicit_url=str(data.get("url") or ""),
+                                    explicit_title=t_title,
+                                    explicit_referer=t_page,
+                                )
+                                _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                                if not tab["private"]:
+                                    threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
+                            elif mtype == "report_stream":
+                                s_url = str(data.get("url") or "")
+                                ref, ua = tab["req_meta"].get(s_url, (str(data.get("page_url") or tab["tracker"].page_url), ""))
+                                if data.get("title") and (data.get("is_top") is True or not tab["tracker"].page_title):
+                                    tab["tracker"].set_page_title(str(data["title"]))
+                                entry = tab["tracker"].record(
+                                    s_url,
+                                    referer=ref,
+                                    user_agent=ua,
+                                    is_master=bool(data.get("is_master")),
+                                )
+                                if entry:
+                                    _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": entry, "title": tab["tracker"].page_title})
+                            elif mtype == "report_page":
+                                if data.get("is_top") is False:
+                                    return
+                                p_url = str(data.get("page_url") or "")
+                                if p_url and p_url != tab["tracker"].page_url:
+                                    tab["tracker"].reset_for_page(p_url)
+                                if data.get("title"):
+                                    tab["tracker"].set_page_title(str(data["title"]))
+                                _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": p_url, "title": tab["tracker"].page_title})
+                            elif mtype == "report_ad_blocked":
+                                _bump_blocked(tab, str(data.get("url") or ""))
+                            elif mtype == "request_new_tab":
+                                u_new = str(data.get("url") or "").strip()
+                                if u_new and not adblocker.should_block_popup(u_new, tab["tracker"].page_url):
+                                    _emit_ipc({"event": "open_new_tab", "tab_id": tab["id"], "url": u_new})
+                                elif u_new:
+                                    _bump_blocked(tab, u_new)
+                            elif mtype == "shortcut":
+                                _emit_ipc({
+                                    "event": "shortcut",
+                                    "tab_id": tab["id"],
+                                    "key": str(data.get("key") or ""),
+                                    "shift": bool(data.get("shift")),
+                                })
+                        except Exception:
+                            logger.error("Callback _on_web_message erreur :\n%s", traceback.format_exc())
+
+                    def _on_frame_created(_s: Any, fc_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            frame = getattr(fc_args, "Frame", None)
+                            if frame is not None and hasattr(frame, "WebMessageReceived"):
+                                frame.WebMessageReceived += _on_web_message
+                                tab["handlers"].append((frame, "WebMessageReceived", _on_web_message))
+                        except Exception:
+                            logger.error("Callback _on_frame_created erreur :\n%s", traceback.format_exc())
 
                     cwv.NavigationStarting += _on_nav_start
+                    tab["handlers"].append((cwv, "NavigationStarting", _on_nav_start))
                     cwv.NavigationCompleted += _on_nav_done
+                    tab["handlers"].append((cwv, "NavigationCompleted", _on_nav_done))
                     if hasattr(cwv, "WebMessageReceived"):
                         cwv.WebMessageReceived += _on_web_message
+                        tab["handlers"].append((cwv, "WebMessageReceived", _on_web_message))
                     if hasattr(cwv, "FrameCreated"):
-                        def _on_frame_created(_s: Any, fc_args: Any) -> None:
-                            try:
-                                frame = getattr(fc_args, "Frame", None)
-                                if frame is not None and hasattr(frame, "WebMessageReceived"):
-                                    frame.WebMessageReceived += _on_web_message
-                            except Exception as exc:
-                                logger.debug("FrameCreated hook: %s", exc)
                         cwv.FrameCreated += _on_frame_created
+                        tab["handlers"].append((cwv, "FrameCreated", _on_frame_created))
                     if hasattr(cwv, "IsDocumentPlayingAudioChanged"):
                         cwv.IsDocumentPlayingAudioChanged += _on_audio
+                        tab["handlers"].append((cwv, "IsDocumentPlayingAudioChanged", _on_audio))
                     if hasattr(cwv, "ContainsFullScreenElementChanged"):
                         cwv.ContainsFullScreenElementChanged += _on_fullscreen
-                except Exception as exc:
-                    logger.debug("WebView2 extra events: %s", exc)
+                        tab["handlers"].append((cwv, "ContainsFullScreenElementChanged", _on_fullscreen))
+                except Exception:
+                    logger.error("WebView2 extra events erreur :\n%s", traceback.format_exc())
 
             def _patched_on_script_notify(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
+                    tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
+                    if tab is None or tab.get("closing") or tab.get("disposed"):
+                        return
                     raw = ""
                     try:
                         raw = str(args.TryGetWebMessageAsString() or "")
@@ -1805,9 +1939,14 @@ def run_browser_worker(argv: list[str]) -> int:
                     if '"__netdrop"' in raw:
                         return
                 except Exception:
-                    pass
+                    logger.error("Callback _patched_on_script_notify erreur :\n%s", traceback.format_exc())
+                    return
                 if _orig_on_script_notify is not None:
-                    return _orig_on_script_notify(self_ec, sender, args)
+                    try:
+                        return _orig_on_script_notify(self_ec, sender, args)
+                    except Exception:
+                        logger.error("Callback _orig_on_script_notify erreur :\n%s", traceback.format_exc())
+                        return
 
             ec.EdgeChrome.__init__ = _patched_ec_init
             ec.EdgeChrome.load_html = _patched_load_html
@@ -1965,6 +2104,9 @@ def run_browser_worker(argv: list[str]) -> int:
             "cwv": None,
             "zoom": 1.0,
             "muted": False,
+            "closing": False,
+            "disposed": False,
+            "handlers": [],
         }
         with tabs_lock:
             tabs[tab_id] = tab
@@ -1972,6 +2114,8 @@ def run_browser_worker(argv: list[str]) -> int:
 
         def _on_response(response: Any) -> None:
             try:
+                if tab.get("closing") or tab.get("disposed"):
+                    return
                 uri = str(getattr(response, "url", "") or "")
                 status = int(getattr(response, "status_code", 0) or 0)
                 if status and (status < 200 or status >= 300):
@@ -1988,10 +2132,12 @@ def run_browser_worker(argv: list[str]) -> int:
                 if entry:
                     _emit_ipc({"event": "stream_detected", "tab_id": tab_id, "stream": entry, "title": tab["tracker"].page_title})
             except Exception:
-                pass
+                logger.error("Callback _on_response erreur :\n%s", traceback.format_exc())
 
         def _on_loaded() -> None:
             try:
+                if tab.get("closing") or tab.get("disposed"):
+                    return
                 cur_url = str(win.get_current_url() or "")
                 if cur_url and not cur_url.startswith(("data:", "about:")):
                     if cur_url != tab["tracker"].page_url:
@@ -2021,14 +2167,16 @@ def run_browser_worker(argv: list[str]) -> int:
                 if not private_tab:
                     threading.Thread(target=lambda: _export_cookies_all(win, force=False), daemon=True).start()
             except Exception:
-                pass
+                logger.error("Callback _on_loaded erreur :\n%s", traceback.format_exc())
 
         def _on_shown() -> None:
-            if sys.platform == "win32":
-                try:
+            try:
+                if tab.get("closing") or tab.get("disposed"):
+                    return
+                if sys.platform == "win32":
                     from webview.platforms import winforms as wf
                     form = wf.BrowserView.instances.get(win.uid)
-                    if form is not None:
+                    if form is not None and not getattr(form, "IsDisposed", False):
                         hwnd = int(form.Handle.ToInt64())
                         tab["child_hwnd"] = hwnd
                         tab["form"] = form
@@ -2036,20 +2184,25 @@ def run_browser_worker(argv: list[str]) -> int:
                             from System import Action  # type: ignore
 
                             def _reparent() -> None:
-                                is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
-                                tab["reparented"] = _win32_reparent_window(
-                                    hwnd, opts["parent_hwnd"], state["width"], state["height"], visible=is_vis
-                                )
-                                _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
-                                _win32_set_visible(hwnd, is_vis)
-                                _apply_tab_visibility()
+                                try:
+                                    if tab.get("closing") or tab.get("disposed") or getattr(form, "IsDisposed", False):
+                                        return
+                                    is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
+                                    tab["reparented"] = _win32_reparent_window(
+                                        hwnd, opts["parent_hwnd"], state["width"], state["height"], visible=is_vis
+                                    )
+                                    _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
+                                    _win32_set_visible(hwnd, is_vis)
+                                    _apply_tab_visibility()
+                                except Exception:
+                                    logger.error("Callback _reparent erreur :\n%s", traceback.format_exc())
 
                             form.BeginInvoke(Action(_reparent))
-                except Exception as exc:
-                    logger.debug("Reparentage tab %s échoué: %s", tab_id, exc)
-            _emit_ipc({"event": "tab_created", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"])})
-            if tab_id == str(opts.get("tab_id") or "tab_1"):
-                _emit_ipc({"event": "ready", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"]), "profile_dir": str(profile_dir)})
+                _emit_ipc({"event": "tab_created", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"])})
+                if tab_id == str(opts.get("tab_id") or "tab_1"):
+                    _emit_ipc({"event": "ready", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"]), "profile_dir": str(profile_dir)})
+            except Exception:
+                logger.error("Callback _on_shown erreur :\n%s", traceback.format_exc())
 
         win.events.response_received += _on_response
         win.events.loaded += _on_loaded
@@ -2121,6 +2274,11 @@ def run_browser_worker(argv: list[str]) -> int:
 
                     def _sync_vis(t_ref: dict[str, Any] = t, act: bool = is_act) -> None:
                         try:
+                            if t_ref.get("closing") or t_ref.get("disposed"):
+                                return
+                            f_ref = t_ref.get("form")
+                            if f_ref is not None and getattr(f_ref, "IsDisposed", False):
+                                return
                             if t_ref.get("child_hwnd"):
                                 _win32_set_visible(int(t_ref["child_hwnd"]), act)
                             wv = t_ref.get("wv_ctrl")
@@ -2142,7 +2300,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                         except Exception:
                                             pass
                         except Exception:
-                            pass
+                            logger.error("Callback _sync_vis erreur :\n%s", traceback.format_exc())
 
                     if not getattr(form, "IsDisposed", False):
                         form.BeginInvoke(Action(_sync_vis))
@@ -2188,50 +2346,109 @@ def run_browser_worker(argv: list[str]) -> int:
                     _apply_tab_visibility()
                 elif action == "close_tab":
                     with tabs_lock:
-                        rem = tabs.pop(tid, None)
-                        if rem:
-                            uid_to_tab_id.pop(rem["window"].uid, None)
-                    if rem:
-                        if sys.platform == "win32" and rem.get("form") is not None:
-                            rem_form = rem["form"]
-                            rem_wv = rem.get("wv_ctrl")
-                            rem_uid = rem["window"].uid
-                            if state.get("ubol_form") is rem_form:
-                                state["ubol_form"] = None
-                            try:
-                                from System import Action  # type: ignore
-                                from webview.platforms import winforms as wf
+                        rem = tabs.get(tid)
+                        if rem is None or rem.get("closing"):
+                            continue
+                        rem["closing"] = True
+                        tabs.pop(tid, None)
+                        rem_uid = rem["window"].uid
+                        uid_to_tab_id.pop(rem_uid, None)
+                        fallback_tab_id = next(iter(tabs.keys()), "")
 
-                                def _dispose_tab() -> None:
-                                    try:
-                                        if rem_wv is not None and not getattr(rem_wv, "IsDisposed", False):
-                                            rem_wv.Dispose()
-                                    except Exception as exc_d:
-                                        logger.debug("Dispose WebView2 tab %s: %s", tid, _format_hresult(exc_d))
-                                    try:
-                                        wf.BrowserView.instances.pop(rem_uid, None)
-                                    except Exception:
-                                        pass
-                                    try:
-                                        if not getattr(rem_form, "IsDisposed", False):
-                                            rem_form.Close()
-                                            rem_form.Dispose()
-                                    except Exception as exc_c:
-                                        logger.debug("Close/Dispose form tab %s: %s", tid, _format_hresult(exc_c))
+                    # Purger la file FIFO de toute entrée appartenant à l'onglet fermé
+                    try:
+                        state["init_queue"] = [
+                            item for item in state["init_queue"]
+                            if getattr(getattr(item[0], "pywebview_window", None), "uid", "") != rem_uid
+                        ]
+                        if state.get("init_current_uid") == rem_uid:
+                            state["init_current_uid"] = ""
+                            state["init_in_progress"] = False
+                            if fallback_tab_id:
+                                fb_t = tabs.get(fallback_tab_id)
+                                _schedule_drain(fb_t.get("form") if fb_t else None)
+                    except Exception:
+                        logger.error("Purge init_queue(%s) erreur :\n%s", tid, traceback.format_exc())
 
-                                if not getattr(rem_form, "IsDisposed", False):
-                                    rem_form.BeginInvoke(Action(_dispose_tab))
-                            except Exception as exc_cl:
-                                logger.warning("Fermeture tab %s erreur : %s", tid, _format_hresult(exc_cl))
+                    # Basculer active_tab_id et rendre le nouvel onglet visible AVANT de détruire l'ancien
+                    if state["active_tab_id"] == tid and fallback_tab_id:
+                        state["active_tab_id"] = fallback_tab_id
+                        _apply_tab_visibility()
+
+                    if sys.platform == "win32" and rem.get("form") is not None:
+                        rem_form = rem["form"]
+                        rem_wv = rem.get("wv_ctrl")
+                        rem_ec = rem.get("ec")
+                        rem_handlers = list(rem.get("handlers") or [])
+                        rem["handlers"] = []
+                        if state.get("ubol_form") is rem_form:
+                            state["ubol_form"] = None
+                        try:
+                            from System import Action  # type: ignore
+                            from webview.platforms import winforms as wf
+
+                            def _dispose_tab() -> None:
+                                rem["disposed"] = True
                                 try:
-                                    rem["window"].destroy()
+                                    _win32_set_visible(int(rem.get("child_hwnd") or 0), False)
                                 except Exception:
                                     pass
-                        else:
+                                # 1) Désabonner tous les handlers WebView2 / Frame / EdgeChrome
+                                for target_obj, ev_name, handler_fn in rem_handlers:
+                                    try:
+                                        ev_obj = getattr(target_obj, ev_name, None)
+                                        if ev_obj is not None:
+                                            ev_obj -= handler_fn
+                                    except Exception:
+                                        pass
+                                if rem_wv is not None and rem_ec is not None:
+                                    for ev_name, attr_name in (
+                                        ("CoreWebView2InitializationCompleted", "on_webview_ready"),
+                                        ("NavigationStarting", "on_navigation_start"),
+                                        ("NavigationCompleted", "on_navigation_completed"),
+                                        ("WebMessageReceived", "on_script_notify"),
+                                    ):
+                                        try:
+                                            fn = getattr(rem_ec, attr_name, None)
+                                            ev_obj = getattr(rem_wv, ev_name, None)
+                                            if fn is not None and ev_obj is not None:
+                                                ev_obj -= fn
+                                        except Exception:
+                                            pass
+                                # 2) Libérer proprement WebView2 puis fermer le Form WinForms
+                                #    (BrowserForm.on_close patché retire rem_uid sans KeyError)
+                                try:
+                                    if rem_wv is not None and not getattr(rem_wv, "IsDisposed", False):
+                                        rem_wv.Dispose()
+                                except Exception as exc_d:
+                                    logger.debug("Dispose WebView2 tab %s: %s", tid, _format_hresult(exc_d))
+                                try:
+                                    if not getattr(rem_form, "IsDisposed", False):
+                                        rem_form.Close()
+                                except Exception as exc_c:
+                                    logger.debug("Close form tab %s: %s", tid, _format_hresult(exc_c))
+                                try:
+                                    if not getattr(rem_form, "IsDisposed", False):
+                                        rem_form.Dispose()
+                                except Exception:
+                                    pass
+                                # 3) Filet de sécurité APRES Close() uniquement
+                                wf.BrowserView.instances.pop(rem_uid, None)
+
+                            if not getattr(rem_form, "IsDisposed", False):
+                                rem_form.BeginInvoke(Action(_dispose_tab))
+                        except Exception:
+                            logger.error("Fermeture tab %s erreur :\n%s", tid, traceback.format_exc())
                             try:
                                 rem["window"].destroy()
                             except Exception:
                                 pass
+                    else:
+                        rem["disposed"] = True
+                        try:
+                            rem["window"].destroy()
+                        except Exception:
+                            pass
                 elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
                     tab["tracker"].reset_for_page(target)
@@ -2243,7 +2460,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["tracker"].reset_for_page("")
                     tab["blocked_count"] = 0
                     tab["window"].load_html(build_home_html(private=tab["private"]))
-                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": "Nouvel onglet — Navigateur NetDrop"})
+                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": "Onglet privé" if tab["private"] else "Nouvel onglet"})
                 elif action == "back" and tab:
                     tab["window"].evaluate_js("history.back()")
                 elif action == "forward" and tab:
@@ -3354,10 +3571,10 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         return tid
 
     def switch_tab(self, tab_id: str) -> None:
-        if tab_id not in self._tabs:
+        t = self._tabs.get(tab_id)
+        if t is None or t.get("closing"):
             return
         self._active_tab_id = tab_id
-        t = self._tabs[tab_id]
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
         if t.get("private"):
@@ -3370,20 +3587,28 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
 
     def close_tab(self, tab_id: str) -> None:
-        if tab_id not in self._tabs:
+        t = self._tabs.get(tab_id)
+        if t is None or t.get("closing"):
             return
-        t = self._tabs.pop(tab_id)
+        t["closing"] = True
+        was_private = bool(t.get("private"))
+        was_active = (self._active_tab_id == tab_id)
         if t.get("url"):
-            self._closed_tabs.append({"url": t["url"], "title": t["title"], "private": t["private"]})
+            self._closed_tabs.append({"url": t["url"], "title": t["title"], "private": was_private})
+        self._tabs.pop(tab_id, None)
         if tab_id in self._tab_order:
             self._tab_order.remove(tab_id)
-        self._send_to_proc(self._priv_proc if t.get("private") else self._proc, {"cmd": "close_tab", "tab_id": tab_id})
+
+        # Créer le Nouvel onglet / basculer sur l'onglet restant AVANT de détruire l'ancien (0 écran noir)
         if not self._tab_order:
             self.new_tab("", bypass_debounce=True)
-        elif self._active_tab_id == tab_id:
+        elif was_active:
             self.switch_tab(self._tab_order[-1])
         else:
             self._render_tab_strip()
+
+        target_proc = self._priv_proc if was_private else self._proc
+        self.after(0, lambda p=target_proc, x=tab_id: self._send_to_proc(p, {"cmd": "close_tab", "tab_id": x}))
         try:
             self.entry_url.configure(state="normal")
         except Exception:

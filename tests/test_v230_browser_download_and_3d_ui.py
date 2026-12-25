@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.2 :
+"""Tests obligatoires NetDrop v2.6.3 :
 1. Navigateur intégré WebView2 réel avec iframe cross-origin (2 ports locaux distincts
    simulant anime-sama.tv + ansembed.net) :
    - Le bouton flottant #netdrop-inapp-float-btn NE DÉPASSE PAS à droite (rect.right <= innerWidth, width <= 180)
@@ -11,7 +11,7 @@
    - Position & largeur de entry_url et btn_new_tab (+) figées lors des transitions
      HLS ON/OFF, AdBlock ON/42/OFF, Téléchargements 0/5, titre 60 car., chargement True/False.
 3. Icônes vectorielles colorées (dégradé, halo, rotation) + relief Glass 3D PC & Mobile
-   + vérification Android NetDropBrowserPlugin.java & version 2.6.2.
+   + vérification Android NetDropBrowserPlugin.java & version 2.6.3.
 """
 
 from __future__ import annotations
@@ -311,8 +311,8 @@ def test_2_zero_pixel_layout_shift_and_dialog_open() -> None:
 
 
 def test_3_3d_icons_glass_css_and_version() -> None:
-    print("[Test 3] Icônes colorées dégradé/halo/rotation, Glass 3D PC/Android & v2.6.2...")
-    assert app.APP_VERSION == "2.6.2"
+    print("[Test 3] Icônes colorées dégradé/halo/rotation, Glass 3D PC/Android & v2.6.3...")
+    assert app.APP_VERSION == "2.6.3"
     i_grad = ui_icons.get_pil_icon("download", 24, "#60A5FA", color_end="#2563EB", glow=True)
     i_rot = ui_icons.get_pil_icon("refresh", 24, "#60A5FA", color_end="#2563EB", rotation_deg=72)
     assert i_grad.size == (24, 24) and i_grad.getbbox() is not None
@@ -324,16 +324,16 @@ def test_3_3d_icons_glass_css_and_version() -> None:
     assert "linear-gradient(180deg, #131D31 0%, #0B1120 100%)" in css
     assert "linear-gradient(180deg, #60A5FA 0%, #3B82F6 45%, #2563EB 100%)" in css
     assert "pulseGlow" in css and "iconBounce" in css
-    assert "ndGradBlue" in html and "v2.6.2" in html
+    assert "ndGradBlue" in html and "v2.6.3" in html
     assert "max-width:180px" in java and "#10B981" in java and "#052e16" not in java
-    print("  OK -> Icônes 3D/dégradé/rotation, CSS Glass 3D Android, NetDropBrowserPlugin & v2.6.2 OK")
+    print("  OK -> Icônes 3D/dégradé/rotation, CSS Glass 3D Android, NetDropBrowserPlugin & v2.6.3 OK")
 
 
 def main() -> None:
     test_3_3d_icons_glass_css_and_version()
     test_2_zero_pixel_layout_shift_and_dialog_open()
     test_1_webview2_cross_origin_buttons_and_bounds()
-    print("\nALL V2.6.2 BROWSER DOWNLOAD, ZERO-SHIFT & GLASS 3D TESTS PASSED!")
+    print("\nALL V2.6.3 BROWSER DOWNLOAD, ZERO-SHIFT & GLASS 3D TESTS PASSED!")
 
 
 if __name__ == "__main__":
