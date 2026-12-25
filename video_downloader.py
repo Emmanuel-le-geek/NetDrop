@@ -342,36 +342,227 @@ def _fetch_text_url(url: str, headers: dict[str, str], timeout: float = 20.0) ->
     return final_url, raw.decode("utf-8", errors="replace")
 
 
-def _build_hls_qualities(variants: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    options: list[dict[str, Any]] = [
-        {
-            "id": "best",
-            "label": "Meilleure qualité (HLS multi-connexions)",
+def _probe_hls_size_and_resolution(
+    segments: list[dict[str, Any]],
+    headers: Optional[dict[str, Any]],
+    total_duration: float,
+    probe_resolution: bool = True,
+    timeout: float = 2.0,
+) -> tuple[int, int]:
+    """Estime la taille totale (HEAD / 2–3 segments .ts, budget ~2,5 s) et la hauteur vidéo réelle via ffprobe."""
+    if not segments:
+        return 0, 0
+    eff_headers = _build_request_headers(headers)
+    sample_indices: list[int] = [0]
+    if len(segments) >= 2:
+        sample_indices.append(1)
+    if len(segments) >= 4:
+        mid = len(segments) // 2
+        if mid not in sample_indices:
+            sample_indices.append(mid)
+
+    deadline = time.monotonic() + 2.8
+    probed_bytes = 0
+    probed_dur = 0.0
+    probed_count = 0
+    seg0_bytes = b""
+
+    session: Any = None
+    try:
+        import requests
+        session = requests.Session()
+        session.headers.update(eff_headers)
+    except Exception:
+        session = None
+
+    def _head_len(seg_url: str, req_hdrs: dict[str, str]) -> int:
+        if session is not None:
+            r = session.head(seg_url, headers=req_hdrs, timeout=(1.5, timeout), allow_redirects=True)
+            if r.status_code < 400:
+                return int(r.headers.get("Content-Length") or 0)
+            return 0
+        req = urllib.request.Request(seg_url, headers=req_hdrs, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return int(r.headers.get("Content-Length") or 0)
+
+    def _get_bytes(seg_url: str, req_hdrs: dict[str, str], max_read: int = 8 * 1024 * 1024) -> tuple[int, bytes]:
+        if session is not None:
+            with session.get(seg_url, headers=req_hdrs, stream=True, timeout=(1.5, timeout)) as r:
+                r.raise_for_status()
+                clen = int(r.headers.get("Content-Length") or 0)
+                if clen > 0 and max_read <= 0:
+                    return clen, b""
+                buf = bytearray()
+                for chunk in r.iter_content(chunk_size=128 * 1024):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) >= max_read or time.monotonic() > deadline:
+                        break
+                eff_len = clen if clen > len(buf) else len(buf)
+                return eff_len, bytes(buf)
+        req = urllib.request.Request(seg_url, headers=req_hdrs, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            clen = int(r.headers.get("Content-Length") or 0)
+            data = r.read(max_read)
+            eff_len = clen if clen > len(data) else len(data)
+            return eff_len, data
+
+    try:
+        for idx in sample_indices:
+            if time.monotonic() > deadline:
+                break
+            seg = segments[idx]
+            seg_url = str(seg.get("url") or "")
+            if not seg_url:
+                continue
+            hdrs = dict(eff_headers)
+            br = seg.get("byte_range")
+            if br is not None:
+                hdrs["Range"] = f"bytes={br[0]}-{br[1]}"
+            seg_len = 0
+            got_data = b""
+            need_bytes_for_probe = probe_resolution and idx == 0 and not seg.get("key")
+            if not need_bytes_for_probe:
+                try:
+                    seg_len = _head_len(seg_url, hdrs)
+                except Exception:
+                    seg_len = 0
+            if seg_len <= 0 or need_bytes_for_probe:
+                try:
+                    cap = 4 * 1024 * 1024 if need_bytes_for_probe else 2 * 1024 * 1024
+                    seg_len, got_data = _get_bytes(seg_url, hdrs, max_read=cap)
+                except Exception:
+                    seg_len = 0
+            if seg_len > 0:
+                probed_bytes += seg_len
+                probed_dur += float(seg.get("duration") or 0.0)
+                probed_count += 1
+            if idx == 0 and got_data:
+                seg0_bytes = got_data
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    est_bytes = 0
+    if probed_count > 0 and probed_bytes > 0:
+        if total_duration > 0.0 and probed_dur > 0.0:
+            est_bytes = int(round((probed_bytes / probed_dur) * total_duration))
+        else:
+            est_bytes = int(round((probed_bytes / probed_count) * len(segments)))
+
+    detected_height = 0
+    if probe_resolution and seg0_bytes:
+        ffprobe = find_ffprobe()
+        if ffprobe:
+            tmp_ts = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".ts", delete=False) as tf:
+                    tf.write(seg0_bytes)
+                    tmp_ts = Path(tf.name)
+                proc = subprocess.run(
+                    [
+                        ffprobe,
+                        "-v", "error",
+                        "-select_streams", "v:0",
+                        "-show_entries", "stream=height",
+                        "-of", "json",
+                        str(tmp_ts),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    **_win_subprocess_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    pdata = json.loads(proc.stdout)
+                    streams = pdata.get("streams") or []
+                    if streams and isinstance(streams[0], dict):
+                        detected_height = int(streams[0].get("height") or 0)
+            except Exception as exc:
+                logger.debug("ffprobe hauteur segment HLS échoué : %s", exc)
+            finally:
+                if tmp_ts is not None:
+                    try:
+                        tmp_ts.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    return max(0, est_bytes), max(0, detected_height)
+
+
+def _build_hls_qualities(
+    variants: list[dict[str, Any]],
+    total_duration: float = 0.0,
+    fallback_est_bytes: int = 0,
+    detected_height: int = 0,
+) -> list[dict[str, Any]]:
+    options: list[dict[str, Any]] = []
+    if variants:
+        # Dédupliquer par hauteur (garder le plus haut bitrate par résolution), tri décroissant
+        best_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        for v in variants:
+            h = int(v.get("height") or 0)
+            bw = int(v.get("avg_bandwidth") or v.get("bandwidth") or 0)
+            key = (h, 0) if h > 0 else (0, bw)
+            prev = best_by_key.get(key)
+            if prev is None or int(prev.get("avg_bandwidth") or prev.get("bandwidth") or 0) < bw:
+                best_by_key[key] = v
+        sorted_variants = sorted(
+            best_by_key.values(),
+            key=lambda x: (int(x.get("height") or 0), int(x.get("avg_bandwidth") or x.get("bandwidth") or 0)),
+            reverse=True,
+        )
+        for idx, v in enumerate(sorted_variants):
+            h = int(v.get("height") or 0)
+            eff_bw = int(v.get("avg_bandwidth") or v.get("bandwidth") or 0)
+            if eff_bw > 0 and total_duration > 0.0:
+                v_est = int(round((eff_bw / 8.0) * total_duration))
+            elif idx == 0 and fallback_est_bytes > 0:
+                v_est = int(fallback_est_bytes)
+            else:
+                v_est = 0
+            label = f"{h}p MP4 (HLS)" if h > 0 else f"{max(1, eff_bw // 1000)} kbps MP4 (HLS)"
+            options.append({
+                "id": f"{h}p" if h > 0 else "best",
+                "label": label,
+                "format_spec": f"hls:{h}" if h > 0 else "best",
+                "is_audio": False,
+                "ext": "mp4",
+                "max_height": h if h > 0 else None,
+                "variant_url": str(v.get("url") or ""),
+                "estimated_size": v_est,
+                "is_estimated": v_est > 0,
+            })
+    else:
+        if detected_height > 0:
+            label = f"{detected_height}p (HLS multi-connexions)"
+            qid = f"{detected_height}p"
+        else:
+            label = "Meilleure qualité (HLS multi-connexions)"
+            qid = "best"
+        options.append({
+            "id": qid,
+            "label": label,
             "format_spec": "best",
             "is_audio": False,
             "ext": "mp4",
-        }
-    ]
-    seen_heights: set[int] = set()
-    for v in sorted(variants, key=lambda x: (int(x.get("height") or 0), int(x.get("bandwidth") or 0)), reverse=True):
-        h = int(v.get("height") or 0)
-        if h > 0 and h not in seen_heights:
-            seen_heights.add(h)
-            options.append({
-                "id": f"{h}p",
-                "label": f"{h}p MP4 (HLS multi-connexions)",
-                "format_spec": f"hls:{h}",
-                "is_audio": False,
-                "ext": "mp4",
-                "max_height": h,
-                "variant_url": str(v.get("url") or ""),
-            })
+            "estimated_size": int(fallback_est_bytes or 0),
+            "is_estimated": int(fallback_est_bytes or 0) > 0,
+        })
+
+    audio_est = int(round((320_000 / 8.0) * total_duration)) if total_duration > 0.0 else 0
     options.append({
         "id": "mp3",
         "label": "Audio MP3 (320 kbps)",
         "format_spec": "bestaudio/best",
         "is_audio": True,
         "ext": "mp3",
+        "estimated_size": audio_est,
+        "is_estimated": audio_est > 0,
     })
     return options
 
@@ -383,6 +574,7 @@ def _fetch_and_parse_hls(
     timeout: float = 20.0,
     _depth: int = 0,
     _variants_acc: Optional[list[dict[str, Any]]] = None,
+    _selected_variant: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Télécharge et parse une playlist HLS (.m3u8 master ou media)."""
     if _depth > 3:
@@ -405,7 +597,10 @@ def _fetch_and_parse_hls(
             ln = lines[i]
             if ln.startswith("#EXT-X-STREAM-INF:"):
                 attrs = _parse_hls_attributes(ln.split(":", 1)[1])
-                bw = int(attrs.get("BANDWIDTH") or attrs.get("AVERAGE-BANDWIDTH") or 0)
+                bw = int(attrs.get("BANDWIDTH") or 0)
+                avg_bw = int(attrs.get("AVERAGE-BANDWIDTH") or 0)
+                if bw <= 0 and avg_bw > 0:
+                    bw = avg_bw
                 res = attrs.get("RESOLUTION") or ""
                 w, h = 0, 0
                 if "x" in res.lower():
@@ -423,6 +618,7 @@ def _fetch_and_parse_hls(
                     variants.append({
                         "url": v_url,
                         "bandwidth": bw,
+                        "avg_bandwidth": avg_bw,
                         "width": w,
                         "height": h,
                         "label": f"{h}p" if h > 0 else f"{max(1, bw // 1000)}k",
@@ -437,7 +633,7 @@ def _fetch_and_parse_hls(
             fitting = [v for v in variants if int(v.get("height") or 0) <= int(max_height)]
             if fitting:
                 candidates = fitting
-        candidates.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
+        candidates.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("avg_bandwidth") or v.get("bandwidth") or 0)), reverse=True)
         chosen = candidates[0]
         return _fetch_and_parse_hls(
             chosen["url"],
@@ -446,6 +642,7 @@ def _fetch_and_parse_hls(
             timeout=timeout,
             _depth=_depth + 1,
             _variants_acc=variants,
+            _selected_variant=chosen,
         )
 
     # Playlist Media -> extraire segments, clés AES-128 éventuelles et init map fMP4
@@ -534,6 +731,7 @@ def _fetch_and_parse_hls(
         "ok": True,
         "playlist_url": final_url,
         "variants": list(_variants_acc or []),
+        "selected_variant": dict(_selected_variant) if _selected_variant else None,
         "segments": segments,
         "total_duration": total_duration,
         "init_map_url": init_map_url,
@@ -1836,6 +2034,7 @@ def analyze_url(
     cookies_file: str = "",
     http_headers: Optional[dict[str, Any]] = None,
     title_hint: str = "",
+    master_url: str = "",
 ) -> dict[str, Any]:
     """Analyse une URL vidéo (HLS .m3u8 natif, yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
@@ -1846,10 +2045,16 @@ def analyze_url(
             "error": "Veuillez saisir une URL valide commençant par http:// ou https://",
         }
 
-    # Si flux HLS (.m3u8), analyser directement pour activer le téléchargeur 6–8 connexions
-    if is_hls_url(clean_url):
-        hls = _fetch_and_parse_hls(clean_url, headers=http_headers)
-        if hls.get("ok"):
+    # Si flux HLS (.m3u8), analyser directement (master prioritaire) avec estimation réelle de taille & qualités
+    if is_hls_url(clean_url) or (master_url and is_hls_url(master_url)):
+        hls = None
+        if master_url and is_hls_url(master_url):
+            cand_m = _fetch_and_parse_hls(master_url, headers=http_headers)
+            if cand_m.get("ok"):
+                hls = cand_m
+        if hls is None and is_hls_url(clean_url):
+            hls = _fetch_and_parse_hls(clean_url, headers=http_headers)
+        if hls and hls.get("ok"):
             hint_clean = re.sub(r"^\(\d+\)\s*", "", str(title_hint or "").strip()).strip()
             if hint_clean and not _is_generic_media_title(hint_clean):
                 resolved_title = sanitize_filename(Path(hint_clean).stem if hint_clean.lower().endswith((".mp4", ".m3u8")) else hint_clean)
@@ -1861,22 +2066,53 @@ def analyze_url(
                     resolved_title = ""
                 else:
                     resolved_title = sanitize_filename(base_name)
-            dur = float(hls.get("total_duration") or 0.0) or None
+            total_dur = float(hls.get("total_duration") or 0.0)
+            dur = total_dur if total_dur > 0.0 else None
+            variants = list(hls.get("variants") or [])
+            sel_var = hls.get("selected_variant") or {}
+            detected_height = int(sel_var.get("height") or 0)
+
+            # Méthode 1 : BANDWIDTH / AVERAGE-BANDWIDTH du master.m3u8 * durée
+            eff_bw = int(sel_var.get("avg_bandwidth") or sel_var.get("bandwidth") or 0)
+            est_bytes = int(round((eff_bw / 8.0) * total_dur)) if (eff_bw > 0 and total_dur > 0.0) else 0
+
+            # Méthode 2 (fallback rapide) : HEAD ou 2–3 premiers segments .ts + hauteur ffprobe
+            if est_bytes <= 0 or (not variants and detected_height == 0):
+                probe_size, probe_h = _probe_hls_size_and_resolution(
+                    list(hls.get("segments") or []),
+                    hls.get("headers"),
+                    total_dur,
+                    probe_resolution=(detected_height == 0),
+                )
+                if est_bytes <= 0 and probe_size > 0:
+                    est_bytes = probe_size
+                if detected_height == 0 and probe_h > 0:
+                    detected_height = probe_h
+
+            qualities = _build_hls_qualities(
+                variants,
+                total_duration=total_dur,
+                fallback_est_bytes=est_bytes,
+                detected_height=detected_height,
+            )
+            primary_size = int((qualities[0].get("estimated_size") if qualities else 0) or est_bytes or 0)
             return {
                 "ok": True,
                 "mode": "hls",
-                "url": clean_url,
+                "url": master_url if (master_url and is_hls_url(master_url) and variants) else clean_url,
                 "title": resolved_title,
                 "duration": dur,
                 "duration_str": format_duration(dur),
                 "uploader": "",
-                "filesize": 0,
+                "filesize": primary_size,
+                "filesize_is_estimate": primary_size > 0,
                 "direct_filename": "",
                 "supports_range": True,
-                "qualities": _build_hls_qualities(list(hls.get("variants") or [])),
+                "qualities": qualities,
                 "hls_info": {
                     "playlist_url": hls["playlist_url"],
                     "segment_count": len(hls["segments"]),
+                    "detected_height": detected_height,
                     "headers": _sanitize_http_headers(http_headers),
                 },
                 "error": "",
@@ -4845,6 +5081,8 @@ class BrowserBridgeServer:
                 referer = str(payload.get("referer") or "").strip()
                 user_agent = str(payload.get("user_agent") or "").strip()
                 page_url = str(payload.get("page_url") or "").strip()
+                master_url = str(payload.get("master_url") or "").strip()
+                media_url = str(payload.get("media_url") or "").strip()
                 raw_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
                 http_headers = _sanitize_http_headers(raw_headers)
                 if referer and "Referer" not in http_headers:
@@ -4859,6 +5097,8 @@ class BrowserBridgeServer:
                         "source": source,
                         "referer": referer or http_headers.get("Referer", ""),
                         "page_url": page_url,
+                        "master_url": master_url,
+                        "media_url": media_url,
                         "http_headers": http_headers,
                     })
                 except Exception as exc:

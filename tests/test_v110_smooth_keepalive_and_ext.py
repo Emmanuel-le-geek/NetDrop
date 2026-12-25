@@ -133,7 +133,9 @@ def test_monotonic_hls_keepalive_ema_and_ui() -> None:
             res_blank = vd.analyze_url(m3u8_url)
             assert res_blank["ok"] and res_blank["title"] == "", f"Attendu titre vide pour index-v1-a1.m3u8, reçu {res_blank['title']!r}"
 
-            # 2) Téléchargement complet avec Keep-Alive
+            # 2) Téléchargement complet avec Keep-Alive (remettre les compteurs à zéro après l'analyse)
+            stats["tcp_accepts"] = 0
+            stats["ts_requests"] = 0
             events: list[dict] = []
             dest = work / "out"
             dest.mkdir()
@@ -227,7 +229,7 @@ def test_monotonic_hls_keepalive_ema_and_ui() -> None:
                 assert ui.browser_bridge.running is True, "Le pont 47895 s'est arrêté à la fermeture de la fenêtre !"
                 with urllib.request.urlopen(f"http://127.0.0.1:{ui.browser_bridge.bound_port}/status", timeout=3) as resp:
                     assert resp.status == 200
-                    assert json.loads(resp.read().decode("utf-8"))["version"] == "1.10.1"
+                    assert json.loads(resp.read().decode("utf-8"))["version"] == "1.10.2"
             finally:
                 ui.shutdown()
 
@@ -243,7 +245,7 @@ def test_monotonic_hls_keepalive_ema_and_ui() -> None:
 def test_extension_resilience_and_f5() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.10.1"
+    assert manifest["version"] == "1.10.2"
     bg = (ext_dir / "background.js").read_text(encoding="utf-8")
     assert "attempt < 3" in bg and "5000" in bg and "400" in bg
     cs = (ext_dir / "content.js").read_text(encoding="utf-8")

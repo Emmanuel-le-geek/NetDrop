@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.10.1"
+APP_VERSION = "1.10.2"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -3098,6 +3098,7 @@ class NetDropApp(_BaseWindow):
         initial_title: str = "",
         analysis: Optional[dict[str, Any]] = None,
         http_headers: Optional[dict[str, str]] = None,
+        master_url: str = "",
     ) -> DownloadInfoDialog:
         qualities = list((analysis or {}).get("qualities") or default_quality_options())
         default_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
@@ -3176,6 +3177,7 @@ class NetDropApp(_BaseWindow):
                     cookies_file=ck_file,
                     http_headers=eff_headers or None,
                     title_hint=initial_title,
+                    master_url=master_url,
                 )
                 self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
 
@@ -5106,6 +5108,7 @@ class NetDropApp(_BaseWindow):
             title = str(event.get("title") or "").strip()
             source = str(event.get("source") or "browser_ext").strip().lower()
             http_headers = dict(event.get("http_headers") or {})
+            master_url = str(event.get("master_url") or "").strip()
             if not url:
                 return
             is_browser_source = source in ("browser_ext", "popup", "context_menu")
@@ -5116,6 +5119,7 @@ class NetDropApp(_BaseWindow):
                     initial_title=title,
                     analysis=None,
                     http_headers=http_headers,
+                    master_url=master_url,
                 )
             else:
                 self._show_window()

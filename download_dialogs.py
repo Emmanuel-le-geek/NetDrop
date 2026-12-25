@@ -161,6 +161,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._http_headers = dict(initial_http_headers or {})
         self._title = initial_title or ""
         self._filesize = int(initial_filesize or 0)
+        self._filesize_is_estimate = False
         self._on_start = on_start
         self._on_queue = on_queue
         self._on_cancel = on_cancel
@@ -406,6 +407,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         else:
             self.lbl_analysis_status.configure(text="")
 
+    @staticmethod
+    def _format_display_size(size: int, is_est: bool) -> str:
+        if size <= 0:
+            return "Inconnue"
+        txt = format_bytes_fr(size)
+        return f"~ {txt}" if is_est else txt
+
     def apply_analysis(self, res: dict[str, Any]) -> None:
         if not self.winfo_exists():
             return
@@ -419,6 +427,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         if incoming_title and (not _is_generic_title(incoming_title) or _is_generic_title(self._title)):
             self._title = incoming_title
         self._filesize = int(res.get("filesize") or 0)
+        self._filesize_is_estimate = bool(res.get("filesize_is_estimate"))
         if self._mode == "direct":
             self._direct_info = {
                 "ok": True,
@@ -436,6 +445,10 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             labels = [q["label"] for q in qualities]
             self.menu_quality.configure(values=labels)
             self.var_quality.set(labels[0])
+            q0_size = int(qualities[0].get("estimated_size") or 0)
+            if q0_size > 0:
+                self._filesize = q0_size
+                self._filesize_is_estimate = bool(qualities[0].get("is_estimated", True))
 
         dur_str = str(res.get("duration_str") or "—")
         uploader = str(res.get("uploader") or "")
@@ -446,7 +459,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             info_parts.append("Direct multi-connexions" if res.get("supports_range") else "Direct HTTP")
         self.lbl_analysis_status.configure(text="  •  ".join(info_parts), text_color=GREEN)
 
-        self.lbl_filesize.configure(text=format_bytes_fr(self._filesize) if self._filesize > 0 else "Inconnue")
+        self.lbl_filesize.configure(text=self._format_display_size(self._filesize, self._filesize_is_estimate))
 
         if not self._user_edited_path:
             ext = self._qualities[0].get("ext", "mp4") if self._qualities else "mp4"
@@ -471,6 +484,11 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         q = self._quality_map.get(label)
         if not q:
             return
+        if "estimated_size" in q:
+            q_size = int(q.get("estimated_size") or 0)
+            self._filesize = q_size
+            self._filesize_is_estimate = bool(q.get("is_estimated", q_size > 0))
+            self.lbl_filesize.configure(text=self._format_display_size(self._filesize, self._filesize_is_estimate))
         is_audio = bool(q.get("is_audio"))
         ext = str(q.get("ext") or "mp4").lstrip(".")
         current_path = self.entry_save_as.get().strip()

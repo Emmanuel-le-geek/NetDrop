@@ -90,13 +90,30 @@ function detectStreamKind(url, contentType = "") {
 function scoreMediaStream(url, kind) {
   const low = String(url || "").toLowerCase();
   if (kind === "hls" || /\.m3u8(?:[?#]|$)/i.test(low)) {
+    if (/\/(?:master|playlist)\.m3u8/i.test(low)) return 105;
     if (/\/(?:index[^/?#]*|chunklist[^/?#]*)\.m3u8/i.test(low)) return 100;
-    if (/\/(?:master|playlist)\.m3u8/i.test(low)) return 95;
     return 90;
   }
   if (kind === "dash" || /\.mpd(?:[?#]|$)/i.test(low)) return 85;
   if (kind === "direct") return 70;
   return 0;
+}
+
+function getHlsPairForTab(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return { master: null, media: null };
+  const list = tabMediaStreams.get(tabId);
+  if (!list || !list.length) return { master: null, media: null };
+  let master = null;
+  let media = null;
+  for (const item of list) {
+    if (!item || item.kind !== "hls") continue;
+    if (/\/(?:master|playlist)\.m3u8/i.test(String(item.url || ""))) {
+      if (!master || item.timestamp >= master.timestamp) master = item;
+    } else {
+      if (!media || item.timestamp >= media.timestamp) media = item;
+    }
+  }
+  return { master, media };
 }
 
 function isCandidateMediaUrl(url) {
@@ -348,6 +365,8 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
     if (extraMeta.referer) payload.referer = String(extraMeta.referer).trim();
     if (extraMeta.user_agent) payload.user_agent = String(extraMeta.user_agent).trim();
     if (extraMeta.page_url) payload.page_url = String(extraMeta.page_url).trim();
+    if (extraMeta.master_url) payload.master_url = String(extraMeta.master_url).trim();
+    if (extraMeta.media_url) payload.media_url = String(extraMeta.media_url).trim();
     if (extraMeta.headers && typeof extraMeta.headers === "object") {
       payload.headers = extraMeta.headers;
     }
@@ -430,23 +449,28 @@ async function resolveEnqueueTarget(message, sender) {
   const rawUrl = String(message.url || "").trim();
   const isKnownPlatform = isKnownVideoPlatformUrl(tabUrl) || isKnownVideoPlatformUrl(rawUrl);
   const bestStream = !isKnownPlatform ? getBestStreamForTab(tabId) : null;
+  const hlsPair = !isKnownPlatform ? getHlsPairForTab(tabId) : { master: null, media: null };
   const bestTitle = cleanPageTitle(tabTitle) || cleanPageTitle(message.title) || tabTitle || message.title || "";
 
   if (bestStream && bestStream.url) {
-    const referer = bestStream.referer || message.referer || tabUrl || "";
-    const userAgent = bestStream.userAgent || "";
-    const headers = { ...(bestStream.headers || {}) };
+    const primaryStream = hlsPair.master || bestStream;
+    const referer = primaryStream.referer || bestStream.referer || message.referer || tabUrl || "";
+    const userAgent = primaryStream.userAgent || bestStream.userAgent || "";
+    const headers = { ...(bestStream.headers || {}), ...(primaryStream.headers || {}) };
     if (referer && !headers.Referer) headers.Referer = referer;
     if (userAgent && !headers["User-Agent"]) headers["User-Agent"] = userAgent;
+    const meta = {
+      referer,
+      user_agent: userAgent,
+      page_url: tabUrl || rawUrl,
+      headers,
+    };
+    if (hlsPair.master && hlsPair.master.url) meta.master_url = hlsPair.master.url;
+    if (hlsPair.media && hlsPair.media.url) meta.media_url = hlsPair.media.url;
     return {
-      url: bestStream.url,
+      url: primaryStream.url,
       title: bestTitle,
-      meta: {
-        referer,
-        user_agent: userAgent,
-        page_url: tabUrl || rawUrl,
-        headers,
-      },
+      meta,
     };
   }
 
