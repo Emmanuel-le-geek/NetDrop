@@ -14,11 +14,11 @@
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-text">
           <div class="brand-title">NetDrop</div>
-          <div class="brand-sub" id="lbl-version">v1.9.0 • P2P WebRTC</div>
+          <div class="brand-sub" id="lbl-version">P2P WebRTC</div>
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.9.0 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v1.9.1 • MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -129,21 +129,29 @@
             <option value="mp3">Audio MP3 (320 kbps)</option>
           </select>
 
-          <label class="field-label" for="select-dl-pc">PC distant (pour YouTube, TikTok, Instagram…)</label>
-          <select id="select-dl-pc" class="select-input">
-            <option value="">Aucun PC en ligne</option>
+          <label class="field-label" for="select-dl-mode">Mode de téléchargement</label>
+          <select id="select-dl-mode" class="select-input">
+            <option value="phone" selected>Directement sur ce téléphone (sans PC)</option>
+            <option value="pc">Envoyer la tâche à un PC NetDrop</option>
           </select>
 
-          <label class="checkbox-row" for="chk-dl-sendback">
-            <input type="checkbox" id="chk-dl-sendback" checked />
-            <span>Me renvoyer la vidéo sur mon téléphone</span>
-          </label>
+          <div id="dl-pc-options" class="hidden">
+            <label class="field-label" for="select-dl-pc">PC distant cible</label>
+            <select id="select-dl-pc" class="select-input">
+              <option value="">Aucun PC en ligne</option>
+            </select>
 
-          <button class="btn btn-green btn-block" id="btn-dl-start" type="button">
+            <label class="checkbox-row" for="chk-dl-sendback">
+              <input type="checkbox" id="chk-dl-sendback" checked />
+              <span>Me renvoyer la vidéo sur mon téléphone</span>
+            </label>
+          </div>
+
+          <button class="btn btn-green btn-block" id="btn-dl-start" type="button" style="margin-top:12px;">
             ⬇ Télécharger
           </button>
           <div class="dl-mode-hint" id="dl-mode-hint">
-            Lien direct (.mp4, .mp3, .pdf…) → enregistré ici dans Downloads/NetDrop. Plateforme vidéo → téléchargé par votre PC NetDrop en ligne.
+            Téléchargement autonome sur votre téléphone (YouTube, Facebook, TikTok, Instagram, X et liens directs) enregistré dans Downloads/NetDrop.
           </div>
         </div>
 

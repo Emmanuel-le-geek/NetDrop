@@ -66,7 +66,11 @@ YTDLP_WIN_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/y
 YTDLP_MAC_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
 
 YOUTUBE_COOKIE_BROWSERS = ("chrome", "edge", "brave", "firefox")
-YOUTUBE_ALT_PLAYER_CLIENTS = ["android", "ios", "mweb", "web"]
+YOUTUBE_PLAYER_CLIENT_PROFILES: list[list[str]] = [
+    ["default", "web_embedded", "-tv_downgraded"],
+    ["web_safari", "web_embedded", "-tv_downgraded"],
+    ["android_vr"],
+]
 PROGRESS_EMIT_INTERVAL = 0.18
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -134,6 +138,22 @@ class _SharedRateLimiter:
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
 
+def is_youtube_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(host in low for host in ("youtube.com", "youtu.be", "music.youtube.com", "m.youtube.com"))
+
+
+def is_youtube_reload_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "the page needs to be reloaded",
+            "page needs to be reloaded",
+        )
+    )
+
+
 def is_youtube_bot_error(err: str) -> bool:
     low = (err or "").lower()
     return any(
@@ -147,6 +167,10 @@ def is_youtube_bot_error(err: str) -> bool:
             "not a bot",
         )
     )
+
+
+def is_youtube_retryable_error(err: str) -> bool:
+    return is_youtube_bot_error(err) or is_youtube_reload_error(err)
 
 
 def is_cookie_db_locked_error(err: str) -> bool:
@@ -175,11 +199,17 @@ def format_ytdlp_error(err: str, cookies_mode: str = "none") -> str:
             f"Fermez {browser_label} quelques secondes puis réessayez, "
             "ou utilisez un fichier cookies.txt dans le menu « Cookies YouTube »."
         )
+    if is_youtube_reload_error(raw):
+        return (
+            "YouTube a demandé le rechargement de la page malgré tous les clients de secours. "
+            "Cliquez sur « Mettre à jour yt-dlp » ou sélectionnez votre navigateur "
+            "(ou importez cookies.txt) dans le menu « Cookies YouTube »."
+        )
     if is_youtube_bot_error(raw):
         return (
-            "YouTube demande une vérification anti-bot. "
-            "Choisissez votre navigateur (Chrome, Edge, Brave ou Firefox) ou importez "
-            "un fichier cookies.txt dans le menu « Cookies YouTube » de l'onglet Télécharger."
+            "YouTube demande une vérification anti-bot malgré tous les clients de secours. "
+            "Cliquez sur « Mettre à jour yt-dlp » ou choisissez votre navigateur "
+            "(Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies YouTube »."
         )
     return raw
 
@@ -189,14 +219,16 @@ def _apply_cookies_to_ydl_opts(
     cookies_mode: str = "none",
     cookies_file: str = "",
     alt_clients: bool = False,
+    player_clients: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     mode = (cookies_mode or "none").strip().lower()
     if mode in YOUTUBE_COOKIE_BROWSERS:
         opts["cookiesfrombrowser"] = (mode,)
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         opts["cookiefile"] = str(cookies_file)
-    if alt_clients:
-        opts["extractor_args"] = {"youtube": {"player_client": list(YOUTUBE_ALT_PLAYER_CLIENTS)}}
+    chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
+    if chosen_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": chosen_clients}}
     return opts
 
 
@@ -205,14 +237,16 @@ def _apply_cookies_to_cli_cmd(
     cookies_mode: str = "none",
     cookies_file: str = "",
     alt_clients: bool = False,
+    player_clients: Optional[list[str]] = None,
 ) -> list[str]:
     mode = (cookies_mode or "none").strip().lower()
     if mode in YOUTUBE_COOKIE_BROWSERS:
         cmd.extend(["--cookies-from-browser", mode])
     elif mode == "file" and cookies_file and Path(cookies_file).is_file():
         cmd.extend(["--cookies", str(cookies_file)])
-    if alt_clients:
-        clients_csv = ",".join(YOUTUBE_ALT_PLAYER_CLIENTS)
+    chosen_clients = list(player_clients) if player_clients else (list(YOUTUBE_PLAYER_CLIENT_PROFILES[1]) if alt_clients else None)
+    if chosen_clients:
+        clients_csv = ",".join(chosen_clients)
         cmd.extend(["--extractor-args", f"youtube:player_client={clients_csv}"])
     return cmd
 
@@ -786,6 +820,7 @@ def _extract_ytdlp_info(
     cookies_mode: str = "none",
     cookies_file: str = "",
     alt_clients: bool = False,
+    player_clients: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Extrait les métadonnées vidéo via le binaire yt-dlp mis à jour ou la lib embarquée."""
     ext_bin = find_external_ytdlp()
@@ -797,7 +832,9 @@ def _extract_ytdlp_info(
             "--no-warnings",
             "--socket-timeout", "20",
         ]
-        _apply_cookies_to_cli_cmd(cmd, cookies_mode, cookies_file, alt_clients=alt_clients)
+        _apply_cookies_to_cli_cmd(
+            cmd, cookies_mode, cookies_file, alt_clients=alt_clients, player_clients=player_clients
+        )
         cmd.append(url)
         proc = subprocess.run(
             cmd,
@@ -820,7 +857,9 @@ def _extract_ytdlp_info(
         "socket_timeout": 20,
         "skip_download": True,
     }
-    _apply_cookies_to_ydl_opts(opts, cookies_mode, cookies_file, alt_clients=alt_clients)
+    _apply_cookies_to_ydl_opts(
+        opts, cookies_mode, cookies_file, alt_clients=alt_clients, player_clients=player_clients
+    )
     with _suppress_windows_console_popups():
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -873,14 +912,36 @@ def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") ->
     ytdlp_error = ""
     eff_mode = (cookies_mode or "none").strip().lower()
     try:
-        try:
-            info = _extract_ytdlp_info(clean_url, cookies_mode=eff_mode, cookies_file=cookies_file, alt_clients=False)
-        except Exception as first_exc:
-            if eff_mode == "none" and is_youtube_bot_error(str(first_exc)):
-                logger.info("YouTube anti-bot détecté lors de l'analyse, nouvel essai avec player_client alternatifs...")
-                info = _extract_ytdlp_info(clean_url, cookies_mode="none", cookies_file="", alt_clients=True)
-            else:
-                raise first_exc
+        profiles: list[Optional[list[str]]] = (
+            list(YOUTUBE_PLAYER_CLIENT_PROFILES)
+            if is_youtube_url(clean_url)
+            else [None]
+        )
+        info = None
+        last_exc: Optional[Exception] = None
+        for idx, profile in enumerate(profiles):
+            try:
+                info = _extract_ytdlp_info(
+                    clean_url,
+                    cookies_mode=eff_mode,
+                    cookies_file=cookies_file,
+                    player_clients=profile,
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
+                    logger.info(
+                        "YouTube fallback analyse (%s -> %s) suite à : %s",
+                        profile,
+                        profiles[idx + 1],
+                        exc,
+                    )
+                    continue
+                raise exc
+        if info is None:
+            raise last_exc or RuntimeError("Impossible d'analyser la vidéo.")
         extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
         formats = info.get("formats") or []
 
@@ -1429,7 +1490,7 @@ class DownloadManager:
                 return str(dest_dir / f"{stem}.%(ext)s")
             return str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_attempt(alt_clients: bool) -> Path:
+        def _run_attempt(player_clients: Optional[list[str]]) -> Path:
             last_emit = 0.0
             last_downloaded = 0
             captured_files: list[Path] = []
@@ -1559,7 +1620,9 @@ class DownloadManager:
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 ydl_opts["ratelimit"] = cur_rate
-            _apply_cookies_to_ydl_opts(ydl_opts, cookies_mode, cookies_file, alt_clients=alt_clients)
+            _apply_cookies_to_ydl_opts(
+                ydl_opts, cookies_mode, cookies_file, player_clients=player_clients
+            )
             if ffmpeg_path:
                 ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
             if is_audio:
@@ -1592,15 +1655,27 @@ class DownloadManager:
                 raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
             return final_candidate
 
-        try:
-            return _run_attempt(alt_clients=False)
-        except (_DownloadCancelled, _DownloadPaused):
-            raise
-        except Exception as exc:
-            if (cookies_mode or "none").strip().lower() == "none" and is_youtube_bot_error(str(exc)):
-                logger.info("YouTube anti-bot détecté au téléchargement, nouvel essai avec player_client alternatifs...")
-                return _run_attempt(alt_clients=True)
-            raise
+        profiles: list[Optional[list[str]]] = (
+            list(YOUTUBE_PLAYER_CLIENT_PROFILES) if is_youtube_url(url) else [None]
+        )
+        last_exc: Optional[Exception] = None
+        for idx, profile in enumerate(profiles):
+            try:
+                return _run_attempt(player_clients=profile)
+            except (_DownloadCancelled, _DownloadPaused):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
+                    logger.info(
+                        "YouTube fallback téléchargement (%s -> %s) suite à : %s",
+                        profile,
+                        profiles[idx + 1],
+                        exc,
+                    )
+                    continue
+                raise
+        raise last_exc or RuntimeError("Échec du téléchargement YouTube.")
 
     def _download_with_external_ytdlp(
         self,
@@ -1628,7 +1703,7 @@ class DownloadManager:
         else:
             outtmpl = str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _run_cli(alt_clients: bool) -> Path:
+        def _run_cli(player_clients: Optional[list[str]]) -> Path:
             cmd: list[str] = [
                 str(ext_bin),
                 "--newline",
@@ -1645,7 +1720,9 @@ class DownloadManager:
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 cmd.extend(["--limit-rate", str(cur_rate)])
-            _apply_cookies_to_cli_cmd(cmd, cookies_mode, cookies_file, alt_clients=alt_clients)
+            _apply_cookies_to_cli_cmd(
+                cmd, cookies_mode, cookies_file, player_clients=player_clients
+            )
             if ffmpeg_path:
                 cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
             if is_audio:
@@ -1771,14 +1848,21 @@ class DownloadManager:
                 return max(new_files, key=lambda x: x.stat().st_mtime)
             raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
 
-        try:
-            return _run_cli(alt_clients=False)
-        except (_DownloadCancelled, _DownloadPaused):
-            raise
-        except Exception as exc:
-            if (cookies_mode or "none").strip().lower() == "none" and is_youtube_bot_error(str(exc)):
-                return _run_cli(alt_clients=True)
-            raise
+        profiles: list[Optional[list[str]]] = (
+            list(YOUTUBE_PLAYER_CLIENT_PROFILES) if is_youtube_url(url) else [None]
+        )
+        last_exc: Optional[Exception] = None
+        for idx, profile in enumerate(profiles):
+            try:
+                return _run_cli(player_clients=profile)
+            except (_DownloadCancelled, _DownloadPaused):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(profiles) and is_youtube_retryable_error(str(exc)):
+                    continue
+                raise
+        raise last_exc or RuntimeError("Échec du téléchargement YouTube.")
 
     def _resolve_ytdlp_final_path(
         self,

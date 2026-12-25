@@ -21,6 +21,12 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.yausername.ffmpeg.FFmpeg;
+import com.yausername.youtubedl_android.YoutubeDL;
+import com.yausername.youtubedl_android.YoutubeDLException;
+import com.yausername.youtubedl_android.YoutubeDLRequest;
+import kotlin.Unit;
+import kotlin.jvm.functions.Function3;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -78,6 +84,8 @@ public class NetDropStoragePlugin extends Plugin {
     private final Map<String, AtomicBoolean> directDownloadCancels = new ConcurrentHashMap<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
+    private final Object ytDlLock = new Object();
+    private volatile boolean ytDlInitialized = false;
     private static final String IDENTITY_FILENAME = "netdrop_identity.json";
     private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+", Pattern.CASE_INSENSITIVE);
     private static volatile String pendingSharedUrl = null;
@@ -206,7 +214,280 @@ public class NetDropStoragePlugin extends Plugin {
         if (flag != null) {
             flag.set(true);
         }
+        try {
+            YoutubeDL.getInstance().destroyProcessById(downloadId);
+        } catch (Exception ignored) {
+        }
         call.resolve(new JSObject().put("ok", true));
+    }
+
+    @PluginMethod
+    public void cancelPlatformDownload(PluginCall call) {
+        cancelDirectDownload(call);
+    }
+
+    private void ensureYoutubeDlInit() throws YoutubeDLException {
+        if (ytDlInitialized) {
+            return;
+        }
+        synchronized (ytDlLock) {
+            if (ytDlInitialized) {
+                return;
+            }
+            YoutubeDL.getInstance().init(getContext());
+            try {
+                FFmpeg.getInstance().init(getContext());
+            } catch (Exception ignored) {
+            }
+            ytDlInitialized = true;
+        }
+    }
+
+    private static boolean isYoutubeUrlString(String url) {
+        String low = url != null ? url.toLowerCase() : "";
+        return low.contains("youtube.com") || low.contains("youtu.be") || low.contains("music.youtube.com");
+    }
+
+    private static boolean isYoutubeRetryableErr(String err) {
+        String low = err != null ? err.toLowerCase() : "";
+        return low.contains("the page needs to be reloaded")
+            || low.contains("page needs to be reloaded")
+            || low.contains("sign in to confirm you're not a bot")
+            || low.contains("sign in to confirm you\u2019re not a bot")
+            || low.contains("not a bot");
+    }
+
+    private static String guessMimeFromName(String fileName) {
+        String low = fileName != null ? fileName.toLowerCase() : "";
+        if (low.endsWith(".mp3")) return "audio/mpeg";
+        if (low.endsWith(".m4a")) return "audio/mp4";
+        if (low.endsWith(".webm")) return "video/webm";
+        if (low.endsWith(".mov")) return "video/quicktime";
+        if (low.endsWith(".mkv")) return "video/x-matroska";
+        if (low.endsWith(".mp4")) return "video/mp4";
+        return "application/octet-stream";
+    }
+
+    private static void deleteRecursive(File target) {
+        if (target == null || !target.exists()) {
+            return;
+        }
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursive(c);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        target.delete();
+    }
+
+    @PluginMethod
+    public void downloadPlatformUrl(PluginCall call) {
+        String urlStr = call.getString("url", "");
+        String quality = call.getString("quality", "best");
+        String downloadId = call.getString("downloadId", UUID.randomUUID().toString());
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            call.reject("URL manquante.");
+            return;
+        }
+        final String cleanUrl = urlStr.trim();
+        final String effQuality = quality != null ? quality.trim().toLowerCase() : "best";
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        directDownloadCancels.put(downloadId, cancelled);
+
+        downloadExecutor.execute(() -> {
+            File stagingDir = new File(getContext().getCacheDir(), "nd_ytdlp_" + sanitizeName(downloadId));
+            try {
+                JSObject initEv = new JSObject();
+                initEv.put("downloadId", downloadId);
+                initEv.put("fileName", "Initialisation du moteur vidéo…");
+                initEv.put("downloaded", 0L);
+                initEv.put("total", 0L);
+                initEv.put("pct", 2);
+                initEv.put("speedMbps", 0.0);
+                notifyListeners("directDownloadProgress", initEv);
+
+                ensureYoutubeDlInit();
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
+                if (stagingDir.exists()) {
+                    deleteRecursive(stagingDir);
+                }
+                //noinspection ResultOfMethodCallIgnored
+                stagingDir.mkdirs();
+
+                String[] ytProfiles = isYoutubeUrlString(cleanUrl)
+                    ? new String[]{
+                        "default,web_embedded,-tv_downgraded",
+                        "web_safari,web_embedded,-tv_downgraded",
+                        "android_vr"
+                    }
+                    : new String[]{""};
+
+                final long[] lastEmitRef = new long[]{0L};
+                Exception lastErr = null;
+                boolean succeeded = false;
+
+                for (int attempt = 0; attempt < ytProfiles.length; attempt++) {
+                    if (cancelled.get()) {
+                        throw new Exception("CANCELLED");
+                    }
+                    YoutubeDLRequest req = new YoutubeDLRequest(cleanUrl);
+                    req.addOption("--no-playlist");
+                    req.addOption("--no-mtime");
+                    req.addOption("-o", new File(stagingDir, "%(title).100B.%(ext)s").getAbsolutePath());
+
+                    if ("mp3".equals(effQuality)) {
+                        req.addOption("-x");
+                        req.addOption("--audio-format", "mp3");
+                        req.addOption("--audio-quality", "0");
+                    } else if ("1080p".equals(effQuality)) {
+                        req.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best");
+                        req.addOption("--merge-output-format", "mp4");
+                    } else if ("720p".equals(effQuality)) {
+                        req.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best");
+                        req.addOption("--merge-output-format", "mp4");
+                    } else if ("480p".equals(effQuality)) {
+                        req.addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best");
+                        req.addOption("--merge-output-format", "mp4");
+                    } else {
+                        req.addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best");
+                        req.addOption("--merge-output-format", "mp4");
+                    }
+
+                    if (!ytProfiles[attempt].isEmpty()) {
+                        req.addOption("--extractor-args", "youtube:player_client=" + ytProfiles[attempt]);
+                    }
+
+                    Function3<Float, Long, String, Unit> cb = (progress, etaInSeconds, line) -> {
+                        if (cancelled.get()) {
+                            return Unit.INSTANCE;
+                        }
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmitRef[0] < 200 && (progress == null || progress < 99.0f)) {
+                            return Unit.INSTANCE;
+                        }
+                        lastEmitRef[0] = now;
+                        int pct = progress != null ? Math.max(0, Math.min(100, Math.round(progress))) : 0;
+                        JSObject ev = new JSObject();
+                        ev.put("downloadId", downloadId);
+                        ev.put("pct", pct);
+                        ev.put("eta", etaInSeconds != null ? etaInSeconds : -1L);
+                        ev.put("line", line != null ? line : "");
+                        notifyListeners("directDownloadProgress", ev);
+                        return Unit.INSTANCE;
+                    };
+
+                    try {
+                        YoutubeDL.getInstance().execute(req, downloadId, cb);
+                        succeeded = true;
+                        break;
+                    } catch (Exception exc) {
+                        lastErr = exc;
+                        if (cancelled.get()) {
+                            throw new Exception("CANCELLED");
+                        }
+                        String msg = exc.getMessage() != null ? exc.getMessage() : "";
+                        if (attempt + 1 < ytProfiles.length && isYoutubeRetryableErr(msg)) {
+                            continue;
+                        }
+                        throw exc;
+                    }
+                }
+
+                if (!succeeded) {
+                    throw (lastErr != null ? lastErr : new Exception("Échec du téléchargement."));
+                }
+
+                File[] files = stagingDir.listFiles();
+                File resultFile = null;
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.isFile() && f.length() > 0 && !f.getName().endsWith(".part") && !f.getName().endsWith(".ytdl")) {
+                            if (resultFile == null || f.length() > resultFile.length()) {
+                                resultFile = f;
+                            }
+                        }
+                    }
+                }
+                if (resultFile == null) {
+                    throw new Exception("Fichier final introuvable après téléchargement.");
+                }
+
+                String finalName = sanitizeName(resultFile.getName());
+                String mimeType = guessMimeFromName(finalName);
+                String savedPath = "";
+                Uri mediaUri = null;
+                ContentResolver resolver = getContext().getContentResolver();
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    mediaUri = tryInsertMediaStore(resolver, finalName, mimeType, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+                    savedPath = "Downloads/NetDrop/" + finalName;
+                    if (mediaUri == null) {
+                        mediaUri = tryInsertMediaStore(resolver, finalName, mimeType, Environment.DIRECTORY_DOWNLOADS);
+                        savedPath = "Downloads/" + finalName;
+                    }
+                    if (mediaUri != null) {
+                        try (InputStream is = new FileInputStream(resultFile);
+                             OutputStream os = resolver.openOutputStream(mediaUri, "w")) {
+                            byte[] buf = new byte[64 * 1024];
+                            int n;
+                            while ((n = is.read(buf)) != -1) {
+                                os.write(buf, 0, n);
+                            }
+                            os.flush();
+                        }
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(mediaUri, cv, null, null);
+                    }
+                }
+
+                if (mediaUri == null) {
+                    File outDir = new File(getContext().getFilesDir(), "downloads");
+                    if (!outDir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        outDir.mkdirs();
+                    }
+                    File destFile = makeUniqueFile(outDir, finalName);
+                    try (InputStream is = new FileInputStream(resultFile);
+                         OutputStream os = new FileOutputStream(destFile)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            os.write(buf, 0, n);
+                        }
+                        os.flush();
+                    }
+                    savedPath = destFile.getAbsolutePath();
+                }
+
+                long fileSize = resultFile.length();
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("downloadId", downloadId);
+                res.put("fileName", finalName);
+                res.put("savedPath", savedPath);
+                res.put("contentUri", mediaUri != null ? mediaUri.toString() : "");
+                res.put("size", fileSize);
+                res.put("mimeType", mimeType);
+                call.resolve(res);
+            } catch (Exception exc) {
+                String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur";
+                if ("CANCELLED".equals(msg) || cancelled.get()) {
+                    call.reject("Téléchargement annulé.");
+                } else {
+                    call.reject("Échec téléchargement : " + msg, exc);
+                }
+            } finally {
+                directDownloadCancels.remove(downloadId);
+                deleteRecursive(stagingDir);
+            }
+        });
     }
 
     @PluginMethod

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NetDrop — Téléchargeur Vidéo",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Ajoute un bouton flottant « Télécharger avec NetDrop » sur les lecteurs vidéo et envoie les liens directement à NetDrop PC.",
   "icons": {
     "16": "icons/icon16.png",

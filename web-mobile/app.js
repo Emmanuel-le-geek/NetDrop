@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1.9.0";
+  var APP_VERSION = "1.9.1";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -384,6 +384,8 @@
   var inputDlUrl = document.getElementById("input-dl-url");
   var btnDlPaste = document.getElementById("btn-dl-paste");
   var selectDlQuality = document.getElementById("select-dl-quality");
+  var selectDlMode = document.getElementById("select-dl-mode");
+  var dlPcOptions = document.getElementById("dl-pc-options");
   var selectDlPc = document.getElementById("select-dl-pc");
   var chkDlSendBack = document.getElementById("chk-dl-sendback");
   var btnDlStart = document.getElementById("btn-dl-start");
@@ -1547,18 +1549,22 @@
   }
 
   function updateDlModeHint() {
-    if (!dlModeHint || !inputDlUrl) return;
-    var url = inputDlUrl.value.trim();
-    if (!url) {
-      dlModeHint.textContent = "Lien direct (.mp4, .mp3, .pdf…) → enregistré ici dans Downloads/NetDrop. Plateforme vidéo → téléchargé par votre PC NetDrop en ligne.";
+    var mode = selectDlMode ? selectDlMode.value : "phone";
+    if (dlPcOptions) {
+      dlPcOptions.classList.toggle("hidden", mode !== "pc");
+    }
+    if (!dlModeHint) return;
+    var url = inputDlUrl ? inputDlUrl.value.trim() : "";
+    if (mode === "pc") {
+      dlModeHint.textContent = selectDlPc && selectDlPc.value
+        ? "Mode PC : la tâche sera exécutée par le PC NetDrop sélectionné."
+        : "Aucun PC appairé en ligne — passez en mode « Directement sur ce téléphone ».";
       return;
     }
-    if (isDirectMediaUrl(url)) {
-      dlModeHint.textContent = "Mode détecté : Téléchargement direct sur le téléphone (Downloads/NetDrop).";
-    } else if (selectDlPc && selectDlPc.value) {
-      dlModeHint.textContent = "Mode détecté : Téléchargement à distance via yt-dlp sur le PC sélectionné.";
+    if (url && isDirectMediaUrl(url)) {
+      dlModeHint.textContent = "Mode autonome : téléchargement direct dans Downloads/NetDrop.";
     } else {
-      dlModeHint.textContent = "Ouvrez NetDrop sur un PC appairé pour télécharger depuis YouTube, TikTok, etc.";
+      dlModeHint.textContent = "Mode autonome (sans PC) : YouTube, Facebook, TikTok, Instagram, X & liens directs → Downloads/NetDrop.";
     }
   }
 
@@ -1642,11 +1648,16 @@
         if (!item) return;
         item.title = ev.fileName || item.title;
         item.pct = Number(ev.pct || 0);
-        var totalTxt = Number(ev.total || 0) > 0 ? formatBytes(ev.total) : "—";
-        item.meta =
-          item.pct + "% • " +
-          formatBytes(ev.downloaded || 0) + " / " + totalTxt + " • " +
-          Number(ev.speedMbps || 0).toFixed(2) + " Mo/s";
+        if (ev.total != null && Number(ev.total) > 0) {
+          item.meta =
+            item.pct + "% • " +
+            formatBytes(ev.downloaded || 0) + " / " + formatBytes(ev.total) + " • " +
+            Number(ev.speedMbps || 0).toFixed(2) + " Mo/s";
+        } else if (ev.line) {
+          item.meta = item.pct + "% • " + String(ev.line).slice(0, 72);
+        } else {
+          item.meta = item.pct + "%";
+        }
         renderMobileDownloads();
       });
     }
@@ -1669,32 +1680,117 @@
     }
 
     var quality = selectDlQuality ? selectDlQuality.value : "best";
+    var dlMode = selectDlMode ? selectDlMode.value : "phone";
     var sendBack = chkDlSendBack ? chkDlSendBack.checked : true;
     var dlId = "mdl-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
 
-    // (a) Fichier direct : téléchargement natif sur le téléphone dans Downloads/NetDrop
-    if (isDirectMediaUrl(url)) {
-      var nativePlugin =
-        window.Capacitor &&
-        window.Capacitor.isNativePlatform &&
-        window.Capacitor.isNativePlatform() &&
-        window.Capacitor.Plugins &&
-        window.Capacitor.Plugins.NetDropStorage;
+    var nativePlugin =
+      window.Capacitor &&
+      window.Capacitor.isNativePlatform &&
+      window.Capacitor.isNativePlatform() &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.NetDropStorage;
 
+    // (a) Mode par défaut : téléchargement autonome DIRECTEMENT sur le téléphone (sans PC)
+    if (dlMode !== "pc") {
+      if (isDirectMediaUrl(url)) {
+        mobileDownloads.set(dlId, {
+          id: dlId,
+          url: url,
+          title: url.split("/").pop().split("?")[0] || "Fichier",
+          status: "downloading",
+          pct: 0,
+          meta: "Démarrage…",
+          isDirect: true
+        });
+        renderMobileDownloads();
+
+        if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
+          if (btnDlStart) btnDlStart.disabled = true;
+          nativePlugin.downloadDirectUrl({ url: url, downloadId: dlId })
+            .then(function (res) {
+              var item = mobileDownloads.get(dlId);
+              if (item) {
+                item.title = (res && res.fileName) || item.title;
+                item.status = "completed";
+                item.pct = 100;
+                item.meta = "Enregistré dans " + ((res && res.savedPath) || "Downloads/NetDrop") + " (" + formatBytes((res && res.size) || 0) + ")";
+                renderMobileDownloads();
+              }
+              if (res && res.fileName) {
+                receivedItems.unshift({
+                  id: dlId,
+                  name: res.fileName,
+                  size: Number(res.size || 0),
+                  mimeType: res.mimeType || "application/octet-stream",
+                  senderName: "Téléchargement direct",
+                  sha256: "",
+                  savedPath: res.savedPath || "Downloads/NetDrop/" + res.fileName,
+                  contentUri: res.contentUri || "",
+                  timestamp: Date.now()
+                });
+                saveReceivedMeta(receivedItems);
+                renderReceived();
+              }
+              showToast("Enregistré dans Téléchargements/NetDrop ✓");
+            })
+            .catch(function (err) {
+              var item = mobileDownloads.get(dlId);
+              if (item) {
+                var msg = String((err && err.message) || err || "Erreur");
+                item.status = /annul/i.test(msg) ? "cancelled" : "failed";
+                item.meta = msg;
+                renderMobileDownloads();
+              }
+            })
+            .finally(function () {
+              if (btnDlStart) btnDlStart.disabled = false;
+            });
+          return;
+        }
+
+        // Repli navigateur web simple
+        var fallbackItem = mobileDownloads.get(dlId);
+        fetch(url)
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.blob();
+          })
+          .then(function (blob) {
+            var a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = fallbackItem.title;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            fallbackItem.status = "completed";
+            fallbackItem.pct = 100;
+            fallbackItem.meta = "Téléchargé (" + formatBytes(blob.size) + ")";
+            renderMobileDownloads();
+          })
+          .catch(function (err) {
+            fallbackItem.status = "failed";
+            fallbackItem.meta = String((err && err.message) || err);
+            renderMobileDownloads();
+          });
+        return;
+      }
+
+      // Plateforme vidéo (YouTube, Facebook, TikTok, Instagram, X…) via moteur natif youtubedl-android
       mobileDownloads.set(dlId, {
         id: dlId,
         url: url,
-        title: url.split("/").pop().split("?")[0] || "Fichier",
+        title: url,
         status: "downloading",
-        pct: 0,
-        meta: "Démarrage…",
+        pct: 1,
+        meta: "Démarrage du moteur vidéo Android…",
         isDirect: true
       });
       renderMobileDownloads();
 
-      if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
+      if (nativePlugin && typeof nativePlugin.downloadPlatformUrl === "function") {
         if (btnDlStart) btnDlStart.disabled = true;
-        nativePlugin.downloadDirectUrl({ url: url, downloadId: dlId })
+        nativePlugin.downloadPlatformUrl({ url: url, quality: quality, downloadId: dlId })
           .then(function (res) {
             var item = mobileDownloads.get(dlId);
             if (item) {
@@ -1709,8 +1805,8 @@
                 id: dlId,
                 name: res.fileName,
                 size: Number(res.size || 0),
-                mimeType: res.mimeType || "application/octet-stream",
-                senderName: "Téléchargement direct",
+                mimeType: res.mimeType || "video/mp4",
+                senderName: "Téléchargement mobile",
                 sha256: "",
                 savedPath: res.savedPath || "Downloads/NetDrop/" + res.fileName,
                 contentUri: res.contentUri || "",
@@ -1719,7 +1815,7 @@
               saveReceivedMeta(receivedItems);
               renderReceived();
             }
-            showToast("Enregistré dans Téléchargements/NetDrop ✓");
+            showToast("Vidéo enregistrée dans Downloads/NetDrop ✓");
           })
           .catch(function (err) {
             var item = mobileDownloads.get(dlId);
@@ -1736,37 +1832,17 @@
         return;
       }
 
-      // Repli navigateur web simple
-      var fallbackItem = mobileDownloads.get(dlId);
-      fetch(url)
-        .then(function (r) {
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.blob();
-        })
-        .then(function (blob) {
-          var a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = fallbackItem.title;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          fallbackItem.status = "completed";
-          fallbackItem.pct = 100;
-          fallbackItem.meta = "Téléchargé (" + formatBytes(blob.size) + ")";
-          renderMobileDownloads();
-        })
-        .catch(function (err) {
-          fallbackItem.status = "failed";
-          fallbackItem.meta = String((err && err.message) || err);
-          renderMobileDownloads();
-        });
+      var noNativeItem = mobileDownloads.get(dlId);
+      noNativeItem.status = "failed";
+      noNativeItem.meta = "Moteur autonome disponible dans l'APK Android (NetDrop.apk).";
+      renderMobileDownloads();
       return;
     }
 
-    // (b) Plateforme vidéo -> délégation P2P au PC NetDrop en ligne
+    // (b) Mode facultatif : délégation P2P au PC NetDrop en ligne
     var targetPcId = selectDlPc ? selectDlPc.value : "";
     if (!targetPcId) {
-      showToast("Aucun PC NetDrop en ligne. Ouvrez NetDrop sur votre PC.");
+      showToast("Aucun PC NetDrop en ligne. Passez en mode « Directement sur ce téléphone ».");
       return;
     }
 
@@ -1819,6 +1895,9 @@
   }
   if (selectDlPc) {
     selectDlPc.addEventListener("change", updateDlModeHint);
+  }
+  if (selectDlMode) {
+    selectDlMode.addEventListener("change", updateDlModeHint);
   }
   if (btnDlPaste) {
     btnDlPaste.addEventListener("click", function () {

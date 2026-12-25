@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -4857,15 +4857,16 @@ class NetDropApp(_BaseWindow):
             title = str(event.get("title") or "").strip()
             if not url:
                 return
-            self._show_window()
-            self.tabs.set("Télécharger")
-            self.entry_dl_url.delete(0, tk.END)
-            self.entry_dl_url.insert(0, url)
-            if title:
-                self.lbl_dl_title.configure(text=title, text_color=TEXT_PRIMARY)
             if self.config_data.get("show_download_popups", True):
+                # Ouvrir UNIQUEMENT la petite pop-up IDM indépendante, sans afficher la grande fenêtre principale
                 self._open_download_info_dialog(url=url, initial_title=title, analysis=None)
             else:
+                self._show_window()
+                self.tabs.set("Télécharger")
+                self.entry_dl_url.delete(0, tk.END)
+                self.entry_dl_url.insert(0, url)
+                if title:
+                    self.lbl_dl_title.configure(text=title, text_color=TEXT_PRIMARY)
                 self._dl_analyze_clicked()
             return
 

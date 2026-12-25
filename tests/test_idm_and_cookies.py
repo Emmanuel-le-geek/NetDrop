@@ -92,7 +92,10 @@ def test_youtube_cookies_and_bot_errors() -> None:
 
         opts_f = vd._apply_cookies_to_ydl_opts({}, "file", cookie_path, alt_clients=True)
         assert opts_f["cookiefile"] == cookie_path
-        assert opts_f["extractor_args"] == {"youtube": {"player_client": ["android", "ios", "mweb", "web"]}}
+        assert opts_f["extractor_args"] == {"youtube": {"player_client": ["web_safari", "web_embedded", "-tv_downgraded"]}}
+
+        opts_p = vd._apply_cookies_to_ydl_opts({}, "none", "", player_clients=["android_vr"])
+        assert opts_p["extractor_args"] == {"youtube": {"player_client": ["android_vr"]}}
 
         cmd_b = vd._apply_cookies_to_cli_cmd(["yt-dlp"], "firefox", "", alt_clients=True)
         assert "--cookies-from-browser" in cmd_b and "firefox" in cmd_b
@@ -103,12 +106,20 @@ def test_youtube_cookies_and_bot_errors() -> None:
     finally:
         Path(cookie_path).unlink(missing_ok=True)
 
-    # Test retry automatique alt_clients=True lorsque cookies_mode == "none"
-    calls: list[bool] = []
+    # Test boucle de fallback 3 profils YouTube sur "The page needs to be reloaded." + anti-bot
+    reload_msg = "ERROR: [youtube] xyz: The page needs to be reloaded."
+    assert vd.is_youtube_reload_error(reload_msg) is True
+    assert vd.is_youtube_retryable_error(reload_msg) is True
+    friendly_reload = vd.format_ytdlp_error(reload_msg, cookies_mode="none")
+    assert "Mettre à jour yt-dlp" in friendly_reload and "Cookies YouTube" in friendly_reload
 
-    def _fake_extract(url, cookies_mode="none", cookies_file="", alt_clients=False):
-        calls.append(alt_clients)
-        if not alt_clients:
+    seen_profiles: list = []
+
+    def _fake_extract(url, cookies_mode="none", cookies_file="", alt_clients=False, player_clients=None):
+        seen_profiles.append(list(player_clients) if player_clients else None)
+        if len(seen_profiles) == 1:
+            raise RuntimeError(reload_msg)
+        if len(seen_profiles) == 2:
             raise RuntimeError(bot_msg)
         return {
             "title": "Recovered Video",
@@ -121,8 +132,12 @@ def test_youtube_cookies_and_bot_errors() -> None:
         res = vd.analyze_url("https://www.youtube.com/watch?v=abc", cookies_mode="none")
     assert res["ok"] is True
     assert res["title"] == "Recovered Video"
-    assert calls == [False, True], f"Retry alt_clients attendu, vu: {calls}"
-    print("[PASS] YouTube cookies, DB lock message & alt_clients anti-bot retry OK")
+    assert seen_profiles == [
+        ["default", "web_embedded", "-tv_downgraded"],
+        ["web_safari", "web_embedded", "-tv_downgraded"],
+        ["android_vr"],
+    ], f"Séquence fallback inattendue: {seen_profiles}"
+    print("[PASS] YouTube cookies, DB lock message & 3-tier player_client fallback OK")
 
 
 def test_pause_resume_queue_segments_and_limiter() -> None:
@@ -319,9 +334,11 @@ def test_idm_dialogs_and_app_wiring() -> None:
         assert opts["open_folder"] is True
         pdlg.destroy()
 
-        # browser_enqueue ouvre bien DownloadInfoDialog quand show_download_popups=True
+        # browser_enqueue ouvre UNIQUEMENT DownloadInfoDialog (sans appeler _show_window ni changer d'onglet)
         ui.config_data["show_download_popups"] = True
-        ui._show_window = lambda: None  # type: ignore[method-assign]
+        ui.tabs.set("Envoyer")
+        show_called = []
+        ui._show_window = lambda: show_called.append(True)  # type: ignore[method-assign]
         with mock.patch.object(vd, "analyze_url", return_value={"ok": False, "error": "skip"}):
             ui._handle_engine_event({
                 "type": "browser_enqueue",
@@ -329,8 +346,11 @@ def test_idm_dialogs_and_app_wiring() -> None:
                 "title": "Vimeo Test",
                 "source": "browser_ext",
             })
+        assert show_called == [], "Ne doit PAS restaurer la grande fenêtre principale !"
+        assert ui.tabs.get() == "Envoyer", "Ne doit PAS changer l'onglet actif !"
         dlg_ref = ui._active_info_dialogs.get("https://vimeo.com/999888")
         assert dlg_ref is not None and dlg_ref.winfo_exists()
+        assert str(dlg_ref.transient() or "") == "", "La pop-up doit être indépendante (transient=None)"
         dlg_ref.destroy()
 
         print("[PASS] Pop-ups IDM (Info + Progression 3 onglets + Canvas + Limiteur + Cookies UI) OK")

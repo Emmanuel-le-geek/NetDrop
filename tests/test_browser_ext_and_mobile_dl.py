@@ -30,7 +30,7 @@ def test_browser_bridge_server() -> None:
     except ValueError:
         pass
 
-    bridge = vd.BrowserBridgeServer(app_version="1.9.0", on_enqueue=events.append, host="127.0.0.1", port=0)
+    bridge = vd.BrowserBridgeServer(app_version="1.9.1", on_enqueue=events.append, host="127.0.0.1", port=0)
     assert bridge.start() is True
     try:
         base = f"http://127.0.0.1:{bridge.bound_port}"
@@ -40,7 +40,7 @@ def test_browser_bridge_server() -> None:
             assert resp.status == 200
             assert resp.headers.get("Access-Control-Allow-Origin") == "*"
             data = json.loads(resp.read().decode("utf-8"))
-            assert data == {"ok": True, "app": "netdrop", "version": "1.9.0"}
+            assert data == {"ok": True, "app": "netdrop", "version": "1.9.1"}
 
         # OPTIONS preflight CORS
         req_opt = urllib.request.Request(f"{base}/enqueue", method="OPTIONS")
@@ -94,7 +94,7 @@ def test_extension_manifest_and_js_syntax() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "1.9.0"
+    assert manifest["version"] == "1.9.1"
     for perm in ("activeTab", "tabs", "contextMenus", "storage"):
         assert perm in manifest["permissions"], f"Permission manquante: {perm}"
     assert "http://127.0.0.1:47895/*" in manifest["host_permissions"]
@@ -184,20 +184,42 @@ def test_android_share_intent_and_mobile_download_wiring() -> None:
     manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
     assert "android.intent.action.SEND" in manifest
     assert 'android:mimeType="text/plain"' in manifest
+    assert 'android:extractNativeLibs="true"' in manifest
+
+    gradle = (ROOT / "android/app/build.gradle").read_text(encoding="utf-8")
+    assert "io.github.junkfood02.youtubedl-android:library:0.18.1" in gradle
+    assert "io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1" in gradle
+    assert "useLegacyPackaging = true" in gradle
+    assert "'arm64-v8a'" in gradle and "'armeabi-v7a'" in gradle
+
+    vars_gradle = (ROOT / "android/variables.gradle").read_text(encoding="utf-8")
+    assert "minSdkVersion = 24" in vars_gradle
 
     main_java = (ROOT / "android/app/src/main/java/com/netdrop/app/MainActivity.java").read_text(encoding="utf-8")
     assert "onNewIntent" in main_java
     assert "handleSharedIntentText" in main_java
 
     plugin_java = (ROOT / "android/app/src/main/java/com/netdrop/app/NetDropStoragePlugin.java").read_text(encoding="utf-8")
-    for sym in ("getPendingSharedUrl", "sharedUrlReceived", "readClipboard", "downloadDirectUrl", "cancelDirectDownload"):
+    for sym in (
+        "getPendingSharedUrl",
+        "sharedUrlReceived",
+        "readClipboard",
+        "downloadDirectUrl",
+        "cancelDirectDownload",
+        "downloadPlatformUrl",
+        "cancelPlatformDownload",
+    ):
         assert sym in plugin_java, f"Manquant dans NetDropStoragePlugin.java: {sym}"
 
     index_html = (ROOT / "web-mobile/index.html").read_text(encoding="utf-8")
     assert 'data-tab="tab-download"' in index_html
     assert 'id="input-dl-url"' in index_html
+    assert 'id="select-dl-mode"' in index_html
+    assert 'value="phone" selected' in index_html
     assert 'id="chk-dl-sendback"' in index_html
     assert 'id="select-dl-quality"' in index_html
+    # Vérifier le fix du chevauchement de l'en-tête mobile
+    assert 'id="lbl-version">P2P WebRTC<' in index_html
 
     print("[PASS] Android ACTION_SEND Share Intent, native direct download & mobile tab-download verified")
 

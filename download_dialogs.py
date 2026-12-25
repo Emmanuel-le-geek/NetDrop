@@ -150,10 +150,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._user_edited_path = False
 
         try:
+            # Dissocier de la fenêtre principale pour ne pas la faire surgir depuis le System Tray
+            self.transient(None)  # type: ignore[arg-type]
+            self.deiconify()
             self.attributes("-topmost", True)
             self.lift()
             self.focus_force()
-            self.after(200, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+            self.after(350, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
         except Exception:
             pass
 
@@ -584,6 +587,16 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.geometry("670x510")
         self.minsize(580, 340)
         self.configure(fg_color=BG_DARK)
+
+        try:
+            self.transient(None)  # type: ignore[arg-type]
+            self.deiconify()
+            self.attributes("-topmost", True)
+            self.lift()
+            self.focus_force()
+            self.after(350, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+        except Exception:
+            pass
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
