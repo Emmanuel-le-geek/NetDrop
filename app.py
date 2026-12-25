@@ -75,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.9.8"
+APP_VERSION = "1.9.9"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -3048,11 +3048,13 @@ class NetDropApp(_BaseWindow):
         url: str,
         initial_title: str = "",
         analysis: Optional[dict[str, Any]] = None,
+        http_headers: Optional[dict[str, str]] = None,
     ) -> DownloadInfoDialog:
         qualities = list((analysis or {}).get("qualities") or default_quality_options())
         default_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
         mode = str((analysis or {}).get("mode") or "ytdlp")
         fsize = int((analysis or {}).get("filesize") or 0)
+        eff_headers = dict(http_headers or {})
         direct_info = None
         if analysis and mode == "direct":
             direct_info = {
@@ -3075,6 +3077,7 @@ class NetDropApp(_BaseWindow):
                 custom_filename=payload.get("custom_filename", ""),
                 category=payload.get("category", "Autres"),
                 description=payload.get("description", ""),
+                http_headers=payload.get("http_headers") or eff_headers,
             )
             self._open_progress_dialog(did, payload["url"], payload.get("custom_filename") or payload["title"])
 
@@ -3089,6 +3092,7 @@ class NetDropApp(_BaseWindow):
                 custom_filename=payload.get("custom_filename", ""),
                 category=payload.get("category", "Autres"),
                 description=payload.get("description", ""),
+                http_headers=payload.get("http_headers") or eff_headers,
             )
 
         dlg = DownloadInfoDialog(
@@ -3102,6 +3106,7 @@ class NetDropApp(_BaseWindow):
             initial_filesize=fsize,
             initial_mode=mode,
             initial_direct_info=direct_info,
+            initial_http_headers=eff_headers,
             on_start=_on_start_payload,
             on_queue=_on_queue_payload,
             on_add_category=self._dl_add_category,
@@ -3116,7 +3121,12 @@ class NetDropApp(_BaseWindow):
             ck_file = str(self.config_data.get("yt_cookies_file") or "")
 
             def _bg_analyze() -> None:
-                res = analyze_url(url, cookies_mode=ck_mode, cookies_file=ck_file)
+                res = analyze_url(
+                    url,
+                    cookies_mode=ck_mode,
+                    cookies_file=ck_file,
+                    http_headers=eff_headers or None,
+                )
                 self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
 
             threading.Thread(target=_bg_analyze, name="NetDropAnalyzePopup", daemon=True).start()
@@ -5045,12 +5055,18 @@ class NetDropApp(_BaseWindow):
             url = str(event.get("url") or "").strip()
             title = str(event.get("title") or "").strip()
             source = str(event.get("source") or "browser_ext").strip().lower()
+            http_headers = dict(event.get("http_headers") or {})
             if not url:
                 return
             is_browser_source = source in ("browser_ext", "popup", "context_menu")
             if is_browser_source and self.config_data.get("show_download_popups", True):
                 # Ouvrir UNIQUEMENT la petite pop-up IDM indépendante, sans afficher la grande fenêtre principale
-                self._open_download_info_dialog(url=url, initial_title=title, analysis=None)
+                self._open_download_info_dialog(
+                    url=url,
+                    initial_title=title,
+                    analysis=None,
+                    http_headers=http_headers,
+                )
             else:
                 self._show_window()
                 self.tabs.set("Télécharger")

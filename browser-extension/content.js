@@ -1,6 +1,8 @@
 (function () {
   "use strict";
 
+  const FLOAT_ID = "netdrop-float-btn-root";
+
   // Nettoyage propre lors d'une réinjection ou d'un rechargement de l'extension
   if (typeof window.__NETDROP_CLEANUP__ === "function") {
     try {
@@ -10,11 +12,27 @@
     }
   }
 
+  function removeDuplicateButtons(keepNode = null) {
+    try {
+      const nodes = document.querySelectorAll(`#${FLOAT_ID}, [data-netdrop-ui="1"]`);
+      for (const node of nodes) {
+        if (keepNode && node === keepNode) continue;
+        if (node && node.parentNode) {
+          node.parentNode.removeChild(node);
+        }
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  removeDuplicateButtons(null);
+
   const MIN_WIDTH = 250;
   const MIN_HEIGHT = 140;
   const PLATFORM_RE =
     /(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$/i;
-  const DIRECT_VIDEO_RE = /\.(?:mp4|webm|mov|m4v|mkv|m3u8)(?:[?#]|$)/i;
+  const DIRECT_VIDEO_RE = /\.(?:mp4|webm|mov|m4v|mkv|m3u8|mpd)(?:[?#]|$)/i;
 
   let featureEnabled = true;
   let dismissedForUrl = new Set();
@@ -25,6 +43,10 @@
   let mainLabel = null;
   let statusResetTimer = null;
   let scanScheduled = false;
+  let claimAllowed = true;
+  let lastClaimCheckAt = 0;
+  let lastStreamCheckAt = 0;
+  let detectedStreamUrl = "";
 
   function isKnownVideoPlatform() {
     return PLATFORM_RE.test(location.hostname.replace(/^www\./i, ""));
@@ -33,6 +55,9 @@
   function resolveTargetUrl(videoEl) {
     if (isKnownVideoPlatform()) {
       return location.href;
+    }
+    if (detectedStreamUrl && /^https?:\/\//i.test(detectedStreamUrl)) {
+      return detectedStreamUrl;
     }
     if (videoEl) {
       const src = videoEl.currentSrc || videoEl.src || "";
@@ -89,9 +114,23 @@
   }
 
   function ensureButton() {
-    if (floatWrap) return floatWrap;
+    const existing = document.getElementById(FLOAT_ID);
+    if (floatWrap && existing === floatWrap) {
+      removeDuplicateButtons(floatWrap);
+      return floatWrap;
+    }
+    if (existing) {
+      removeDuplicateButtons(existing);
+      floatWrap = existing;
+      mainBtn = existing.querySelector(".netdrop-float-main");
+      mainLabel = mainBtn ? mainBtn.querySelector("span") : null;
+      return floatWrap;
+    }
+
+    removeDuplicateButtons(null);
 
     floatWrap = document.createElement("div");
+    floatWrap.id = FLOAT_ID;
     floatWrap.className = "netdrop-float-btn nd-hidden";
     floatWrap.setAttribute("data-netdrop-ui", "1");
 
@@ -123,7 +162,7 @@
       ev.preventDefault();
       ev.stopPropagation();
       dismissedForUrl.add(location.href);
-      hideButton();
+      hideButton(true);
     });
 
     floatWrap.appendChild(mainBtn);
@@ -132,9 +171,20 @@
     return floatWrap;
   }
 
-  function hideButton() {
+  function hideButton(releaseClaim = false) {
     if (floatWrap) {
       floatWrap.classList.add("nd-hidden");
+    }
+    if (releaseClaim) {
+      try {
+        if (chrome && chrome.runtime && chrome.runtime.id) {
+          chrome.runtime.sendMessage({ type: "release_float_button" }, () => {
+            void chrome.runtime.lastError;
+          });
+        }
+      } catch (_err) {
+        // ignore
+      }
     }
   }
 
@@ -150,6 +200,63 @@
     }, 2600);
   }
 
+  function refreshDetectedStream() {
+    if (isKnownVideoPlatform()) {
+      detectedStreamUrl = "";
+      return;
+    }
+    const now = Date.now();
+    if (now - lastStreamCheckAt < 1200) return;
+    lastStreamCheckAt = now;
+    try {
+      if (!chrome || !chrome.runtime || !chrome.runtime.id) return;
+      chrome.runtime.sendMessage({ type: "get_detected_stream" }, (resp) => {
+        if (chrome.runtime.lastError) return;
+        const stream = resp && resp.stream ? resp.stream : null;
+        if (stream && stream.url) {
+          detectedStreamUrl = String(stream.url);
+          if (mainBtn) {
+            const labelKind = stream.kind === "hls" ? "HLS .m3u8" : (stream.kind === "dash" ? "DASH .mpd" : "Vidéo directe");
+            mainBtn.title = `Envoyer le flux ${labelKind} détecté vers NetDrop PC`;
+          }
+        }
+      });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function requestFrameClaim(best, area) {
+    const now = Date.now();
+    if (now - lastClaimCheckAt < 1000) return;
+    lastClaimCheckAt = now;
+    try {
+      if (!chrome || !chrome.runtime || !chrome.runtime.id) {
+        claimAllowed = true;
+        return;
+      }
+      chrome.runtime.sendMessage(
+        {
+          type: "claim_float_button",
+          hasVideo: Boolean(best && best.tagName === "VIDEO"),
+          area: Math.round(area || 0),
+        },
+        (resp) => {
+          if (chrome.runtime.lastError) {
+            claimAllowed = true;
+            return;
+          }
+          claimAllowed = !(resp && resp.allow === false);
+          if (!claimAllowed) {
+            hideButton(false);
+          }
+        }
+      );
+    } catch (_err) {
+      claimAllowed = true;
+    }
+  }
+
   function sendCurrentVideo(retryCount = 0) {
     const targetUrl = resolveTargetUrl(activeVideo);
     setButtonFeedback("Envoi…", "");
@@ -163,6 +270,7 @@
         {
           type: "enqueue",
           url: targetUrl,
+          referer: location.href,
           title: document.title || "",
           source: "browser_ext",
           notifyOnFail: true,
@@ -215,22 +323,29 @@
 
   function positionButton() {
     if (!featureEnabled || dismissedForUrl.has(location.href)) {
-      hideButton();
+      hideButton(true);
       return;
     }
 
     if (location.href !== lastUrl) {
       lastUrl = location.href;
+      detectedStreamUrl = "";
     }
 
     const best = findBestVideoElement();
     activeVideo = best;
     if (!best) {
-      hideButton();
+      hideButton(true);
       return;
     }
 
     const rect = best.getBoundingClientRect();
+    requestFrameClaim(best, rect.width * rect.height);
+    if (!claimAllowed) {
+      hideButton(false);
+      return;
+    }
+
     const wrap = ensureButton();
     wrap.classList.remove("nd-hidden");
 
@@ -238,6 +353,7 @@
     const right = Math.max(8, window.innerWidth - rect.right + 10);
     wrap.style.top = `${Math.round(top)}px`;
     wrap.style.right = `${Math.round(right)}px`;
+    refreshDetectedStream();
   }
 
   function scheduleScan() {
@@ -249,7 +365,7 @@
     });
   }
 
-  // Charger le réglage utilisateur
+  // Charger le réglage utilisateur & écouter les ordres inter-frames
   try {
     chrome.storage.local.get(["showFloatingButton"], (res) => {
       if (typeof res.showFloatingButton === "boolean") {
@@ -263,6 +379,14 @@
         scheduleScan();
       }
     });
+    if (chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener((msg) => {
+        if (msg && msg.type === "hide_float_button") {
+          claimAllowed = false;
+          hideButton(false);
+        }
+      });
+    }
   } catch (_err) {
     // ignore
   }
@@ -285,6 +409,7 @@
   const pollTimer = setInterval(() => {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
+      detectedStreamUrl = "";
     }
     positionButton();
   }, 1500);
@@ -297,7 +422,7 @@
     try { window.removeEventListener("resize", scheduleScan); } catch (_e) {}
     try { window.removeEventListener("popstate", scheduleScan); } catch (_e) {}
     try { window.removeEventListener("hashchange", scheduleScan); } catch (_e) {}
-    try { if (floatWrap && floatWrap.parentNode) floatWrap.parentNode.removeChild(floatWrap); } catch (_e) {}
+    removeDuplicateButtons(null);
     floatWrap = null;
   };
 })();

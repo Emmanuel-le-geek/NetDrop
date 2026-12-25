@@ -120,6 +120,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         initial_filesize: int = 0,
         initial_mode: str = "ytdlp",
         initial_direct_info: Optional[dict[str, Any]] = None,
+        initial_http_headers: Optional[dict[str, str]] = None,
         on_start: Optional[Callable[[dict[str, Any]], None]] = None,
         on_queue: Optional[Callable[[dict[str, Any]], None]] = None,
         on_cancel: Optional[Callable[[], None]] = None,
@@ -140,6 +141,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._quality_map: dict[str, dict[str, Any]] = {q["label"]: q for q in self._qualities}
         self._mode = initial_mode
         self._direct_info = dict(initial_direct_info) if initial_direct_info else None
+        self._http_headers = dict(initial_http_headers or {})
         self._title = initial_title or ""
         self._filesize = int(initial_filesize or 0)
         self._on_start = on_start
@@ -518,6 +520,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             "title": self._title or custom_filename,
             "mode": self._mode,
             "direct_info": self._direct_info,
+            "http_headers": dict(self._http_headers),
             "total_bytes": self._filesize,
         }
 
@@ -965,6 +968,14 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 c.create_line(x0, 0, x0, h, fill=RED, width=2)
 
     def _update_segment_rows(self, segments: list[dict[str, Any]], info_color: str = CYAN) -> None:
+        desired_count = len(segments)
+        for stale_idx in list(self._seg_row_widgets.keys()):
+            if stale_idx > desired_count:
+                for w in self._seg_row_widgets.pop(stale_idx):
+                    try:
+                        w.destroy()
+                    except Exception:
+                        pass
         for idx, seg in enumerate(segments, start=1):
             done_txt = format_bytes_fr(int(seg.get("downloaded") or 0))
             info_txt = str(seg.get("status") or "Réception des données…")
@@ -1092,7 +1103,13 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         seg_info_color = CYAN
         if status == "error":
             err_msg = str(event.get("error") or "Erreur de téléchargement.")
-            short_err = "Erreur : HTTP 403" if ("403" in err_msg) else f"Erreur : {err_msg[:60]}"
+            low_err = err_msg.lower()
+            if "403" in low_err:
+                short_err = "Erreur : HTTP 403"
+            elif "drm" in low_err:
+                short_err = "Erreur : Vidéo protégée par DRM"
+            else:
+                short_err = f"Erreur : {err_msg[:60]}"
             seg_info_color = RED
             base_segs = segments or self._last_segments or [{"id": 1, "downloaded": downloaded, "total": max(1, total or downloaded)}]
             segments = [

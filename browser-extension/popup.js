@@ -58,6 +58,7 @@ btnDownloadTab.addEventListener("click", () => {
     chrome.runtime.sendMessage(
       {
         type: "enqueue",
+        tabId: tab.id,
         url: tab.url,
         title: tab.title || "",
         source: "popup",

@@ -12,6 +12,7 @@ Fonctionnalités :
 
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
 import contextlib
 import hashlib
@@ -52,6 +53,8 @@ DIRECT_BINARY_EXTENSIONS = {
 
 MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_CONNECTIONS = 8
+HLS_DEFAULT_CONNECTIONS = 6
+HLS_MAX_CONNECTIONS = 8
 PROGRESS_THROTTLE_SECONDS = 0.2
 HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 DISK_WRITE_BUFFER_SIZE = 1024 * 1024  # 1 MiB
@@ -250,6 +253,278 @@ class _SharedRateLimiter:
 def is_youtube_url(url: str) -> bool:
     low = (url or "").lower()
     return any(host in low for host in ("youtube.com", "youtu.be", "music.youtube.com", "m.youtube.com"))
+
+
+def is_hls_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    if not low.startswith(("http://", "https://")):
+        return False
+    return bool(re.search(r"\.m3u8(?:[?#]|$)", low))
+
+
+def _sanitize_http_headers(extra_headers: Optional[dict[str, Any]]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    if not isinstance(extra_headers, dict):
+        return clean
+    allowed = {"referer", "origin", "user-agent", "cookie", "accept", "accept-language"}
+    for k, v in extra_headers.items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if not ks or not vs or "\r" in ks or "\n" in ks or "\r" in vs or "\n" in vs:
+            continue
+        kl = ks.lower()
+        if kl in allowed:
+            canonical = {
+                "referer": "Referer",
+                "origin": "Origin",
+                "user-agent": "User-Agent",
+                "cookie": "Cookie",
+                "accept": "Accept",
+                "accept-language": "Accept-Language",
+            }[kl]
+            clean[canonical] = vs
+    return clean
+
+
+def _build_request_headers(extra_headers: Optional[dict[str, Any]] = None) -> dict[str, str]:
+    hdrs: dict[str, str] = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+    }
+    hdrs.update(_sanitize_http_headers(extra_headers))
+    return hdrs
+
+
+def _parse_hls_attributes(attr_str: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in re.finditer(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)', attr_str or ""):
+        key = m.group(1).upper()
+        val = m.group(3) if m.group(3) is not None else m.group(2)
+        attrs[key] = val.strip()
+    return attrs
+
+
+def _decrypt_aes128_cbc(data: bytes, key: bytes, iv: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    if not data:
+        return b""
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    plain = decryptor.update(data) + decryptor.finalize()
+    if plain:
+        pad = plain[-1]
+        if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
+            plain = plain[:-pad]
+    return plain
+
+
+def _fetch_text_url(url: str, headers: dict[str, str], timeout: float = 20.0) -> tuple[str, str]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl() or url
+        raw = resp.read(16 * 1024 * 1024)
+    return final_url, raw.decode("utf-8", errors="replace")
+
+
+def _build_hls_qualities(variants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    options: list[dict[str, Any]] = [
+        {
+            "id": "best",
+            "label": "Meilleure qualité (HLS multi-connexions)",
+            "format_spec": "best",
+            "is_audio": False,
+            "ext": "mp4",
+        }
+    ]
+    seen_heights: set[int] = set()
+    for v in sorted(variants, key=lambda x: (int(x.get("height") or 0), int(x.get("bandwidth") or 0)), reverse=True):
+        h = int(v.get("height") or 0)
+        if h > 0 and h not in seen_heights:
+            seen_heights.add(h)
+            options.append({
+                "id": f"{h}p",
+                "label": f"{h}p MP4 (HLS multi-connexions)",
+                "format_spec": f"hls:{h}",
+                "is_audio": False,
+                "ext": "mp4",
+                "max_height": h,
+                "variant_url": str(v.get("url") or ""),
+            })
+    options.append({
+        "id": "mp3",
+        "label": "Audio MP3 (320 kbps)",
+        "format_spec": "bestaudio/best",
+        "is_audio": True,
+        "ext": "mp3",
+    })
+    return options
+
+
+def _fetch_and_parse_hls(
+    url: str,
+    headers: Optional[dict[str, Any]] = None,
+    max_height: Optional[int] = None,
+    timeout: float = 20.0,
+    _depth: int = 0,
+    _variants_acc: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Télécharge et parse une playlist HLS (.m3u8 master ou media)."""
+    if _depth > 3:
+        return {"ok": False, "error": "Redirections de playlist HLS trop profondes."}
+    eff_headers = _build_request_headers(headers)
+    try:
+        final_url, text = _fetch_text_url(url, eff_headers, timeout=timeout)
+    except Exception as exc:
+        return {"ok": False, "error": f"Impossible de lire la playlist HLS : {exc}"}
+
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines or not any(ln.startswith("#EXTM3U") for ln in lines[:5]):
+        return {"ok": False, "error": "Contenu HLS (.m3u8) invalide."}
+
+    # Playlist Master -> choisir la meilleure variante et parser récursivement
+    if any(ln.startswith("#EXT-X-STREAM-INF:") for ln in lines):
+        variants: list[dict[str, Any]] = []
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("#EXT-X-STREAM-INF:"):
+                attrs = _parse_hls_attributes(ln.split(":", 1)[1])
+                bw = int(attrs.get("BANDWIDTH") or attrs.get("AVERAGE-BANDWIDTH") or 0)
+                res = attrs.get("RESOLUTION") or ""
+                w, h = 0, 0
+                if "x" in res.lower():
+                    parts = res.lower().split("x", 1)
+                    try:
+                        w = int(parts[0])
+                        h = int(parts[1])
+                    except ValueError:
+                        w, h = 0, 0
+                j = i + 1
+                while j < len(lines) and lines[j].startswith("#"):
+                    j += 1
+                if j < len(lines):
+                    v_url = urllib.parse.urljoin(final_url, lines[j])
+                    variants.append({
+                        "url": v_url,
+                        "bandwidth": bw,
+                        "width": w,
+                        "height": h,
+                        "label": f"{h}p" if h > 0 else f"{max(1, bw // 1000)}k",
+                    })
+                    i = j
+            i += 1
+        if not variants:
+            return {"ok": False, "error": "Aucune variante vidéo trouvée dans le master.m3u8."}
+
+        candidates = list(variants)
+        if max_height is not None:
+            fitting = [v for v in variants if int(v.get("height") or 0) <= int(max_height)]
+            if fitting:
+                candidates = fitting
+        candidates.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
+        chosen = candidates[0]
+        return _fetch_and_parse_hls(
+            chosen["url"],
+            headers=eff_headers,
+            max_height=max_height,
+            timeout=timeout,
+            _depth=_depth + 1,
+            _variants_acc=variants,
+        )
+
+    # Playlist Media -> extraire segments, clés AES-128 éventuelles et init map fMP4
+    media_seq = 0
+    cur_dur = 0.0
+    cur_key: Optional[dict[str, Any]] = None
+    cur_byterange: Optional[tuple[int, int]] = None
+    prev_br_end = 0
+    init_map_url = ""
+    init_map_range: Optional[tuple[int, int]] = None
+    segments: list[dict[str, Any]] = []
+    total_duration = 0.0
+
+    for ln in lines:
+        if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_seq = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                media_seq = 0
+        elif ln.startswith("#EXT-X-KEY:"):
+            attrs = _parse_hls_attributes(ln.split(":", 1)[1])
+            method = attrs.get("METHOD", "NONE").upper()
+            if method == "NONE":
+                cur_key = None
+            elif method == "AES-128" and attrs.get("URI"):
+                key_url = urllib.parse.urljoin(final_url, attrs["URI"])
+                iv_hex = attrs.get("IV") or ""
+                cur_key = {"method": method, "uri": key_url, "iv_hex": iv_hex}
+            else:
+                return {
+                    "ok": False,
+                    "unsupported_encryption": True,
+                    "error": f"Chiffrement HLS non supporté nativement ({method}).",
+                }
+        elif ln.startswith("#EXT-X-MAP:"):
+            attrs = _parse_hls_attributes(ln.split(":", 1)[1])
+            if attrs.get("URI"):
+                init_map_url = urllib.parse.urljoin(final_url, attrs["URI"])
+                br = attrs.get("BYTERANGE")
+                if br and "@" in br:
+                    try:
+                        blen, boff = br.split("@", 1)
+                        init_map_range = (int(boff), int(boff) + int(blen) - 1)
+                    except ValueError:
+                        init_map_range = None
+        elif ln.startswith("#EXT-X-BYTERANGE:"):
+            spec = ln.split(":", 1)[1].strip()
+            try:
+                if "@" in spec:
+                    blen_s, boff_s = spec.split("@", 1)
+                    blen, boff = int(blen_s), int(boff_s)
+                else:
+                    blen = int(spec)
+                    boff = prev_br_end
+                cur_byterange = (boff, boff + blen - 1)
+                prev_br_end = boff + blen
+            except ValueError:
+                cur_byterange = None
+        elif ln.startswith("#EXTINF:"):
+            val = ln.split(":", 1)[1].split(",", 1)[0].strip()
+            try:
+                cur_dur = max(0.0, float(val))
+            except ValueError:
+                cur_dur = 0.0
+        elif ln.startswith("#"):
+            continue
+        else:
+            seg_url = urllib.parse.urljoin(final_url, ln)
+            seq_num = media_seq + len(segments)
+            segments.append({
+                "index": len(segments),
+                "seq": seq_num,
+                "url": seg_url,
+                "duration": cur_dur,
+                "key": dict(cur_key) if cur_key else None,
+                "byte_range": cur_byterange,
+            })
+            total_duration += cur_dur
+            cur_dur = 0.0
+            cur_byterange = None
+
+    if not segments:
+        return {"ok": False, "error": "Aucun segment média trouvé dans la playlist HLS."}
+
+    return {
+        "ok": True,
+        "playlist_url": final_url,
+        "variants": list(_variants_acc or []),
+        "segments": segments,
+        "total_duration": total_duration,
+        "init_map_url": init_map_url,
+        "init_map_range": init_map_range,
+        "headers": eff_headers,
+    }
 
 
 def is_youtube_reload_error(err: str) -> bool:
@@ -592,6 +867,27 @@ def _apply_js_runtime_to_cli_cmd(cmd: list[str]) -> list[str]:
             else:
                 cmd.extend(["--js-runtimes", rt_name])
         cmd.extend(["--remote-components", "ejs:github"])
+    return cmd
+
+
+def _apply_http_headers_to_ydl_opts(opts: dict[str, Any], http_headers: Optional[dict[str, Any]]) -> dict[str, Any]:
+    clean = _sanitize_http_headers(http_headers)
+    if clean:
+        merged = dict(opts.get("http_headers") or {})
+        merged.update(clean)
+        opts["http_headers"] = merged
+    return opts
+
+
+def _apply_http_headers_to_cli_cmd(cmd: list[str], http_headers: Optional[dict[str, Any]]) -> list[str]:
+    clean = _sanitize_http_headers(http_headers)
+    for k, v in clean.items():
+        if k == "Referer":
+            cmd.extend(["--referer", v])
+        elif k == "User-Agent":
+            cmd.extend(["--user-agent", v])
+        else:
+            cmd.extend(["--add-header", f"{k}:{v}"])
     return cmd
 
 
@@ -1420,6 +1716,7 @@ def _extract_ytdlp_info_once(
     alt_clients: bool = False,
     player_clients: Optional[list[str]] = None,
     cookies_profile: Optional[str] = None,
+    http_headers: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Extrait les métadonnées vidéo via le binaire yt-dlp mis à jour ou la lib embarquée."""
     ext_bin = find_external_ytdlp()
@@ -1432,6 +1729,7 @@ def _extract_ytdlp_info_once(
             "--socket-timeout", "20",
         ]
         _apply_js_runtime_to_cli_cmd(cmd)
+        _apply_http_headers_to_cli_cmd(cmd, http_headers)
         _apply_cookies_to_cli_cmd(
             cmd,
             cookies_mode,
@@ -1463,6 +1761,7 @@ def _extract_ytdlp_info_once(
         "skip_download": True,
     }
     _apply_js_runtime_to_ydl_opts(opts)
+    _apply_http_headers_to_ydl_opts(opts, http_headers)
     _apply_cookies_to_ydl_opts(
         opts,
         cookies_mode,
@@ -1489,37 +1788,40 @@ def _extract_ytdlp_info(
     cookies_file: str = "",
     alt_clients: bool = False,
     player_clients: Optional[list[str]] = None,
+    http_headers: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Extrait les métadonnées vidéo avec repli par copie temporaire de la base Cookies Chromium."""
+    kwargs: dict[str, Any] = {
+        "cookies_mode": cookies_mode,
+        "cookies_file": cookies_file,
+        "alt_clients": alt_clients,
+        "player_clients": player_clients,
+    }
+    if http_headers:
+        kwargs["http_headers"] = http_headers
     try:
-        return _extract_ytdlp_info_once(
-            url,
-            cookies_mode=cookies_mode,
-            cookies_file=cookies_file,
-            alt_clients=alt_clients,
-            player_clients=player_clients,
-        )
+        return _extract_ytdlp_info_once(url, **kwargs)
     except Exception as exc:
         mode = (cookies_mode or "none").strip().lower()
         if mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
             tmp_profile = _try_copy_chromium_cookies_profile(mode)
             if tmp_profile is not None:
                 try:
-                    return _extract_ytdlp_info_once(
-                        url,
-                        cookies_mode=mode,
-                        cookies_file=cookies_file,
-                        alt_clients=alt_clients,
-                        player_clients=player_clients,
-                        cookies_profile=str(tmp_profile),
-                    )
+                    kwargs["cookies_mode"] = mode
+                    kwargs["cookies_profile"] = str(tmp_profile)
+                    return _extract_ytdlp_info_once(url, **kwargs)
                 finally:
                     shutil.rmtree(tmp_profile, ignore_errors=True)
         raise
 
 
-def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") -> dict[str, Any]:
-    """Analyse une URL vidéo (yt-dlp) ou un lien direct de fichier HTTP."""
+def analyze_url(
+    url: str,
+    cookies_mode: str = "none",
+    cookies_file: str = "",
+    http_headers: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Analyse une URL vidéo (HLS .m3u8 natif, yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
     if not clean_url or not re.match(r"^https?://", clean_url, re.IGNORECASE):
         return {
@@ -1527,6 +1829,35 @@ def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") ->
             "url": clean_url,
             "error": "Veuillez saisir une URL valide commençant par http:// ou https://",
         }
+
+    # Si flux HLS (.m3u8), analyser directement pour activer le téléchargeur 6–8 connexions
+    if is_hls_url(clean_url):
+        hls = _fetch_and_parse_hls(clean_url, headers=http_headers)
+        if hls.get("ok"):
+            parsed_path = urllib.parse.urlparse(clean_url).path
+            base_name = os.path.basename(urllib.parse.unquote(parsed_path)) or "video.mp4"
+            if base_name.lower().endswith(".m3u8"):
+                base_name = "video.mp4"
+            dur = float(hls.get("total_duration") or 0.0) or None
+            return {
+                "ok": True,
+                "mode": "hls",
+                "url": clean_url,
+                "title": base_name,
+                "duration": dur,
+                "duration_str": format_duration(dur),
+                "uploader": "",
+                "filesize": 0,
+                "direct_filename": "",
+                "supports_range": True,
+                "qualities": _build_hls_qualities(list(hls.get("variants") or [])),
+                "hls_info": {
+                    "playlist_url": hls["playlist_url"],
+                    "segment_count": len(hls["segments"]),
+                    "headers": _sanitize_http_headers(http_headers),
+                },
+                "error": "",
+            }
 
     # Si extension binaire directe évidente, sonder directement en HTTP
     if _is_likely_direct_binary(clean_url):
@@ -1567,12 +1898,14 @@ def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") ->
         last_exc: Optional[Exception] = None
         for idx, profile in enumerate(profiles):
             try:
-                info = _extract_ytdlp_info(
-                    clean_url,
-                    cookies_mode=eff_mode,
-                    cookies_file=cookies_file,
-                    player_clients=profile,
-                )
+                ext_kwargs: dict[str, Any] = {
+                    "cookies_mode": eff_mode,
+                    "cookies_file": cookies_file,
+                    "player_clients": profile,
+                }
+                if http_headers:
+                    ext_kwargs["http_headers"] = http_headers
+                info = _extract_ytdlp_info(clean_url, **ext_kwargs)
                 last_exc = None
                 break
             except Exception as exc:
@@ -1740,11 +2073,13 @@ class DownloadManager:
         category: str = "Autres",
         description: str = "",
         rate_limit_bps: int = 0,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> str:
         """Ajoute un téléchargement à la file d'attente (« Plus tard ») sans le démarrer."""
         download_id = f"dl-{uuid.uuid4().hex[:10]}"
         chosen_quality = dict(quality) if quality else default_quality_options()[0]
         display_title = (custom_filename or title or url).strip()
+        clean_headers = _sanitize_http_headers(http_headers)
         spec = {
             "url": url.strip(),
             "quality": chosen_quality,
@@ -1756,6 +2091,7 @@ class DownloadManager:
             "category": category,
             "description": description,
             "rate_limit_bps": int(rate_limit_bps or 0),
+            "http_headers": clean_headers,
         }
         with self._lock:
             self._specs[download_id] = spec
@@ -1793,12 +2129,14 @@ class DownloadManager:
         description: str = "",
         rate_limit_bps: int = 0,
         download_id: Optional[str] = None,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> str:
         did = download_id or f"dl-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
         pause_ev = threading.Event()
         chosen_quality = dict(quality) if quality else default_quality_options()[0]
         display_title = (custom_filename or title or url).strip()
+        clean_headers = _sanitize_http_headers(http_headers)
 
         with self._lock:
             self._cancel_events[did] = cancel_ev
@@ -1820,6 +2158,7 @@ class DownloadManager:
                 "category": category,
                 "description": description,
                 "rate_limit_bps": limiter.get_rate(),
+                "http_headers": clean_headers,
             }
 
         self._emit({
@@ -1854,6 +2193,7 @@ class DownloadManager:
                 cancel_ev,
                 pause_ev,
                 limiter,
+                clean_headers,
             ),
             name=f"NetDropDL-{did}",
             daemon=True,
@@ -1889,6 +2229,7 @@ class DownloadManager:
             description=spec.get("description", ""),
             rate_limit_bps=int(spec.get("rate_limit_bps") or 0),
             download_id=download_id,
+            http_headers=spec.get("http_headers"),
         )
         return True
 
@@ -1933,9 +2274,11 @@ class DownloadManager:
         cancel_ev: threading.Event,
         pause_ev: threading.Event,
         limiter: _SharedRateLimiter,
+        http_headers: Optional[dict[str, str]] = None,
     ) -> None:
         dest_path = Path(dest_dir).expanduser()
         run_started_at = time.monotonic()
+        clean_headers = _sanitize_http_headers(http_headers)
         try:
             dest_path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -1945,7 +2288,41 @@ class DownloadManager:
 
         cookies_mode, cookies_file = self.get_cookies_config()
         try:
-            if mode == "direct" or quality.get("id") == "direct" or _is_likely_direct_binary(url):
+            if (mode == "hls" or is_hls_url(url)) and not bool(quality.get("is_audio")):
+                try:
+                    saved = self._download_hls_multi(
+                        download_id=download_id,
+                        url=str(quality.get("variant_url") or url),
+                        quality=quality,
+                        dest_dir=dest_path,
+                        display_title=display_title,
+                        custom_filename=custom_filename,
+                        http_headers=clean_headers,
+                        cancel_ev=cancel_ev,
+                        pause_ev=pause_ev,
+                        limiter=limiter,
+                    )
+                except (_DownloadCancelled, _DownloadPaused):
+                    raise
+                except Exception as hls_exc:
+                    if "non supporté nativement" in str(hls_exc).lower():
+                        saved = self._download_with_ytdlp(
+                            download_id=download_id,
+                            url=url,
+                            quality=quality,
+                            dest_dir=dest_path,
+                            display_title=display_title,
+                            custom_filename=custom_filename,
+                            cookies_mode=cookies_mode,
+                            cookies_file=cookies_file,
+                            cancel_ev=cancel_ev,
+                            pause_ev=pause_ev,
+                            limiter=limiter,
+                            http_headers=clean_headers,
+                        )
+                    else:
+                        raise
+            elif mode == "direct" or quality.get("id") == "direct" or _is_likely_direct_binary(url):
                 saved = self._download_direct_http(
                     download_id=download_id,
                     url=url,
@@ -1971,6 +2348,7 @@ class DownloadManager:
                         cancel_ev=cancel_ev,
                         pause_ev=pause_ev,
                         limiter=limiter,
+                        http_headers=clean_headers,
                     )
                 except (_DownloadCancelled, _DownloadPaused):
                     raise
@@ -1999,9 +2377,28 @@ class DownloadManager:
 
             with self._lock:
                 rinfo = dict(self._route_info.pop(download_id, {}))
+                snap = dict(self._last_progress_snap.get(download_id) or {})
             elapsed_total = max(0.05, time.monotonic() - run_started_at)
             avg_speed_mbps = (final_size / (1024.0 * 1024.0)) / elapsed_total
             final_title = saved.name
+            prev_segs = list(snap.get("segments") or [])
+            if len(prev_segs) > 1:
+                done_segs = [
+                    {
+                        "id": s.get("id", idx + 1),
+                        "downloaded": int(s.get("downloaded") or 0),
+                        "total": max(1, int(s.get("downloaded") or s.get("total") or 1)),
+                        "status": "Terminé",
+                    }
+                    for idx, s in enumerate(prev_segs)
+                ]
+            else:
+                done_segs = [{
+                    "id": 1,
+                    "downloaded": final_size,
+                    "total": final_size,
+                    "status": "Terminé",
+                }]
             self._emit({
                 "type": "download_progress",
                 "download_id": download_id,
@@ -2014,12 +2411,7 @@ class DownloadManager:
                 "speed_mbps": avg_speed_mbps,
                 "eta_seconds": 0.0,
                 "can_resume": True,
-                "segments": [{
-                    "id": 1,
-                    "downloaded": final_size,
-                    "total": final_size,
-                    "status": "Terminé",
-                }],
+                "segments": done_segs,
                 "saved_path": str(saved),
                 "route_info": rinfo,
                 "error": "",
@@ -2133,6 +2525,448 @@ class DownloadManager:
                 self._specs.pop(download_id, None)
                 self._rate_limiters.pop(download_id, None)
                 self._last_progress_snap.pop(download_id, None)
+
+    # ------------------------------------------------------------------
+    # Téléchargeur HLS (.m3u8) natif multi-connexions (6–8 threads parallèles)
+    # ------------------------------------------------------------------
+
+    def _download_hls_multi(
+        self,
+        download_id: str,
+        url: str,
+        quality: dict[str, Any],
+        dest_dir: Path,
+        display_title: str,
+        custom_filename: str,
+        http_headers: Optional[dict[str, Any]],
+        cancel_ev: threading.Event,
+        pause_ev: threading.Event,
+        limiter: _SharedRateLimiter,
+    ) -> Path:
+        """Télécharge un flux HLS (.m3u8) en 6–8 connexions parallèles avec estimation réelle et remux MP4."""
+        max_h_raw = quality.get("max_height")
+        if max_h_raw is None:
+            q_id = str(quality.get("id") or "best")
+            max_h_raw = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}.get(q_id)
+        max_h = int(max_h_raw) if max_h_raw else None
+
+        playlist = _fetch_and_parse_hls(url, headers=http_headers, max_height=max_h)
+        if not playlist.get("ok"):
+            raise RuntimeError(str(playlist.get("error") or "Impossible de parser la playlist HLS."))
+
+        segments = list(playlist["segments"])
+        total_segments = len(segments)
+        total_duration = float(playlist.get("total_duration") or 0.0)
+        eff_headers = dict(playlist["headers"])
+        init_map_url = str(playlist.get("init_map_url") or "")
+        init_map_range = playlist.get("init_map_range")
+
+        route = diagnose_network_route(urllib.parse.urlparse(playlist["playlist_url"]).hostname or "www.youtube.com")
+        rec_conns = int(route.get("recommended_connections") or HLS_DEFAULT_CONNECTIONS)
+        if total_segments >= 24 and rec_conns >= 8:
+            target_workers = HLS_MAX_CONNECTIONS
+        else:
+            target_workers = HLS_DEFAULT_CONNECTIONS
+        num_workers = max(1, min(target_workers, HLS_MAX_CONNECTIONS, total_segments))
+
+        # Partition contiguë façon IDM (N. 1 .. N. 6/8)
+        slices: list[list[dict[str, Any]]] = []
+        base_q, rem = divmod(total_segments, num_workers)
+        cursor = 0
+        for w in range(num_workers):
+            sz = base_q + (1 if w < rem else 0)
+            slices.append(segments[cursor:cursor + sz])
+            cursor += sz
+
+        # Dossier de reprise déterministe pour Pause / Reprendre
+        key_hash = hashlib.sha1(f"hls|{url}|{dest_dir.resolve()}|{custom_filename or display_title}".encode("utf-8")).hexdigest()[:12]
+        resume_dir = dest_dir / f".netdrop_hls_{key_hash}"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = dest_dir / f".netdrop_yt_{download_id[:10]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        clean_base = custom_filename or display_title or "video.mp4"
+        clean_stem = Path(sanitize_filename(clean_base)).stem
+        if not clean_stem or clean_stem.lower() in ("index", "master", "playlist"):
+            clean_stem = f"video_{key_hash[:6]}"
+        clean_title = f"{clean_stem}.mp4"
+
+        # Précharger les clés AES-128 éventuelles (1 seule requête par URI unique)
+        key_cache: dict[str, bytes] = {}
+        key_lock = threading.Lock()
+
+        def _get_aes_key(key_uri: str) -> bytes:
+            with key_lock:
+                if key_uri in key_cache:
+                    return key_cache[key_uri]
+            req_k = urllib.request.Request(key_uri, headers=eff_headers, method="GET")
+            with urllib.request.urlopen(req_k, timeout=20) as resp:
+                kbytes = resp.read(64)
+            if len(kbytes) != 16:
+                raise RuntimeError(f"Clé AES-128 invalide ({len(kbytes)} octets).")
+            with key_lock:
+                key_cache[key_uri] = kbytes
+            return kbytes
+
+        # État partagé de progression par worker
+        lock = threading.Lock()
+        worker_done = [0] * num_workers
+        worker_completed_segs = [0] * num_workers
+        worker_status = ["Connexion…"] * num_workers
+        worker_inflight_frac = [0.0] * num_workers
+        completed_seg_count = 0
+        completed_seg_bytes = 0
+        completed_seg_dur = 0.0
+        downloaded_bytes = 0
+        initial_done = 0
+
+        for w, sl in enumerate(slices):
+            for seg in sl:
+                sf = resume_dir / f"seg_{seg['index']:06d}.ts"
+                if sf.is_file() and sf.stat().st_size > 0:
+                    sz = sf.stat().st_size
+                    worker_done[w] += sz
+                    worker_completed_segs[w] += 1
+                    completed_seg_count += 1
+                    completed_seg_bytes += sz
+                    completed_seg_dur += float(seg.get("duration") or 0.0)
+                    downloaded_bytes += sz
+                    initial_done += sz
+            if worker_completed_segs[w] >= len(sl):
+                worker_status[w] = "Terminé"
+
+        started_at = time.monotonic()
+        last_emit = 0.0
+        speed_samples: deque[tuple[float, int]] = deque(maxlen=40)
+        speed_samples.append((started_at, initial_done))
+
+        def _estimate_total_bytes(
+            dl_now: int,
+            c_count: int,
+            c_bytes: int,
+            c_dur: float,
+        ) -> int:
+            if c_count <= 0 or c_bytes <= 0:
+                return 0
+            if total_duration > 0.0 and c_dur > 0.0:
+                est = int(round((c_bytes / c_dur) * total_duration))
+            else:
+                est = int(round((c_bytes / c_count) * total_segments))
+            return max(dl_now, est)
+
+        def _build_worker_rows(est_total: int, default_status: Optional[str] = None) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for w in range(num_workers):
+                sl_len = max(1, len(slices[w]))
+                if est_total > 0 and total_segments > 0:
+                    est_w = max(worker_done[w], int(round(est_total * (sl_len / total_segments))))
+                else:
+                    est_w = max(1, worker_done[w] or 1)
+                st = default_status if default_status is not None else worker_status[w]
+                rows.append({
+                    "id": w + 1,
+                    "downloaded": worker_done[w],
+                    "total": est_w,
+                    "status": st,
+                })
+            return rows
+
+        def _report(force: bool = False, status: str = "downloading", row_override: Optional[str] = None) -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if not force and last_emit > 0.0 and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
+                return
+            last_emit = now
+            with lock:
+                dl_now = downloaded_bytes
+                c_count = completed_seg_count
+                c_bytes = completed_seg_bytes
+                c_dur = completed_seg_dur
+                inflight = sum(worker_inflight_frac)
+                speed_samples.append((now, dl_now))
+                # Calcul de vitesse lissé sur fenêtre glissante ~4s
+                cutoff = now - 4.0
+                while len(speed_samples) > 2 and speed_samples[0][0] < cutoff:
+                    speed_samples.popleft()
+                t_old, b_old = speed_samples[0]
+                dt_win = now - t_old
+                if dt_win >= 0.25 and dl_now >= b_old:
+                    speed_bps = (dl_now - b_old) / dt_win
+                else:
+                    speed_bps = max(0, dl_now - initial_done) / max(0.05, now - started_at)
+                est_total = _estimate_total_bytes(dl_now, c_count, c_bytes, c_dur)
+                rows = _build_worker_rows(est_total, default_status=row_override)
+
+            if total_segments > 0:
+                frac = min(0.99, max(0.0, (c_count + inflight) / total_segments))
+            else:
+                frac = 0.0
+            if est_total > dl_now and speed_bps > 1.0:
+                eta: Optional[float] = (est_total - dl_now) / speed_bps
+            else:
+                eta = None
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": clean_title,
+                "url": url,
+                "status": status,
+                "progress": frac,
+                "downloaded_bytes": dl_now,
+                "total_bytes": est_total,
+                "speed_mbps": speed_bps / (1024.0 * 1024.0),
+                "eta_seconds": eta,
+                "can_resume": True,
+                "segments": rows,
+                "saved_path": "",
+                "error": "",
+                "mode": "hls",
+            })
+
+        def _fetch_segment_bytes(seg: dict[str, Any], worker_idx: int) -> bytes:
+            hdrs = dict(eff_headers)
+            br = seg.get("byte_range")
+            if br is not None:
+                hdrs["Range"] = f"bytes={br[0]}-{br[1]}"
+            req = urllib.request.Request(seg["url"], headers=hdrs, method="GET")
+            chunks: list[bytes] = []
+            seg_got = 0
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                clen = int(resp.headers.get("Content-Length") or 0)
+                with lock:
+                    worker_status[worker_idx] = "Réception des données…"
+                while True:
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    if pause_ev.is_set():
+                        raise _DownloadPaused()
+                    chunk = resp.read(HTTP_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    limiter.throttle(len(chunk), cancel_ev, pause_ev)
+                    chunks.append(chunk)
+                    seg_got += len(chunk)
+                    with lock:
+                        worker_done[worker_idx] += len(chunk)
+                        downloaded_bytes_nonlocal_update(len(chunk))
+                        worker_inflight_frac[worker_idx] = min(0.95, seg_got / clen) if clen > 0 else 0.5
+                    _report(force=False)
+            data = b"".join(chunks)
+            key_meta = seg.get("key")
+            if key_meta and key_meta.get("method") == "AES-128":
+                key_bytes = _get_aes_key(str(key_meta["uri"]))
+                iv_hex = str(key_meta.get("iv_hex") or "").strip()
+                if iv_hex:
+                    clean_hex = iv_hex[2:] if iv_hex.lower().startswith("0x") else iv_hex
+                    iv_bytes = bytes.fromhex(clean_hex.zfill(32)[-32:])
+                else:
+                    iv_bytes = int(seg["seq"]).to_bytes(16, byteorder="big")
+                data = _decrypt_aes128_cbc(data, key_bytes, iv_bytes)
+            return data
+
+        def downloaded_bytes_nonlocal_update(delta: int) -> None:
+            nonlocal downloaded_bytes
+            downloaded_bytes += delta
+
+        def _worker_run(worker_idx: int, sl: list[dict[str, Any]]) -> None:
+            nonlocal downloaded_bytes, completed_seg_count, completed_seg_bytes, completed_seg_dur
+            for seg in sl:
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_ev.is_set():
+                    with lock:
+                        worker_status[worker_idx] = "En pause"
+                    raise _DownloadPaused()
+                sf = resume_dir / f"seg_{seg['index']:06d}.ts"
+                if sf.is_file() and sf.stat().st_size > 0:
+                    continue
+                tmp_sf = resume_dir / f"seg_{seg['index']:06d}.ts.tmp"
+                last_err: Optional[Exception] = None
+                before_worker_done = 0
+                for attempt in range(6):
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    if pause_ev.is_set():
+                        with lock:
+                            worker_status[worker_idx] = "En pause"
+                        raise _DownloadPaused()
+                    with lock:
+                        before_worker_done = worker_done[worker_idx]
+                        worker_inflight_frac[worker_idx] = 0.0
+                    try:
+                        data = _fetch_segment_bytes(seg, worker_idx)
+                        if not data:
+                            raise RuntimeError("Segment vide reçu.")
+                        tmp_sf.write_bytes(data)
+                        os.replace(tmp_sf, sf)
+                        with lock:
+                            # Ajuster si déchiffrement AES a retiré le padding PKCS7
+                            raw_added = worker_done[worker_idx] - before_worker_done
+                            delta_adj = len(data) - raw_added
+                            if delta_adj != 0:
+                                worker_done[worker_idx] += delta_adj
+                                downloaded_bytes += delta_adj
+                            worker_completed_segs[worker_idx] += 1
+                            worker_inflight_frac[worker_idx] = 0.0
+                            completed_seg_count += 1
+                            completed_seg_bytes += len(data)
+                            completed_seg_dur += float(seg.get("duration") or 0.0)
+                        _report(force=False)
+                        last_err = None
+                        break
+                    except (_DownloadCancelled, _DownloadPaused):
+                        tmp_sf.unlink(missing_ok=True)
+                        with lock:
+                            delta_rb = worker_done[worker_idx] - before_worker_done
+                            worker_done[worker_idx] = before_worker_done
+                            downloaded_bytes = max(0, downloaded_bytes - delta_rb)
+                            worker_inflight_frac[worker_idx] = 0.0
+                        raise
+                    except Exception as exc:
+                        last_err = exc
+                        tmp_sf.unlink(missing_ok=True)
+                        with lock:
+                            delta_rb = worker_done[worker_idx] - before_worker_done
+                            worker_done[worker_idx] = before_worker_done
+                            downloaded_bytes = max(0, downloaded_bytes - delta_rb)
+                            worker_inflight_frac[worker_idx] = 0.0
+                        if attempt < 5:
+                            time.sleep(min(2.5, 0.35 * (attempt + 1)))
+                if last_err is not None:
+                    raise last_err
+            with lock:
+                worker_status[worker_idx] = "Terminé"
+                worker_inflight_frac[worker_idx] = 0.0
+            _report(force=True)
+
+        logger.info(
+            "HLS multi-connexions démarré : %d threads, %d segments, durée=%.1fs, route=%s",
+            num_workers,
+            total_segments,
+            total_duration,
+            route.get("family"),
+        )
+        _report(force=True, status="downloading")
+
+        keep_resume = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
+                futs = [pool.submit(_worker_run, w, sl) for w, sl in enumerate(slices)]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+            if pause_ev.is_set():
+                keep_resume = True
+                raise _DownloadPaused()
+
+            # Télécharger le segment d'initialisation fMP4 éventuel (#EXT-X-MAP)
+            init_map_bytes = b""
+            if init_map_url:
+                hdrs_m = dict(eff_headers)
+                if init_map_range is not None:
+                    hdrs_m["Range"] = f"bytes={init_map_range[0]}-{init_map_range[1]}"
+                req_m = urllib.request.Request(init_map_url, headers=hdrs_m, method="GET")
+                with urllib.request.urlopen(req_m, timeout=20) as resp:
+                    init_map_bytes = resp.read()
+
+            # Phase d'assemblage et remux MP4 universel H.264/AAC
+            with lock:
+                est_final = max(downloaded_bytes, completed_seg_bytes)
+                merge_rows = _build_worker_rows(est_final, default_status="Terminé")
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": clean_title,
+                "url": url,
+                "status": "merging",
+                "progress": 0.99,
+                "downloaded_bytes": est_final,
+                "total_bytes": est_final,
+                "speed_mbps": 0.0,
+                "eta_seconds": 0.0,
+                "can_resume": False,
+                "segments": merge_rows,
+                "saved_path": "",
+                "error": "",
+                "mode": "hls",
+            })
+
+            combined_ts = stage_dir / f"{clean_stem}.combined.ts"
+            with open(combined_ts, "wb", buffering=DISK_WRITE_BUFFER_SIZE) as out:
+                if init_map_bytes:
+                    out.write(init_map_bytes)
+                for seg in segments:
+                    sf = resume_dir / f"seg_{seg['index']:06d}.ts"
+                    if not sf.is_file() or sf.stat().st_size <= 0:
+                        raise RuntimeError(f"Segment HLS {seg['index'] + 1}/{total_segments} manquant.")
+                    with open(sf, "rb", buffering=DISK_WRITE_BUFFER_SIZE) as src:
+                        shutil.copyfileobj(src, out, length=DISK_WRITE_BUFFER_SIZE)
+
+            ffmpeg_path = find_ffmpeg()
+            out_stage_file = combined_ts
+            if ffmpeg_path:
+                merged_mp4 = stage_dir / f"{clean_stem}.mp4"
+                remux_cmds = [
+                    [
+                        ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(combined_ts),
+                        "-c", "copy",
+                        "-bsf:a", "aac_adtstoasc",
+                        "-movflags", "+faststart",
+                        str(merged_mp4),
+                    ],
+                    [
+                        ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(combined_ts),
+                        "-c", "copy",
+                        "-movflags", "+faststart",
+                        str(merged_mp4),
+                    ],
+                ]
+                remux_ok = False
+                for cmd in remux_cmds:
+                    with _suppress_windows_console_popups():
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=600,
+                            **_win_subprocess_kwargs(),
+                        )
+                    if proc.returncode == 0 and merged_mp4.is_file() and merged_mp4.stat().st_size > 0:
+                        remux_ok = True
+                        break
+                if remux_ok:
+                    combined_ts.unlink(missing_ok=True)
+                    out_stage_file = ensure_universal_mp4(merged_mp4, stage_dir)
+
+            with self._lock:
+                self._route_info[download_id] = {
+                    **route,
+                    "protocol": "hls_multi",
+                    "connections": num_workers,
+                    "segments_total": total_segments,
+                    "est_total_bytes": est_final,
+                }
+
+            final_name = clean_title if out_stage_file.suffix.lower() == ".mp4" else f"{clean_stem}{out_stage_file.suffix}"
+            final_dest = make_unique_path(dest_dir, final_name)
+            shutil.move(str(out_stage_file), str(final_dest))
+            return final_dest
+        except _DownloadPaused:
+            keep_resume = True
+            raise
+        except _DownloadCancelled:
+            keep_resume = False
+            raise
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if not keep_resume:
+                shutil.rmtree(resume_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # Voie rapide multi-connexions adaptative (4 à 8 segments, 8->4->2->1)
@@ -2583,11 +3417,13 @@ class DownloadManager:
         cookies_file: str = "",
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
         ffmpeg_path = find_ffmpeg()
         is_audio = bool(quality.get("is_audio"))
+        clean_headers = _sanitize_http_headers(http_headers)
 
         if is_audio and not ffmpeg_path:
             raise RuntimeError(
@@ -2681,6 +3517,58 @@ class DownloadManager:
             except Exception as fast_exc:
                 logger.info("Voie rapide multi-connexions ignorée, bascule yt-dlp : %s", fast_exc)
 
+        # Si une page embed non-YouTube expose un flux HLS (.m3u8), basculer sur le moteur 6–8 threads natif
+        if not is_audio and ffmpeg_path and not is_youtube_url(url) and not is_hls_url(url):
+            try:
+                embed_info = _extract_ytdlp_info(
+                    url,
+                    cookies_mode=cookies_mode,
+                    cookies_file=cookies_file,
+                    http_headers=clean_headers or None,
+                )
+                fmts = [f for f in (embed_info.get("formats") or []) if isinstance(f, dict)]
+                hls_fmts = [
+                    f for f in fmts
+                    if str(f.get("protocol") or "") in ("m3u8", "m3u8_native")
+                    and f.get("url")
+                    and is_hls_url(str(f.get("url")))
+                ]
+                if hls_fmts:
+                    hls_fmts.sort(
+                        key=lambda x: (int(x.get("height") or 0), float(x.get("tbr") or 0.0)),
+                        reverse=True,
+                    )
+                    chosen_hls = hls_fmts[0]
+                    merged_hdrs = dict(clean_headers)
+                    merged_hdrs.update(_sanitize_http_headers(chosen_hls.get("http_headers")))
+                    if "Referer" not in merged_hdrs:
+                        merged_hdrs["Referer"] = url
+                    hls_title = custom_filename or str(embed_info.get("title") or display_title)
+                    logger.info(
+                        "Page embed convertie vers HLS multi-connexions : %s (Referer=%s)",
+                        chosen_hls.get("url"),
+                        merged_hdrs.get("Referer"),
+                    )
+                    res_hls = self._download_hls_multi(
+                        download_id=download_id,
+                        url=str(chosen_hls["url"]),
+                        quality=quality,
+                        dest_dir=dest_dir,
+                        display_title=hls_title,
+                        custom_filename=custom_filename,
+                        http_headers=merged_hdrs,
+                        cancel_ev=cancel_ev,
+                        pause_ev=pause_flag,
+                        limiter=rate_lim,
+                    )
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    return res_hls
+            except (_DownloadCancelled, _DownloadPaused):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+            except Exception as hls_probe_exc:
+                logger.debug("Détection HLS depuis embed ignorée : %s", hls_probe_exc)
+
         ext_bin = find_external_ytdlp()
         if ext_bin is not None:
             try:
@@ -2699,6 +3587,7 @@ class DownloadManager:
                     cookies_file=cookies_file,
                     pause_ev=pause_flag,
                     limiter=rate_lim,
+                    http_headers=clean_headers,
                 )
                 return _finalize_from_stage(cand)
             except _DownloadPaused:
@@ -2734,7 +3623,7 @@ class DownloadManager:
                 frag_idx = int(d.get("fragment_index") or 0)
                 frag_cnt = int(d.get("fragment_count") or 0)
                 if frag_cnt > 0:
-                    num = min(4, frag_cnt)
+                    num = min(HLS_DEFAULT_CONNECTIONS, frag_cnt)
                     per_slot = max(1, (total or downloaded or 1) // num)
                     segs = []
                     for i in range(num):
@@ -2783,6 +3672,8 @@ class DownloadManager:
                     total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
                     frag_idx = int(d.get("fragment_index") or 0)
                     frag_cnt = int(d.get("fragment_count") or 0)
+                    if frag_cnt > 0 and frag_idx >= 1 and downloaded > 0:
+                        total = max(downloaded, int(round((downloaded / frag_idx) * frag_cnt)))
                     speed_bps = float(d.get("speed") or 0.0)
                     if speed_bps <= 0.0 and downloaded > 0:
                         speed_bps = downloaded / max(0.05, now - attempt_started_at)
@@ -2856,7 +3747,7 @@ class DownloadManager:
                 "no_warnings": True,
                 "nocolor": True,
                 "continuedl": not clear_cache,
-                "concurrent_fragment_downloads": 1,
+                "concurrent_fragment_downloads": 1 if is_youtube_url(url) else HLS_DEFAULT_CONNECTIONS,
                 "http_chunk_size": YTDLP_HTTP_CHUNK_SIZE,
                 "buffersize": DISK_WRITE_BUFFER_SIZE,
                 "source_address": route.get("source_address", "0.0.0.0"),
@@ -2876,6 +3767,7 @@ class DownloadManager:
             if cur_rate > 0:
                 ydl_opts["ratelimit"] = cur_rate
             _apply_js_runtime_to_ydl_opts(ydl_opts)
+            _apply_http_headers_to_ydl_opts(ydl_opts, clean_headers)
             _apply_cookies_to_ydl_opts(
                 ydl_opts,
                 cookies_mode,
@@ -3027,9 +3919,11 @@ class DownloadManager:
         cookies_file: str = "",
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
+        clean_headers = _sanitize_http_headers(http_headers)
 
         if custom_filename:
             stem = Path(sanitize_filename(custom_filename)).stem
@@ -3054,7 +3948,7 @@ class DownloadManager:
                 "--retries", "10",
                 "--fragment-retries", "10",
                 "--file-access-retries", "5",
-                "--concurrent-fragments", "1",
+                "--concurrent-fragments", "1" if is_youtube_url(url) else str(HLS_DEFAULT_CONNECTIONS),
                 "--geo-bypass",
                 "--socket-timeout", "30",
                 "--progress-template",
@@ -3076,6 +3970,7 @@ class DownloadManager:
             if cur_rate > 0:
                 cmd.extend(["--limit-rate", str(cur_rate)])
             _apply_js_runtime_to_cli_cmd(cmd)
+            _apply_http_headers_to_cli_cmd(cmd, clean_headers)
             _apply_cookies_to_cli_cmd(
                 cmd,
                 cookies_mode,
@@ -3793,12 +4688,24 @@ class BrowserBridgeServer:
                     return
                 title = str(payload.get("title") or "").strip()
                 source = str(payload.get("source") or "browser_ext").strip()
+                referer = str(payload.get("referer") or "").strip()
+                user_agent = str(payload.get("user_agent") or "").strip()
+                page_url = str(payload.get("page_url") or "").strip()
+                raw_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+                http_headers = _sanitize_http_headers(raw_headers)
+                if referer and "Referer" not in http_headers:
+                    http_headers["Referer"] = referer
+                if user_agent and "User-Agent" not in http_headers:
+                    http_headers["User-Agent"] = user_agent
                 try:
                     bridge._on_enqueue({
                         "type": "browser_enqueue",
                         "url": url,
                         "title": title,
                         "source": source,
+                        "referer": referer or http_headers.get("Referer", ""),
+                        "page_url": page_url,
+                        "http_headers": http_headers,
                     })
                 except Exception as exc:
                     logger.warning("Erreur callback browser_enqueue: %s", exc)

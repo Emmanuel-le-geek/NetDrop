@@ -2,6 +2,27 @@
 
 const BRIDGE_BASES = ["http://127.0.0.1:47895", "http://localhost:47895"];
 const MENU_ID = "netdrop-download-media";
+const MAX_STREAMS_PER_TAB = 25;
+const CLAIM_TTL_MS = 4000;
+
+const VIDEO_HOST_RE =
+  /(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$/i;
+
+const MEDIA_STREAM_URL_RE =
+  /(?:\.m3u8(?:\?|$|#)|\.mpd(?:\?|$|#)|\/master\.m3u8|\/index[^/?#]*\.m3u8|\/playlist\.m3u8|\.(?:mp4|webm|mov)(?:\?|$|#))/i;
+
+const IGNORE_SEGMENT_RE =
+  /(?:\.ts(?:\?|$|#)|\.m4s(?:\?|$|#)|\.m4v(?:\?|$|#)|\.m4a(?:\?|$|#)|\/init\.mp4|googlevideo\.com\/videoplayback|doubleclick\.net|googlesyndication|\/ads\/)/i;
+
+const MEDIA_CONTENT_TYPE_RE =
+  /(?:mpegurl|vnd\.apple\.mpegurl|dash\+xml|video\/mp4|video\/webm)/i;
+
+// Map<tabId, Array<StreamEntry>>
+const tabMediaStreams = new Map();
+// Map<requestId, {referer, origin, userAgent, url, tabId}>
+const requestHeadersByReqId = new Map();
+// Map<tabId, {frameId, isTop, hasVideo, area, ts}>
+const activeButtonFrameByTab = new Map();
 
 function notifyUser(title, message) {
   try {
@@ -28,6 +49,254 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isKnownVideoPlatformUrl(url) {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.replace(/^www\./i, "");
+    return VIDEO_HOST_RE.test(host);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function extractHeaderValue(headers, targetName) {
+  if (!Array.isArray(headers)) return "";
+  const low = targetName.toLowerCase();
+  for (const h of headers) {
+    if (h && typeof h.name === "string" && h.name.toLowerCase() === low) {
+      return String(h.value || "").trim();
+    }
+  }
+  return "";
+}
+
+function detectStreamKind(url, contentType = "") {
+  const lowUrl = String(url || "").toLowerCase();
+  const lowCt = String(contentType || "").toLowerCase();
+  if (/\.m3u8(?:[?#]|$)/i.test(lowUrl) || /mpegurl|vnd\.apple\.mpegurl/i.test(lowCt)) {
+    return "hls";
+  }
+  if (/\.mpd(?:[?#]|$)/i.test(lowUrl) || /dash\+xml/i.test(lowCt)) {
+    return "dash";
+  }
+  if (/\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(lowUrl) || /video\/(?:mp4|webm)/i.test(lowCt)) {
+    return "direct";
+  }
+  return "";
+}
+
+function scoreMediaStream(url, kind) {
+  const low = String(url || "").toLowerCase();
+  if (kind === "hls" || /\.m3u8(?:[?#]|$)/i.test(low)) {
+    if (/\/(?:index[^/?#]*|chunklist[^/?#]*)\.m3u8/i.test(low)) return 100;
+    if (/\/(?:master|playlist)\.m3u8/i.test(low)) return 95;
+    return 90;
+  }
+  if (kind === "dash" || /\.mpd(?:[?#]|$)/i.test(low)) return 85;
+  if (kind === "direct") return 70;
+  return 0;
+}
+
+function isCandidateMediaUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (IGNORE_SEGMENT_RE.test(url)) return false;
+  return MEDIA_STREAM_URL_RE.test(url);
+}
+
+function buildHeadersDict(referer, origin, userAgent) {
+  const out = {};
+  if (referer) out.Referer = referer;
+  if (origin) out.Origin = origin;
+  if (userAgent) out["User-Agent"] = userAgent;
+  return out;
+}
+
+function recordMediaStream(tabId, url, kind, meta = {}) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  if (IGNORE_SEGMENT_RE.test(url)) return;
+
+  const effKind = kind || detectStreamKind(url, meta.contentType || "");
+  if (!effKind) return;
+  const score = scoreMediaStream(url, effKind);
+  if (score <= 0) return;
+
+  const referer = String(meta.referer || "").trim();
+  const origin = String(meta.origin || "").trim();
+  const userAgent = String(meta.userAgent || "").trim();
+  const headers = buildHeadersDict(referer, origin, userAgent);
+
+  let list = tabMediaStreams.get(tabId);
+  if (!list) {
+    list = [];
+    tabMediaStreams.set(tabId, list);
+  }
+
+  const now = Date.now();
+  const existingIdx = list.findIndex((item) => item.url === url);
+  if (existingIdx >= 0) {
+    const prev = list[existingIdx];
+    list[existingIdx] = {
+      url,
+      kind: effKind,
+      score: Math.max(prev.score, score),
+      referer: referer || prev.referer || "",
+      origin: origin || prev.origin || "",
+      userAgent: userAgent || prev.userAgent || "",
+      headers: Object.keys(headers).length ? { ...prev.headers, ...headers } : prev.headers,
+      timestamp: now,
+    };
+    return;
+  }
+
+  list.push({
+    url,
+    kind: effKind,
+    score,
+    referer,
+    origin,
+    userAgent,
+    headers,
+    timestamp: now,
+  });
+
+  if (list.length > MAX_STREAMS_PER_TAB) {
+    list.sort((a, b) => b.score - a.score || b.timestamp - a.timestamp);
+    list.length = MAX_STREAMS_PER_TAB;
+  }
+}
+
+function getBestStreamForTab(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return null;
+  const list = tabMediaStreams.get(tabId);
+  if (!list || !list.length) return null;
+  const sorted = [...list].sort((a, b) => b.score - a.score || b.timestamp - a.timestamp);
+  return sorted[0] || null;
+}
+
+function pruneReqCache() {
+  if (requestHeadersByReqId.size > 500) {
+    const keys = Array.from(requestHeadersByReqId.keys()).slice(0, 250);
+    for (const k of keys) requestHeadersByReqId.delete(k);
+  }
+}
+
+function handleBeforeSendHeaders(details) {
+  if (!details || typeof details.url !== "string") return;
+  const referer = extractHeaderValue(details.requestHeaders, "referer");
+  const origin = extractHeaderValue(details.requestHeaders, "origin");
+  const userAgent = extractHeaderValue(details.requestHeaders, "user-agent");
+  const tabId = typeof details.tabId === "number" ? details.tabId : -1;
+
+  if (details.requestId) {
+    requestHeadersByReqId.set(details.requestId, {
+      referer,
+      origin,
+      userAgent,
+      url: details.url,
+      tabId,
+    });
+    pruneReqCache();
+  }
+
+  if (tabId >= 0 && isCandidateMediaUrl(details.url)) {
+    const kind = detectStreamKind(details.url, "");
+    const fallbackRef = referer || details.initiator || details.documentUrl || "";
+    recordMediaStream(tabId, details.url, kind, {
+      referer: fallbackRef,
+      origin,
+      userAgent,
+    });
+  }
+}
+
+function handleWebRequestCompleted(details) {
+  if (!details || typeof details.url !== "string") return;
+  const saved = details.requestId ? requestHeadersByReqId.get(details.requestId) : null;
+  if (details.requestId) {
+    requestHeadersByReqId.delete(details.requestId);
+  }
+
+  const tabId = typeof details.tabId === "number" ? details.tabId : -1;
+  if (tabId < 0) return;
+
+  const statusCode = Number(details.statusCode || 0);
+  if (statusCode && (statusCode < 200 || statusCode >= 300)) return;
+
+  const contentType = extractHeaderValue(details.responseHeaders, "content-type");
+  const urlMatch = isCandidateMediaUrl(details.url);
+  const ctMatch = !IGNORE_SEGMENT_RE.test(details.url) && MEDIA_CONTENT_TYPE_RE.test(contentType);
+
+  if (urlMatch || ctMatch) {
+    const kind = detectStreamKind(details.url, contentType);
+    const referer =
+      (saved && saved.referer) || details.initiator || details.documentUrl || "";
+    const origin = (saved && saved.origin) || "";
+    const userAgent = (saved && saved.userAgent) || "";
+    recordMediaStream(tabId, details.url, kind, {
+      referer,
+      origin,
+      userAgent,
+      contentType,
+    });
+  }
+}
+
+function handleWebRequestError(details) {
+  if (details && details.requestId) {
+    requestHeadersByReqId.delete(details.requestId);
+  }
+}
+
+function setupWebRequestListeners() {
+  if (!chrome || !chrome.webRequest) return;
+  const filter = { urls: ["<all_urls>"] };
+
+  if (chrome.webRequest.onBeforeSendHeaders) {
+    try {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        handleBeforeSendHeaders,
+        filter,
+        ["requestHeaders", "extraHeaders"]
+      );
+    } catch (_err) {
+      try {
+        chrome.webRequest.onBeforeSendHeaders.addListener(
+          handleBeforeSendHeaders,
+          filter,
+          ["requestHeaders"]
+        );
+      } catch (_err2) {
+        // ignore
+      }
+    }
+  }
+
+  if (chrome.webRequest.onCompleted) {
+    try {
+      chrome.webRequest.onCompleted.addListener(
+        handleWebRequestCompleted,
+        filter,
+        ["responseHeaders"]
+      );
+    } catch (_err) {
+      try {
+        chrome.webRequest.onCompleted.addListener(handleWebRequestCompleted, filter);
+      } catch (_err2) {
+        // ignore
+      }
+    }
+  }
+
+  if (chrome.webRequest.onErrorOccurred) {
+    try {
+      chrome.webRequest.onErrorOccurred.addListener(handleWebRequestError, filter);
+    } catch (_err) {
+      // ignore
+    }
+  }
 }
 
 async function checkBridgeStatus() {
@@ -64,17 +333,26 @@ async function checkBridgeStatus() {
   return { ok: false, connected: false, version: "", base: "", detail: lastErr };
 }
 
-async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFail = true) {
+async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFail = true, extraMeta = {}) {
   const cleanUrl = String(url || "").trim();
   if (!/^https?:\/\//i.test(cleanUrl)) {
     return { ok: false, error: "URL invalide (http:// ou https:// requis).", detail: "URL non http/https" };
   }
   let lastErr = "";
-  const body = JSON.stringify({
+  const payload = {
     url: cleanUrl,
     title: String(title || "").trim(),
     source: String(source || "browser_ext"),
-  });
+  };
+  if (extraMeta && typeof extraMeta === "object") {
+    if (extraMeta.referer) payload.referer = String(extraMeta.referer).trim();
+    if (extraMeta.user_agent) payload.user_agent = String(extraMeta.user_agent).trim();
+    if (extraMeta.page_url) payload.page_url = String(extraMeta.page_url).trim();
+    if (extraMeta.headers && typeof extraMeta.headers === "object") {
+      payload.headers = extraMeta.headers;
+    }
+  }
+  const body = JSON.stringify(payload);
   for (let attempt = 0; attempt < 2; attempt++) {
     for (const base of BRIDGE_BASES) {
       try {
@@ -92,7 +370,7 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
         );
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && data.ok) {
-          return { ok: true, queued: true, url: cleanUrl, base };
+          return { ok: true, queued: true, url: cleanUrl, base, referer: payload.referer || "" };
         }
         lastErr = data.error || `HTTP ${resp.status} sur ${base}`;
       } catch (err) {
@@ -119,8 +397,116 @@ async function enqueueUrl(url, title = "", source = "browser_ext", showNotifOnFa
   };
 }
 
-const VIDEO_HOST_RE =
-  /(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$/i;
+async function resolveEnqueueTarget(message, sender) {
+  const senderTab = sender && sender.tab ? sender.tab : null;
+  let tabId = senderTab && typeof senderTab.id === "number" ? senderTab.id : -1;
+  if (tabId < 0 && typeof message.tabId === "number") {
+    tabId = message.tabId;
+  }
+
+  let tabUrl = senderTab && senderTab.url ? senderTab.url : "";
+  let tabTitle = senderTab && senderTab.title ? senderTab.title : "";
+  if (tabId >= 0 && (!tabUrl || !tabTitle) && chrome.tabs && chrome.tabs.get) {
+    try {
+      const tabInfo = await new Promise((resolve) => {
+        chrome.tabs.get(tabId, (t) => resolve(chrome.runtime.lastError ? null : t));
+      });
+      if (tabInfo) {
+        tabUrl = tabInfo.url || tabUrl;
+        tabTitle = tabInfo.title || tabTitle;
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  const rawUrl = String(message.url || "").trim();
+  const isKnownPlatform = isKnownVideoPlatformUrl(tabUrl) || isKnownVideoPlatformUrl(rawUrl);
+  const bestStream = !isKnownPlatform ? getBestStreamForTab(tabId) : null;
+
+  if (bestStream && bestStream.url) {
+    const referer = bestStream.referer || message.referer || tabUrl || "";
+    const userAgent = bestStream.userAgent || "";
+    const headers = { ...(bestStream.headers || {}) };
+    if (referer && !headers.Referer) headers.Referer = referer;
+    if (userAgent && !headers["User-Agent"]) headers["User-Agent"] = userAgent;
+    return {
+      url: bestStream.url,
+      title: tabTitle || message.title || "",
+      meta: {
+        referer,
+        user_agent: userAgent,
+        page_url: tabUrl || rawUrl,
+        headers,
+      },
+    };
+  }
+
+  const fallbackRef = String(message.referer || tabUrl || "").trim();
+  const fallbackHeaders = {};
+  if (fallbackRef) fallbackHeaders.Referer = fallbackRef;
+  return {
+    url: rawUrl,
+    title: String(message.title || tabTitle || "").trim(),
+    meta: {
+      referer: fallbackRef,
+      page_url: tabUrl || rawUrl,
+      headers: fallbackHeaders,
+    },
+  };
+}
+
+function handleClaimFloatButton(message, sender) {
+  const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+  if (tabId < 0) return { allow: true };
+  const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
+  const isTop = frameId === 0;
+  const hasVideo = Boolean(message.hasVideo);
+  const area = Number(message.area || 0);
+  const now = Date.now();
+
+  const cur = activeButtonFrameByTab.get(tabId);
+  if (cur && cur.frameId !== frameId && (now - cur.ts) < CLAIM_TTL_MS) {
+    // Préférer une frame ayant une vraie balise <video> (notamment un iframe lecteur),
+    // puis la plus grande surface.
+    let takeOver = false;
+    if (hasVideo && !cur.hasVideo) {
+      takeOver = true;
+    } else if (hasVideo === cur.hasVideo) {
+      if (!isTop && cur.isTop && hasVideo) {
+        takeOver = true;
+      } else if (isTop === cur.isTop && area > cur.area * 1.1) {
+        takeOver = true;
+      }
+    }
+    if (!takeOver) {
+      return { allow: false };
+    }
+    // Demander à l'ancienne frame de masquer son bouton immédiatement
+    if (chrome.tabs && chrome.tabs.sendMessage) {
+      try {
+        chrome.tabs.sendMessage(tabId, { type: "hide_float_button" }, { frameId: cur.frameId }, () => {
+          void chrome.runtime.lastError;
+        });
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+
+  activeButtonFrameByTab.set(tabId, { frameId, isTop, hasVideo, area, ts: now });
+  return { allow: true };
+}
+
+function handleReleaseFloatButton(sender) {
+  const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+  const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
+  if (tabId < 0) return;
+  const cur = activeButtonFrameByTab.get(tabId);
+  if (cur && cur.frameId === frameId) {
+    activeButtonFrameByTab.delete(tabId);
+  }
+}
 
 async function reinjectVideoTabs() {
   if (!chrome.scripting || !chrome.tabs) return;
@@ -128,13 +514,7 @@ async function reinjectVideoTabs() {
     const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
     for (const tab of tabs) {
       if (!tab || typeof tab.id !== "number" || !tab.url) continue;
-      let host = "";
-      try {
-        host = new URL(tab.url).hostname.replace(/^www\./i, "");
-      } catch (_err) {
-        continue;
-      }
-      if (!VIDEO_HOST_RE.test(host)) continue;
+      if (!isKnownVideoPlatformUrl(tab.url)) continue;
       try {
         await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ["content.css"] });
       } catch (_cssErr) {
@@ -166,6 +546,28 @@ function setupContextMenuAndDefaults() {
   });
 }
 
+setupWebRequestListeners();
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    tabMediaStreams.delete(tabId);
+    activeButtonFrameByTab.delete(tabId);
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo && (changeInfo.status === "loading" || changeInfo.url)) {
+      if (changeInfo.url) {
+        tabMediaStreams.delete(tabId);
+        activeButtonFrameByTab.delete(tabId);
+      } else if (changeInfo.status === "loading") {
+        activeButtonFrameByTab.delete(tabId);
+      }
+    }
+  });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenuAndDefaults();
   reinjectVideoTabs();
@@ -182,13 +584,17 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== MENU_ID) return;
   const candidateUrl = info.srcUrl || info.linkUrl || info.pageUrl || (tab && tab.url) || "";
   const title = (tab && tab.title) || "";
-  const res = await enqueueUrl(candidateUrl, title, "context_menu", true);
+  const resolved = await resolveEnqueueTarget(
+    { url: candidateUrl, title, tabId: tab && tab.id, referer: (tab && tab.url) || "" },
+    { tab }
+  );
+  const res = await enqueueUrl(resolved.url, resolved.title, "context_menu", true, resolved.meta);
   if (res.ok) {
-    notifyUser("NetDrop", "Lien envoyé à NetDrop PC pour analyse.");
+    notifyUser("NetDrop", "Flux envoyé à NetDrop PC pour analyse.");
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
   if (message.type === "status") {
@@ -196,13 +602,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "get_detected_stream") {
+    const tabId = sender && sender.tab && typeof sender.tab.id === "number"
+      ? sender.tab.id
+      : (typeof message.tabId === "number" ? message.tabId : -1);
+    sendResponse({ ok: true, stream: getBestStreamForTab(tabId) });
+    return false;
+  }
+
+  if (message.type === "claim_float_button") {
+    sendResponse(handleClaimFloatButton(message, sender));
+    return false;
+  }
+
+  if (message.type === "release_float_button") {
+    handleReleaseFloatButton(sender);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.type === "enqueue") {
-    enqueueUrl(
-      message.url,
-      message.title || "",
-      message.source || "browser_ext",
-      message.notifyOnFail !== false
-    ).then(sendResponse);
+    resolveEnqueueTarget(message, sender)
+      .then((resolved) =>
+        enqueueUrl(
+          resolved.url,
+          resolved.title,
+          message.source || "browser_ext",
+          message.notifyOnFail !== false,
+          resolved.meta
+        )
+      )
+      .then(sendResponse);
     return true;
   }
 
