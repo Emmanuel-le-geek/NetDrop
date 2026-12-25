@@ -31,14 +31,14 @@ import video_downloader as vd
 def test_bridge_reuse_and_extension_retries() -> None:
     assert vd._LocalBridgeHTTPServer.allow_reuse_address is True
     events: list[dict] = []
-    b = vd.BrowserBridgeServer(app_version="2.0.0", on_enqueue=events.append, host="127.0.0.1", port=47895)
+    b = vd.BrowserBridgeServer(app_version="2.1.0", on_enqueue=events.append, host="127.0.0.1", port=47895)
     assert b.start() is True
     try:
         with urllib.request.urlopen("http://127.0.0.1:47895/status", timeout=3) as r:
             assert r.status == 200
             assert r.headers.get("Access-Control-Allow-Origin") == "*"
             assert r.headers.get("Access-Control-Allow-Private-Network") == "true"
-            assert json.loads(r.read())["version"] == "2.0.0"
+            assert json.loads(r.read())["version"] == "2.1.0"
         req_opt = urllib.request.Request("http://127.0.0.1:47895/enqueue", method="OPTIONS")
         with urllib.request.urlopen(req_opt, timeout=3) as r:
             assert r.status == 204

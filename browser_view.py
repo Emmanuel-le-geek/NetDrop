@@ -1,13 +1,12 @@
-"""Navigateur web intégré NetDrop (Windows WebView2 / macOS WKWebView via pywebview).
+"""Navigateur web intégré NetDrop v2.1.0 (style Google Chrome).
 
-Architecture sous-processus dédié (`--browser-worker`) :
-- Élimine tout conflit de boucle événementielle entre CustomTkinter et WinForms/AppKit.
-- Reparente nativement la fenêtre WebView2 dans le cadre CustomTkinter sous Windows.
-- Intercepte en priorité les vrais flux vidéo (.m3u8 master avant index, .mpd, .mp4)
-  avec leurs en-têtes (Referer, User-Agent) et injecte un bouton flottant unique.
-- Persiste le profil & les cookies dans `%APPDATA%\\NetDrop\\browser_profile` (Windows)
-  ou `~/Library/Application Support/NetDrop/browser_profile` (macOS) et exporte
-  automatiquement `netdrop_cookies.txt` pour `yt-dlp` / `video_downloader.py`.
+- WebView2 natif (Windows) / WKWebView (macOS) via pywebview dans un sous-processus dédié (`--browser-worker`).
+- Blocage total des sorties vers Google Chrome / navigateur externe (`OPEN_EXTERNAL_LINKS_IN_BROWSER = False`
+  + interception `NewWindowRequested` / `NavigationStarting` / `createWebViewWithConfiguration` / `window.open`).
+- Multi-onglets complets (+, ×, clic milieu, raccourcis Ctrl+T/W/Tab/Shift+T/L/R/F/F5/F11/Zoom, onglets privés).
+- Bloqueur de publicités intégré (Bouclier ON/OFF, compteur par onglet, liste blanche par domaine, CSS anti-overlay).
+- Favoris, historique, autocomplétion, barre de progression fine, indicateur HTTPS, audio/mute et raccourci Téléchargements.
+- Détection vidéo indépendante par onglet (.m3u8 master priorisé, .mpd, .mp4) et export automatique `netdrop_cookies.txt`.
 """
 
 from __future__ import annotations
@@ -29,7 +28,15 @@ from typing import Any, Callable, Optional
 
 import customtkinter as ctk
 import tkinter as tk
+from tkinter import Menu
 
+from browser_adblock import (
+    ADBLOCK_DOMAINS,
+    DEFAULT_BOOKMARKS,
+    DOCUMENT_START_SHIELD_JS,
+    AdBlocker,
+    BrowserDataStore,
+)
 from video_downloader import (
     get_browser_cookies_txt_path,
     get_browser_profile_dir,
@@ -38,7 +45,7 @@ from video_downloader import (
 
 logger = logging.getLogger("netdrop.browser")
 
-# Couleurs alignées sur le thème sombre NetDrop
+# Thème sombre NetDrop
 BG_DARK = "#0b1220"
 SURFACE = "#111a2e"
 CARD_BG = "#162238"
@@ -50,6 +57,7 @@ CYAN = "#38bdf8"
 GREEN = "#22c55e"
 GREEN_HOVER = "#16a34a"
 ORANGE = "#f59e0b"
+RED = "#ef4444"
 TEXT_PRIMARY = "#f8fafc"
 TEXT_SECONDARY = "#94a3b8"
 
@@ -58,6 +66,7 @@ HOME_SHORTCUTS: list[tuple[str, str, str]] = [
     ("Facebook", "https://www.facebook.com", "f"),
     ("TikTok", "https://www.tiktok.com", "♪"),
     ("Google", "https://www.google.com", "G"),
+    ("Anime-Sama", "https://anime-sama.tv", "★"),
 ]
 
 VIDEO_HOST_RE = re.compile(
@@ -115,8 +124,8 @@ def is_known_video_platform(url: str) -> bool:
         return False
 
 
-def build_home_html() -> str:
-    """Page d'accueil sombre intégrée (sans dépendance réseau)."""
+def build_home_html(private: bool = False) -> str:
+    """Page d'accueil sombre style Chrome (inclut YouTube, Facebook, TikTok, Google, Anime-Sama)."""
     cards = []
     for label, url, icon in HOME_SHORTCUTS:
         cards.append(
@@ -127,74 +136,71 @@ def build_home_html() -> str:
             f"</a>"
         )
     cards_html = "\n".join(cards)
+    mode_badge = (
+        '<div class="priv-badge">🕵 Navigation privée active — aucun historique ni cookie enregistré</div>'
+        if private
+        else '<div class="subtitle">Bouclier AdBlock actif • Blocage pop-ups externe • Détection vidéo automatique</div>'
+    )
+    bg = "#0f0e1b" if private else "#0b1220"
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Accueil — Navigateur NetDrop</title>
+<title>{"Onglet privé — NetDrop" if private else "Nouvel onglet — Navigateur NetDrop"}</title>
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{
     margin: 0; padding: 0; min-height: 100%;
-    background: #0b1220; color: #f8fafc;
+    background: {bg}; color: #f8fafc;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
-  .wrap {{
-    max-width: 760px; margin: 0 auto; padding: 64px 24px 40px;
-    text-align: center;
+  .wrap {{ max-width: 820px; margin: 0 auto; padding: 56px 24px 40px; text-align: center; }}
+  h1 {{ margin: 0 0 8px; font-size: 30px; letter-spacing: -0.5px; }}
+  .subtitle {{ color: #94a3b8; font-size: 13.5px; margin-bottom: 26px; }}
+  .priv-badge {{
+    display: inline-block; margin-bottom: 26px; padding: 7px 14px; border-radius: 999px;
+    background: rgba(139, 92, 246, 0.16); border: 1px solid #8b5cf6; color: #ddd6fe; font-size: 12.5px;
   }}
-  h1 {{ margin: 0 0 8px; font-size: 32px; letter-spacing: -0.5px; }}
-  .subtitle {{ color: #94a3b8; font-size: 14px; margin-bottom: 28px; }}
-  form {{
-    display: flex; gap: 10px; max-width: 580px; margin: 0 auto 38px;
-  }}
+  form {{ display: flex; gap: 10px; max-width: 600px; margin: 0 auto 34px; }}
   input {{
     flex: 1; padding: 13px 16px; border-radius: 12px;
-    border: 1px solid #263653; background: #111a2e; color: #f8fafc;
-    font-size: 14px; outline: none;
+    border: 1px solid #263653; background: #111a2e; color: #f8fafc; font-size: 14px; outline: none;
   }}
   input:focus {{ border-color: #38bdf8; }}
   button {{
     padding: 0 22px; border: none; border-radius: 12px;
-    background: #3b82f6; color: #fff; font-weight: 700; font-size: 14px;
-    cursor: pointer;
+    background: #3b82f6; color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
   }}
   button:hover {{ background: #2563eb; }}
-  .grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 14px;
-  }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }}
   .card {{
     display: block; text-decoration: none; color: #f8fafc;
     background: #162238; border: 1px solid #263653; border-radius: 14px;
-    padding: 22px 14px; transition: transform .12s ease, border-color .12s ease;
+    padding: 20px 12px; transition: transform .12s ease, border-color .12s ease;
   }}
   .card:hover {{ transform: translateY(-2px); border-color: #38bdf8; }}
   .icon {{
-    width: 48px; height: 48px; border-radius: 12px; margin: 0 auto 10px;
+    width: 44px; height: 44px; border-radius: 12px; margin: 0 auto 9px;
     display: flex; align-items: center; justify-content: center;
-    background: #1c2b45; color: #38bdf8; font-size: 22px; font-weight: 800;
+    background: #1c2b45; color: #38bdf8; font-size: 20px; font-weight: 800;
   }}
-  .label {{ font-weight: 700; font-size: 15px; }}
+  .label {{ font-weight: 700; font-size: 14px; }}
   .sub {{ margin-top: 4px; color: #94a3b8; font-size: 11px; }}
-  .tip {{
-    margin-top: 34px; color: #64748b; font-size: 12px; line-height: 1.5;
-  }}
+  .tip {{ margin-top: 30px; color: #64748b; font-size: 12px; line-height: 1.5; }}
 </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>Navigateur NetDrop</h1>
-    <div class="subtitle">Détection vidéo automatique (.m3u8, .mpd, .mp4, YouTube, Facebook, TikTok) • Session &amp; cookies dédiés</div>
+    <h1>{"Navigation privée" if private else "Navigateur NetDrop"}</h1>
+    {mode_badge}
     <form onsubmit="var q=document.getElementById('q').value.trim(); if(!q) return false; location.href=/^https?:\\/\\//i.test(q)?q:'https://www.google.com/search?q='+encodeURIComponent(q); return false;">
-      <input id="q" type="text" placeholder="Rechercher sur Google ou coller une URL…" autofocus />
+      <input id="q" type="text" placeholder="Rechercher sur Google ou saisir une URL…" autofocus />
       <button type="submit">Aller</button>
     </form>
     <div class="grid">{cards_html}</div>
     <div class="tip">
-      Un bouton flottant <strong>« ⬇ Télécharger avec NetDrop »</strong> apparaît automatiquement sur les lecteurs vidéo détectés.<br/>
-      Vos connexions (ex. YouTube) restent dans votre profil local dédié, sans conflit avec Chrome.
+      Raccourcis : <strong>Ctrl+T</strong> nouvel onglet • <strong>Ctrl+W</strong> fermer • <strong>Ctrl+Shift+T</strong> rouvrir • <strong>Ctrl+L</strong> URL • <strong>Ctrl+F</strong> rechercher • <strong>F11</strong> plein écran
     </div>
   </div>
 </body>
@@ -237,7 +243,7 @@ def _clean_page_title(raw_title: str) -> str:
 
 
 class StreamTracker:
-    """Suit les flux vidéo interceptés pour la page courante (master.m3u8 prioritaire)."""
+    """Suit les flux vidéo interceptés indépendamment pour chaque onglet."""
 
     def __init__(self, max_entries: int = 30) -> None:
         self._max_entries = max_entries
@@ -413,7 +419,6 @@ INJECTED_DETECTOR_JS = r"""
     } catch (_e) {}
   }
 
-  // Hook fetch
   try {
     var origFetch = window.fetch;
     if (origFetch) {
@@ -423,9 +428,7 @@ INJECTED_DETECTOR_JS = r"""
         var p = origFetch.apply(this, arguments);
         if (reqUrl && /\.m3u8(?:[?#]|$)/i.test(reqUrl)) {
           p.then(function(resp) {
-            try {
-              resp.clone().text().then(function(t) { sniffTextForMaster(reqUrl, t); }).catch(function() {});
-            } catch (_e) {}
+            try { resp.clone().text().then(function(t) { sniffTextForMaster(reqUrl, t); }).catch(function() {}); } catch (_e) {}
           }).catch(function() {});
         }
         return p;
@@ -433,7 +436,6 @@ INJECTED_DETECTOR_JS = r"""
     }
   } catch (_e) {}
 
-  // Hook XMLHttpRequest
   try {
     var origOpen = XMLHttpRequest.prototype.open;
     var origSend = XMLHttpRequest.prototype.send;
@@ -464,8 +466,7 @@ INJECTED_DETECTOR_JS = r"""
 
   function findMainVideo() {
     var vids = document.querySelectorAll("video");
-    var best = null;
-    var bestArea = 0;
+    var best = null, bestArea = 0;
     for (var i = 0; i < vids.length; i++) {
       var v = vids[i];
       var s = v.currentSrc || v.src || "";
@@ -501,10 +502,8 @@ INJECTED_DETECTOR_JS = r"""
 
     var vid = findMainVideo();
     var isYtWatch = /(?:youtube\.com\/watch|youtube\.com\/shorts|youtu\.be\/)/i.test(location.href);
-    var shouldShow = Boolean(vid) || (isYtWatch && isKnownVideoPage());
-    if (!shouldShow) { removeAllButtons(); return; }
+    if (!vid && !(isYtWatch && isKnownVideoPage())) { removeAllButtons(); return; }
 
-    // Dédoublonnage strict : 1 seul bouton flottant maximum
     var existing = document.querySelectorAll("#" + BTN_ID);
     if (existing.length > 1) {
       for (var k = 1; k < existing.length; k++) existing[k].remove();
@@ -514,30 +513,19 @@ INJECTED_DETECTOR_JS = r"""
       root = document.createElement("div");
       root.id = BTN_ID;
       root.style.cssText = [
-        "position:fixed",
-        "z-index:2147483647",
-        "display:inline-flex",
-        "align-items:center",
-        "gap:6px",
-        "padding:7px 10px 7px 12px",
-        "border-radius:999px",
-        "background:rgba(15,23,42,0.94)",
-        "border:1px solid #38bdf8",
-        "box-shadow:0 8px 24px rgba(0,0,0,0.45)",
-        "color:#f8fafc",
-        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
-        "font-size:12px",
-        "font-weight:700",
-        "user-select:none",
-        "cursor:pointer"
+        "position:fixed", "z-index:2147483647", "display:inline-flex",
+        "align-items:center", "gap:6px", "padding:7px 10px 7px 12px",
+        "border-radius:999px", "background:rgba(15,23,42,0.94)",
+        "border:1px solid #38bdf8", "box-shadow:0 8px 24px rgba(0,0,0,0.45)",
+        "color:#f8fafc", "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
+        "font-size:12px", "font-weight:700", "user-select:none", "cursor:pointer"
       ].join(";");
 
       var dlSpan = document.createElement("span");
       dlSpan.textContent = "⬇ Télécharger avec NetDrop";
       dlSpan.style.cssText = "white-space:nowrap;";
       dlSpan.onclick = function(ev) {
-        ev.preventDefault();
-        ev.stopPropagation();
+        ev.preventDefault(); ev.stopPropagation();
         var directSrc = (vid && (vid.currentSrc || vid.src) && /^https?:\/\//i.test(vid.currentSrc || vid.src)) ? (vid.currentSrc || vid.src) : "";
         try {
           if (window.pywebview && window.pywebview.api && window.pywebview.api.request_download) {
@@ -551,8 +539,7 @@ INJECTED_DETECTOR_JS = r"""
       closeBtn.title = "Masquer";
       closeBtn.style.cssText = "padding:0 4px;color:#94a3b8;font-size:15px;line-height:1;";
       closeBtn.onclick = function(ev) {
-        ev.preventDefault();
-        ev.stopPropagation();
+        ev.preventDefault(); ev.stopPropagation();
         dismissed = true;
         removeAllButtons();
       };
@@ -564,10 +551,8 @@ INJECTED_DETECTOR_JS = r"""
 
     if (vid) {
       var r = vid.getBoundingClientRect();
-      var topPx = Math.max(12, Math.min(window.innerHeight - 48, r.top + 12));
-      var rightPx = Math.max(12, window.innerWidth - r.right + 12);
-      root.style.top = topPx + "px";
-      root.style.right = rightPx + "px";
+      root.style.top = Math.max(12, Math.min(window.innerHeight - 48, r.top + 12)) + "px";
+      root.style.right = Math.max(12, window.innerWidth - r.right + 12) + "px";
     } else {
       root.style.top = "74px";
       root.style.right = "18px";
@@ -578,19 +563,22 @@ INJECTED_DETECTOR_JS = r"""
   window.addEventListener("popstate", function() { dismissed = false; setTimeout(ensureButton, 300); });
   window.addEventListener("resize", ensureButton, { passive: true });
   setInterval(ensureButton, 1200);
-  try {
-    var obs = new MutationObserver(function() { ensureButton(); });
-    obs.observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_e) {}
-  setTimeout(ensureButton, 500);
+  try { new MutationObserver(ensureButton).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
+  try { ensureButton(); } catch (_e) {}
+  setTimeout(ensureButton, 450);
 })();
 """
 
 
+_ipc_lock = threading.Lock()
+
+
 def _emit_ipc(msg: dict[str, Any]) -> None:
     try:
-        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        line = json.dumps(msg, ensure_ascii=False) + "\n"
+        with _ipc_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
     except Exception:
         pass
 
@@ -602,6 +590,8 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
         "height": 680,
         "url": "",
         "self_test": False,
+        "private": False,
+        "tab_id": "tab_1",
     }
     i = 0
     while i < len(argv):
@@ -627,8 +617,13 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
         elif a == "--url" and i + 1 < len(argv):
             out["url"] = str(argv[i + 1])
             i += 1
+        elif a == "--tab-id" and i + 1 < len(argv):
+            out["tab_id"] = str(argv[i + 1])
+            i += 1
         elif a == "--self-test":
             out["self_test"] = True
+        elif a == "--private":
+            out["private"] = True
         i += 1
     return out
 
@@ -654,7 +649,6 @@ def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height
 
         parent_style = user32.GetWindowLongW(parent_hwnd, GWL_STYLE)
         user32.SetWindowLongW(parent_hwnd, GWL_STYLE, parent_style | WS_CLIPCHILDREN)
-
         style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
         style &= ~(WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
         style |= WS_CHILD | WS_VISIBLE
@@ -681,15 +675,12 @@ def _win32_set_visible(child_hwnd: int, visible: bool) -> None:
     if sys.platform != "win32" or not child_hwnd:
         return
     try:
-        SW_SHOW = 5
-        SW_HIDE = 0
-        ctypes.windll.user32.ShowWindow(child_hwnd, SW_SHOW if visible else SW_HIDE)
+        ctypes.windll.user32.ShowWindow(child_hwnd, 5 if visible else 0)
     except Exception:
         pass
 
 
 def _load_existing_netscape_cookies(path: Path) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """Charge les cookies Netscape existants pour les cumuler entre domaines."""
     out: dict[tuple[str, str, str], dict[str, Any]] = {}
     if not path.is_file():
         return out
@@ -725,8 +716,6 @@ def _export_cookies_via_pywebview(
     window: Any,
     accumulated: dict[tuple[str, str, str], dict[str, Any]],
 ) -> int:
-    """Exporte et cumule les cookies via window.get_cookies() (Windows WebView2 + macOS WKWebView)."""
-    added = 0
     try:
         cur_host = ""
         try:
@@ -749,8 +738,7 @@ def _export_cookies_via_pywebview(
                     raw_exp = str(m["expires"] or "").strip()
                     if raw_exp:
                         try:
-                            dt = email.utils.parsedate_to_datetime(raw_exp)
-                            exp_ts = max(0, int(dt.timestamp()))
+                            exp_ts = max(0, int(email.utils.parsedate_to_datetime(raw_exp).timestamp()))
                         except Exception:
                             exp_ts = 0
                     accumulated[(dom, pth, name)] = {
@@ -761,7 +749,6 @@ def _export_cookies_via_pywebview(
                         "name": name,
                         "value": str(m.value or ""),
                     }
-                    added += 1
             elif hasattr(c, "domain") and hasattr(c, "name"):
                 dom = str(c.domain or cur_host or "").strip()
                 name = str(c.name or "").strip()
@@ -782,13 +769,11 @@ def _export_cookies_via_pywebview(
                     "name": name,
                     "value": str(getattr(c, "value", "") or ""),
                 }
-                added += 1
             elif isinstance(c, dict) and c.get("domain") and c.get("name"):
                 dom = str(c["domain"]).strip()
                 name = str(c["name"]).strip()
                 pth = str(c.get("path") or "/").strip() or "/"
                 accumulated[(dom, pth, name)] = dict(c)
-                added += 1
     except Exception as exc:
         logger.debug("Export cookies pywebview échoué : %s", exc)
     if accumulated:
@@ -798,154 +783,433 @@ def _export_cookies_via_pywebview(
 
 
 def run_browser_worker(argv: list[str]) -> int:
-    """Point d'entrée du sous-processus WebView dédié (WebView2 / WKWebView)."""
+    """Sous-processus WebView multi-onglets avec AdBlock et blocage total des pop-ups externes."""
     opts = _parse_worker_args(argv)
     import webview
 
+    # INTERDIRE formellement à pywebview d'ouvrir Google Chrome / navigateur externe
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+
+    is_private = bool(opts.get("private"))
+    store = BrowserDataStore()
+    adblocker = AdBlocker(
+        enabled=store.get_adblock_enabled(),
+        whitelist=store.get_whitelist(),
+    )
     profile_dir = get_browser_profile_dir()
-    tracker = StreamTracker()
-    initial_url = opts["url"].strip()
-    start_with_html = not initial_url
-    accumulated_cookies = _load_existing_netscape_cookies(get_browser_cookies_txt_path())
+    accumulated_cookies = {} if is_private else _load_existing_netscape_cookies(get_browser_cookies_txt_path())
     cookie_lock = threading.Lock()
+
+    tabs: dict[str, dict[str, Any]] = {}
+    uid_to_tab_id: dict[str, str] = {}
+    tabs_lock = threading.Lock()
     state: dict[str, Any] = {
-        "child_hwnd": 0,
-        "reparented": False,
+        "active_tab_id": str(opts.get("tab_id") or "tab_1"),
+        "visible": True,
+        "width": int(opts["width"]),
+        "height": int(opts["height"]),
         "last_cookie_export": 0.0,
-        "window": None,
+        "anchor_window": None,
+        "quitting": False,
     }
 
-    def _export_cookies_all(force: bool = False) -> None:
+    def _get_tab_by_uid(uid: str) -> Optional[dict[str, Any]]:
+        with tabs_lock:
+            tid = uid_to_tab_id.get(uid)
+            return tabs.get(tid) if tid else None
+
+    def _bump_blocked(tab: Optional[dict[str, Any]], blocked_url: str) -> None:
+        if tab is None:
+            return
+        tab["blocked_count"] = int(tab.get("blocked_count") or 0) + 1
+        _emit_ipc({
+            "event": "ad_blocked",
+            "tab_id": tab["id"],
+            "count": tab["blocked_count"],
+            "url": str(blocked_url or "")[:180],
+        })
+
+    # Patch propre de EdgeChrome (Windows WebView2) AVANT webview.start(...)
+    # Tous les hooks s'exécutent directement dans le modèle thread-safe de pywebview/WinForms.
+    if sys.platform == "win32":
+        try:
+            from webview.platforms import edgechromium as ec
+
+            _orig_on_new_window = ec.EdgeChrome.on_new_window_request
+            _orig_on_req = ec.EdgeChrome.on_web_resource_request
+            _orig_on_ready = ec.EdgeChrome.on_webview_ready
+
+            def _patched_new_window(self_ec: Any, sender: Any, args: Any) -> None:
+                args.set_Handled(True)
+                target_uri = str(args.get_Uri() or "")
+                tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
+                page_url = tab["tracker"].page_url if tab else ""
+                if adblocker.should_block_popup(target_uri, page_url):
+                    _bump_blocked(tab, target_uri)
+                    return
+                if target_uri.lower().startswith(("http://", "https://")):
+                    _emit_ipc({
+                        "event": "open_new_tab",
+                        "tab_id": tab["id"] if tab else state["active_tab_id"],
+                        "url": target_uri,
+                    })
+
+            def _patched_web_resource_request(self_ec: Any, sender: Any, args: Any) -> None:
+                try:
+                    req_uri = str(args.Request.Uri or "")
+                    tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
+                    page_url = tab["tracker"].page_url if tab else ""
+                    if adblocker.is_ad_url(req_uri, page_url):
+                        resp = sender.Environment.CreateWebResourceResponse(
+                            None, 403, "Blocked", "Content-Type: text/plain"
+                        )
+                        args.Response = resp
+                        _bump_blocked(tab, req_uri)
+                        return
+                    if tab is not None and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower()):
+                        ref = ""
+                        ua = ""
+                        try:
+                            for h in args.Request.Headers.GetEnumerator():
+                                lk = str(h.Key).lower()
+                                if lk == "referer":
+                                    ref = str(h.Value)
+                                elif lk == "user-agent":
+                                    ua = str(h.Value)
+                        except Exception:
+                            pass
+                        if ref or ua:
+                            tab["req_meta"][req_uri] = (ref, ua)
+                except Exception:
+                    pass
+                return _orig_on_req(self_ec, sender, args)
+
+            def _patched_on_webview_ready(self_ec: Any, sender: Any, args: Any) -> None:
+                _orig_on_ready(self_ec, sender, args)
+                if not args.IsSuccess:
+                    return
+                cwv = sender.CoreWebView2
+                tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
+                if tab is not None:
+                    tab["cwv"] = cwv
+                try:
+                    shield_js = (
+                        f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
+                        + DOCUMENT_START_SHIELD_JS
+                        + "\n"
+                        + INJECTED_DETECTOR_JS
+                    )
+                    cwv.AddScriptToExecuteOnDocumentCreatedAsync(shield_js)
+                except Exception as exc:
+                    logger.debug("AddScriptToExecuteOnDocumentCreatedAsync: %s", exc)
+
+                try:
+                    def _on_nav_start(_s: Any, nav_args: Any) -> None:
+                        u = str(getattr(nav_args, "Uri", "") or "")
+                        if AdBlocker.is_blocked_external_scheme(u):
+                            nav_args.Cancel = True
+                            _bump_blocked(tab, u)
+                            return
+                        if tab is not None:
+                            tab["tracker"].reset_for_page(u)
+                            tab["blocked_count"] = 0
+                            _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
+                            _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": u})
+
+                    def _on_nav_done(_s: Any, _nav_args: Any) -> None:
+                        if tab is not None:
+                            _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+
+                    def _on_audio(_s: Any, _a: Any) -> None:
+                        if tab is not None:
+                            try:
+                                playing = bool(cwv.IsDocumentPlayingAudio)
+                                muted = bool(cwv.IsMuted)
+                                _emit_ipc({"event": "audio_changed", "tab_id": tab["id"], "playing": playing, "muted": muted})
+                            except Exception:
+                                pass
+
+                    def _on_fullscreen(_s: Any, _a: Any) -> None:
+                        if tab is not None:
+                            try:
+                                fs = bool(cwv.ContainsFullScreenElement)
+                                _emit_ipc({"event": "fullscreen_changed", "tab_id": tab["id"], "fullscreen": fs})
+                            except Exception:
+                                pass
+
+                    cwv.NavigationStarting += _on_nav_start
+                    cwv.NavigationCompleted += _on_nav_done
+                    if hasattr(cwv, "IsDocumentPlayingAudioChanged"):
+                        cwv.IsDocumentPlayingAudioChanged += _on_audio
+                    if hasattr(cwv, "ContainsFullScreenElementChanged"):
+                        cwv.ContainsFullScreenElementChanged += _on_fullscreen
+                except Exception as exc:
+                    logger.debug("WebView2 extra events: %s", exc)
+
+            ec.EdgeChrome.on_new_window_request = _patched_new_window
+            ec.EdgeChrome.on_web_resource_request = _patched_web_resource_request
+            ec.EdgeChrome.on_webview_ready = _patched_on_webview_ready
+        except Exception as exc:
+            logger.warning("Patch EdgeChrome échoué : %s", exc)
+
+    # Patch macOS WKWebView (createWebViewWithConfiguration + WKContentRuleList)
+    if sys.platform == "darwin":
+        try:
+            from webview.platforms import cocoa as mac_cocoa
+
+            orig_cwv = mac_cocoa.BrowserView.WebKitHost.webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_
+
+            def _mac_new_window(self_wk: Any, wv: Any, cfg: Any, action: Any, feats: Any) -> Any:
+                try:
+                    req = action.request()
+                    target_uri = str(req.URL().absoluteString()) if req and req.URL() else ""
+                    if adblocker.should_block_popup(target_uri, ""):
+                        return None
+                    if target_uri.lower().startswith(("http://", "https://")):
+                        _emit_ipc({"event": "open_new_tab", "tab_id": state["active_tab_id"], "url": target_uri})
+                        return None
+                except Exception:
+                    return None
+                return orig_cwv(self_wk, wv, cfg, action, feats)
+
+            mac_cocoa.BrowserView.WebKitHost.webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_ = _mac_new_window
+        except Exception as exc:
+            logger.debug("Patch macOS WKWebView ignoré : %s", exc)
+
+    def _export_cookies_all(window: Any, force: bool = False) -> None:
+        if is_private:
+            return
         now = time.monotonic()
         if not force and (now - state["last_cookie_export"]) < 6.0:
             return
         state["last_cookie_export"] = now
-        if state["window"] is not None:
+        if window is not None:
             with cookie_lock:
-                _export_cookies_via_pywebview(state["window"], accumulated_cookies)
+                _export_cookies_via_pywebview(window, accumulated_cookies)
 
-    class _BrowserApi:
-        def report_stream(self, url: str, title: str = "", page_url: str = "", is_master: bool = False) -> bool:
-            if page_url and not tracker.page_url:
-                tracker.page_url = str(page_url)
-            if title:
-                tracker.set_page_title(title)
-            entry = tracker.record(url, referer=page_url or tracker.page_url, is_master=bool(is_master))
-            if entry:
-                _emit_ipc({"event": "stream_detected", "stream": entry, "title": tracker.page_title})
+    def _make_tab_api(tab_id: str) -> Any:
+        class _TabApi:
+            def report_stream(self, url: str, title: str = "", page_url: str = "", is_master: bool = False) -> bool:
+                with tabs_lock:
+                    tab = tabs.get(tab_id)
+                if not tab:
+                    return False
+                if page_url and not tab["tracker"].page_url:
+                    tab["tracker"].page_url = str(page_url)
+                if title:
+                    tab["tracker"].set_page_title(title)
+                ref, ua = tab["req_meta"].get(url, (page_url or tab["tracker"].page_url, ""))
+                entry = tab["tracker"].record(url, referer=ref, user_agent=ua, is_master=bool(is_master))
+                if entry:
+                    _emit_ipc({"event": "stream_detected", "tab_id": tab_id, "stream": entry, "title": tab["tracker"].page_title})
+                    return True
+                return False
+
+            def report_page(self, page_url: str, title: str = "") -> None:
+                with tabs_lock:
+                    tab = tabs.get(tab_id)
+                if not tab:
+                    return
+                if page_url and page_url != tab["tracker"].page_url:
+                    tab["tracker"].reset_for_page(page_url)
+                if title:
+                    tab["tracker"].set_page_title(title)
+                _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": str(page_url or ""), "title": tab["tracker"].page_title})
+
+            def request_download(self, url: str = "", title: str = "", page_url: str = "") -> bool:
+                with tabs_lock:
+                    tab = tabs.get(tab_id)
+                if not tab:
+                    return False
+                payload = tab["tracker"].resolve_download_payload(
+                    explicit_url=str(url or ""),
+                    explicit_title=str(title or ""),
+                    explicit_referer=str(page_url or ""),
+                )
+                _emit_ipc({"event": "download_request", "tab_id": tab_id, "payload": payload})
+                threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                 return True
-            return False
 
-        def report_page(self, page_url: str, title: str = "") -> None:
-            if page_url and page_url != tracker.page_url:
-                tracker.reset_for_page(page_url)
-            if title:
-                tracker.set_page_title(title)
-            _emit_ipc({"event": "url_changed", "url": str(page_url or ""), "title": tracker.page_title})
+            def report_ad_blocked(self, url: str = "") -> None:
+                with tabs_lock:
+                    tab = tabs.get(tab_id)
+                _bump_blocked(tab, url)
 
-        def request_download(self, url: str = "", title: str = "", page_url: str = "") -> bool:
-            payload = tracker.resolve_download_payload(
-                explicit_url=str(url or ""),
-                explicit_title=str(title or ""),
-                explicit_referer=str(page_url or ""),
+            def request_new_tab(self, url: str = "") -> None:
+                u = str(url or "").strip()
+                if not u:
+                    return
+                with tabs_lock:
+                    tab = tabs.get(tab_id)
+                page_url = tab["tracker"].page_url if tab else ""
+                if adblocker.should_block_popup(u, page_url):
+                    _bump_blocked(tab, u)
+                    return
+                _emit_ipc({"event": "open_new_tab", "tab_id": tab_id, "url": u})
+
+        return _TabApi()
+
+    def _wire_tab_window(tab_id: str, win: Any, private_tab: bool) -> dict[str, Any]:
+        tab: dict[str, Any] = {
+            "id": tab_id,
+            "window": win,
+            "tracker": StreamTracker(),
+            "blocked_count": 0,
+            "child_hwnd": 0,
+            "reparented": False,
+            "private": private_tab,
+            "req_meta": {},
+            "cwv": None,
+            "zoom": 1.0,
+            "muted": False,
+        }
+        with tabs_lock:
+            tabs[tab_id] = tab
+            uid_to_tab_id[win.uid] = tab_id
+
+        def _on_response(response: Any) -> None:
+            try:
+                uri = str(getattr(response, "url", "") or "")
+                status = int(getattr(response, "status_code", 0) or 0)
+                if status and (status < 200 or status >= 300):
+                    return
+                hdrs = getattr(response, "headers", {}) or {}
+                ct = ""
+                if isinstance(hdrs, dict):
+                    for k, v in hdrs.items():
+                        if str(k).lower() == "content-type":
+                            ct = str(v or "")
+                            break
+                ref, ua = tab["req_meta"].get(uri, (tab["tracker"].page_url, ""))
+                entry = tab["tracker"].record(uri, content_type=ct, referer=ref, user_agent=ua)
+                if entry:
+                    _emit_ipc({"event": "stream_detected", "tab_id": tab_id, "stream": entry, "title": tab["tracker"].page_title})
+            except Exception:
+                pass
+
+        def _on_loaded() -> None:
+            try:
+                cur_url = str(win.get_current_url() or "")
+                if cur_url and not cur_url.startswith(("data:", "about:")):
+                    if cur_url != tab["tracker"].page_url:
+                        tab["tracker"].reset_for_page(cur_url)
+                cur_title = ""
+                try:
+                    cur_title = str(win.evaluate_js("document.title") or "")
+                except Exception:
+                    pass
+                if cur_title:
+                    tab["tracker"].set_page_title(cur_title)
+                ad_on = adblocker.is_enabled() and not adblocker.is_whitelisted(cur_url)
+                try:
+                    win.evaluate_js(
+                        f"window.__netdropAdblock = {'true' if ad_on else 'false'};\n"
+                        + DOCUMENT_START_SHIELD_JS
+                        + "\n"
+                        + INJECTED_DETECTOR_JS
+                    )
+                except Exception:
+                    pass
+                _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
+                _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": cur_url, "title": tab["tracker"].page_title})
+                if not private_tab:
+                    threading.Thread(target=lambda: _export_cookies_all(win, force=False), daemon=True).start()
+            except Exception:
+                pass
+
+        def _on_shown() -> None:
+            if sys.platform == "win32":
+                try:
+                    from webview.platforms import winforms as wf
+                    form = wf.BrowserView.instances.get(win.uid)
+                    if form is not None:
+                        hwnd = int(form.Handle.ToInt64())
+                        tab["child_hwnd"] = hwnd
+                        if opts["parent_hwnd"]:
+                            from System import Action  # type: ignore
+
+                            def _reparent() -> None:
+                                tab["reparented"] = _win32_reparent_window(
+                                    hwnd, opts["parent_hwnd"], state["width"], state["height"]
+                                )
+                                is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
+                                _win32_set_visible(hwnd, is_vis)
+
+                            form.BeginInvoke(Action(_reparent))
+                except Exception as exc:
+                    logger.debug("Reparentage tab %s échoué: %s", tab_id, exc)
+            _emit_ipc({"event": "tab_created", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"])})
+            if tab_id == str(opts.get("tab_id") or "tab_1"):
+                _emit_ipc({"event": "ready", "tab_id": tab_id, "reparented": bool(opts["parent_hwnd"]), "profile_dir": str(profile_dir)})
+
+        win.events.response_received += _on_response
+        win.events.loaded += _on_loaded
+        win.events.shown += _on_shown
+        return tab
+
+    def _create_tab(tab_id: str, url: str = "", private_tab: bool = False) -> Optional[dict[str, Any]]:
+        api = _make_tab_api(tab_id)
+        is_active = state["active_tab_id"] == tab_id
+        kwargs: dict[str, Any] = {
+            "width": state["width"],
+            "height": state["height"],
+            "frameless": bool(opts["parent_hwnd"]),
+            "hidden": not is_active and bool(opts["parent_hwnd"]),
+            "background_color": BG_DARK,
+            "js_api": api,
+            "text_select": True,
+        }
+        clean_url = (url or "").strip()
+        if clean_url:
+            win = webview.create_window("Navigateur NetDrop", url=normalize_browser_input(clean_url), **kwargs)
+        else:
+            win = webview.create_window("Navigateur NetDrop", html=build_home_html(private=private_tab), **kwargs)
+        if win is None:
+            return None
+        return _wire_tab_window(tab_id, win, private_tab)
+
+    # Fenêtre ancre cachée (garantit que fermer n'importe quel onglet ne stoppe pas le worker)
+    if opts["self_test"]:
+        first_url = opts["url"].strip()
+        t_api = _make_tab_api(state["active_tab_id"])
+        if first_url:
+            first_win = webview.create_window(
+                "Navigateur NetDrop", url=first_url, width=state["width"], height=state["height"],
+                background_color=BG_DARK, js_api=t_api, text_select=True,
             )
-            _emit_ipc({"event": "download_request", "payload": payload})
-            threading.Thread(target=lambda: _export_cookies_all(force=True), daemon=True).start()
-            return True
-
-    api = _BrowserApi()
-    if start_with_html:
-        window = webview.create_window(
-            "Navigateur NetDrop",
-            html=build_home_html(),
-            width=opts["width"],
-            height=opts["height"],
-            frameless=bool(opts["parent_hwnd"]),
-            background_color=BG_DARK,
-            js_api=api,
-            text_select=True,
-        )
+        else:
+            first_win = webview.create_window(
+                "Navigateur NetDrop", html=build_home_html(private=is_private),
+                width=state["width"], height=state["height"], background_color=BG_DARK,
+                js_api=t_api, text_select=True,
+            )
+        _wire_tab_window(state["active_tab_id"], first_win, is_private)
     else:
-        window = webview.create_window(
-            "Navigateur NetDrop",
-            url=initial_url,
-            width=opts["width"],
-            height=opts["height"],
-            frameless=bool(opts["parent_hwnd"]),
-            background_color=BG_DARK,
-            js_api=api,
-            text_select=True,
+        anchor = webview.create_window(
+            "NetDrop Browser Host", html="<html><body style='background:#0b1220'></body></html>",
+            width=100, height=100, hidden=True, frameless=True, background_color=BG_DARK,
         )
-    state["window"] = window
+        state["anchor_window"] = anchor
 
-    def _on_response_received(response: Any) -> None:
-        try:
-            uri = str(getattr(response, "url", "") or "")
-            status = int(getattr(response, "status_code", 0) or 0)
-            if status and (status < 200 or status >= 300):
-                return
-            hdrs = getattr(response, "headers", {}) or {}
-            ct = ""
-            if isinstance(hdrs, dict):
-                for k, v in hdrs.items():
-                    if str(k).lower() == "content-type":
-                        ct = str(v or "")
-                        break
-            entry = tracker.record(uri, content_type=ct, referer=tracker.page_url)
-            if entry:
-                _emit_ipc({"event": "stream_detected", "stream": entry, "title": tracker.page_title})
-        except Exception:
-            pass
-
-    def _on_loaded() -> None:
-        try:
-            cur_url = str(window.get_current_url() or "")
-            if cur_url and not cur_url.startswith("data:") and not cur_url.startswith("about:"):
-                if cur_url != tracker.page_url:
-                    tracker.reset_for_page(cur_url)
-            cur_title = ""
-            try:
-                cur_title = str(window.evaluate_js("document.title") or "")
-            except Exception:
-                pass
-            if cur_title:
-                tracker.set_page_title(cur_title)
-            try:
-                window.evaluate_js(INJECTED_DETECTOR_JS)
-            except Exception:
-                pass
-            _emit_ipc({"event": "url_changed", "url": cur_url, "title": tracker.page_title})
-            threading.Thread(target=lambda: _export_cookies_all(force=False), daemon=True).start()
-        except Exception:
-            pass
-
-    def _setup_win32_hooks() -> None:
-        if sys.platform != "win32":
-            return
-        try:
-            from webview.platforms import winforms as wf
-
-            form = wf.BrowserView.instances.get(window.uid)
-            if form is None:
-                return
-            hwnd = int(form.Handle.ToInt64())
-            state["child_hwnd"] = hwnd
-            if opts["parent_hwnd"]:
-                from System import Action  # type: ignore
-
-                def _reparent() -> None:
-                    state["reparented"] = _win32_reparent_window(hwnd, opts["parent_hwnd"], opts["width"], opts["height"])
-
-                form.BeginInvoke(Action(_reparent))
-        except Exception as exc:
-            logger.debug("Reparentage Win32 échoué : %s", exc)
-
-    def _on_shown() -> None:
-        _setup_win32_hooks()
-        _emit_ipc({"event": "ready", "reparented": state["reparented"], "profile_dir": str(profile_dir)})
+    def _apply_tab_visibility() -> None:
+        with tabs_lock:
+            snap = list(tabs.values())
+        for t in snap:
+            is_act = bool(state["visible"] and t["id"] == state["active_tab_id"])
+            if t["child_hwnd"]:
+                _win32_set_visible(t["child_hwnd"], is_act)
+                if is_act:
+                    _win32_resize_child(t["child_hwnd"], state["width"], state["height"])
+            else:
+                try:
+                    t["window"].show() if is_act else t["window"].hide()
+                except Exception:
+                    pass
 
     def _cmd_loop() -> None:
-        while True:
+        # Créer le premier onglet dès que webview.start() est actif
+        _create_tab(state["active_tab_id"], opts["url"], is_private)
+        while not state["quitting"]:
             line = sys.stdin.readline()
             if not line:
                 break
@@ -954,254 +1218,701 @@ def run_browser_worker(argv: list[str]) -> int:
             except Exception:
                 continue
             action = str(cmd.get("cmd") or "").lower()
+            tid = str(cmd.get("tab_id") or state["active_tab_id"])
+            with tabs_lock:
+                tab = tabs.get(tid) or tabs.get(state["active_tab_id"])
             try:
-                if action == "navigate":
+                if action == "create_tab":
+                    new_id = str(cmd.get("tab_id") or f"tab_{int(time.time()*1000)}")
+                    if cmd.get("activate", True):
+                        state["active_tab_id"] = new_id
+                    _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", is_private)))
+                    _apply_tab_visibility()
+                elif action == "switch_tab":
+                    state["active_tab_id"] = tid
+                    _apply_tab_visibility()
+                elif action == "close_tab":
+                    with tabs_lock:
+                        rem = tabs.pop(tid, None)
+                        if rem:
+                            uid_to_tab_id.pop(rem["window"].uid, None)
+                    if rem:
+                        try:
+                            rem["window"].destroy()
+                        except Exception:
+                            pass
+                elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
-                    tracker.reset_for_page(target)
-                    window.load_url(target)
-                elif action == "home":
-                    tracker.reset_for_page("")
-                    window.load_html(build_home_html())
-                    _emit_ipc({"event": "url_changed", "url": "", "title": "Accueil — Navigateur NetDrop"})
-                elif action == "back":
-                    window.evaluate_js("history.back()")
-                elif action == "forward":
-                    window.evaluate_js("history.forward()")
-                elif action == "reload":
-                    window.evaluate_js("location.reload()")
+                    tab["tracker"].reset_for_page(target)
+                    tab["blocked_count"] = 0
+                    _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
+                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": target})
+                    tab["window"].load_url(target)
+                elif action == "home" and tab:
+                    tab["tracker"].reset_for_page("")
+                    tab["blocked_count"] = 0
+                    tab["window"].load_html(build_home_html(private=tab["private"]))
+                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": "Nouvel onglet — Navigateur NetDrop"})
+                elif action == "back" and tab:
+                    tab["window"].evaluate_js("history.back()")
+                elif action == "forward" and tab:
+                    tab["window"].evaluate_js("history.forward()")
+                elif action == "reload" and tab:
+                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True})
+                    tab["window"].evaluate_js("location.reload()")
+                elif action == "stop" and tab:
+                    tab["window"].evaluate_js("window.stop()")
+                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                 elif action == "resize":
-                    w = int(cmd.get("width") or 800)
-                    h = int(cmd.get("height") or 600)
-                    if state["reparented"] and state["child_hwnd"]:
-                        _win32_resize_child(state["child_hwnd"], w, h)
-                    else:
-                        window.resize(max(200, w), max(200, h))
+                    state["width"] = max(200, int(cmd.get("width") or state["width"]))
+                    state["height"] = max(200, int(cmd.get("height") or state["height"]))
+                    _apply_tab_visibility()
                 elif action == "set_visible":
-                    vis = bool(cmd.get("visible", True))
-                    if state["child_hwnd"]:
-                        _win32_set_visible(state["child_hwnd"], vis)
-                    elif vis:
-                        window.show()
-                    else:
-                        window.hide()
-                elif action == "download_current":
-                    cur_url = str(window.get_current_url() or "")
-                    cur_title = ""
+                    state["visible"] = bool(cmd.get("visible", True))
+                    _apply_tab_visibility()
+                elif action == "set_adblock":
+                    en = bool(cmd.get("enabled", True))
+                    adblocker.set_enabled(en)
+                    if "whitelist" in cmd and isinstance(cmd["whitelist"], list):
+                        adblocker.whitelist = {str(x).lower().removeprefix("www.") for x in cmd["whitelist"]}
+                    with tabs_lock:
+                        snap = list(tabs.values())
+                    for t in snap:
+                        eff_on = en and not adblocker.is_whitelisted(t["tracker"].page_url)
+                        try:
+                            t["window"].evaluate_js(
+                                f"if(window.__netdropSetAdblock) window.__netdropSetAdblock({'true' if eff_on else 'false'});"
+                            )
+                        except Exception:
+                            pass
+                elif action == "set_mute" and tab:
+                    muted = bool(cmd.get("muted", False))
+                    tab["muted"] = muted
+                    cwv = tab.get("cwv")
+                    if cwv is not None and hasattr(cwv, "IsMuted"):
+                        try:
+                            cwv.IsMuted = muted
+                        except Exception:
+                            pass
                     try:
-                        cur_title = str(window.evaluate_js("document.title") or "")
+                        tab["window"].evaluate_js(
+                            f"document.querySelectorAll('video,audio').forEach(function(m){{m.muted={'true' if muted else 'false'};}});"
+                        )
                     except Exception:
                         pass
-                    payload = tracker.resolve_download_payload(explicit_url=cur_url, explicit_title=cur_title)
-                    _emit_ipc({"event": "download_request", "payload": payload})
-                    _export_cookies_all(force=True)
-                elif action == "export_cookies":
-                    _export_cookies_all(force=True)
-                elif action == "eval_js":
+                    _emit_ipc({"event": "audio_changed", "tab_id": tab["id"], "muted": muted})
+                elif action == "set_zoom" and tab:
+                    z = max(0.25, min(3.0, float(cmd.get("zoom") or 1.0)))
+                    tab["zoom"] = z
+                    try:
+                        tab["window"].evaluate_js(f"document.documentElement.style.zoom = '{z:.2f}';")
+                    except Exception:
+                        pass
+                elif action == "find_in_page" and tab:
+                    q = json.dumps(str(cmd.get("query") or ""))
+                    back = "true" if cmd.get("backwards") else "false"
+                    found = False
+                    try:
+                        found = bool(tab["window"].evaluate_js(f"window.__netdropFind ? window.__netdropFind({q}, {back}) : false"))
+                    except Exception:
+                        pass
+                    _emit_ipc({"event": "find_result", "tab_id": tab["id"], "found": found})
+                elif action == "download_current" and tab:
+                    cur_url = str(tab["window"].get_current_url() or "")
+                    cur_title = ""
+                    try:
+                        cur_title = str(tab["window"].evaluate_js("document.title") or "")
+                    except Exception:
+                        pass
+                    payload = tab["tracker"].resolve_download_payload(explicit_url=cur_url, explicit_title=cur_title)
+                    _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                    if not tab["private"]:
+                        _export_cookies_all(tab["window"], force=True)
+                elif action == "export_cookies" and tab:
+                    _export_cookies_all(tab["window"], force=True)
+                elif action == "eval_js" and tab:
                     req_id = cmd.get("req_id")
-                    js = str(cmd.get("js") or "")
-                    res = window.evaluate_js(js)
-                    _emit_ipc({"event": "eval_result", "req_id": req_id, "result": res})
+                    res = tab["window"].evaluate_js(str(cmd.get("js") or ""))
+                    _emit_ipc({"event": "eval_result", "tab_id": tab["id"], "req_id": req_id, "result": res})
                 elif action == "quit":
-                    _export_cookies_all(force=True)
-                    time.sleep(0.15)
-                    window.destroy()
+                    state["quitting"] = True
+                    if not is_private and tab:
+                        _export_cookies_all(tab["window"], force=True)
+                    time.sleep(0.1)
+                    with tabs_lock:
+                        all_wins = [t["window"] for t in tabs.values()]
+                    for w in all_wins:
+                        try:
+                            w.destroy()
+                        except Exception:
+                            pass
+                    if state["anchor_window"] is not None:
+                        try:
+                            state["anchor_window"].destroy()
+                        except Exception:
+                            pass
                     break
             except Exception as exc:
-                _emit_ipc({"event": "error", "message": str(exc)})
+                _emit_ipc({"event": "error", "tab_id": tid, "message": str(exc)})
 
     def _run_self_test() -> None:
         results: dict[str, Any] = {"ok": False, "pages": {}, "cookies_path": str(get_browser_cookies_txt_path())}
+        with tabs_lock:
+            tab = tabs.get(state["active_tab_id"])
+        win = tab["window"] if tab else None
         try:
+            assert win is not None
             for label, target, host_needle in (
                 ("google", "https://www.google.com", "google."),
                 ("youtube", "https://www.youtube.com", "youtube."),
             ):
-                window.load_url(target)
-                title = ""
-                html_len = 0
-                cur = ""
+                win.load_url(target)
+                title, html_len, cur = "", 0, ""
                 for _ in range(50):
                     time.sleep(0.5)
                     try:
-                        cur = str(window.get_current_url() or "").lower()
+                        cur = str(win.get_current_url() or "").lower()
                         if host_needle not in cur:
                             continue
-                        title = str(window.evaluate_js("document.title") or "")
-                        html_len = int(window.evaluate_js("(document.body && document.body.innerHTML.length) || 0") or 0)
+                        title = str(win.evaluate_js("document.title") or "")
+                        html_len = int(win.evaluate_js("(document.body && document.body.innerHTML.length) || 0") or 0)
                         if title and html_len > 200:
                             break
                     except Exception:
                         pass
                 results["pages"][label] = {"title": title, "html_len": html_len, "url": cur}
-                _export_cookies_all(force=True)
+                _export_cookies_all(win, force=True)
             time.sleep(0.3)
             ck_p = get_browser_cookies_txt_path()
             results["cookies_exists"] = ck_p.is_file()
             results["cookies_size"] = ck_p.stat().st_size if ck_p.is_file() else 0
+            results["open_external_disabled"] = (webview.settings.get("OPEN_EXTERNAL_LINKS_IN_BROWSER") is False)
             results["ok"] = (
-                all(
-                    bool(v.get("title")) and int(v.get("html_len") or 0) > 200
-                    for v in results["pages"].values()
-                )
+                all(bool(v.get("title")) and int(v.get("html_len") or 0) > 200 for v in results["pages"].values())
                 and results["cookies_size"] > 100
+                and results["open_external_disabled"]
             )
         except Exception as exc:
             results["error"] = str(exc)
         _emit_ipc({"event": "self_test_result", "result": results})
         time.sleep(0.2)
         try:
-            window.destroy()
+            if win is not None:
+                win.destroy()
         except Exception:
             pass
-
-    window.events.response_received += _on_response_received
-    window.events.loaded += _on_loaded
-    window.events.shown += _on_shown
 
     gui_backend = "edgechromium" if sys.platform == "win32" else ("cocoa" if sys.platform == "darwin" else None)
     webview.start(
         func=_run_self_test if opts["self_test"] else _cmd_loop,
         gui=gui_backend,
-        private_mode=False,
-        storage_path=str(profile_dir),
+        private_mode=is_private,
+        storage_path=None if is_private else str(profile_dir),
     )
     return 0
 
 
 class EmbeddedBrowserFrame(ctk.CTkFrame):
-    """Onglet « Navigateur » CustomTkinter embarquant le sous-processus WebView2 / WKWebView."""
+    """Interface complète style Google Chrome dans l'onglet « Navigateur » de NetDrop."""
 
     def __init__(
         self,
         master: Any,
         on_download_request: Callable[[dict[str, Any]], None],
+        on_open_downloads: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
         self._on_download_request = on_download_request
+        self._on_open_downloads = on_open_downloads
+        self.data_store = BrowserDataStore()
+        self.adblocker = AdBlocker(
+            enabled=self.data_store.get_adblock_enabled(),
+            whitelist=self.data_store.get_whitelist(),
+        )
+
         self._proc: Optional[subprocess.Popen[str]] = None
-        self._reader_thread: Optional[threading.Thread] = None
+        self._priv_proc: Optional[subprocess.Popen[str]] = None
         self._started = False
         self._destroyed = False
         self._visible = False
-        self._detected_stream: Optional[dict[str, Any]] = None
-        self._current_url: str = ""
-        self._current_title: str = ""
+        self._fullscreen = False
         self._last_resize: tuple[int, int] = (0, 0)
+        self._tab_seq = 0
+        self._active_tab_id = ""
+        self._tabs: dict[str, dict[str, Any]] = {}
+        self._tab_order: list[str] = []
+        self._closed_tabs: list[dict[str, Any]] = []
+        self._progress_anim_job: Optional[str] = None
+        self._suggest_win: Optional[ctk.CTkToplevel] = None
+        self._active_dl_count = 0
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(5, weight=1)
 
-        # Barre de navigation supérieure
+        # Ligne 0 : Barre d'onglets style Chrome
+        self.tab_strip = ctk.CTkFrame(self, fg_color="#0a101d", corner_radius=0, height=34)
+        self.tab_strip.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
+        self.tab_strip.grid_columnconfigure(0, weight=1)
+
+        self.tab_buttons_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
+        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4), pady=3)
+
+        strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
+        strip_actions.grid(row=0, column=1, sticky="e", padx=4, pady=3)
+
+        self.btn_new_tab = ctk.CTkButton(
+            strip_actions, text="+", width=28, height=26, corner_radius=6,
+            fg_color=CARD_ALT, hover_color="#25344f", font=ctk.CTkFont(size=14, weight="bold"),
+            command=lambda: self.new_tab(""),
+        )
+        self.btn_new_tab.pack(side="left", padx=(0, 3))
+
+        self.btn_new_private_tab = ctk.CTkButton(
+            strip_actions, text="🕵+", width=36, height=26, corner_radius=6,
+            fg_color="#312e81", hover_color="#3730a3", font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self.new_tab("", private=True),
+        )
+        self.btn_new_private_tab.pack(side="left")
+
+        # Ligne 1 : Barre d'outils principale
         nav = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=10, border_width=1, border_color=BORDER)
-        nav.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 6))
-        nav.grid_columnconfigure(4, weight=1)
+        nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 0))
+        nav.grid_columnconfigure(5, weight=1)
 
         btn_cfg = {
-            "width": 34,
-            "height": 32,
-            "fg_color": CARD_ALT,
-            "hover_color": "#25344f",
-            "border_width": 1,
-            "border_color": BORDER,
-            "font": ctk.CTkFont(size=14, weight="bold"),
+            "width": 30, "height": 30, "fg_color": CARD_ALT, "hover_color": "#25344f",
+            "border_width": 1, "border_color": BORDER, "font": ctk.CTkFont(size=13, weight="bold"),
         }
-        ctk.CTkButton(nav, text="←", command=lambda: self._send({"cmd": "back"}), **btn_cfg).grid(
-            row=0, column=0, padx=(8, 3), pady=7
-        )
-        ctk.CTkButton(nav, text="→", command=lambda: self._send({"cmd": "forward"}), **btn_cfg).grid(
-            row=0, column=1, padx=3, pady=7
-        )
-        ctk.CTkButton(nav, text="⟳", command=lambda: self._send({"cmd": "reload"}), **btn_cfg).grid(
-            row=0, column=2, padx=3, pady=7
-        )
-        ctk.CTkButton(nav, text="⌂", command=self.go_home, **btn_cfg).grid(
-            row=0, column=3, padx=(3, 8), pady=7
-        )
+        ctk.CTkButton(nav, text="←", command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 2), pady=5)
+        ctk.CTkButton(nav, text="→", command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=2, pady=5)
+        self.btn_reload_stop = ctk.CTkButton(nav, text="↻", command=self._on_reload_or_stop, **btn_cfg)
+        self.btn_reload_stop.grid(row=0, column=2, padx=2, pady=5)
+        ctk.CTkButton(nav, text="⌂", command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(2, 4), pady=5)
+
+        self.lbl_sec = ctk.CTkLabel(nav, text="🔒", font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY, width=22)
+        self.lbl_sec.grid(row=0, column=4, padx=(2, 2))
 
         self.entry_url = ctk.CTkEntry(
-            nav,
-            height=32,
-            fg_color="#0f172a",
-            border_color=BORDER,
-            text_color=TEXT_PRIMARY,
-            placeholder_text="Rechercher sur Google ou saisir une URL (YouTube, Facebook, TikTok…)",
+            nav, height=30, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY,
+            placeholder_text="Rechercher sur Google ou saisir une URL…",
         )
-        self.entry_url.grid(row=0, column=4, sticky="ew", padx=(0, 6), pady=7)
-        self.entry_url.bind("<Return>", lambda _e: self.navigate(self.entry_url.get()))
+        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 4), pady=5)
+        self.entry_url.bind("<Return>", lambda _e: (self._hide_suggestions(), self.navigate(self.entry_url.get())))
+        self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
+        self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
 
-        ctk.CTkButton(
-            nav,
-            text="Aller",
-            width=64,
-            height=32,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=lambda: self.navigate(self.entry_url.get()),
-        ).grid(row=0, column=5, padx=(0, 8), pady=7)
-
-        self.lbl_stream_badge = ctk.CTkLabel(
-            nav,
-            text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=CYAN,
+        self.btn_star = ctk.CTkButton(
+            nav, text="☆", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f",
+            border_width=1, border_color=BORDER, text_color=ORANGE, font=ctk.CTkFont(size=14),
+            command=self._toggle_bookmark,
         )
-        self.lbl_stream_badge.grid(row=0, column=6, padx=(0, 6), pady=7)
+        self.btn_star.grid(row=0, column=6, padx=2, pady=5)
+
+        self.btn_adblock = ctk.CTkButton(
+            nav, text="🛡 ON", width=86, height=30, corner_radius=8,
+            fg_color="#14532d", hover_color="#166534", border_width=1, border_color=GREEN,
+            font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_adblock,
+        )
+        self.btn_adblock.grid(row=0, column=7, padx=2, pady=5)
+        self.btn_adblock.bind("<Button-3>", self._show_adblock_menu)
+
+        ctk.CTkButton(nav, text="−", width=26, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(3, 1), pady=5)
+        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY, width=34)
+        self.lbl_zoom.grid(row=0, column=9, padx=1)
+        ctk.CTkButton(nav, text="+", width=26, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 3), pady=5)
+
+        ctk.CTkButton(nav, text="🕒", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=self._open_history_dialog).grid(row=0, column=11, padx=2, pady=5)
+        ctk.CTkButton(nav, text="⛶", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=self.toggle_fullscreen).grid(row=0, column=12, padx=2, pady=5)
+
+        self.btn_downloads_shortcut = ctk.CTkButton(
+            nav, text="⬇", width=44, height=30, fg_color=CARD_ALT, hover_color="#25344f",
+            border_width=1, border_color=BORDER, font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_open_downloads_clicked,
+        )
+        self.btn_downloads_shortcut.grid(row=0, column=13, padx=2, pady=5)
+
+        self.lbl_stream_badge = ctk.CTkLabel(nav, text="", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN)
+        self.lbl_stream_badge.grid(row=0, column=14, padx=(3, 3), pady=5)
 
         self.btn_download_video = ctk.CTkButton(
-            nav,
-            text="⬇  Télécharger cette vidéo",
-            height=32,
-            fg_color=GREEN,
-            hover_color=GREEN_HOVER,
-            text_color="#052e16",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            nav, text="⬇ Télécharger", height=30, fg_color=GREEN, hover_color=GREEN_HOVER,
+            text_color="#052e16", font=ctk.CTkFont(size=11, weight="bold"), width=116,
             command=self._on_download_clicked,
         )
-        self.btn_download_video.grid(row=0, column=7, padx=(0, 8), pady=7)
+        self.btn_download_video.grid(row=0, column=15, padx=(2, 6), pady=5)
 
-        # Barre de raccourcis rapides
-        shortcuts = ctk.CTkFrame(self, fg_color="transparent")
-        shortcuts.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 6))
-        for label, url, icon in HOME_SHORTCUTS:
-            ctk.CTkButton(
-                shortcuts,
-                text=f"{icon}  {label}",
-                height=26,
-                corner_radius=13,
-                fg_color=CARD_BG,
-                hover_color=CARD_ALT,
-                border_width=1,
-                border_color=BORDER,
-                font=ctk.CTkFont(size=11, weight="bold"),
-                command=lambda u=url: self.navigate(u),
-            ).pack(side="left", padx=(0, 6))
+        # Ligne 2 : Barre de progression fine bleue
+        self.loading_bar = ctk.CTkProgressBar(self, height=3, corner_radius=0, fg_color=BG_DARK, progress_color=ACCENT)
+        self.loading_bar.grid(row=2, column=0, sticky="ew", padx=6, pady=(1, 1))
+        self.loading_bar.set(0.0)
 
-        self.lbl_profile_info = ctk.CTkLabel(
-            shortcuts,
-            text="Profil & cookies dédiés actifs",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_SECONDARY,
-        )
-        self.lbl_profile_info.pack(side="right", padx=6)
+        # Ligne 3 : Barre de favoris rapide
+        self.bookmarks_bar = ctk.CTkFrame(self, fg_color="transparent", height=28)
+        self.bookmarks_bar.grid(row=3, column=0, sticky="ew", padx=6, pady=(0, 3))
+        self._render_bookmarks_bar()
 
-        # Zone hôte native WebView2 (Windows) / placeholder informatif (macOS fenêtre WKWebView)
+        # Ligne 4 : Barre Ctrl+F (masquée par défaut)
+        self.find_bar = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=8, border_width=1, border_color=BORDER)
+        self.entry_find = ctk.CTkEntry(self.find_bar, width=220, height=26, placeholder_text="Rechercher dans la page…")
+        self.entry_find.pack(side="left", padx=(8, 4), pady=4)
+        self.entry_find.bind("<Return>", lambda _e: self._run_find(backwards=False))
+        self.entry_find.bind("<Escape>", lambda _e: self.hide_find_bar())
+        ctk.CTkButton(self.find_bar, text="▲", width=26, height=26, command=lambda: self._run_find(backwards=True)).pack(side="left", padx=2)
+        ctk.CTkButton(self.find_bar, text="▼", width=26, height=26, command=lambda: self._run_find(backwards=False)).pack(side="left", padx=2)
+        self.lbl_find_status = ctk.CTkLabel(self.find_bar, text="", font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY)
+        self.lbl_find_status.pack(side="left", padx=6)
+        ctk.CTkButton(self.find_bar, text="✕", width=26, height=26, command=self.hide_find_bar).pack(side="left", padx=(2, 6))
+
+        # Ligne 5 : Zone hôte native WebView2
         self.host_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=0, bd=0)
-        self.host_frame.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        self.host_frame.grid(row=5, column=0, sticky="nsew", padx=4, pady=(0, 4))
         self.host_frame.bind("<Configure>", self._on_host_configure)
 
         self.lbl_placeholder = ctk.CTkLabel(
-            self.host_frame,
-            text="Chargement du navigateur intégré…",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=TEXT_SECONDARY,
+            self.host_frame, text="Chargement du navigateur intégré…",
+            font=ctk.CTkFont(size=14, weight="bold"), text_color=TEXT_SECONDARY,
         )
         self.lbl_placeholder.place(relx=0.5, rely=0.5, anchor="center")
 
-    def ensure_started(self, initial_url: str = "") -> None:
-        if self._started or self._destroyed:
+        # Initialiser le premier onglet dans l'état UI
+        self._register_ui_tab("tab_1", url="", title="Nouvel onglet", private=False, activate=True)
+        self._refresh_adblock_ui()
+
+    def _register_ui_tab(self, tab_id: str, url: str = "", title: str = "Nouvel onglet", private: bool = False, activate: bool = True) -> None:
+        self._tabs[tab_id] = {
+            "id": tab_id, "url": url, "title": title, "private": private,
+            "loading": False, "blocked": 0, "stream": None,
+            "playing_audio": False, "muted": False, "zoom": 1.0,
+        }
+        if tab_id not in self._tab_order:
+            self._tab_order.append(tab_id)
+        if activate:
+            self._active_tab_id = tab_id
+        self._render_tab_strip()
+        self._sync_toolbar_to_active_tab()
+
+    def _render_tab_strip(self) -> None:
+        for child in self.tab_buttons_frame.winfo_children():
+            child.destroy()
+        for tid in self._tab_order:
+            t = self._tabs.get(tid)
+            if not t:
+                continue
+            is_act = (tid == self._active_tab_id)
+            bg = "#312e81" if (t["private"] and is_act) else (CARD_BG if is_act else "#111a2e")
+            border = "#8b5cf6" if t["private"] else (ACCENT if is_act else BORDER)
+            pill = ctk.CTkFrame(self.tab_buttons_frame, fg_color=bg, corner_radius=8, border_width=1, border_color=border)
+            pill.pack(side="left", padx=(0, 4))
+
+            icon = "🕵" if t["private"] else "🌐"
+            lbl_icon = ctk.CTkLabel(pill, text=icon, font=ctk.CTkFont(size=11))
+            lbl_icon.pack(side="left", padx=(7, 2), pady=2)
+            lbl_icon.bind("<Button-1>", lambda _e, x=tid: self.switch_tab(x))
+            lbl_icon.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+
+            short_t = (t["title"] or "Nouvel onglet")[:20]
+            btn_t = ctk.CTkButton(
+                pill, text=short_t, width=108, height=24, fg_color="transparent",
+                hover_color=CARD_ALT, text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
+                font=ctk.CTkFont(size=11, weight="bold" if is_act else "normal"),
+                anchor="w", command=lambda x=tid: self.switch_tab(x),
+            )
+            btn_t.pack(side="left", padx=0, pady=1)
+            btn_t.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+
+            if t["playing_audio"] or t["muted"]:
+                a_txt = "🔇" if t["muted"] else "🔊"
+                ctk.CTkButton(
+                    pill, text=a_txt, width=22, height=22, fg_color="transparent",
+                    hover_color=CARD_ALT, font=ctk.CTkFont(size=10),
+                    command=lambda x=tid: self.toggle_mute_tab(x),
+                ).pack(side="left", padx=0)
+
+            ctk.CTkButton(
+                pill, text="×", width=22, height=22, fg_color="transparent",
+                hover_color="#7f1d1d", text_color=TEXT_SECONDARY, font=ctk.CTkFont(size=12, weight="bold"),
+                command=lambda x=tid: self.close_tab(x),
+            ).pack(side="left", padx=(0, 3))
+
+    def _render_bookmarks_bar(self) -> None:
+        for child in self.bookmarks_bar.winfo_children():
+            child.destroy()
+        for bm in self.data_store.get_bookmarks()[:10]:
+            u = str(bm.get("url") or "")
+            t = str(bm.get("title") or u)[:20]
+            b = ctk.CTkButton(
+                self.bookmarks_bar, text=t, height=24, corner_radius=12,
+                fg_color=CARD_BG, hover_color=CARD_ALT, border_width=1, border_color=BORDER,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda target=u: self.navigate(target),
+            )
+            b.pack(side="left", padx=(0, 5), pady=1)
+            b.bind("<Button-3>", lambda _e, target=u: (self.data_store.remove_bookmark(target), self._render_bookmarks_bar(), self._sync_toolbar_to_active_tab()))
+
+    def _sync_toolbar_to_active_tab(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if not t:
             return
-        self._started = True
+        url = str(t["url"] or "")
+        self.entry_url.delete(0, tk.END)
+        if url and not url.startswith(("data:", "about:")):
+            self.entry_url.insert(0, url)
+        # Indicateur sécurité HTTPS
+        if url.lower().startswith("https://"):
+            self.lbl_sec.configure(text="🔒", text_color=GREEN)
+        elif url.lower().startswith("http://"):
+            self.lbl_sec.configure(text="⚠", text_color=ORANGE)
+        else:
+            self.lbl_sec.configure(text="•", text_color=TEXT_SECONDARY)
+        # Étoile favori
+        self.btn_star.configure(text="★" if self.data_store.is_bookmarked(url) else "☆")
+        # Reload / Stop
+        self.btn_reload_stop.configure(text="×" if t["loading"] else "↻")
+        # Zoom
+        self.lbl_zoom.configure(text=f"{int(round(t['zoom'] * 100))}%")
+        # Badge flux vidéo
+        st = t.get("stream")
+        if st:
+            kind = str(st.get("kind") or "").upper()
+            badge = "● Master HLS" if st.get("is_master") else f"● {kind or 'Vidéo'}"
+            self.lbl_stream_badge.configure(text=badge, text_color=GREEN)
+        elif is_known_video_platform(url):
+            self.lbl_stream_badge.configure(text="● Plateforme", text_color=CYAN)
+        else:
+            self.lbl_stream_badge.configure(text="")
+        self._refresh_adblock_ui()
+
+    def _refresh_adblock_ui(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        cnt = int(t.get("blocked") or 0) if t else 0
+        url = str(t.get("url") or "") if t else ""
+        if not self.adblocker.is_enabled():
+            self.btn_adblock.configure(text="🛡 OFF", fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT_SECONDARY)
+        elif self.adblocker.is_whitelisted(url):
+            self.btn_adblock.configure(text="🛡 Pause", fg_color="#78350f", border_color=ORANGE, text_color="#fde68a")
+        else:
+            label = f"🛡 {cnt}" if cnt > 0 else "🛡 ON"
+            self.btn_adblock.configure(text=label, fg_color="#14532d", border_color=GREEN, text_color="#dcfce7")
+
+    def _toggle_adblock(self) -> None:
+        new_val = not self.adblocker.is_enabled()
+        self.adblocker.set_enabled(new_val)
+        self.data_store.set_adblock_enabled(new_val)
+        self._refresh_adblock_ui()
+        self._send_all({"cmd": "set_adblock", "enabled": new_val, "whitelist": self.adblocker.get_whitelist()})
+
+    def _show_adblock_menu(self, event: Any) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        url = str(t.get("url") or "") if t else ""
+        menu = Menu(self, tearoff=0)
+        en = self.adblocker.is_enabled()
+        menu.add_command(label="Désactiver AdBlock" if en else "Activer AdBlock", command=self._toggle_adblock)
+        if url.startswith(("http://", "https://")):
+            wl = self.adblocker.is_whitelisted(url)
+            menu.add_command(
+                label="Retirer ce site de la liste blanche" if wl else "Autoriser les pubs sur ce site",
+                command=lambda: self._toggle_whitelist(url),
+            )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _toggle_whitelist(self, url: str) -> None:
+        self.adblocker.toggle_whitelist(url)
+        self.data_store.set_whitelist(self.adblocker.get_whitelist())
+        self._refresh_adblock_ui()
+        self._send_all({"cmd": "set_adblock", "enabled": self.adblocker.is_enabled(), "whitelist": self.adblocker.get_whitelist()})
+
+    def _toggle_bookmark(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if not t or not str(t.get("url") or "").startswith(("http://", "https://")):
+            return
+        self.data_store.toggle_bookmark(t["url"], t.get("title") or "")
+        self._render_bookmarks_bar()
+        self._sync_toolbar_to_active_tab()
+
+    def _on_url_keyrelease(self, event: Any) -> None:
+        if event.keysym in ("Return", "Escape", "Tab", "Up", "Down"):
+            return
+        q = self.entry_url.get().strip()
+        if len(q) < 2:
+            self._hide_suggestions()
+            return
+        items = self.data_store.suggest(q, limit=6)
+        if not items:
+            self._hide_suggestions()
+            return
+        if self._suggest_win is None or not self._suggest_win.winfo_exists():
+            self._suggest_win = ctk.CTkToplevel(self)
+            self._suggest_win.overrideredirect(True)
+            self._suggest_win.configure(fg_color=SURFACE)
+        for c in self._suggest_win.winfo_children():
+            c.destroy()
+        x = self.entry_url.winfo_rootx()
+        y = self.entry_url.winfo_rooty() + self.entry_url.winfo_height() + 2
+        w = max(260, self.entry_url.winfo_width())
+        self._suggest_win.geometry(f"{w}x{len(items)*30+6}+{x}+{y}")
+        for it in items:
+            btn = ctk.CTkButton(
+                self._suggest_win, text=f"{it['title'][:28]}  —  {it['url'][:44]}",
+                height=28, anchor="w", fg_color="transparent", hover_color=CARD_ALT,
+                font=ctk.CTkFont(size=11),
+                command=lambda u=it["url"]: (self._hide_suggestions(), self.navigate(u)),
+            )
+            btn.pack(fill="x", padx=3, pady=1)
+
+    def _hide_suggestions(self) -> None:
+        if self._suggest_win is not None and self._suggest_win.winfo_exists():
+            try:
+                self._suggest_win.destroy()
+            except Exception:
+                pass
+        self._suggest_win = None
+
+    def _start_progress_anim(self) -> None:
+        self._stop_progress_anim()
+        val = {"v": 0.15}
+
+        def _tick() -> None:
+            if self._destroyed:
+                return
+            t = self._tabs.get(self._active_tab_id)
+            if not t or not t.get("loading"):
+                self.loading_bar.set(0.0)
+                return
+            val["v"] = min(0.9, val["v"] + 0.08 * (1.0 - val["v"]))
+            self.loading_bar.set(val["v"])
+            self._progress_anim_job = self.after(120, _tick)
+
+        self.loading_bar.set(0.15)
+        self._progress_anim_job = self.after(120, _tick)
+
+    def _stop_progress_anim(self) -> None:
+        if self._progress_anim_job:
+            try:
+                self.after_cancel(self._progress_anim_job)
+            except Exception:
+                pass
+            self._progress_anim_job = None
+        self.loading_bar.set(0.0)
+
+    def _on_reload_or_stop(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if t and t.get("loading"):
+            self._send_active({"cmd": "stop"})
+        else:
+            self._send_active({"cmd": "reload"})
+
+    def _adjust_zoom(self, delta: float, reset: bool = False) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if not t:
+            return
+        z = 1.0 if reset else max(0.5, min(2.5, round(t["zoom"] + delta, 2)))
+        t["zoom"] = z
+        self.lbl_zoom.configure(text=f"{int(round(z * 100))}%")
+        self._send_active({"cmd": "set_zoom", "zoom": z})
+
+    def toggle_mute_tab(self, tab_id: str) -> None:
+        t = self._tabs.get(tab_id)
+        if not t:
+            return
+        new_muted = not bool(t["muted"])
+        t["muted"] = new_muted
+        self._render_tab_strip()
+        self._send_to_tab(tab_id, {"cmd": "set_mute", "muted": new_muted})
+
+    def show_find_bar(self) -> None:
+        self.find_bar.grid(row=4, column=0, sticky="w", padx=8, pady=(0, 3))
+        self.entry_find.focus_set()
+
+    def hide_find_bar(self) -> None:
+        self.find_bar.grid_forget()
+
+    def _run_find(self, backwards: bool = False) -> None:
+        q = self.entry_find.get()
+        if q:
+            self._send_active({"cmd": "find_in_page", "query": q, "backwards": backwards})
+
+    def toggle_fullscreen(self) -> None:
+        self._fullscreen = not self._fullscreen
+        try:
+            self.winfo_toplevel().attributes("-fullscreen", self._fullscreen)
+        except Exception:
+            pass
+
+    def _open_history_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Historique de navigation — NetDrop")
+        dlg.geometry("560x420")
+        dlg.configure(fg_color=BG_DARK)
+        top = ctk.CTkFrame(dlg, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=10)
+        ctk.CTkLabel(top, text="Historique récent", font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
+        ctk.CTkButton(top, text="Effacer tout", width=100, fg_color=RED, hover_color="#dc2626", command=lambda: (self.data_store.clear_history(), dlg.destroy())).pack(side="right")
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color=SURFACE)
+        scroll.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        items = self.data_store.get_history(100)
+        if not items:
+            ctk.CTkLabel(scroll, text="Aucun historique enregistré.", text_color=TEXT_SECONDARY).pack(pady=24)
+            return
+        for it in items:
+            u = str(it.get("url") or "")
+            t = str(it.get("title") or u)
+            ctk.CTkButton(
+                scroll, text=f"{t[:42]}  —  {u[:48]}", anchor="w",
+                fg_color=CARD_BG, hover_color=CARD_ALT,
+                command=lambda target=u: (self.navigate(target), dlg.destroy()),
+            ).pack(fill="x", padx=4, pady=2)
+
+    def update_active_downloads_count(self, count: int) -> None:
+        self._active_dl_count = max(0, int(count or 0))
+        txt = f"⬇ {self._active_dl_count}" if self._active_dl_count > 0 else "⬇"
+        self.btn_downloads_shortcut.configure(text=txt)
+
+    def _on_open_downloads_clicked(self) -> None:
+        if self._on_open_downloads is not None:
+            self._on_open_downloads()
+
+    def handle_shortcut(self, key: str, shift: bool = False) -> bool:
+        """Gère les raccourcis style Chrome (Ctrl+T, W, Tab, Shift+T, L, R, F, +/-/0, F5, F11)."""
+        k = key.lower()
+        if k == "t" and not shift:
+            self.new_tab("")
+            return True
+        if k == "t" and shift:
+            self.reopen_closed_tab()
+            return True
+        if k == "w":
+            self.close_tab(self._active_tab_id)
+            return True
+        if k == "tab":
+            if len(self._tab_order) > 1:
+                idx = self._tab_order.index(self._active_tab_id)
+                self.switch_tab(self._tab_order[(idx + 1) % len(self._tab_order)])
+            return True
+        if k == "l":
+            self.entry_url.focus_set()
+            self.entry_url.select_range(0, tk.END)
+            return True
+        if k in ("r", "f5"):
+            self._send_active({"cmd": "reload"})
+            return True
+        if k == "f":
+            self.show_find_bar()
+            return True
+        if k in ("plus", "equal"):
+            self._adjust_zoom(0.1)
+            return True
+        if k == "minus":
+            self._adjust_zoom(-0.1)
+            return True
+        if k == "0":
+            self._adjust_zoom(0.0, reset=True)
+            return True
+        if k == "f11":
+            self.toggle_fullscreen()
+            return True
+        return False
+
+    def _spawn_worker_proc(self, private: bool = False, initial_url: str = "", tab_id: str = "tab_1") -> Optional[subprocess.Popen[str]]:
         self.update_idletasks()
         parent_hwnd = 0
         width = max(400, self.host_frame.winfo_width() or 1000)
@@ -1215,9 +1926,10 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--browser-worker"]
         else:
-            app_py = str(Path(__file__).resolve().parent / "app.py")
-            cmd = [sys.executable, app_py, "--browser-worker"]
-        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height)])
+            cmd = [sys.executable, str(Path(__file__).resolve().parent / "app.py"), "--browser-worker"]
+        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height), "--tab-id", tab_id])
+        if private:
+            cmd.append("--private")
         if initial_url:
             cmd.extend(["--url", initial_url])
 
@@ -1234,28 +1946,51 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         try:
-            self._proc = subprocess.Popen(cmd, **kwargs)
-            self._reader_thread = threading.Thread(target=self._read_events_loop, name="NetDropBrowserIPC", daemon=True)
-            self._reader_thread.start()
+            proc = subprocess.Popen(cmd, **kwargs)
+            threading.Thread(
+                target=self._read_events_loop,
+                args=(proc, private),
+                name="NetDropBrowserIPC",
+                daemon=True,
+            ).start()
+            return proc
         except Exception as exc:
             logger.error("Impossible de démarrer le navigateur intégré : %s", exc)
-            self.lbl_placeholder.configure(
-                text=f"Impossible de démarrer le navigateur intégré : {exc}",
-                text_color=ORANGE,
-            )
+            self.lbl_placeholder.configure(text=f"Erreur navigateur : {exc}", text_color=ORANGE)
+            return None
 
-    def _send(self, payload: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
+    def ensure_started(self, initial_url: str = "") -> None:
+        if self._started or self._destroyed:
+            return
+        self._started = True
+        self._proc = self._spawn_worker_proc(private=False, initial_url=initial_url, tab_id=self._active_tab_id or "tab_1")
+
+    def _send_to_proc(self, proc: Optional[subprocess.Popen[str]], payload: dict[str, Any]) -> None:
+        if proc is None or proc.poll() is not None or proc.stdin is None:
             return
         try:
-            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._proc.stdin.flush()
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
         except Exception:
             pass
 
-    def _read_events_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _send_to_tab(self, tab_id: str, payload: dict[str, Any]) -> None:
+        t = self._tabs.get(tab_id)
+        if not t:
+            return
+        msg = dict(payload)
+        msg.setdefault("tab_id", tab_id)
+        self._send_to_proc(self._priv_proc if t.get("private") else self._proc, msg)
+
+    def _send_active(self, payload: dict[str, Any]) -> None:
+        self._send_to_tab(self._active_tab_id, payload)
+
+    def _send_all(self, payload: dict[str, Any]) -> None:
+        self._send_to_proc(self._proc, payload)
+        self._send_to_proc(self._priv_proc, payload)
+
+    def _read_events_loop(self, proc: subprocess.Popen[str], is_priv: bool) -> None:
+        if proc.stdout is None:
             return
         for line in proc.stdout:
             if self._destroyed:
@@ -1268,77 +2003,155 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             except Exception:
                 continue
             try:
-                self.after(0, lambda m=msg: self._handle_worker_event(m))
+                self.after(0, lambda m=msg, p=is_priv: self._handle_worker_event(m, p))
             except Exception:
                 break
 
-    def _handle_worker_event(self, msg: dict[str, Any]) -> None:
+    def _handle_worker_event(self, msg: dict[str, Any], is_priv: bool) -> None:
         if self._destroyed:
             return
         ev = str(msg.get("event") or "")
+        tid = str(msg.get("tab_id") or self._active_tab_id)
+        tab = self._tabs.get(tid)
+
         if ev == "ready":
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
-            elif sys.platform == "darwin":
-                self.lbl_placeholder.configure(
-                    text="Navigateur WKWebView actif dans la fenêtre dédiée NetDrop.",
-                    text_color=CYAN,
-                )
-            else:
-                self.lbl_placeholder.configure(
-                    text="Navigateur WebView2 ouvert dans la fenêtre dédiée NetDrop.",
-                    text_color=CYAN,
-                )
             self._on_host_configure(None)
-            self._send({"cmd": "set_visible", "visible": self._visible})
-        elif ev == "url_changed":
+            self._send_all({"cmd": "set_visible", "visible": self._visible})
+        elif ev == "url_changed" and tab:
             url = str(msg.get("url") or "")
             title = str(msg.get("title") or "")
-            if url != self._current_url:
-                self._detected_stream = None
-                self.lbl_stream_badge.configure(text="")
-            self._current_url = url
+            if url != tab["url"]:
+                tab["stream"] = None
+            tab["url"] = url
             if title:
-                self._current_title = title
-            if url and not url.startswith("data:") and not url.startswith("about:"):
-                self.entry_url.delete(0, tk.END)
-                self.entry_url.insert(0, url)
-            if is_known_video_platform(url):
-                self.lbl_stream_badge.configure(text="● Plateforme vidéo", text_color=CYAN)
-        elif ev == "stream_detected":
-            stream = msg.get("stream") or {}
-            if stream:
-                self._detected_stream = stream
-                kind = str(stream.get("kind") or "").upper()
-                badge = "● Master HLS" if stream.get("is_master") else f"● {kind or 'Vidéo'} détecté"
-                self.lbl_stream_badge.configure(text=badge, text_color=GREEN)
+                tab["title"] = title
+            if not tab["private"] and url.startswith(("http://", "https://")):
+                self.data_store.add_history(url, title or url)
+            self._render_tab_strip()
+            if tid == self._active_tab_id:
+                self._sync_toolbar_to_active_tab()
+        elif ev == "loading_changed" and tab:
+            loading = bool(msg.get("loading"))
+            tab["loading"] = loading
+            if tid == self._active_tab_id:
+                self.btn_reload_stop.configure(text="×" if loading else "↻")
+                self._start_progress_anim() if loading else self._stop_progress_anim()
+        elif ev == "ad_blocked" and tab:
+            tab["blocked"] = int(msg.get("count") or 0)
+            if tid == self._active_tab_id:
+                self._refresh_adblock_ui()
+        elif ev == "open_new_tab":
+            target = str(msg.get("url") or "").strip()
+            if target:
+                self.new_tab(target, private=is_priv)
+        elif ev == "stream_detected" and tab:
+            st = msg.get("stream")
+            if st:
+                tab["stream"] = st
+                if tid == self._active_tab_id:
+                    self._sync_toolbar_to_active_tab()
+        elif ev == "audio_changed" and tab:
+            if "playing" in msg:
+                tab["playing_audio"] = bool(msg["playing"])
+            if "muted" in msg:
+                tab["muted"] = bool(msg["muted"])
+            self._render_tab_strip()
+        elif ev == "fullscreen_changed":
+            self._fullscreen = bool(msg.get("fullscreen"))
+            try:
+                self.winfo_toplevel().attributes("-fullscreen", self._fullscreen)
+            except Exception:
+                pass
+        elif ev == "find_result":
+            self.lbl_find_status.configure(text="Trouvé" if msg.get("found") else "Introuvable")
         elif ev == "download_request":
             payload = dict(msg.get("payload") or {})
             if payload.get("url") and self._on_download_request is not None:
                 self._on_download_request(payload)
-        elif ev == "cookies_exported":
-            cnt = int(msg.get("count") or 0)
-            self.lbl_profile_info.configure(text=f"✓ {cnt} cookies synchronisés (profil dédié)")
-        elif ev == "error":
-            logger.debug("Browser worker error: %s", msg.get("message"))
+
+    def new_tab(self, url: str = "", private: bool = False) -> str:
+        self._tab_seq += 1
+        tid = f"tab_{self._tab_seq}_{int(time.time())}"
+        target = normalize_browser_input(url) if (url or "").strip() else ""
+        self._register_ui_tab(tid, url=target, title="Onglet privé" if private else "Nouvel onglet", private=private, activate=True)
+        if private:
+            if self._priv_proc is None or self._priv_proc.poll() is not None:
+                self._priv_proc = self._spawn_worker_proc(private=True, initial_url=target, tab_id=tid)
+            else:
+                self._send_to_proc(self._priv_proc, {"cmd": "create_tab", "tab_id": tid, "url": target, "private": True, "activate": True})
+            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": False})
+        else:
+            if not self._started:
+                self.ensure_started(initial_url=target)
+            else:
+                self._send_to_proc(self._proc, {"cmd": "create_tab", "tab_id": tid, "url": target, "private": False, "activate": True})
+            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": False})
+        return tid
+
+    def switch_tab(self, tab_id: str) -> None:
+        if tab_id not in self._tabs:
+            return
+        self._active_tab_id = tab_id
+        t = self._tabs[tab_id]
+        self._render_tab_strip()
+        self._sync_toolbar_to_active_tab()
+        if t.get("private"):
+            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": False})
+            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": self._visible})
+            self._send_to_proc(self._priv_proc, {"cmd": "switch_tab", "tab_id": tab_id})
+        else:
+            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": False})
+            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._visible})
+            self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
+
+    def close_tab(self, tab_id: str) -> None:
+        if tab_id not in self._tabs:
+            return
+        t = self._tabs.pop(tab_id)
+        if t.get("url"):
+            self._closed_tabs.append({"url": t["url"], "title": t["title"], "private": t["private"]})
+        if tab_id in self._tab_order:
+            self._tab_order.remove(tab_id)
+        self._send_to_proc(self._priv_proc if t.get("private") else self._proc, {"cmd": "close_tab", "tab_id": tab_id})
+        if not self._tab_order:
+            self.new_tab("")
+        elif self._active_tab_id == tab_id:
+            self.switch_tab(self._tab_order[-1])
+        else:
+            self._render_tab_strip()
+
+    def reopen_closed_tab(self) -> None:
+        if not self._closed_tabs:
+            return
+        last = self._closed_tabs.pop()
+        self.new_tab(last.get("url") or "", private=bool(last.get("private")))
 
     def navigate(self, raw_url: str) -> None:
         target = normalize_browser_input(raw_url)
-        self.entry_url.delete(0, tk.END)
-        self.entry_url.insert(0, target)
+        t = self._tabs.get(self._active_tab_id)
+        if t:
+            t["url"] = target
+            t["stream"] = None
+            self._sync_toolbar_to_active_tab()
         if not self._started:
             self.ensure_started(initial_url=target)
         else:
-            self._send({"cmd": "navigate", "url": target})
+            self._send_active({"cmd": "navigate", "url": target})
 
     def go_home(self) -> None:
-        self.entry_url.delete(0, tk.END)
-        self._detected_stream = None
-        self.lbl_stream_badge.configure(text="")
+        t = self._tabs.get(self._active_tab_id)
+        if t:
+            t["url"] = ""
+            t["stream"] = None
+            t["title"] = "Nouvel onglet"
+            self._render_tab_strip()
+            self._sync_toolbar_to_active_tab()
         if not self._started:
             self.ensure_started()
         else:
-            self._send({"cmd": "home"})
+            self._send_active({"cmd": "home"})
 
     def set_visible(self, visible: bool) -> None:
         self._visible = bool(visible)
@@ -1346,10 +2159,10 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             if not self._started:
                 self.after(30, self.ensure_started)
             else:
-                self._send({"cmd": "set_visible", "visible": True})
+                self.switch_tab(self._active_tab_id)
                 self._on_host_configure(None)
-        elif self._started:
-            self._send({"cmd": "set_visible", "visible": False})
+        else:
+            self._send_all({"cmd": "set_visible", "visible": False})
 
     def _on_host_configure(self, _event: Any) -> None:
         if not self._started or self._destroyed:
@@ -1360,37 +2173,36 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             return
         if (w, h) != self._last_resize:
             self._last_resize = (w, h)
-            self._send({"cmd": "resize", "width": w, "height": h})
+            self._send_all({"cmd": "resize", "width": w, "height": h})
 
     def _on_download_clicked(self) -> None:
         if not self._started:
             url = self.entry_url.get().strip()
             if url:
-                self._on_download_request({
-                    "url": normalize_browser_input(url),
-                    "title": self._current_title,
-                    "source": "inapp_browser",
-                })
+                self._on_download_request({"url": normalize_browser_input(url), "title": "", "source": "inapp_browser"})
             return
-        self._send({"cmd": "download_current"})
+        self._send_active({"cmd": "download_current"})
 
     def shutdown(self) -> None:
         if self._destroyed:
             return
         self._destroyed = True
-        proc = self._proc
-        self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.write('{"cmd":"quit"}\n')
-                    proc.stdin.flush()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
+        self._stop_progress_anim()
+        self._hide_suggestions()
+        for attr in ("_proc", "_priv_proc"):
+            proc = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if proc is not None and proc.poll() is None:
                 try:
-                    proc.terminate()
+                    if proc.stdin is not None:
+                        proc.stdin.write('{"cmd":"quit"}\n')
+                        proc.stdin.flush()
                 except Exception:
                     pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass

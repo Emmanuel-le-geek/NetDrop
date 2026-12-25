@@ -78,7 +78,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1646,8 +1646,37 @@ class NetDropApp(_BaseWindow):
         self.browser_view = EmbeddedBrowserFrame(
             self.tab_browser,
             on_download_request=self._on_inapp_browser_download,
+            on_open_downloads=lambda: self.tabs.set("Télécharger"),
         )
         self.browser_view.grid(row=0, column=0, sticky="nsew")
+        self._bind_browser_shortcuts()
+
+    def _bind_browser_shortcuts(self) -> None:
+        def _dispatch(key: str, shift: bool = False) -> Optional[str]:
+            if hasattr(self, "browser_view") and self.tabs.get() == "Navigateur":
+                if self.browser_view.handle_shortcut(key, shift=shift):
+                    return "break"
+            return None
+
+        for seq, key, sh in (
+            ("<Control-t>", "t", False),
+            ("<Control-T>", "t", True),
+            ("<Control-w>", "w", False),
+            ("<Control-Tab>", "tab", False),
+            ("<Control-l>", "l", False),
+            ("<Control-r>", "r", False),
+            ("<Control-f>", "f", False),
+            ("<Control-plus>", "plus", False),
+            ("<Control-equal>", "equal", False),
+            ("<Control-minus>", "minus", False),
+            ("<Control-0>", "0", False),
+            ("<F5>", "f5", False),
+            ("<F11>", "f11", False),
+        ):
+            try:
+                self.bind(seq, lambda _e, k=key, s=sh: _dispatch(k, s))
+            except Exception:
+                pass
 
     def _on_tab_changed(self) -> None:
         if hasattr(self, "browser_view"):
@@ -5087,6 +5116,16 @@ class NetDropApp(_BaseWindow):
             if not did:
                 return
             self._dl_last_events[did] = dict(event)
+            if hasattr(self, "browser_view"):
+                active_n = sum(
+                    1
+                    for ev in self._dl_last_events.values()
+                    if str(ev.get("status") or "") in ("starting", "downloading", "merging", "converting", "queued")
+                )
+                try:
+                    self.browser_view.update_active_downloads_count(active_n)
+                except Exception:
+                    pass
             card = self.download_cards.get(did)
             if card is None:
                 self.lbl_no_downloads.grid_forget()

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.0.0";
+  var APP_VERSION = "2.1.0";
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -1960,6 +1960,8 @@
   var btnBrowserOpen = document.getElementById("btn-browser-open");
   var btnBrowserClearHistory = document.getElementById("btn-browser-clear-history");
   var browserHistoryList = document.getElementById("browser-history-list");
+  var chkMobileAdblock = document.getElementById("chk-mobile-adblock");
+  var browserBookmarksList = document.getElementById("browser-bookmarks-list");
 
   function getBrowserPlugin() {
     return (
@@ -2027,6 +2029,50 @@
     }
   }
 
+  function renderBrowserBookmarks() {
+    if (!browserBookmarksList) return;
+    var bp = getBrowserPlugin();
+    if (!bp || typeof bp.getBookmarks !== "function") return;
+    bp.getBookmarks()
+      .then(function (res) {
+        var items = (res && Array.isArray(res.items)) ? res.items : [];
+        if (!items.length) {
+          browserBookmarksList.innerHTML = '<div class="empty-state" style="padding:6px 0;">Aucun favori enregistré.</div>';
+          return;
+        }
+        browserBookmarksList.innerHTML = "";
+        items.forEach(function (it) {
+          var chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "shortcut-chip";
+          chip.textContent = it.title || it.url;
+          chip.addEventListener("click", function () { openInAppBrowser(it.url); });
+          browserBookmarksList.appendChild(chip);
+        });
+      })
+      .catch(function () {});
+  }
+
+  function syncMobileAdblockState() {
+    var bp = getBrowserPlugin();
+    if (!bp || !chkMobileAdblock || typeof bp.getAdBlockState !== "function") return;
+    bp.getAdBlockState()
+      .then(function (res) {
+        if (res && typeof res.enabled === "boolean") chkMobileAdblock.checked = res.enabled;
+      })
+      .catch(function () {});
+  }
+
+  if (chkMobileAdblock) {
+    chkMobileAdblock.addEventListener("change", function () {
+      var bp = getBrowserPlugin();
+      if (bp && typeof bp.setAdBlockEnabled === "function") {
+        bp.setAdBlockEnabled({ enabled: chkMobileAdblock.checked }).catch(function () {});
+      }
+      showToast(chkMobileAdblock.checked ? "AdBlock activé 🛡" : "AdBlock désactivé");
+    });
+  }
+
   function setupBrowserListeners() {
     var bp = getBrowserPlugin();
     if (!bp || typeof bp.addListener !== "function") return;
@@ -2089,6 +2135,8 @@
     setupShareAndDirectDownloadListeners();
     setupBrowserListeners();
     renderBrowserHistory();
+    renderBrowserBookmarks();
+    syncMobileAdblockState();
     client.start();
     sendNativeNearbyAnnounce();
     setInterval(sendNativeNearbyAnnounce, 3000);

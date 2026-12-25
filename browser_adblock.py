@@ -1,0 +1,581 @@
+"""Module AdBlock, anti-pop-up & persistance (favoris / historique) pour le navigateur intégré NetDrop."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Optional
+
+# Domaines publicitaires, pop-unders et traqueurs courants
+ADBLOCK_DOMAINS: tuple[str, ...] = (
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "googletagservices.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "popads.net",
+    "popcash.net",
+    "exoclick.com",
+    "exosrv.com",
+    "realsrv.com",
+    "propellerads.com",
+    "propellerclick.com",
+    "adsterra.com",
+    "highcpmgate.com",
+    "highperformanceformat.com",
+    "profitablegatecpm.com",
+    "topcreativeformat.com",
+    "juicyads.com",
+    "trafficjunky.net",
+    "clickadu.com",
+    "hilltopads.net",
+    "hilltopads.com",
+    "admaven.com",
+    "ad-maven.com",
+    "mgid.com",
+    "taboola.com",
+    "outbrain.com",
+    "revcontent.com",
+    "adnxs.com",
+    "criteo.com",
+    "criteo.net",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "smartadserver.com",
+    "adform.net",
+    "amazon-adsystem.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "monetag.com",
+    "alwingulla.com",
+    "onclickalgo.com",
+    "pushame.com",
+    "adf.ly",
+    "ouo.io",
+    "shrinkme.io",
+    "tsyndicate.com",
+    "magsrv.com",
+    "pemsrv.com",
+    "syndication.realsrv.com",
+    "a.realsrv.com",
+    "plausible-ads.com",
+    "bidgear.com",
+    "adskeeper.com",
+    "adtrue.com",
+    "trafficstars.com",
+    "adnium.com",
+    "zeroredirect.com",
+    "onclickads.net",
+    "onclkds.com",
+    "deloplen.com",
+    "inpagepush.com",
+    "notifpush.com",
+    "betterads.org",
+    "ads-twitter.com",
+)
+
+AD_PATH_RE = re.compile(
+    r"(?:/popunder|/popup\.js|/pop\.js|/adserver|/pagead/|/ads/pop|/vast\.xml|/vpaid|/preroll-ad|"
+    r"/adservice|/ad_iframe|/bannerad|/clickunder|/inpage-push)",
+    re.IGNORECASE,
+)
+
+POPUP_QUERY_RE = re.compile(
+    r"(?:^|[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|campaignid|subid1|click_id)=",
+    re.IGNORECASE,
+)
+
+LEGIT_VIDEO_EXT_RE = re.compile(
+    r"\.(?:m3u8|mpd|ts|m4s|mp4|webm|mov|m4a|aac)(?:[?#]|$)",
+    re.IGNORECASE,
+)
+
+BLOCKED_EXTERNAL_SCHEMES: tuple[str, ...] = (
+    "intent:",
+    "market:",
+    "chrome:",
+    "microsoft-edge:",
+    "ms-windows-store:",
+)
+
+DEFAULT_BOOKMARKS: list[dict[str, str]] = [
+    {"title": "YouTube", "url": "https://www.youtube.com"},
+    {"title": "Facebook", "url": "https://www.facebook.com"},
+    {"title": "TikTok", "url": "https://www.tiktok.com"},
+    {"title": "Google", "url": "https://www.google.com"},
+    {"title": "Anime-Sama", "url": "https://anime-sama.tv"},
+]
+
+
+def _extract_host(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return host
+    except Exception:
+        return ""
+
+
+def _host_matches_domain(host: str, domain: str) -> bool:
+    h = host.lower().strip(".")
+    d = domain.lower().strip(".")
+    return h == d or h.endswith("." + d)
+
+
+def get_browser_data_path() -> Path:
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "NetDrop") if appdata else (Path.home() / ".netdrop")
+    else:
+        base = Path.home() / ".netdrop"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "browser_data.json"
+
+
+class AdBlocker:
+    """Filtre réseau & anti-pop-up configurable (ON/OFF + liste blanche par domaine)."""
+
+    def __init__(self, enabled: bool = True, whitelist: Optional[list[str]] = None) -> None:
+        self._lock = threading.Lock()
+        self.enabled: bool = bool(enabled)
+        self.whitelist: set[str] = {
+            h.lower().removeprefix("www.").strip(".")
+            for h in (whitelist or [])
+            if str(h).strip()
+        }
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.enabled = bool(enabled)
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            return self.enabled
+
+    def get_whitelist(self) -> list[str]:
+        with self._lock:
+            return sorted(self.whitelist)
+
+    def is_whitelisted(self, page_url: str) -> bool:
+        host = _extract_host(page_url)
+        if not host:
+            return False
+        with self._lock:
+            return any(_host_matches_domain(host, d) for d in self.whitelist)
+
+    def toggle_whitelist(self, page_url: str) -> bool:
+        """Ajoute/retire le domaine de la liste blanche. Retourne True si maintenant en liste blanche."""
+        host = _extract_host(page_url)
+        if not host:
+            return False
+        with self._lock:
+            if host in self.whitelist:
+                self.whitelist.discard(host)
+                return False
+            self.whitelist.add(host)
+            return True
+
+    def is_ad_domain(self, url: str) -> bool:
+        host = _extract_host(url)
+        if not host:
+            return False
+        return any(_host_matches_domain(host, d) for d in ADBLOCK_DOMAINS)
+
+    def is_ad_url(self, req_url: str, page_url: str = "") -> bool:
+        """Retourne True si req_url doit être bloqué par AdBlock."""
+        url = (req_url or "").strip()
+        if not url:
+            return False
+        if not self.is_enabled():
+            return False
+        if page_url and self.is_whitelisted(page_url):
+            return False
+        if self.is_ad_domain(url):
+            return True
+        # Ne jamais bloquer un flux vidéo légitime sur un domaine non publicitaire
+        if LEGIT_VIDEO_EXT_RE.search(url):
+            return False
+        if AD_PATH_RE.search(url):
+            return True
+        return False
+
+    def should_block_popup(self, target_url: str, page_url: str = "") -> bool:
+        """Détermine si une demande de nouvelle fenêtre/pop-up doit être bloquée silencieusement."""
+        url = (target_url or "").strip()
+        if not url:
+            return True
+        low = url.lower()
+        if low in ("about:blank", "about:srcdoc") or low.startswith("javascript:"):
+            return True
+        if any(low.startswith(s) for s in BLOCKED_EXTERNAL_SCHEMES):
+            return True
+        if not (low.startswith("http://") or low.startswith("https://")):
+            return True
+        if self.is_ad_domain(url):
+            return True
+        if self.is_ad_url(url, page_url):
+            return True
+        if POPUP_QUERY_RE.search(url) and not LEGIT_VIDEO_EXT_RE.search(url):
+            return True
+        return False
+
+    @staticmethod
+    def is_blocked_external_scheme(url: str) -> bool:
+        low = (url or "").strip().lower()
+        return any(low.startswith(s) for s in BLOCKED_EXTERNAL_SCHEMES)
+
+    @staticmethod
+    def build_wk_content_rule_list_json() -> str:
+        """Génère les règles WKContentRuleList JSON pour macOS WKWebView."""
+        rules: list[dict[str, Any]] = []
+        for dom in ADBLOCK_DOMAINS:
+            esc = re.escape(dom)
+            rules.append({
+                "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc}(/|$|:)"},
+                "action": {"type": "block"},
+            })
+        return json.dumps(rules, ensure_ascii=False)
+
+
+class BrowserDataStore:
+    """Persistance JSON locale des préférences AdBlock, favoris et historique de navigation."""
+
+    def __init__(self, path: Optional[Path] = None, max_history: int = 300) -> None:
+        self._path = Path(path) if path is not None else get_browser_data_path()
+        self._max_history = max_history
+        self._lock = threading.Lock()
+        self._data: dict[str, Any] = {
+            "adblock_enabled": True,
+            "adblock_whitelist": [],
+            "bookmarks": [dict(b) for b in DEFAULT_BOOKMARKS],
+            "history": [],
+        }
+        self.load()
+
+    def load(self) -> None:
+        with self._lock:
+            if not self._path.is_file():
+                return
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data["adblock_enabled"] = bool(raw.get("adblock_enabled", True))
+                    wl = raw.get("adblock_whitelist")
+                    self._data["adblock_whitelist"] = [str(x) for x in wl] if isinstance(wl, list) else []
+                    bms = raw.get("bookmarks")
+                    if isinstance(bms, list) and bms:
+                        self._data["bookmarks"] = [
+                            {"title": str(b.get("title") or b.get("url")), "url": str(b.get("url"))}
+                            for b in bms
+                            if isinstance(b, dict) and b.get("url")
+                        ]
+                    hist = raw.get("history")
+                    if isinstance(hist, list):
+                        self._data["history"] = [
+                            {
+                                "title": str(h.get("title") or h.get("url")),
+                                "url": str(h.get("url")),
+                                "ts": float(h.get("ts") or 0.0),
+                            }
+                            for h in hist
+                            if isinstance(h, dict) and h.get("url")
+                        ][: self._max_history]
+            except Exception:
+                pass
+
+    def save(self) -> None:
+        with self._lock:
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._path.with_name(f"{self._path.name}.tmp")
+                tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self._path)
+            except Exception:
+                pass
+
+    def get_adblock_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._data.get("adblock_enabled", True))
+
+    def set_adblock_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._data["adblock_enabled"] = bool(enabled)
+        self.save()
+
+    def get_whitelist(self) -> list[str]:
+        with self._lock:
+            return list(self._data.get("adblock_whitelist") or [])
+
+    def set_whitelist(self, domains: list[str]) -> None:
+        with self._lock:
+            self._data["adblock_whitelist"] = list(domains)
+        self.save()
+
+    def get_bookmarks(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(b) for b in (self._data.get("bookmarks") or [])]
+
+    def is_bookmarked(self, url: str) -> bool:
+        clean = (url or "").strip().rstrip("/")
+        if not clean:
+            return False
+        with self._lock:
+            return any(str(b.get("url") or "").strip().rstrip("/") == clean for b in (self._data.get("bookmarks") or []))
+
+    def toggle_bookmark(self, url: str, title: str = "") -> bool:
+        """Ajoute ou retire un favori. Retourne True si l'URL est maintenant en favori."""
+        clean = (url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return False
+        norm = clean.rstrip("/")
+        with self._lock:
+            bms = list(self._data.get("bookmarks") or [])
+            for i, b in enumerate(bms):
+                if str(b.get("url") or "").strip().rstrip("/") == norm:
+                    bms.pop(i)
+                    self._data["bookmarks"] = bms
+                    added = False
+                    break
+            else:
+                bms.append({"title": (title or _extract_host(clean) or clean).strip()[:48], "url": clean})
+                self._data["bookmarks"] = bms
+                added = True
+        self.save()
+        return added
+
+    def remove_bookmark(self, url: str) -> None:
+        norm = (url or "").strip().rstrip("/")
+        with self._lock:
+            self._data["bookmarks"] = [
+                b for b in (self._data.get("bookmarks") or [])
+                if str(b.get("url") or "").strip().rstrip("/") != norm
+            ]
+        self.save()
+
+    def get_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(h) for h in (self._data.get("history") or [])[:limit]]
+
+    def add_history(self, url: str, title: str = "") -> None:
+        clean = (url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return
+        with self._lock:
+            hist = [h for h in (self._data.get("history") or []) if h.get("url") != clean]
+            hist.insert(0, {"url": clean, "title": (title or clean).strip()[:120], "ts": time.time()})
+            self._data["history"] = hist[: self._max_history]
+        self.save()
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._data["history"] = []
+        self.save()
+
+    def suggest(self, prefix: str, limit: int = 6) -> list[dict[str, str]]:
+        q = (prefix or "").strip().lower()
+        if not q:
+            return []
+        results: list[dict[str, str]] = []
+        seen: set[str] = set()
+        with self._lock:
+            pool = list(self._data.get("bookmarks") or []) + list(self._data.get("history") or [])
+        for item in pool:
+            u = str(item.get("url") or "")
+            t = str(item.get("title") or u)
+            if u in seen:
+                continue
+            if q in u.lower() or q in t.lower():
+                seen.add(u)
+                results.append({"title": t, "url": u})
+                if len(results) >= limit:
+                    break
+        return results
+
+
+# Script document-start : anti-pop-up agressif, CSS anti-bannières/overlays transparents & find-in-page
+DOCUMENT_START_SHIELD_JS = r"""
+(function() {
+  if (window.__netdropShieldInstalled) return;
+  window.__netdropShieldInstalled = true;
+  if (typeof window.__netdropAdblock === "undefined") {
+    window.__netdropAdblock = true;
+  }
+
+  var AD_HOST_RE = /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|popads\.net|popcash\.net|exoclick\.com|exosrv\.com|realsrv\.com|propellerads\.com|propellerclick\.com|adsterra\.com|highcpmgate\.com|highperformanceformat\.com|profitablegatecpm\.com|topcreativeformat\.com|juicyads\.com|trafficjunky\.net|clickadu\.com|hilltopads\.(?:net|com)|ad-?maven\.com|mgid\.com|taboola\.com|outbrain\.com|revcontent\.com|monetag\.com|alwingulla\.com|onclickalgo\.com|tsyndicate\.com|magsrv\.com|pemsrv\.com|adf\.ly|ouo\.io|shrinkme\.io)/i;
+  var AD_QUERY_RE = /(?:[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|click_id)=/i;
+  var EXT_SCHEME_RE = /^(?:intent|market|chrome|microsoft-edge|ms-windows-store):/i;
+
+  function isAdPopupUrl(u) {
+    if (!u || typeof u !== "string") return true;
+    var s = u.trim();
+    if (!s || s === "about:blank" || /^javascript:/i.test(s)) return true;
+    if (EXT_SCHEME_RE.test(s)) return true;
+    if (AD_HOST_RE.test(s) || AD_QUERY_RE.test(s)) return true;
+    return false;
+  }
+
+  function notifyBlocked(u) {
+    try {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.report_ad_blocked) {
+        window.pywebview.api.report_ad_blocked(String(u || "popup"));
+      }
+    } catch (_e) {}
+  }
+
+  function notifyNewTab(u) {
+    try {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.request_new_tab) {
+        window.pywebview.api.request_new_tab(String(u));
+      }
+    } catch (_e) {}
+  }
+
+  // Neutraliser window.open : bloque les pubs/pop-unders et ouvre les liens légitimes dans un onglet interne
+  try {
+    var _origOpen = window.open;
+    Object.defineProperty(window, "open", {
+      configurable: true,
+      writable: true,
+      value: function(url) {
+        var u = url ? String(url) : "";
+        if (EXT_SCHEME_RE.test(u)) {
+          notifyBlocked(u);
+          return null;
+        }
+        if (window.__netdropAdblock && isAdPopupUrl(u)) {
+          notifyBlocked(u);
+          return null;
+        }
+        if (u && /^https?:\/\//i.test(u)) {
+          notifyNewTab(u);
+          return null;
+        }
+        return _origOpen ? null : null;
+      }
+    });
+  } catch (_e) {}
+
+  // CSS anti-bannières pub & neutralisation des overlays transparents clickjacking
+  var STYLE_ID = "netdrop-adblock-css";
+  function applyAdblockCss() {
+    try {
+      var existing = document.getElementById(STYLE_ID);
+      if (!window.__netdropAdblock) {
+        if (existing) existing.remove();
+        return;
+      }
+      if (existing) return;
+      var st = document.createElement("style");
+      st.id = STYLE_ID;
+      st.textContent = [
+        "ins.adsbygoogle, [id^='google_ads_'], [id*='popunder'], [class*='popunder'],",
+        ".ad-banner, .adsbox, .ad-container, .ad-overlay, .exo-ad, [data-zone-id],",
+        "iframe[src*='doubleclick.net'], iframe[src*='googlesyndication'], iframe[src*='exoclick'],",
+        "iframe[src*='adsterra'], iframe[src*='popads'], iframe[src*='propellerads'],",
+        "a[href*='popads.net'], a[href*='exoclick.com'], a[href*='adsterra.com'], a[href*='clickadu.com'] {",
+        "  display: none !important; visibility: hidden !important; pointer-events: none !important;",
+        "}",
+        "div[data-nd-overlay='1'], a[data-nd-overlay='1'] {",
+        "  pointer-events: none !important; display: none !important;",
+        "}"
+      ].join("\n");
+      (document.head || document.documentElement).appendChild(st);
+    } catch (_e) {}
+  }
+
+  // Détecte et neutralise les overlays transparents placés par-dessus les lecteurs <video>
+  function neutralizeVideoOverlays() {
+    if (!window.__netdropAdblock) return;
+    try {
+      var vids = document.querySelectorAll("video");
+      for (var i = 0; i < vids.length; i++) {
+        var vr = vids[i].getBoundingClientRect();
+        if (vr.width < 150 || vr.height < 90) continue;
+        var cx = vr.left + vr.width / 2;
+        var cy = vr.top + vr.height / 2;
+        var topEl = document.elementFromPoint(cx, cy);
+        if (!topEl || topEl === vids[i] || topEl.contains(vids[i])) continue;
+        if (topEl.id && (topEl.id.indexOf("netdrop") >= 0)) continue;
+        var cs = window.getComputedStyle(topEl);
+        var op = parseFloat(cs.opacity || "1");
+        var bg = (cs.backgroundColor || "").replace(/\s+/g, "");
+        var isTransparent = (op <= 0.12) || (bg === "rgba(0,0,0,0)") || (bg === "transparent");
+        var isAbsOrFixed = (cs.position === "fixed" || cs.position === "absolute");
+        var hasNoControls = (topEl.tagName === "A") || (topEl.tagName === "DIV" && (topEl.innerText || "").trim() === "");
+        if (isTransparent && isAbsOrFixed && hasNoControls && !topEl.querySelector("video, button, input")) {
+          var er = topEl.getBoundingClientRect();
+          if (er.width >= vr.width * 0.5 && er.height >= vr.height * 0.5) {
+            topEl.setAttribute("data-nd-overlay", "1");
+            topEl.style.setProperty("pointer-events", "none", "important");
+            topEl.style.setProperty("display", "none", "important");
+            notifyBlocked("video-overlay");
+          }
+        }
+      }
+    } catch (_e) {}
+  }
+
+  window.__netdropSetAdblock = function(flag) {
+    window.__netdropAdblock = Boolean(flag);
+    applyAdblockCss();
+  };
+
+  window.__netdropFind = function(query, backwards) {
+    try {
+      if (!query) return false;
+      if (typeof window.find === "function") {
+        return Boolean(window.find(String(query), false, Boolean(backwards), true, false, false, false));
+      }
+    } catch (_e) {}
+    return false;
+  };
+
+  // Bloquer les clics sur liens externes / pubs / target=_blank agressifs
+  document.addEventListener("click", function(ev) {
+    try {
+      var el = ev.target;
+      while (el && el.tagName !== "A") el = el.parentElement;
+      if (!el || !el.href) return;
+      var href = String(el.href);
+      if (EXT_SCHEME_RE.test(href)) {
+        ev.preventDefault(); ev.stopPropagation();
+        notifyBlocked(href);
+        return;
+      }
+      if (window.__netdropAdblock && (AD_HOST_RE.test(href) || AD_QUERY_RE.test(href))) {
+        ev.preventDefault(); ev.stopPropagation();
+        notifyBlocked(href);
+        return;
+      }
+      if (el.target === "_blank" && /^https?:\/\//i.test(href)) {
+        ev.preventDefault(); ev.stopPropagation();
+        notifyNewTab(href);
+      }
+    } catch (_e) {}
+  }, true);
+
+  applyAdblockCss();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function() {
+      applyAdblockCss();
+      neutralizeVideoOverlays();
+    });
+  } else {
+    neutralizeVideoOverlays();
+  }
+  setInterval(neutralizeVideoOverlays, 1500);
+})();
+"""
