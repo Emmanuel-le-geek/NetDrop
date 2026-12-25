@@ -46,7 +46,7 @@ def _make_media_playlist(seg_count: int = 200, seg_dur: float = 6.875, prefix: s
 def test_1_extension_ext_x_stream_inf_sniff() -> None:
     print("[Test 1] Extension background.js : sniff #EXT-X-STREAM-INF sur URL obfusquée...")
     manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "2.6.1", f"Version inattendue: {manifest['version']}"
+    assert manifest["version"] == "2.6.2", f"Version inattendue: {manifest['version']}"
 
     alpha_m3u8 = (
         "#EXTM3U\n"

@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.1 :
+"""Tests obligatoires NetDrop v2.6.2 :
 1. PC — Verrouillage définitif de la page de lecture WebView2 (Windows) & WKWebView (macOS) :
    - easy_drag=False, zoomable=False, draggable=False sur toutes les fenêtres pywebview
    - Patch winforms.BrowserView.move (empêche tout déplacement enfant hors de (0, 0))
@@ -97,7 +97,7 @@ def test_1_pc_page_lock_static_and_controls() -> None:
     assert 'addEventListener("dragstart"' in ab_src
     assert "ev.button === 1" in ab_src
     assert "root.draggable = false" in bv_src
-    assert app.APP_VERSION == "2.6.1"
+    assert app.APP_VERSION == "2.6.2"
     print("  OK -> Verrouillage Windows + macOS (easy_drag=False, designMode=off, Bounds, dragstart) vérifié")
 
 
@@ -334,7 +334,7 @@ def test_3_android_quality_sheet_parsers_and_3_tabs() -> None:
     assert 'id="btn-open-add-device"' in html
     assert 'id="received-list"' in html and 'id="transfers-list"' in html
     assert 'id="quality-sheet"' in html and "Analyse des qualités…" in html
-    assert "v2.6.1" in html and 'APP_VERSION = "2.6.1"' in js
+    assert "v2.6.2" in html and 'APP_VERSION = "2.6.2"' in js
     assert "openQualitySheet(" in js
 
     # Test Node.js de parseMasterM3u8Manifest(...)
@@ -422,7 +422,7 @@ def main() -> None:
     test_1_pc_page_lock_static_and_controls()
     test_3_android_quality_sheet_parsers_and_3_tabs()
     test_2_pc_reparented_drag_lock_and_live_anime_sama()
-    print("\nALL V2.6.1 PAGE LOCK, QUALITY SHEET & 3-TAB TESTS PASSED!")
+    print("\nALL V2.6.2 PAGE LOCK, QUALITY SHEET & 3-TAB TESTS PASSED!")
 
 
 if __name__ == "__main__":

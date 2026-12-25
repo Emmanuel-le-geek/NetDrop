@@ -27,6 +27,22 @@ logger = logging.getLogger("netdrop.ubol")
 
 UBOL_RELEASE_API = "https://api.github.com/repos/uBlockOrigin/uBOL-home/releases/latest"
 UBOL_META_FILENAME = "netdrop_ubol_meta.json"
+_LOADED_PROFILES: set[str] = set()
+
+
+def is_profile_ubol_initialized(profile_key: str) -> bool:
+    """Indique si uBlock Origin Lite a déjà été chargé pour ce profil CoreWebView2."""
+    return str(profile_key or "default").strip().lower() in _LOADED_PROFILES
+
+
+def mark_profile_ubol_initialized(profile_key: str) -> None:
+    """Marque ce profil CoreWebView2 comme déjà initialisé avec uBlock Origin Lite."""
+    _LOADED_PROFILES.add(str(profile_key or "default").strip().lower())
+
+
+def reset_profile_ubol_state() -> None:
+    """Réinitialise le registre en mémoire des profils initialisés (tests / redémarrage)."""
+    _LOADED_PROFILES.clear()
 
 
 def get_ubol_dir() -> Path:

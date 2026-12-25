@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.1 :
+"""Tests obligatoires NetDrop v2.6.2 :
 1. Listes de filtres officielles (EasyList, EasyPrivacy, Liste FR, uBlock filters & Quick fixes)
    + cache strict 7 jours + protection absolue des flux vidéo (.m3u8, .mpd, .mp4) + WKContentRuleList JSON.
 2. ubol_manager.py : téléchargement/installation réelle de uBlock Origin Lite dans
@@ -73,7 +73,7 @@ def test_1_official_filter_lists_and_cache() -> None:
     wk_json = browser_adblock.AdBlocker.build_wk_content_rule_list_json(max_rules=5000)
     wk_rules = json.loads(wk_json)
     assert isinstance(wk_rules, list) and len(wk_rules) >= 1000
-    assert app.APP_VERSION == "2.6.1"
+    assert app.APP_VERSION == "2.6.2"
     print(f"  OK -> {ab.domain_count} domaines officiels, cache 7j OK, vidéo protégée, WKContentRuleList={len(wk_rules)} règles")
 
 
@@ -236,7 +236,7 @@ def main() -> None:
     test_2_ubol_manager_install()
     test_4_ui_shield_fixed_width_and_android_engine()
     test_3_webview2_real_ubol_and_anime_sama()
-    print("\nALL V2.6.1 UBLOCK ORIGIN LITE & FILTER LISTS TESTS PASSED!")
+    print("\nALL V2.6.2 UBLOCK ORIGIN LITE & FILTER LISTS TESTS PASSED!")
 
 
 if __name__ == "__main__":

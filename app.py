@@ -122,7 +122,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1882,8 +1882,10 @@ class NetDropApp(_BaseWindow):
             ("<Control-t>", "t", False),
             ("<Control-T>", "t", True),
             ("<Control-w>", "w", False),
+            ("<Control-W>", "w", False),
             ("<Control-Tab>", "tab", False),
             ("<Control-l>", "l", False),
+            ("<Control-L>", "l", False),
             ("<Control-r>", "r", False),
             ("<Control-f>", "f", False),
             ("<Control-plus>", "plus", False),

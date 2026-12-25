@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.1 — Défilement vertical à la molette dans le navigateur intégré :
+"""Tests obligatoires NetDrop v2.6.2 — Défilement vertical à la molette dans le navigateur intégré :
 1. Vérification statique (Windows WebView2 + macOS WKWebView via browser_adblock.py) :
    - overflow-x: clip !important et overscroll-behavior-x: none !important (jamais overflow-x: hidden ni overscroll-behavior: none)
    - Aucun touch-action: none, overflow: hidden ou overflow-y: hidden posé sur html/body
@@ -62,7 +62,7 @@ def test_1_static_scroll_and_lock_rules() -> None:
     bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
     app_src = (ROOT / "app.py").read_text(encoding="utf-8")
 
-    assert app.APP_VERSION == "2.6.1", f"APP_VERSION attendue 2.6.1, reçu {app.APP_VERSION}"
+    assert app.APP_VERSION == "2.6.2", f"APP_VERSION attendue 2.6.2, reçu {app.APP_VERSION}"
     assert "overflow-x: clip !important;" in ab_src
     assert "overscroll-behavior-x: none !important;" in ab_src
     assert "overflow-x: hidden" not in ab_src
@@ -80,7 +80,7 @@ def test_2_live_reparented_wheel_scroll_anime_sama_and_long_page() -> None:
     print("[Test 2] WebView2 reparenté réel : molette HAUT/BAS + anti-drag + uBOL sur anime-sama.tv et page longue...")
     user32 = ctypes.windll.user32
     root = tk.Tk()
-    root.title("NetDrop v2.6.1 Wheel Scroll Test")
+    root.title("NetDrop v2.6.2 Wheel Scroll Test")
     root.geometry("1120x760+60+40")
     root.attributes("-topmost", True)
     host = tk.Frame(root, bg="#0B0F17")
@@ -319,7 +319,7 @@ def test_2_live_reparented_wheel_scroll_anime_sama_and_long_page() -> None:
 def main() -> None:
     test_1_static_scroll_and_lock_rules()
     test_2_live_reparented_wheel_scroll_anime_sama_and_long_page()
-    print("\nALL V2.6.1 VERTICAL WHEEL SCROLL TESTS PASSED!")
+    print("\nALL V2.6.2 VERTICAL WHEEL SCROLL TESTS PASSED!")
 
 
 if __name__ == "__main__":

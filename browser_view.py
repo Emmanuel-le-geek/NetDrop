@@ -45,6 +45,62 @@ from video_downloader import (
 
 logger = logging.getLogger("netdrop.browser")
 
+
+def get_browser_log_path() -> Path:
+    """Chemin permanent du journal navigateur (`%APPDATA%\\NetDrop\\logs\\browser.log`)."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop" / "logs"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (
+            (Path(appdata) / "NetDrop" / "logs")
+            if appdata
+            else (Path.home() / ".netdrop" / "logs")
+        )
+    else:
+        base = Path.home() / ".netdrop" / "logs"
+    return base / "browser.log"
+
+
+def _setup_browser_file_logger() -> Path:
+    """Attache un FileHandler UTF-8 dédié au logger `netdrop.browser` sans doublons."""
+    log_path = get_browser_log_path()
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved = str(log_path.resolve())
+        for h in logger.handlers:
+            if isinstance(h, logging.FileHandler) and str(Path(h.baseFilename).resolve()) == resolved:
+                return log_path
+        fh = logging.FileHandler(str(log_path), encoding="utf-8", delay=False)
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(fh)
+        logger.setLevel(logging.INFO)
+    except Exception:
+        pass
+    return log_path
+
+
+def _format_hresult(exc: Any) -> str:
+    """Extrait le code HRESULT hexadécimal (ex. 0x8007139F) d'une exception COM/.NET."""
+    if exc is None:
+        return "0x00000000 (aucune exception)"
+    hr_val = None
+    try:
+        raw_hr = getattr(exc, "HResult", None)
+        if raw_hr is not None:
+            hr_val = f"0x{(int(raw_hr) & 0xFFFFFFFF):08X}"
+    except Exception:
+        hr_val = None
+    msg = str(exc)
+    if not hr_val:
+        m = re.search(r"0x[0-9A-Fa-f]{8}", msg)
+        if m:
+            hr_val = m.group(0).upper()
+    if hr_val:
+        return f"HRESULT={hr_val} | {msg}"
+    return msg
+
 from ui_icons import (
     ACCENT,
     ACCENT_HOVER,
@@ -835,7 +891,7 @@ def _win32_get_client_size(parent_hwnd: int, fallback_w: int, fallback_h: int) -
     return max(100, int(fallback_w)), max(100, int(fallback_h))
 
 
-def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height: int) -> bool:
+def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height: int, visible: bool = True) -> bool:
     if sys.platform != "win32" or not child_hwnd or not parent_hwnd:
         return False
     try:
@@ -852,17 +908,24 @@ def _win32_reparent_window(child_hwnd: int, parent_hwnd: int, width: int, height
         WS_CLIPCHILDREN = 0x02000000
         SWP_FRAMECHANGED = 0x0020
         SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
         SWP_SHOWWINDOW = 0x0040
+        SWP_HIDEWINDOW = 0x0080
 
         w, h = _win32_get_client_size(parent_hwnd, width, height)
         parent_style = user32.GetWindowLongW(parent_hwnd, GWL_STYLE)
         user32.SetWindowLongW(parent_hwnd, GWL_STYLE, parent_style | WS_CLIPCHILDREN)
         style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
         style &= ~(WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
-        style |= WS_CHILD | WS_VISIBLE
+        style |= WS_CHILD
+        if visible:
+            style |= WS_VISIBLE
+        else:
+            style &= ~WS_VISIBLE
         user32.SetWindowLongW(child_hwnd, GWL_STYLE, style)
         user32.SetParent(child_hwnd, parent_hwnd)
-        user32.SetWindowPos(child_hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        swp_flags = SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | (SWP_SHOWWINDOW if visible else SWP_HIDEWINDOW)
+        user32.SetWindowPos(child_hwnd, 0, 0, 0, w, h, swp_flags)
         user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
         return True
     except Exception as exc:
@@ -924,7 +987,8 @@ def _win32_set_visible(child_hwnd: int, visible: bool) -> None:
     if sys.platform != "win32" or not child_hwnd:
         return
     try:
-        ctypes.windll.user32.ShowWindow(child_hwnd, 5 if visible else 0)
+        # SW_SHOWNOACTIVATE (4) évite de voler le focus clavier à la barre d'adresse lors d'un new_tab/switch_tab
+        ctypes.windll.user32.ShowWindow(child_hwnd, 4 if visible else 0)
     except Exception:
         pass
 
@@ -1033,6 +1097,7 @@ def _export_cookies_via_pywebview(
 
 def run_browser_worker(argv: list[str]) -> int:
     """Sous-processus WebView multi-onglets avec AdBlock et blocage total des pop-ups externes."""
+    _setup_browser_file_logger()
     opts = _parse_worker_args(argv)
     import webview
 
@@ -1046,6 +1111,7 @@ def run_browser_worker(argv: list[str]) -> int:
         whitelist=store.get_whitelist(),
     )
     profile_dir = get_browser_profile_dir()
+    profile_key = f"private" if is_private else str(profile_dir.resolve()).lower()
     accumulated_cookies = {} if is_private else _load_existing_netscape_cookies(get_browser_cookies_txt_path())
     cookie_lock = threading.Lock()
 
@@ -1060,6 +1126,12 @@ def run_browser_worker(argv: list[str]) -> int:
         "last_cookie_export": 0.0,
         "anchor_window": None,
         "quitting": False,
+        "shared_wv2_env": None,
+        "env_task": None,
+        "init_queue": [],
+        "init_in_progress": False,
+        "ubol_initialized": False,
+        "ubol_loading": False,
         "ubol_dir": "",
         "ubol_ext": None,
         "ubol_id": "",
@@ -1123,78 +1195,203 @@ def run_browser_worker(argv: list[str]) -> int:
             _orig_on_new_window = ec.EdgeChrome.on_new_window_request
             _orig_on_req = ec.EdgeChrome.on_web_resource_request
             _orig_on_ready = ec.EdgeChrome.on_webview_ready
+            _orig_on_script_notify = getattr(ec.EdgeChrome, "on_script_notify", None)
+
+            def _drain_init_queue() -> None:
+                """Initialise les contrôles WebView2 séquentiellement (1 seul EnsureCoreWebView2Async à la fois)."""
+                if state["init_in_progress"] or state["quitting"]:
+                    return
+                if state["shared_wv2_env"] is None:
+                    return
+                while state["init_queue"]:
+                    next_ec, next_wv = state["init_queue"].pop(0)
+                    try:
+                        if getattr(next_wv, "IsDisposed", False) or getattr(next_ec.form, "IsDisposed", False):
+                            continue
+                    except Exception:
+                        continue
+                    state["init_in_progress"] = True
+                    try:
+                        if getattr(next_wv, "CoreWebView2", None) is not None:
+                            state["init_in_progress"] = False
+                            continue
+                        next_wv.EnsureCoreWebView2Async(state["shared_wv2_env"])
+                        return
+                    except Exception as exc_q:
+                        state["init_in_progress"] = False
+                        logger.error("EnsureCoreWebView2Async(shared_env) échoué : %s", _format_hresult(exc_q))
+                        _emit_ipc({
+                            "event": "tab_error",
+                            "tab_id": uid_to_tab_id.get(getattr(next_ec.pywebview_window, "uid", ""), ""),
+                            "message": _format_hresult(exc_q),
+                        })
+
+            def _schedule_drain(form: Any) -> None:
+                try:
+                    from System import Action  # type: ignore
+                    if form is not None and not getattr(form, "IsDisposed", False):
+                        form.BeginInvoke(Action(_drain_init_queue))
+                        return
+                except Exception:
+                    pass
+                _drain_init_queue()
 
             def _patched_ec_init(self_ec: Any, form: Any, window: Any, cache_dir: str) -> None:
-                # Si uBlock Origin Lite est disponible, initialiser directement WebView2 avec
-                # AreBrowserExtensionsEnabled = True AVANT tout appel à EnsureCoreWebView2Async(None)
-                # (sinon WebView2 verrouille le user_data_folder en mode sans extensions -> 0x8007139F).
-                if state["ubol_dir"] and not is_private:
-                    try:
-                        from threading import Semaphore
-                        import System.Windows.Forms as WinForms  # type: ignore
-                        from System import Action  # type: ignore
-                        from System.Drawing import Color as DrawColor  # type: ignore
-                        from System.Threading.Tasks import Task, TaskScheduler  # type: ignore
-                        from Microsoft.Web.WebView2.Core import CoreWebView2Environment, CoreWebView2EnvironmentOptions  # type: ignore
-                        from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
+                """Initialisation 100% asynchrone avec UN SEUL CoreWebView2Environment singleton."""
+                try:
+                    from threading import Semaphore
+                    import System.Windows.Forms as WinForms  # type: ignore
+                    from System import Action  # type: ignore
+                    from System.Drawing import Color as DrawColor  # type: ignore
+                    from System.Threading.Tasks import Task, TaskScheduler  # type: ignore
+                    from Microsoft.Web.WebView2.Core import CoreWebView2Environment, CoreWebView2EnvironmentOptions  # type: ignore
+                    from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
 
-                        self_ec.pywebview_window = window
-                        self_ec.user_data_folder = cache_dir
-                        self_ec.form = form
-                        self_ec.js_results = {}
-                        self_ec.js_result_semaphore = Semaphore(0)
-                        self_ec.syncContextTaskScheduler = TaskScheduler.FromCurrentSynchronizationContext()
-                        self_ec.url = None
-                        self_ec.ishtml = False
-                        self_ec.html = ""
+                    self_ec.pywebview_window = window
+                    self_ec.user_data_folder = cache_dir
+                    self_ec.form = form
+                    self_ec.js_results = {}
+                    self_ec.js_result_semaphore = Semaphore(0)
+                    self_ec.syncContextTaskScheduler = TaskScheduler.FromCurrentSynchronizationContext()
+                    self_ec.url = None
+                    self_ec.ishtml = False
+                    self_ec.html = ""
+                    self_ec._pending_url = None
+                    self_ec._pending_html = None
+                    self_ec._cwv_ready = False
 
-                        new_wv = WebView2()
-                        new_wv.Dock = WinForms.DockStyle.Fill
-                        new_wv.DefaultBackgroundColor = DrawColor.FromArgb(
-                            255,
-                            int(window.background_color.lstrip("#")[0:2], 16),
-                            int(window.background_color.lstrip("#")[2:4], 16),
-                            int(window.background_color.lstrip("#")[4:6], 16),
-                        )
-                        form.Controls.Add(new_wv)
-                        new_wv.BringToFront()
-                        new_wv.CoreWebView2InitializationCompleted += self_ec.on_webview_ready
-                        new_wv.NavigationStarting += self_ec.on_navigation_start
-                        new_wv.NavigationCompleted += self_ec.on_navigation_completed
-                        new_wv.WebMessageReceived += self_ec.on_script_notify
-                        self_ec.webview = new_wv
+                    new_wv = WebView2()
+                    new_wv.Dock = WinForms.DockStyle.Fill
+                    new_wv.DefaultBackgroundColor = DrawColor.FromArgb(
+                        255,
+                        int(window.background_color.lstrip("#")[0:2], 16),
+                        int(window.background_color.lstrip("#")[2:4], 16),
+                        int(window.background_color.lstrip("#")[4:6], 16),
+                    )
+                    form.Controls.Add(new_wv)
+                    new_wv.BringToFront()
+                    self_ec.webview = new_wv
 
-                        cached_env = state.get("shared_wv2_env")
-                        if cached_env is not None:
-                            new_wv.EnsureCoreWebView2Async(cached_env)
-                            return
-
-                        env_opts = CoreWebView2EnvironmentOptions()
-                        env_opts.AreBrowserExtensionsEnabled = True
-                        env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll"
-
-                        env_task = CoreWebView2Environment.CreateAsync(None, cache_dir, env_opts)
-
-                        def _on_env_ready(t_env: Any) -> None:
-                            try:
-                                if not t_env.IsFaulted and t_env.Result is not None:
-                                    state["shared_wv2_env"] = t_env.Result
-                                    new_wv.EnsureCoreWebView2Async(t_env.Result)
-                                else:
-                                    logger.warning("CoreWebView2Environment.CreateAsync faulted: %s", t_env.Exception)
-                                    new_wv.EnsureCoreWebView2Async(None)
-                            except Exception as exc_e:
-                                logger.warning("EnsureCoreWebView2Async(env) erreur : %s", exc_e)
-                                try:
-                                    new_wv.EnsureCoreWebView2Async(None)
-                                except Exception:
-                                    pass
-
-                        env_task.ContinueWith(Action[Task[CoreWebView2Environment]](_on_env_ready), self_ec.syncContextTaskScheduler)
+                    # La fenêtre ancre cachée (uid == 'master' hors self_test) ne doit JAMAIS
+                    # initialiser WebView2 sur le profil utilisateur (évite HRESULT 0x8007139F).
+                    if (not opts["self_test"]) and getattr(window, "uid", "") == "master":
+                        logger.info("Fenêtre ancre cachée : initialisation WebView2 ignorée.")
                         return
-                    except Exception as exc_init:
-                        logger.warning("Activation AreBrowserExtensionsEnabled ignorée : %s", exc_init)
+
+                    new_wv.CoreWebView2InitializationCompleted += self_ec.on_webview_ready
+                    new_wv.NavigationStarting += self_ec.on_navigation_start
+                    new_wv.NavigationCompleted += self_ec.on_navigation_completed
+                    new_wv.WebMessageReceived += self_ec.on_script_notify
+
+                    state["init_queue"].append((self_ec, new_wv))
+
+                    if state["shared_wv2_env"] is not None:
+                        _schedule_drain(form)
+                        return
+
+                    if state["env_task"] is not None:
+                        # CreateAsync est déjà en vol pour le premier onglet ; ne jamais en lancer un second !
+                        return
+
+                    env_opts = CoreWebView2EnvironmentOptions()
+                    env_opts.AreBrowserExtensionsEnabled = bool(state["ubol_dir"] and not is_private)
+                    env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll"
+
+                    logger.info(
+                        "Création singleton CoreWebView2Environment (cache=%s, extensions=%s)",
+                        cache_dir, env_opts.AreBrowserExtensionsEnabled,
+                    )
+                    env_task = CoreWebView2Environment.CreateAsync(None, cache_dir, env_opts)
+                    state["env_task"] = env_task
+
+                    def _on_env_ready(t_env: Any) -> None:
+                        try:
+                            if not t_env.IsFaulted and t_env.Result is not None:
+                                state["shared_wv2_env"] = t_env.Result
+                                logger.info("Singleton CoreWebView2Environment prêt.")
+                            else:
+                                err_str = _format_hresult(t_env.Exception)
+                                logger.error("CoreWebView2Environment.CreateAsync faulted : %s", err_str)
+                                _emit_ipc({"event": "tab_error", "tab_id": state["active_tab_id"], "message": err_str})
+                                # Tenter un environnement sans options uniquement si le premier a échoué
+                                state["env_task"] = None
+                                fb_task = CoreWebView2Environment.CreateAsync(None, cache_dir, None)
+                                state["env_task"] = fb_task
+
+                                def _on_fb(tf: Any) -> None:
+                                    try:
+                                        if not tf.IsFaulted and tf.Result is not None:
+                                            state["shared_wv2_env"] = tf.Result
+                                            _schedule_drain(form)
+                                        else:
+                                            logger.error("Fallback CreateAsync(None) échoué : %s", _format_hresult(tf.Exception))
+                                    except Exception as exc_fb:
+                                        logger.error("Fallback CreateAsync callback erreur : %s", _format_hresult(exc_fb))
+
+                                fb_task.ContinueWith(Action[Task[CoreWebView2Environment]](_on_fb), self_ec.syncContextTaskScheduler)
+                                return
+                        except Exception as exc_e:
+                            logger.error("Callback _on_env_ready erreur : %s", _format_hresult(exc_e))
+                            return
+                        _schedule_drain(form)
+
+                    env_task.ContinueWith(Action[Task[CoreWebView2Environment]](_on_env_ready), self_ec.syncContextTaskScheduler)
+                    return
+                except Exception as exc_init:
+                    logger.error("Initialisation singleton WebView2 échouée : %s", _format_hresult(exc_init))
                 _orig_ec_init(self_ec, form, window, cache_dir)
+
+            def _patched_load_html(self_ec: Any, content: str, _base: str = "") -> None:
+                """Charge du HTML local via NavigateToString sans jamais rappeler EnsureCoreWebView2Async(None)."""
+                html_str = str(content or "") or build_home_html(private=is_private)
+                self_ec.html = html_str
+                self_ec.ishtml = True
+                self_ec._pending_html = html_str
+                self_ec._pending_url = None
+                cwv = getattr(self_ec.webview, "CoreWebView2", None)
+                if cwv is None:
+                    return
+
+                def _do_nav_html() -> None:
+                    try:
+                        if not getattr(self_ec.webview, "IsDisposed", False) and self_ec.webview.CoreWebView2 is not None:
+                            self_ec.webview.CoreWebView2.NavigateToString(html_str)
+                    except Exception as exc_nh:
+                        logger.error("NavigateToString échoué : %s", _format_hresult(exc_nh))
+
+                form = getattr(self_ec, "form", None)
+                if form is not None and getattr(form, "InvokeRequired", False):
+                    from System import Action  # type: ignore
+                    form.BeginInvoke(Action(_do_nav_html))
+                else:
+                    _do_nav_html()
+
+            def _patched_load_url(self_ec: Any, url: str) -> None:
+                """Navigue vers une URL sans jamais passer '' à CoreWebView2.Navigate ni déclencher EnsureCoreWebView2Async(None)."""
+                clean_u = str(url or "").strip()
+                if not clean_u or clean_u.lower() == "about:blank":
+                    _patched_load_html(self_ec, build_home_html(private=is_private), "")
+                    return
+                self_ec.ishtml = False
+                self_ec._pending_url = clean_u
+                self_ec._pending_html = None
+                cwv = getattr(self_ec.webview, "CoreWebView2", None)
+                if cwv is None:
+                    return
+
+                def _do_nav_url() -> None:
+                    try:
+                        if not getattr(self_ec.webview, "IsDisposed", False) and self_ec.webview.CoreWebView2 is not None:
+                            self_ec.webview.CoreWebView2.Navigate(clean_u)
+                    except Exception as exc_nu:
+                        logger.error("CoreWebView2.Navigate(%r) échoué : %s", clean_u, _format_hresult(exc_nu))
+
+                form = getattr(self_ec, "form", None)
+                if form is not None and getattr(form, "InvokeRequired", False):
+                    from System import Action  # type: ignore
+                    form.BeginInvoke(Action(_do_nav_url))
+                else:
+                    _do_nav_url()
 
             def _toggle_ubol_extension(enabled_flag: bool) -> None:
                 ext = state.get("ubol_ext")
@@ -1250,10 +1447,23 @@ def run_browser_worker(argv: list[str]) -> int:
                 _do_toggle()
 
             def _ensure_ubol_loaded(cwv: Any, self_ec: Any) -> None:
-                if state.get("ubol_ext") is not None:
+                import ubol_manager as _ub_mgr
+
+                if state.get("ubol_initialized") or state.get("ubol_loading") or _ub_mgr.is_profile_ubol_initialized(profile_key):
+                    # Profil déjà initialisé : ne JAMAIS rappeler AddBrowserExtensionAsync sur les onglets 2, 3, ...
+                    if state.get("ubol_ext") is not None:
+                        _emit_ipc({
+                            "event": "ubol_status",
+                            "loaded": True,
+                            "id": state.get("ubol_id", ""),
+                            "name": state.get("ubol_name", "uBlock Origin Lite"),
+                            "enabled": bool(state.get("ubol_enabled", adblocker.is_enabled())),
+                            "mode": "ubol_native",
+                        })
                     return
                 ubol_dir = str(state.get("ubol_dir") or "")
                 if not ubol_dir or is_private:
+                    state["ubol_initialized"] = True
                     _emit_ipc({
                         "event": "ubol_status",
                         "loaded": False,
@@ -1262,9 +1472,12 @@ def run_browser_worker(argv: list[str]) -> int:
                         "domains": adblocker.domain_count,
                     })
                     return
+                state["ubol_loading"] = True
                 try:
                     profile = getattr(cwv, "Profile", None)
                     if profile is None or not hasattr(profile, "AddBrowserExtensionAsync"):
+                        state["ubol_loading"] = False
+                        state["ubol_initialized"] = True
                         _emit_ipc({
                             "event": "ubol_status",
                             "loaded": False,
@@ -1279,6 +1492,9 @@ def run_browser_worker(argv: list[str]) -> int:
                     from Microsoft.Web.WebView2.Core import CoreWebView2BrowserExtension  # type: ignore
 
                     def _register_ext(ext: Any) -> None:
+                        state["ubol_loading"] = False
+                        state["ubol_initialized"] = True
+                        _ub_mgr.mark_profile_ubol_initialized(profile_key)
                         state["ubol_ext"] = ext
                         state["ubol_id"] = str(ext.Id)
                         state["ubol_name"] = str(ext.Name)
@@ -1286,7 +1502,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         state["ubol_scheduler"] = self_ec.syncContextTaskScheduler
                         cur_en = bool(ext.IsEnabled)
                         state["ubol_enabled"] = cur_en
-                        logger.info("uBlock Origin Lite chargé : id=%s name=%s IsEnabled=%s", ext.Id, ext.Name, cur_en)
+                        logger.info("uBlock Origin Lite chargé (1x/profil) : id=%s name=%s IsEnabled=%s", ext.Id, ext.Name, cur_en)
                         want_en = adblocker.is_enabled()
                         if cur_en != want_en:
                             _toggle_ubol_extension(want_en)
@@ -1308,9 +1524,10 @@ def run_browser_worker(argv: list[str]) -> int:
                                     if "ublock" in nm.lower() or "ubo" in nm.lower():
                                         _register_ext(existing)
                                         return
-                        except Exception:
-                            pass
+                        except Exception as exc_l:
+                            logger.warning("GetBrowserExtensionsAsync erreur : %s", _format_hresult(exc_l))
                         try:
+                            logger.info("AddBrowserExtensionAsync(%s)...", ubol_dir)
                             t_add = profile.AddBrowserExtensionAsync(ubol_dir)
 
                             def _on_added(t_res: Any) -> None:
@@ -1318,10 +1535,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                     if not t_res.IsFaulted and t_res.Result is not None:
                                         _register_ext(t_res.Result)
                                         return
-                                    err_msg = str(t_res.Exception) if t_res.Exception is not None else "inconnue"
+                                    err_msg = _format_hresult(t_res.Exception) if t_res.Exception is not None else "inconnue"
                                     logger.warning("AddBrowserExtensionAsync échoué : %s", err_msg)
                                 except Exception as exc_add:
-                                    logger.warning("AddBrowserExtensionAsync callback erreur : %s", exc_add)
+                                    logger.warning("AddBrowserExtensionAsync callback erreur : %s", _format_hresult(exc_add))
+                                state["ubol_loading"] = False
+                                state["ubol_initialized"] = True
                                 _emit_ipc({
                                     "event": "ubol_status",
                                     "loaded": False,
@@ -1332,7 +1551,9 @@ def run_browser_worker(argv: list[str]) -> int:
 
                             t_add.ContinueWith(Action[Task[CoreWebView2BrowserExtension]](_on_added), self_ec.syncContextTaskScheduler)
                         except Exception as exc_a:
-                            logger.warning("AddBrowserExtensionAsync erreur : %s", exc_a)
+                            state["ubol_loading"] = False
+                            state["ubol_initialized"] = True
+                            logger.warning("AddBrowserExtensionAsync erreur : %s", _format_hresult(exc_a))
                             _emit_ipc({
                                 "event": "ubol_status",
                                 "loaded": False,
@@ -1344,7 +1565,9 @@ def run_browser_worker(argv: list[str]) -> int:
                     t_get = profile.GetBrowserExtensionsAsync()
                     t_get.ContinueWith(Action[Task[IReadOnlyList[CoreWebView2BrowserExtension]]](_on_get_exts), self_ec.syncContextTaskScheduler)
                 except Exception as exc_ext:
-                    logger.warning("Chargement uBOL WebView2 impossible : %s", exc_ext)
+                    state["ubol_loading"] = False
+                    state["ubol_initialized"] = True
+                    logger.warning("Chargement uBOL WebView2 impossible : %s", _format_hresult(exc_ext))
                     _emit_ipc({
                         "event": "ubol_status",
                         "loaded": False,
@@ -1399,25 +1622,45 @@ def run_browser_worker(argv: list[str]) -> int:
                 return _orig_on_req(self_ec, sender, args)
 
             def _patched_on_webview_ready(self_ec: Any, sender: Any, args: Any) -> None:
-                _orig_on_ready(self_ec, sender, args)
-                if not args.IsSuccess:
-                    return
-                cwv = sender.CoreWebView2
                 tab = _get_tab_by_uid(self_ec.pywebview_window.uid)
-                if tab is not None:
-                    tab["cwv"] = cwv
-                    tab["wv_ctrl"] = sender
-                _ensure_ubol_loaded(cwv, self_ec)
                 try:
-                    shield_js = (
-                        f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
-                        + DOCUMENT_START_SHIELD_JS
-                        + "\n"
-                        + INJECTED_DETECTOR_JS
-                    )
-                    cwv.AddScriptToExecuteOnDocumentCreatedAsync(shield_js)
-                except Exception as exc:
-                    logger.debug("AddScriptToExecuteOnDocumentCreatedAsync: %s", exc)
+                    if not args.IsSuccess:
+                        err_msg = _format_hresult(getattr(args, "InitializationException", None))
+                        logger.error("CoreWebView2InitializationCompleted échoué (tab=%s) : %s", tab["id"] if tab else "anchor", err_msg)
+                        _emit_ipc({"event": "tab_error", "tab_id": tab["id"] if tab else "", "message": err_msg})
+                        return
+
+                    # Sauvegarder la navigation éventuellement demandée pendant que l'onglet s'initialisait
+                    pending_url = getattr(self_ec, "_pending_url", None)
+                    pending_html = getattr(self_ec, "_pending_html", None)
+                    _orig_on_ready(self_ec, sender, args)
+                    self_ec._cwv_ready = True
+                    cwv = sender.CoreWebView2
+                    if tab is not None:
+                        tab["cwv"] = cwv
+                        tab["wv_ctrl"] = sender
+                    # Si un nouvel ordre de navigation est arrivé avant la fin d'init, l'honorer maintenant
+                    if pending_url:
+                        _patched_load_url(self_ec, pending_url)
+                    elif pending_html:
+                        _patched_load_html(self_ec, pending_html, "")
+                    # Ne charger uBOL qu'après que l'ancre cachée ait laissé place au 1er vrai onglet
+                    # (ou sur le 1er onglet avec Profile disponible — protégé par drapeau unique/profil).
+                    if tab is not None:
+                        _ensure_ubol_loaded(cwv, self_ec)
+                    try:
+                        shield_js = (
+                            f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
+                            + DOCUMENT_START_SHIELD_JS
+                            + "\n"
+                            + INJECTED_DETECTOR_JS
+                        )
+                        cwv.AddScriptToExecuteOnDocumentCreatedAsync(shield_js)
+                    except Exception as exc:
+                        logger.debug("AddScriptToExecuteOnDocumentCreatedAsync: %s", exc)
+                finally:
+                    state["init_in_progress"] = False
+                    _schedule_drain(getattr(self_ec, "form", None))
 
                 try:
                     def _on_nav_start(_s: Any, nav_args: Any) -> None:
@@ -1427,10 +1670,11 @@ def run_browser_worker(argv: list[str]) -> int:
                             _bump_blocked(tab, u)
                             return
                         if tab is not None:
-                            tab["tracker"].reset_for_page(u)
+                            is_local = (not u) or u.startswith(("data:", "about:"))
+                            tab["tracker"].reset_for_page("" if is_local else u)
                             tab["blocked_count"] = 0
                             _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
-                            _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": u})
+                            _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": not is_local, "url": "" if is_local else u})
 
                     def _on_nav_done(_s: Any, _nav_args: Any) -> None:
                         if tab is not None:
@@ -1521,6 +1765,13 @@ def run_browser_worker(argv: list[str]) -> int:
                                 _emit_ipc({"event": "open_new_tab", "tab_id": tab["id"], "url": u_new})
                             elif u_new:
                                 _bump_blocked(tab, u_new)
+                        elif mtype == "shortcut":
+                            _emit_ipc({
+                                "event": "shortcut",
+                                "tab_id": tab["id"],
+                                "key": str(data.get("key") or ""),
+                                "shift": bool(data.get("shift")),
+                            })
 
                     cwv.NavigationStarting += _on_nav_start
                     cwv.NavigationCompleted += _on_nav_done
@@ -1542,10 +1793,30 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception as exc:
                     logger.debug("WebView2 extra events: %s", exc)
 
+            def _patched_on_script_notify(self_ec: Any, sender: Any, args: Any) -> None:
+                try:
+                    raw = ""
+                    try:
+                        raw = str(args.TryGetWebMessageAsString() or "")
+                    except Exception:
+                        raw = ""
+                    if not raw:
+                        raw = str(getattr(args, "WebMessageAsJson", "") or "")
+                    if '"__netdrop"' in raw:
+                        return
+                except Exception:
+                    pass
+                if _orig_on_script_notify is not None:
+                    return _orig_on_script_notify(self_ec, sender, args)
+
             ec.EdgeChrome.__init__ = _patched_ec_init
+            ec.EdgeChrome.load_html = _patched_load_html
+            ec.EdgeChrome.load_url = _patched_load_url
             ec.EdgeChrome.on_new_window_request = _patched_new_window
             ec.EdgeChrome.on_web_resource_request = _patched_web_resource_request
             ec.EdgeChrome.on_webview_ready = _patched_on_webview_ready
+            if _orig_on_script_notify is not None:
+                ec.EdgeChrome.on_script_notify = _patched_on_script_notify
         except Exception as exc:
             logger.warning("Patch EdgeChrome échoué : %s", exc)
 
@@ -1743,7 +2014,8 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception:
                     pass
                 _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
-                _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": cur_url, "title": tab["tracker"].page_title})
+                emit_url = "" if (not cur_url or cur_url.startswith(("data:", "about:"))) else cur_url
+                _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": emit_url, "title": tab["tracker"].page_title})
                 if sys.platform == "win32" and opts["parent_hwnd"]:
                     _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
                 if not private_tab:
@@ -1764,12 +2036,13 @@ def run_browser_worker(argv: list[str]) -> int:
                             from System import Action  # type: ignore
 
                             def _reparent() -> None:
+                                is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
                                 tab["reparented"] = _win32_reparent_window(
-                                    hwnd, opts["parent_hwnd"], state["width"], state["height"]
+                                    hwnd, opts["parent_hwnd"], state["width"], state["height"], visible=is_vis
                                 )
                                 _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
-                                is_vis = bool(state["visible"] and state["active_tab_id"] == tab_id)
                                 _win32_set_visible(hwnd, is_vis)
+                                _apply_tab_visibility()
 
                             form.BeginInvoke(Action(_reparent))
                 except Exception as exc:
@@ -1839,13 +2112,49 @@ def run_browser_worker(argv: list[str]) -> int:
             is_act = bool(state["visible"] and t["id"] == state["active_tab_id"])
             if t["child_hwnd"]:
                 _win32_set_visible(t["child_hwnd"], is_act)
-                if is_act:
-                    _win32_lock_child_bounds(t, opts["parent_hwnd"], state["width"], state["height"])
-            else:
+            form = t.get("form")
+            if form is not None and sys.platform == "win32":
+                try:
+                    from System import Action  # type: ignore
+                    from System.Drawing import Point, Rectangle, Size  # type: ignore
+                    import System.Windows.Forms as WinForms  # type: ignore
+
+                    def _sync_vis(t_ref: dict[str, Any] = t, act: bool = is_act) -> None:
+                        try:
+                            if t_ref.get("child_hwnd"):
+                                _win32_set_visible(int(t_ref["child_hwnd"]), act)
+                            wv = t_ref.get("wv_ctrl")
+                            if wv is not None and not getattr(wv, "IsDisposed", False):
+                                wv.Visible = act
+                                ctrl = getattr(wv, "Controller", None)
+                                if ctrl is not None:
+                                    try:
+                                        ctrl.IsVisible = act
+                                    except Exception:
+                                        pass
+                                if act:
+                                    w, h = _win32_get_client_size(opts["parent_hwnd"], state["width"], state["height"])
+                                    wv.Dock = WinForms.DockStyle.Fill
+                                    wv.Bounds = Rectangle(0, 0, w, h)
+                                    if ctrl is not None:
+                                        try:
+                                            ctrl.Bounds = Rectangle(0, 0, w, h)
+                                        except Exception:
+                                            pass
+                        except Exception:
+                            pass
+
+                    if not getattr(form, "IsDisposed", False):
+                        form.BeginInvoke(Action(_sync_vis))
+                except Exception:
+                    pass
+            elif not t["child_hwnd"]:
                 try:
                     t["window"].show() if is_act else t["window"].hide()
                 except Exception:
                     pass
+            if is_act and t["child_hwnd"]:
+                _win32_lock_child_bounds(t, opts["parent_hwnd"], state["width"], state["height"])
 
     def _cmd_loop() -> None:
         # Créer le premier onglet dès que webview.start() est actif
@@ -1867,8 +2176,13 @@ def run_browser_worker(argv: list[str]) -> int:
                     new_id = str(cmd.get("tab_id") or f"tab_{int(time.time()*1000)}")
                     if cmd.get("activate", True):
                         state["active_tab_id"] = new_id
-                    _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", is_private)))
-                    _apply_tab_visibility()
+                    try:
+                        _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", is_private)))
+                        _apply_tab_visibility()
+                    except Exception as exc_ct:
+                        hr_msg = _format_hresult(exc_ct)
+                        logger.error("create_tab(%s) échoué : %s", new_id, hr_msg)
+                        _emit_ipc({"event": "tab_error", "tab_id": new_id, "message": hr_msg})
                 elif action == "switch_tab":
                     state["active_tab_id"] = tid
                     _apply_tab_visibility()
@@ -1878,10 +2192,46 @@ def run_browser_worker(argv: list[str]) -> int:
                         if rem:
                             uid_to_tab_id.pop(rem["window"].uid, None)
                     if rem:
-                        try:
-                            rem["window"].destroy()
-                        except Exception:
-                            pass
+                        if sys.platform == "win32" and rem.get("form") is not None:
+                            rem_form = rem["form"]
+                            rem_wv = rem.get("wv_ctrl")
+                            rem_uid = rem["window"].uid
+                            if state.get("ubol_form") is rem_form:
+                                state["ubol_form"] = None
+                            try:
+                                from System import Action  # type: ignore
+                                from webview.platforms import winforms as wf
+
+                                def _dispose_tab() -> None:
+                                    try:
+                                        if rem_wv is not None and not getattr(rem_wv, "IsDisposed", False):
+                                            rem_wv.Dispose()
+                                    except Exception as exc_d:
+                                        logger.debug("Dispose WebView2 tab %s: %s", tid, _format_hresult(exc_d))
+                                    try:
+                                        wf.BrowserView.instances.pop(rem_uid, None)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        if not getattr(rem_form, "IsDisposed", False):
+                                            rem_form.Close()
+                                            rem_form.Dispose()
+                                    except Exception as exc_c:
+                                        logger.debug("Close/Dispose form tab %s: %s", tid, _format_hresult(exc_c))
+
+                                if not getattr(rem_form, "IsDisposed", False):
+                                    rem_form.BeginInvoke(Action(_dispose_tab))
+                            except Exception as exc_cl:
+                                logger.warning("Fermeture tab %s erreur : %s", tid, _format_hresult(exc_cl))
+                                try:
+                                    rem["window"].destroy()
+                                except Exception:
+                                    pass
+                        else:
+                            try:
+                                rem["window"].destroy()
+                            except Exception:
+                                pass
                 elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
                     tab["tracker"].reset_for_page(target)
@@ -2093,6 +2443,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         on_open_downloads: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
+        _setup_browser_file_logger()
         self._on_download_request = on_download_request
         self._on_open_downloads = on_open_downloads
         self.data_store = BrowserDataStore()
@@ -2113,6 +2464,9 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._tabs: dict[str, dict[str, Any]] = {}
         self._tab_order: list[str] = []
         self._closed_tabs: list[dict[str, Any]] = []
+        self._last_new_tab_ts = 0.0
+        self._tab_init_pending = False
+        self._tab_init_timer: Optional[str] = None
         self._progress_anim_job: Optional[str] = None
         self._resize_after_id: Optional[str] = None
         self._dl_fallback_job: Optional[str] = None
@@ -2188,12 +2542,16 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
 
         self.entry_url = ctk.CTkEntry(
             nav, height=32, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
-            placeholder_text="Rechercher sur Google ou saisir une URL…",
+            placeholder_text="Rechercher sur Google ou saisir une URL", state="normal",
         )
         self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6))
-        self.entry_url.bind("<Return>", lambda _e: (self._hide_suggestions(), self.navigate(self.entry_url.get())))
+        self.entry_url.bind("<Return>", lambda _e: self._submit_url_entry())
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
+        self.entry_url.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
+        if hasattr(self.entry_url, "_entry"):
+            self.entry_url._entry.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
+            self.entry_url._entry.bind("<Return>", lambda _e: self._submit_url_entry())
 
         self.btn_star = ctk.CTkButton(
             nav, text="", image=get_icon("star", 15, TEXT_SECONDARY),
@@ -2367,14 +2725,73 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             b.pack(side="left", padx=(0, 5), pady=1)
             b.bind("<Button-3>", lambda _e, target=u: (self.data_store.remove_bookmark(target), self._render_bookmarks_bar(), self._sync_toolbar_to_active_tab()))
 
+    def _focus_url_bar(self, select_all: bool = False) -> None:
+        """Restitue explicitement le focus clavier Win32 hors de WebView2 vers entry_url."""
+        if self._destroyed:
+            return
+        try:
+            self.entry_url.configure(state="normal")
+        except Exception:
+            pass
+        inner = getattr(self.entry_url, "_entry", self.entry_url)
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                GA_ROOT = 2
+                inner_hwnd = int(inner.winfo_id())
+                top_hwnd = int(user32.GetAncestor(inner_hwnd, GA_ROOT))
+                cur_tid = int(kernel32.GetCurrentThreadId())
+                fg_hwnd = int(user32.GetForegroundWindow() or 0)
+                fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+                if fg_tid and fg_tid != cur_tid:
+                    user32.AttachThreadInput(fg_tid, cur_tid, True)
+                try:
+                    if top_hwnd:
+                        user32.SetForegroundWindow(top_hwnd)
+                        user32.SetActiveWindow(top_hwnd)
+                    user32.SetFocus(inner_hwnd)
+                finally:
+                    if fg_tid and fg_tid != cur_tid:
+                        user32.AttachThreadInput(fg_tid, cur_tid, False)
+            except Exception:
+                pass
+        try:
+            inner.focus_force()
+            if select_all:
+                inner.select_range(0, tk.END)
+                inner.icursor(tk.END)
+        except Exception:
+            pass
+
+    def _submit_url_entry(self) -> str:
+        """Soumet la barre d'adresse (URL directe ou recherche Google) même sur Nouvel onglet."""
+        self._hide_suggestions()
+        raw = self.entry_url.get()
+        if (raw or "").strip():
+            self.navigate(raw)
+        return "break"
+
     def _sync_toolbar_to_active_tab(self) -> None:
         t = self._tabs.get(self._active_tab_id)
         if not t:
             return
         url = str(t["url"] or "")
+        try:
+            self.entry_url.configure(state="normal")
+        except Exception:
+            pass
         self.entry_url.delete(0, tk.END)
         if url and not url.startswith(("data:", "about:")):
             self.entry_url.insert(0, url)
+        else:
+            # Réactiver le placeholder proprement si la barre n'a pas le focus
+            try:
+                inner = getattr(self.entry_url, "_entry", None)
+                if inner is None or self.focus_get() != inner:
+                    self.entry_url._activate_placeholder()
+            except Exception:
+                pass
         # Indicateur sécurité HTTPS
         if url.lower().startswith("https://"):
             self.lbl_sec.configure(image=get_accent_icon("lock", 14, glow=False), text="")
@@ -2685,8 +3102,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                 self.switch_tab(self._tab_order[(idx + 1) % len(self._tab_order)])
             return True
         if k == "l":
-            self.entry_url.focus_set()
-            self.entry_url.select_range(0, tk.END)
+            self._focus_url_bar(select_all=True)
             return True
         if k in ("r", "f5"):
             self._send_active({"cmd": "reload"})
@@ -2815,6 +3231,18 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                 self.lbl_placeholder.place_forget()
             self._on_host_configure(None)
             self._send_all({"cmd": "set_visible", "visible": self._visible})
+        elif ev == "tab_created":
+            self._release_new_tab_guard()
+            if msg.get("reparented"):
+                self.lbl_placeholder.place_forget()
+        elif ev == "tab_error":
+            self._release_new_tab_guard()
+            logger.error("Erreur onglet navigateur (%s) : %s", tid, msg.get("message"))
+        elif ev == "shortcut":
+            sk = str(msg.get("key") or "")
+            sh = bool(msg.get("shift"))
+            if sk:
+                self.after(0, lambda k=sk, s=sh: self.handle_shortcut(k, shift=s))
         elif ev == "url_changed" and tab:
             url = str(msg.get("url") or "")
             title = str(msg.get("title") or "")
@@ -2847,7 +3275,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         elif ev == "open_new_tab":
             target = str(msg.get("url") or "").strip()
             if target:
-                self.new_tab(target, private=is_priv)
+                self.after(0, lambda u=target, p=is_priv: self.new_tab(u, private=p, bypass_debounce=True))
         elif ev == "stream_detected" and tab:
             st = msg.get("stream")
             if st:
@@ -2880,7 +3308,31 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             if payload.get("url") and self._on_download_request is not None:
                 self._on_download_request(payload)
 
-    def new_tab(self, url: str = "", private: bool = False) -> str:
+    def _release_new_tab_guard(self) -> None:
+        self._tab_init_pending = False
+        if self._tab_init_timer is not None:
+            try:
+                self.after_cancel(self._tab_init_timer)
+            except Exception:
+                pass
+            self._tab_init_timer = None
+
+    def new_tab(self, url: str = "", private: bool = False, bypass_debounce: bool = False) -> str:
+        now = time.monotonic()
+        if not bypass_debounce:
+            if (now - self._last_new_tab_ts) < 0.28:
+                return self._active_tab_id
+            if self._tab_init_pending:
+                return self._active_tab_id
+        self._last_new_tab_ts = now
+        self._tab_init_pending = True
+        if self._tab_init_timer is not None:
+            try:
+                self.after_cancel(self._tab_init_timer)
+            except Exception:
+                pass
+        self._tab_init_timer = self.after(1200, self._release_new_tab_guard)
+
         self._tab_seq += 1
         tid = f"tab_{self._tab_seq}_{int(time.time())}"
         target = normalize_browser_input(url) if (url or "").strip() else ""
@@ -2897,6 +3349,8 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             else:
                 self._send_to_proc(self._proc, {"cmd": "create_tab", "tab_id": tid, "url": target, "private": False, "activate": True})
             self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": False})
+        if not target:
+            self.after(20, lambda: self._focus_url_bar(select_all=False))
         return tid
 
     def switch_tab(self, tab_id: str) -> None:
@@ -2925,11 +3379,15 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self._tab_order.remove(tab_id)
         self._send_to_proc(self._priv_proc if t.get("private") else self._proc, {"cmd": "close_tab", "tab_id": tab_id})
         if not self._tab_order:
-            self.new_tab("")
+            self.new_tab("", bypass_debounce=True)
         elif self._active_tab_id == tab_id:
             self.switch_tab(self._tab_order[-1])
         else:
             self._render_tab_strip()
+        try:
+            self.entry_url.configure(state="normal")
+        except Exception:
+            pass
 
     def reopen_closed_tab(self) -> None:
         if not self._closed_tabs:
@@ -3071,7 +3529,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._destroyed = True
         self._stop_progress_anim()
         self._stop_hls_pulse()
-        for jattr in ("_resize_after_id", "_dl_fallback_job", "_spin_job"):
+        for jattr in ("_resize_after_id", "_dl_fallback_job", "_spin_job", "_tab_init_timer"):
             job = getattr(self, jattr, None)
             if job:
                 try:

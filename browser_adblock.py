@@ -756,6 +756,35 @@ DOCUMENT_START_SHIELD_JS = r"""
     }
   }, { passive: false });
 
+  // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+W, Ctrl+L) vers l'hôte NetDrop
+  window.addEventListener("keydown", function(ev) {
+    try {
+      if (!ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      var k = (ev.key || "").toLowerCase();
+      if (k !== "t" && k !== "w" && k !== "l") return;
+      var payload = JSON.stringify({
+        __netdrop: true,
+        type: "shortcut",
+        key: k,
+        shift: Boolean(ev.shiftKey)
+      });
+      var sent = false;
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage(payload);
+        sent = true;
+      } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
+        window.webkit.messageHandlers.netdrop.postMessage({
+          __netdrop: true, type: "shortcut", key: k, shift: Boolean(ev.shiftKey)
+        });
+        sent = true;
+      }
+      if (sent) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    } catch (_e) {}
+  }, true);
+
   applyPageLock();
   applyAdblockCss();
   if (document.readyState === "loading") {
