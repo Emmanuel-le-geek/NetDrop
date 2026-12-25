@@ -65,6 +65,10 @@ FFMPEG_MAC_URLS = [
 YTDLP_WIN_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 YTDLP_MAC_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
 
+YOUTUBE_COOKIE_BROWSERS = ("chrome", "edge", "brave", "firefox")
+YOUTUBE_ALT_PLAYER_CLIENTS = ["android", "ios", "mweb", "web"]
+PROGRESS_EMIT_INTERVAL = 0.18
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _YTDLP_PROGRESS_RE = re.compile(
@@ -83,6 +87,134 @@ _orig_subprocess_popen: Any = None
 
 class _DownloadCancelled(Exception):
     """Exception interne levée lorsqu'un utilisateur annule un téléchargement."""
+
+
+class _DownloadPaused(Exception):
+    """Exception interne levée lorsqu'un utilisateur met un téléchargement en pause."""
+
+
+class _SharedRateLimiter:
+    """Limiteur de débit dynamique partagé entre les threads de téléchargement (octets/s)."""
+
+    def __init__(self, rate_bps: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._rate_bps = max(0, int(rate_bps or 0))
+        self._next_allowed = time.monotonic()
+
+    def set_rate(self, rate_bps: int) -> None:
+        with self._lock:
+            self._rate_bps = max(0, int(rate_bps or 0))
+            self._next_allowed = time.monotonic()
+
+    def get_rate(self) -> int:
+        with self._lock:
+            return self._rate_bps
+
+    def throttle(self, num_bytes: int, cancel_ev: threading.Event, pause_ev: threading.Event) -> None:
+        if num_bytes <= 0:
+            return
+        with self._lock:
+            rate = self._rate_bps
+            if rate <= 0:
+                return
+            now = time.monotonic()
+            delay = num_bytes / float(rate)
+            if self._next_allowed < now:
+                self._next_allowed = now
+            target = self._next_allowed + delay
+            self._next_allowed = target
+            wait_sec = target - now
+        if wait_sec > 0:
+            deadline = time.monotonic() + min(wait_sec, 5.0)
+            while time.monotonic() < deadline:
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_ev.is_set():
+                    raise _DownloadPaused()
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def is_youtube_bot_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "sign in to confirm you're not a bot",
+            "sign in to confirm you’re not a bot",
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+            "--cookies-from-browser",
+            "not a bot",
+        )
+    )
+
+
+def is_cookie_db_locked_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "could not copy",
+            "cookie database",
+            "database is locked",
+            "failed to decrypt",
+            "dpapi",
+            "permission denied",
+            "winerror 32",
+            "being used by another process",
+        )
+    )
+
+
+def format_ytdlp_error(err: str, cookies_mode: str = "none") -> str:
+    raw = str(err or "Erreur de téléchargement yt-dlp.").strip()
+    if cookies_mode in YOUTUBE_COOKIE_BROWSERS and is_cookie_db_locked_error(raw):
+        browser_label = cookies_mode.capitalize()
+        return (
+            f"La base de cookies de {browser_label} est verrouillée (navigateur ouvert). "
+            f"Fermez {browser_label} quelques secondes puis réessayez, "
+            "ou utilisez un fichier cookies.txt dans le menu « Cookies YouTube »."
+        )
+    if is_youtube_bot_error(raw):
+        return (
+            "YouTube demande une vérification anti-bot. "
+            "Choisissez votre navigateur (Chrome, Edge, Brave ou Firefox) ou importez "
+            "un fichier cookies.txt dans le menu « Cookies YouTube » de l'onglet Télécharger."
+        )
+    return raw
+
+
+def _apply_cookies_to_ydl_opts(
+    opts: dict[str, Any],
+    cookies_mode: str = "none",
+    cookies_file: str = "",
+    alt_clients: bool = False,
+) -> dict[str, Any]:
+    mode = (cookies_mode or "none").strip().lower()
+    if mode in YOUTUBE_COOKIE_BROWSERS:
+        opts["cookiesfrombrowser"] = (mode,)
+    elif mode == "file" and cookies_file and Path(cookies_file).is_file():
+        opts["cookiefile"] = str(cookies_file)
+    if alt_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": list(YOUTUBE_ALT_PLAYER_CLIENTS)}}
+    return opts
+
+
+def _apply_cookies_to_cli_cmd(
+    cmd: list[str],
+    cookies_mode: str = "none",
+    cookies_file: str = "",
+    alt_clients: bool = False,
+) -> list[str]:
+    mode = (cookies_mode or "none").strip().lower()
+    if mode in YOUTUBE_COOKIE_BROWSERS:
+        cmd.extend(["--cookies-from-browser", mode])
+    elif mode == "file" and cookies_file and Path(cookies_file).is_file():
+        cmd.extend(["--cookies", str(cookies_file)])
+    if alt_clients:
+        clients_csv = ",".join(YOUTUBE_ALT_PLAYER_CLIENTS)
+        cmd.extend(["--extractor-args", f"youtube:player_client={clients_csv}"])
+    return cmd
 
 
 def get_tools_dir() -> Path:
@@ -649,19 +781,26 @@ def build_qualities_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:
     return options
 
 
-def _extract_ytdlp_info(url: str) -> dict[str, Any]:
+def _extract_ytdlp_info(
+    url: str,
+    cookies_mode: str = "none",
+    cookies_file: str = "",
+    alt_clients: bool = False,
+) -> dict[str, Any]:
     """Extrait les métadonnées vidéo via le binaire yt-dlp mis à jour ou la lib embarquée."""
     ext_bin = find_external_ytdlp()
     if ext_bin is not None:
+        cmd: list[str] = [
+            str(ext_bin),
+            "-J",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout", "20",
+        ]
+        _apply_cookies_to_cli_cmd(cmd, cookies_mode, cookies_file, alt_clients=alt_clients)
+        cmd.append(url)
         proc = subprocess.run(
-            [
-                str(ext_bin),
-                "-J",
-                "--no-playlist",
-                "--no-warnings",
-                "--socket-timeout", "20",
-                url,
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=45,
@@ -681,6 +820,7 @@ def _extract_ytdlp_info(url: str) -> dict[str, Any]:
         "socket_timeout": 20,
         "skip_download": True,
     }
+    _apply_cookies_to_ydl_opts(opts, cookies_mode, cookies_file, alt_clients=alt_clients)
     with _suppress_windows_console_popups():
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -693,7 +833,7 @@ def _extract_ytdlp_info(url: str) -> dict[str, Any]:
             return info
 
 
-def analyze_url(url: str) -> dict[str, Any]:
+def analyze_url(url: str, cookies_mode: str = "none", cookies_file: str = "") -> dict[str, Any]:
     """Analyse une URL vidéo (yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
     if not clean_url or not re.match(r"^https?://", clean_url, re.IGNORECASE):
@@ -731,8 +871,16 @@ def analyze_url(url: str) -> dict[str, Any]:
             }
 
     ytdlp_error = ""
+    eff_mode = (cookies_mode or "none").strip().lower()
     try:
-        info = _extract_ytdlp_info(clean_url)
+        try:
+            info = _extract_ytdlp_info(clean_url, cookies_mode=eff_mode, cookies_file=cookies_file, alt_clients=False)
+        except Exception as first_exc:
+            if eff_mode == "none" and is_youtube_bot_error(str(first_exc)):
+                logger.info("YouTube anti-bot détecté lors de l'analyse, nouvel essai avec player_client alternatifs...")
+                info = _extract_ytdlp_info(clean_url, cookies_mode="none", cookies_file="", alt_clients=True)
+            else:
+                raise first_exc
         extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
         formats = info.get("formats") or []
 
@@ -815,7 +963,7 @@ def analyze_url(url: str) -> dict[str, Any]:
     return {
         "ok": False,
         "url": clean_url,
-        "error": ytdlp_error or str(probe.get("error") or "Impossible d'analyser ce lien."),
+        "error": format_ytdlp_error(ytdlp_error, cookies_mode=eff_mode) if ytdlp_error else str(probe.get("error") or "Impossible d'analyser ce lien."),
     }
 
 
@@ -824,20 +972,86 @@ def analyze_url(url: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class DownloadManager:
-    """Orchestre les téléchargements en arrière-plan avec progression throttlée et annulation."""
+    """Orchestre les téléchargements en arrière-plan (pause/reprise, limiteur, segments, cookies)."""
 
     def __init__(self, on_event: Callable[[dict[str, Any]], None]) -> None:
         self._on_event = on_event
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._pause_events: dict[str, threading.Event] = {}
+        self._rate_limiters: dict[str, _SharedRateLimiter] = {}
+        self._specs: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._shutdown_event = threading.Event()
+        self._cookies_mode: str = "none"
+        self._cookies_file: str = ""
+
+    def set_cookies_config(self, mode: str, file_path: str = "") -> None:
+        with self._lock:
+            self._cookies_mode = (mode or "none").strip().lower()
+            self._cookies_file = str(file_path or "").strip()
+
+    def get_cookies_config(self) -> tuple[str, str]:
+        with self._lock:
+            return self._cookies_mode, self._cookies_file
 
     def _emit(self, event: dict[str, Any]) -> None:
         try:
             self._on_event(event)
         except Exception as exc:
             logger.debug("Erreur émission événement download: %s", exc)
+
+    def queue_download(
+        self,
+        url: str,
+        quality: Optional[dict[str, Any]],
+        dest_dir: str,
+        title: str = "",
+        mode: str = "ytdlp",
+        direct_info: Optional[dict[str, Any]] = None,
+        custom_filename: str = "",
+        category: str = "Autres",
+        description: str = "",
+        rate_limit_bps: int = 0,
+    ) -> str:
+        """Ajoute un téléchargement à la file d'attente (« Plus tard ») sans le démarrer."""
+        download_id = f"dl-{uuid.uuid4().hex[:10]}"
+        chosen_quality = dict(quality) if quality else default_quality_options()[0]
+        display_title = (custom_filename or title or url).strip()
+        spec = {
+            "url": url.strip(),
+            "quality": chosen_quality,
+            "dest_dir": dest_dir,
+            "title": display_title,
+            "mode": mode,
+            "direct_info": dict(direct_info) if direct_info else None,
+            "custom_filename": custom_filename.strip(),
+            "category": category,
+            "description": description,
+            "rate_limit_bps": int(rate_limit_bps or 0),
+        }
+        with self._lock:
+            self._specs[download_id] = spec
+            self._rate_limiters[download_id] = _SharedRateLimiter(rate_limit_bps)
+
+        self._emit({
+            "type": "download_progress",
+            "download_id": download_id,
+            "title": display_title,
+            "url": url.strip(),
+            "status": "queued",
+            "progress": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": int((direct_info or {}).get("total_bytes") or 0),
+            "speed_mbps": 0.0,
+            "eta_seconds": None,
+            "can_resume": True,
+            "segments": [],
+            "saved_path": "",
+            "error": "",
+            "mode": mode,
+        })
+        return download_id
 
     def start_download(
         self,
@@ -847,25 +1061,53 @@ class DownloadManager:
         title: str = "",
         mode: str = "ytdlp",
         direct_info: Optional[dict[str, Any]] = None,
+        custom_filename: str = "",
+        category: str = "Autres",
+        description: str = "",
+        rate_limit_bps: int = 0,
+        download_id: Optional[str] = None,
     ) -> str:
-        download_id = f"dl-{uuid.uuid4().hex[:10]}"
+        did = download_id or f"dl-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
-        with self._lock:
-            self._cancel_events[download_id] = cancel_ev
-
+        pause_ev = threading.Event()
         chosen_quality = dict(quality) if quality else default_quality_options()[0]
-        display_title = title.strip() or url
+        display_title = (custom_filename or title or url).strip()
+
+        with self._lock:
+            self._cancel_events[did] = cancel_ev
+            self._pause_events[did] = pause_ev
+            limiter = self._rate_limiters.get(did)
+            if limiter is None:
+                limiter = _SharedRateLimiter(rate_limit_bps)
+                self._rate_limiters[did] = limiter
+            elif rate_limit_bps > 0:
+                limiter.set_rate(rate_limit_bps)
+            self._specs[did] = {
+                "url": url.strip(),
+                "quality": chosen_quality,
+                "dest_dir": dest_dir,
+                "title": display_title,
+                "mode": mode,
+                "direct_info": dict(direct_info) if direct_info else None,
+                "custom_filename": custom_filename.strip(),
+                "category": category,
+                "description": description,
+                "rate_limit_bps": limiter.get_rate(),
+            }
 
         self._emit({
             "type": "download_progress",
-            "download_id": download_id,
+            "download_id": did,
             "title": display_title,
+            "url": url.strip(),
             "status": "starting",
             "progress": 0.0,
             "downloaded_bytes": 0,
             "total_bytes": int((direct_info or {}).get("total_bytes") or 0),
             "speed_mbps": 0.0,
             "eta_seconds": None,
+            "can_resume": True,
+            "segments": [],
             "saved_path": "",
             "error": "",
             "mode": mode,
@@ -873,14 +1115,67 @@ class DownloadManager:
 
         thread = threading.Thread(
             target=self._run_task,
-            args=(download_id, url.strip(), chosen_quality, dest_dir, display_title, mode, direct_info, cancel_ev),
-            name=f"NetDropDL-{download_id}",
+            args=(
+                did,
+                url.strip(),
+                chosen_quality,
+                dest_dir,
+                display_title,
+                mode,
+                direct_info,
+                custom_filename.strip(),
+                cancel_ev,
+                pause_ev,
+                limiter,
+            ),
+            name=f"NetDropDL-{did}",
             daemon=True,
         )
         with self._lock:
-            self._threads[download_id] = thread
+            self._threads[did] = thread
         thread.start()
-        return download_id
+        return did
+
+    def pause_download(self, download_id: str) -> None:
+        with self._lock:
+            ev = self._pause_events.get(download_id)
+        if ev is not None:
+            ev.set()
+
+    def resume_download(self, download_id: str) -> bool:
+        with self._lock:
+            spec = self._specs.get(download_id)
+            t = self._threads.get(download_id)
+            if spec is None:
+                return False
+            if t is not None and t.is_alive():
+                return True
+        self.start_download(
+            url=spec["url"],
+            quality=spec["quality"],
+            dest_dir=spec["dest_dir"],
+            title=spec["title"],
+            mode=spec["mode"],
+            direct_info=spec.get("direct_info"),
+            custom_filename=spec.get("custom_filename", ""),
+            category=spec.get("category", "Autres"),
+            description=spec.get("description", ""),
+            rate_limit_bps=int(spec.get("rate_limit_bps") or 0),
+            download_id=download_id,
+        )
+        return True
+
+    def set_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
+        bps = max(0, int(bytes_per_sec or 0))
+        with self._lock:
+            limiter = self._rate_limiters.get(download_id)
+            if limiter is None:
+                limiter = _SharedRateLimiter(bps)
+                self._rate_limiters[download_id] = limiter
+            else:
+                limiter.set_rate(bps)
+            if download_id in self._specs:
+                self._specs[download_id]["rate_limit_bps"] = bps
 
     def cancel_download(self, download_id: str) -> None:
         with self._lock:
@@ -907,16 +1202,20 @@ class DownloadManager:
         display_title: str,
         mode: str,
         direct_info: Optional[dict[str, Any]],
+        custom_filename: str,
         cancel_ev: threading.Event,
+        pause_ev: threading.Event,
+        limiter: _SharedRateLimiter,
     ) -> None:
         dest_path = Path(dest_dir).expanduser()
         try:
             dest_path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._emit_error(download_id, display_title, mode, f"Dossier de destination invalide : {exc}")
-            self._cleanup_task(download_id)
+            self._cleanup_task(download_id, keep_spec=False)
             return
 
+        cookies_mode, cookies_file = self.get_cookies_config()
         try:
             if mode == "direct" or quality.get("id") == "direct" or _is_likely_direct_binary(url):
                 saved = self._download_direct_http(
@@ -925,7 +1224,10 @@ class DownloadManager:
                     dest_dir=dest_path,
                     display_title=display_title,
                     direct_info=direct_info,
+                    custom_filename=custom_filename,
                     cancel_ev=cancel_ev,
+                    pause_ev=pause_ev,
+                    limiter=limiter,
                 )
             else:
                 try:
@@ -935,9 +1237,14 @@ class DownloadManager:
                         quality=quality,
                         dest_dir=dest_path,
                         display_title=display_title,
+                        custom_filename=custom_filename,
+                        cookies_mode=cookies_mode,
+                        cookies_file=cookies_file,
                         cancel_ev=cancel_ev,
+                        pause_ev=pause_ev,
+                        limiter=limiter,
                     )
-                except _DownloadCancelled:
+                except (_DownloadCancelled, _DownloadPaused):
                     raise
                 except Exception as exc:
                     # Si yt-dlp échoue sur un lien direct, tenter le fallback HTTP multi-connexions
@@ -950,10 +1257,13 @@ class DownloadManager:
                             dest_dir=dest_path,
                             display_title=str(probe.get("filename") or display_title),
                             direct_info=probe,
+                            custom_filename=custom_filename,
                             cancel_ev=cancel_ev,
+                            pause_ev=pause_ev,
+                            limiter=limiter,
                         )
                     else:
-                        raise exc
+                        raise RuntimeError(format_ytdlp_error(str(exc), cookies_mode=cookies_mode))
 
             final_size = saved.stat().st_size if saved.exists() else 0
             if final_size <= 0:
@@ -964,12 +1274,15 @@ class DownloadManager:
                 "type": "download_progress",
                 "download_id": download_id,
                 "title": final_title,
+                "url": url,
                 "status": "completed",
                 "progress": 1.0,
                 "downloaded_bytes": final_size,
                 "total_bytes": final_size,
                 "speed_mbps": 0.0,
                 "eta_seconds": 0.0,
+                "can_resume": True,
+                "segments": [],
                 "saved_path": str(saved),
                 "error": "",
                 "mode": mode,
@@ -982,26 +1295,47 @@ class DownloadManager:
                 "total_bytes": final_size,
                 "mode": mode,
             })
+            self._cleanup_task(download_id, keep_spec=False)
+        except _DownloadPaused:
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": display_title,
+                "url": url,
+                "status": "paused",
+                "progress": 0.0,
+                "downloaded_bytes": 0,
+                "total_bytes": int((direct_info or {}).get("total_bytes") or 0),
+                "speed_mbps": 0.0,
+                "eta_seconds": None,
+                "can_resume": True,
+                "saved_path": "",
+                "error": "",
+                "mode": mode,
+            })
+            self._cleanup_task(download_id, keep_spec=True)
         except _DownloadCancelled:
             self._emit({
                 "type": "download_progress",
                 "download_id": download_id,
                 "title": display_title,
+                "url": url,
                 "status": "cancelled",
                 "progress": 0.0,
                 "downloaded_bytes": 0,
                 "total_bytes": 0,
                 "speed_mbps": 0.0,
                 "eta_seconds": None,
+                "can_resume": False,
                 "saved_path": "",
                 "error": "",
                 "mode": mode,
             })
+            self._cleanup_task(download_id, keep_spec=False)
         except Exception as exc:
             logger.warning("Échec téléchargement %s : %s", url, exc)
             self._emit_error(download_id, display_title, mode, str(exc))
-        finally:
-            self._cleanup_task(download_id)
+            self._cleanup_task(download_id, keep_spec=False)
 
     def _emit_error(self, download_id: str, title: str, mode: str, error: str) -> None:
         self._emit({
@@ -1014,15 +1348,20 @@ class DownloadManager:
             "total_bytes": 0,
             "speed_mbps": 0.0,
             "eta_seconds": None,
+            "can_resume": False,
             "saved_path": "",
             "error": error,
             "mode": mode,
         })
 
-    def _cleanup_task(self, download_id: str) -> None:
+    def _cleanup_task(self, download_id: str, keep_spec: bool = False) -> None:
         with self._lock:
             self._cancel_events.pop(download_id, None)
+            self._pause_events.pop(download_id, None)
             self._threads.pop(download_id, None)
+            if not keep_spec:
+                self._specs.pop(download_id, None)
+                self._rate_limiters.pop(download_id, None)
 
     # ------------------------------------------------------------------
     # Téléchargement via yt-dlp (librairie embarquée ou binaire externe)
@@ -1036,7 +1375,14 @@ class DownloadManager:
         dest_dir: Path,
         display_title: str,
         cancel_ev: threading.Event,
+        custom_filename: str = "",
+        cookies_mode: str = "none",
+        cookies_file: str = "",
+        pause_ev: Optional[threading.Event] = None,
+        limiter: Optional[_SharedRateLimiter] = None,
     ) -> Path:
+        pause_flag = pause_ev or threading.Event()
+        rate_lim = limiter or _SharedRateLimiter(0)
         ffmpeg_path = find_ffmpeg()
         is_audio = bool(quality.get("is_audio"))
 
@@ -1048,7 +1394,6 @@ class DownloadManager:
 
         format_spec = str(quality.get("format_spec") or "bestvideo+bestaudio/best")
         if not is_audio and not ffmpeg_path:
-            # Sans ffmpeg, demander un flux progressif déjà muxé pour éviter un échec de fusion
             q_id = str(quality.get("id") or "best")
             max_h_map = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}
             if q_id in max_h_map:
@@ -1069,123 +1414,193 @@ class DownloadManager:
                 dest_dir=dest_dir,
                 display_title=display_title,
                 cancel_ev=cancel_ev,
+                custom_filename=custom_filename,
+                cookies_mode=cookies_mode,
+                cookies_file=cookies_file,
+                pause_ev=pause_flag,
+                limiter=rate_lim,
             )
 
         import yt_dlp
 
-        last_emit = 0.0
-        captured_files: list[Path] = []
-        partial_files: set[Path] = set()
-        current_title = display_title
+        def _build_outtmpl() -> str:
+            if custom_filename:
+                stem = Path(sanitize_filename(custom_filename)).stem
+                return str(dest_dir / f"{stem}.%(ext)s")
+            return str(dest_dir / "%(title).140B.%(ext)s")
 
-        def _progress_hook(d: dict[str, Any]) -> None:
-            nonlocal last_emit, current_title
-            if cancel_ev.is_set():
-                raise _DownloadCancelled()
+        def _run_attempt(alt_clients: bool) -> Path:
+            last_emit = 0.0
+            last_downloaded = 0
+            captured_files: list[Path] = []
+            partial_files: set[Path] = set()
+            current_title = display_title
 
-            status = d.get("status")
-            fname = d.get("filename")
-            if fname:
-                p = Path(str(fname))
-                if status == "downloading":
-                    partial_files.add(p)
-                elif status == "finished":
-                    captured_files.append(p)
-            info_dict = d.get("info_dict")
-            if isinstance(info_dict, dict) and info_dict.get("title"):
-                current_title = str(info_dict["title"])
+            def _make_ytdlp_segments(downloaded: int, total: int, d: dict[str, Any]) -> list[dict[str, Any]]:
+                frag_idx = int(d.get("fragment_index") or 0)
+                frag_cnt = int(d.get("fragment_count") or 0)
+                if frag_cnt > 0:
+                    num = min(4, frag_cnt)
+                    per_slot = max(1, total // num) if total > 0 else 1
+                    segs = []
+                    for i in range(num):
+                        slot_frac = max(0.0, min(1.0, (frag_idx / frag_cnt) * num - i))
+                        slot_done = int(per_slot * slot_frac)
+                        st = "Terminé" if slot_frac >= 1.0 else ("Réception des données…" if slot_frac > 0 else "En attente…")
+                        segs.append({"id": i + 1, "downloaded": slot_done, "total": per_slot, "status": st})
+                    return segs
+                num = 4
+                per = max(1, total // num) if total > 0 else max(1, downloaded)
+                segs = []
+                rem = downloaded
+                for i in range(num):
+                    got = min(per, max(0, rem))
+                    rem -= got
+                    st = "Terminé" if (total > 0 and got >= per) else ("Réception des données…" if got > 0 else "Connexion…")
+                    segs.append({"id": i + 1, "downloaded": got, "total": per, "status": st})
+                return segs
 
-            now = time.monotonic()
-            if status == "downloading":
-                if now - last_emit < PROGRESS_THROTTLE_SECONDS:
-                    return
-                last_emit = now
-                downloaded = int(d.get("downloaded_bytes") or 0)
-                total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
-                speed_bps = float(d.get("speed") or 0.0)
-                eta = d.get("eta")
-                frac = (downloaded / total) if total > 0 else 0.0
-                self._emit({
-                    "type": "download_progress",
-                    "download_id": download_id,
-                    "title": current_title,
-                    "status": "downloading",
-                    "progress": max(0.0, min(1.0, frac)),
-                    "downloaded_bytes": downloaded,
-                    "total_bytes": total,
-                    "speed_mbps": speed_bps / (1024 * 1024),
-                    "eta_seconds": float(eta) if eta is not None else None,
-                    "saved_path": "",
-                    "error": "",
-                    "mode": "ytdlp",
-                })
-            elif status == "finished":
-                last_emit = now
-                total = int(d.get("total_bytes") or d.get("downloaded_bytes") or 0)
-                self._emit({
-                    "type": "download_progress",
-                    "download_id": download_id,
-                    "title": current_title,
-                    "status": "merging",
-                    "progress": 0.99,
-                    "downloaded_bytes": total,
-                    "total_bytes": total,
-                    "speed_mbps": 0.0,
-                    "eta_seconds": 0.0,
-                    "saved_path": "",
-                    "error": "",
-                    "mode": "ytdlp",
-                })
+            def _progress_hook(d: dict[str, Any]) -> None:
+                nonlocal last_emit, last_downloaded, current_title
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_flag.is_set():
+                    raise _DownloadPaused()
 
-        def _postprocessor_hook(d: dict[str, Any]) -> None:
-            if cancel_ev.is_set():
-                raise _DownloadCancelled()
-            if d.get("status") == "finished":
+                status = d.get("status")
+                fname = d.get("filename")
+                if fname:
+                    p = Path(str(fname))
+                    if status == "downloading":
+                        partial_files.add(p)
+                    elif status == "finished":
+                        captured_files.append(p)
                 info_dict = d.get("info_dict")
-                if isinstance(info_dict, dict):
-                    fp = info_dict.get("filepath") or info_dict.get("_filename")
-                    if fp:
-                        captured_files.append(Path(str(fp)))
+                if isinstance(info_dict, dict) and info_dict.get("title"):
+                    current_title = custom_filename or str(info_dict["title"])
 
-        ydl_opts: dict[str, Any] = {
-            "format": format_spec,
-            "outtmpl": str(dest_dir / "%(title).140B.%(ext)s"),
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "nocolor": True,
-            "socket_timeout": 30,
-            "retries": 5,
-            "fragment_retries": 5,
-            "progress_hooks": [_progress_hook],
-            "postprocessor_hooks": [_postprocessor_hook],
-        }
-        if ffmpeg_path:
-            ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
-        if is_audio:
-            ydl_opts["postprocessors"] = [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "320",
-            }]
-        elif ffmpeg_path:
-            ydl_opts["merge_output_format"] = "mp4"
+                if status == "downloading":
+                    downloaded = int(d.get("downloaded_bytes") or 0)
+                    delta = max(0, downloaded - last_downloaded)
+                    last_downloaded = downloaded
+                    if delta > 0:
+                        rate_lim.throttle(delta, cancel_ev, pause_flag)
+                    now = time.monotonic()
+                    if now - last_emit < PROGRESS_EMIT_INTERVAL:
+                        return
+                    last_emit = now
+                    total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                    speed_bps = float(d.get("speed") or 0.0)
+                    eta = d.get("eta")
+                    frac = (downloaded / total) if total > 0 else 0.0
+                    self._emit({
+                        "type": "download_progress",
+                        "download_id": download_id,
+                        "title": current_title,
+                        "url": url,
+                        "status": "downloading",
+                        "progress": max(0.0, min(1.0, frac)),
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": total,
+                        "speed_mbps": speed_bps / (1024 * 1024),
+                        "eta_seconds": float(eta) if eta is not None else None,
+                        "can_resume": True,
+                        "segments": _make_ytdlp_segments(downloaded, total, d),
+                        "saved_path": "",
+                        "error": "",
+                        "mode": "ytdlp",
+                    })
+                elif status == "finished":
+                    last_emit = time.monotonic()
+                    total = int(d.get("total_bytes") or d.get("downloaded_bytes") or 0)
+                    self._emit({
+                        "type": "download_progress",
+                        "download_id": download_id,
+                        "title": current_title,
+                        "url": url,
+                        "status": "merging",
+                        "progress": 0.99,
+                        "downloaded_bytes": total,
+                        "total_bytes": total,
+                        "speed_mbps": 0.0,
+                        "eta_seconds": 0.0,
+                        "can_resume": True,
+                        "segments": _make_ytdlp_segments(total, total, d),
+                        "saved_path": "",
+                        "error": "",
+                        "mode": "ytdlp",
+                    })
 
-        before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+            def _postprocessor_hook(d: dict[str, Any]) -> None:
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if d.get("status") == "finished":
+                    info_dict = d.get("info_dict")
+                    if isinstance(info_dict, dict):
+                        fp = info_dict.get("filepath") or info_dict.get("_filename")
+                        if fp:
+                            captured_files.append(Path(str(fp)))
+
+            ydl_opts: dict[str, Any] = {
+                "format": format_spec,
+                "outtmpl": _build_outtmpl(),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "nocolor": True,
+                "continuedl": True,
+                "concurrent_fragment_downloads": 4,
+                "socket_timeout": 30,
+                "retries": 5,
+                "fragment_retries": 5,
+                "progress_hooks": [_progress_hook],
+                "postprocessor_hooks": [_postprocessor_hook],
+            }
+            cur_rate = rate_lim.get_rate()
+            if cur_rate > 0:
+                ydl_opts["ratelimit"] = cur_rate
+            _apply_cookies_to_ydl_opts(ydl_opts, cookies_mode, cookies_file, alt_clients=alt_clients)
+            if ffmpeg_path:
+                ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
+            if is_audio:
+                ydl_opts["postprocessors"] = [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }]
+            elif ffmpeg_path:
+                ydl_opts["merge_output_format"] = "mp4"
+
+            before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+            try:
+                with _suppress_windows_console_popups():
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            raise _DownloadPaused()
+                        final_candidate = self._resolve_ytdlp_final_path(info, captured_files, dest_dir, before_files)
+            except _DownloadCancelled:
+                self._cleanup_ytdlp_partials(partial_files)
+                raise
+            except _DownloadPaused:
+                # Conserver les fichiers .part pour permettre la reprise ultérieure
+                raise
+
+            if final_candidate is None or not final_candidate.is_file():
+                raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
+            return final_candidate
+
         try:
-            with _suppress_windows_console_popups():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    if cancel_ev.is_set():
-                        raise _DownloadCancelled()
-                    final_candidate = self._resolve_ytdlp_final_path(info, captured_files, dest_dir, before_files)
-        except _DownloadCancelled:
-            self._cleanup_ytdlp_partials(partial_files)
+            return _run_attempt(alt_clients=False)
+        except (_DownloadCancelled, _DownloadPaused):
             raise
-
-        if final_candidate is None or not final_candidate.is_file():
-            raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
-        return final_candidate
+        except Exception as exc:
+            if (cookies_mode or "none").strip().lower() == "none" and is_youtube_bot_error(str(exc)):
+                logger.info("YouTube anti-bot détecté au téléchargement, nouvel essai avec player_client alternatifs...")
+                return _run_attempt(alt_clients=True)
+            raise
 
     def _download_with_external_ytdlp(
         self,
@@ -1198,128 +1613,172 @@ class DownloadManager:
         dest_dir: Path,
         display_title: str,
         cancel_ev: threading.Event,
+        custom_filename: str = "",
+        cookies_mode: str = "none",
+        cookies_file: str = "",
+        pause_ev: Optional[threading.Event] = None,
+        limiter: Optional[_SharedRateLimiter] = None,
     ) -> Path:
-        cmd: list[str] = [
-            str(ext_bin),
-            "--newline",
-            "--no-color",
-            "--no-playlist",
-            "--no-warnings",
-            "--socket-timeout", "30",
-            "-f", format_spec,
-            "-o", str(dest_dir / "%(title).140B.%(ext)s"),
-            "--print", "after_move:NETDROP_FILE:%(filepath)s",
-        ]
-        if ffmpeg_path:
-            cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
-        if is_audio:
-            cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "320K"])
-        elif ffmpeg_path:
-            cmd.extend(["--merge-output-format", "mp4"])
-        cmd.append(url)
+        pause_flag = pause_ev or threading.Event()
+        rate_lim = limiter or _SharedRateLimiter(0)
 
-        before_files = {p for p in dest_dir.iterdir() if p.is_file()}
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **_win_subprocess_kwargs(),
-        )
-        last_emit = 0.0
-        final_file_str = ""
-        last_err_line = ""
-        assert proc.stdout is not None
-        try:
-            for raw_line in proc.stdout:
-                if cancel_ev.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    raise _DownloadCancelled()
+        if custom_filename:
+            stem = Path(sanitize_filename(custom_filename)).stem
+            outtmpl = str(dest_dir / f"{stem}.%(ext)s")
+        else:
+            outtmpl = str(dest_dir / "%(title).140B.%(ext)s")
 
-                line = _ANSI_RE.sub("", raw_line).strip()
-                if not line:
-                    continue
-                if line.startswith("NETDROP_FILE:"):
-                    final_file_str = line.split("NETDROP_FILE:", 1)[1].strip()
-                    continue
-                if line.startswith("ERROR:"):
-                    last_err_line = line[6:].strip()
-                    continue
+        def _run_cli(alt_clients: bool) -> Path:
+            cmd: list[str] = [
+                str(ext_bin),
+                "--newline",
+                "--no-color",
+                "--no-playlist",
+                "--no-warnings",
+                "--continue",
+                "--concurrent-fragments", "4",
+                "--socket-timeout", "30",
+                "-f", format_spec,
+                "-o", outtmpl,
+                "--print", "after_move:NETDROP_FILE:%(filepath)s",
+            ]
+            cur_rate = rate_lim.get_rate()
+            if cur_rate > 0:
+                cmd.extend(["--limit-rate", str(cur_rate)])
+            _apply_cookies_to_cli_cmd(cmd, cookies_mode, cookies_file, alt_clients=alt_clients)
+            if ffmpeg_path:
+                cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+            if is_audio:
+                cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "320K"])
+            elif ffmpeg_path:
+                cmd.extend(["--merge-output-format", "mp4"])
+            cmd.append(url)
 
-                if "[Merger]" in line or "[ExtractAudio]" in line:
-                    self._emit({
-                        "type": "download_progress",
-                        "download_id": download_id,
-                        "title": display_title,
-                        "status": "merging",
-                        "progress": 0.99,
-                        "downloaded_bytes": 0,
-                        "total_bytes": 0,
-                        "speed_mbps": 0.0,
-                        "eta_seconds": 0.0,
-                        "saved_path": "",
-                        "error": "",
-                        "mode": "ytdlp",
-                    })
-                    continue
+            before_files = {p for p in dest_dir.iterdir() if p.is_file()}
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **_win_subprocess_kwargs(),
+            )
+            last_emit = 0.0
+            final_file_str = ""
+            last_err_line = ""
+            assert proc.stdout is not None
+            try:
+                for raw_line in proc.stdout:
+                    if cancel_ev.is_set() or pause_flag.is_set():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        raise _DownloadPaused()
 
-                m = _YTDLP_PROGRESS_RE.search(line)
-                if m:
-                    now = time.monotonic()
-                    if now - last_emit < PROGRESS_THROTTLE_SECONDS:
+                    line = _ANSI_RE.sub("", raw_line).strip()
+                    if not line:
                         continue
-                    last_emit = now
-                    pct = float(m.group("pct"))
-                    total = _parse_size_str(m.group("total"))
-                    downloaded = int(total * (pct / 100.0)) if total > 0 else 0
-                    speed_bps = _parse_size_str((m.group("speed") or "").replace("/s", ""))
-                    eta = _parse_eta_str(m.group("eta") or "")
-                    self._emit({
-                        "type": "download_progress",
-                        "download_id": download_id,
-                        "title": display_title,
-                        "status": "downloading",
-                        "progress": max(0.0, min(1.0, pct / 100.0)),
-                        "downloaded_bytes": downloaded,
-                        "total_bytes": total,
-                        "speed_mbps": speed_bps / (1024 * 1024),
-                        "eta_seconds": eta,
-                        "saved_path": "",
-                        "error": "",
-                        "mode": "ytdlp",
-                    })
+                    if line.startswith("NETDROP_FILE:"):
+                        final_file_str = line.split("NETDROP_FILE:", 1)[1].strip()
+                        continue
+                    if line.startswith("ERROR:"):
+                        last_err_line = line[6:].strip()
+                        continue
 
-            rc = proc.wait()
-            if cancel_ev.is_set():
-                raise _DownloadCancelled()
-            if rc != 0:
-                raise RuntimeError(last_err_line or f"yt-dlp a quitté avec le code {rc}.")
-        finally:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                    if "[Merger]" in line or "[ExtractAudio]" in line:
+                        self._emit({
+                            "type": "download_progress",
+                            "download_id": download_id,
+                            "title": display_title,
+                            "url": url,
+                            "status": "merging",
+                            "progress": 0.99,
+                            "downloaded_bytes": 0,
+                            "total_bytes": 0,
+                            "speed_mbps": 0.0,
+                            "eta_seconds": 0.0,
+                            "can_resume": True,
+                            "segments": [],
+                            "saved_path": "",
+                            "error": "",
+                            "mode": "ytdlp",
+                        })
+                        continue
 
-        if final_file_str:
-            p = Path(final_file_str)
-            if p.is_file():
-                return p
+                    m = _YTDLP_PROGRESS_RE.search(line)
+                    if m:
+                        now = time.monotonic()
+                        if now - last_emit < PROGRESS_EMIT_INTERVAL:
+                            continue
+                        last_emit = now
+                        pct = float(m.group("pct"))
+                        total = _parse_size_str(m.group("total"))
+                        downloaded = int(total * (pct / 100.0)) if total > 0 else 0
+                        speed_bps = _parse_size_str((m.group("speed") or "").replace("/s", ""))
+                        eta = _parse_eta_str(m.group("eta") or "")
+                        self._emit({
+                            "type": "download_progress",
+                            "download_id": download_id,
+                            "title": display_title,
+                            "url": url,
+                            "status": "downloading",
+                            "progress": max(0.0, min(1.0, pct / 100.0)),
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total,
+                            "speed_mbps": speed_bps / (1024 * 1024),
+                            "eta_seconds": eta,
+                            "can_resume": True,
+                            "segments": [{
+                                "id": 1,
+                                "downloaded": downloaded,
+                                "total": max(1, total),
+                                "status": "Réception des données…",
+                            }],
+                            "saved_path": "",
+                            "error": "",
+                            "mode": "ytdlp",
+                        })
 
-        # Repli : trouver le fichier le plus récent créé dans dest_dir
-        new_files = [
-            p for p in dest_dir.iterdir()
-            if p.is_file() and p not in before_files and not p.name.endswith((".part", ".ytdl"))
-        ]
-        if new_files:
-            return max(new_files, key=lambda x: x.stat().st_mtime)
-        raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
+                rc = proc.wait()
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_flag.is_set():
+                    raise _DownloadPaused()
+                if rc != 0:
+                    raise RuntimeError(last_err_line or f"yt-dlp a quitté avec le code {rc}.")
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            if final_file_str:
+                p = Path(final_file_str)
+                if p.is_file():
+                    return p
+
+            new_files = [
+                p for p in dest_dir.iterdir()
+                if p.is_file() and p not in before_files and not p.name.endswith((".part", ".ytdl"))
+            ]
+            if new_files:
+                return max(new_files, key=lambda x: x.stat().st_mtime)
+            raise RuntimeError("Impossible de localiser le fichier final téléchargé.")
+
+        try:
+            return _run_cli(alt_clients=False)
+        except (_DownloadCancelled, _DownloadPaused):
+            raise
+        except Exception as exc:
+            if (cookies_mode or "none").strip().lower() == "none" and is_youtube_bot_error(str(exc)):
+                return _run_cli(alt_clients=True)
+            raise
 
     def _resolve_ytdlp_final_path(
         self,
@@ -1369,13 +1828,18 @@ class DownloadManager:
         display_title: str,
         direct_info: Optional[dict[str, Any]],
         cancel_ev: threading.Event,
+        custom_filename: str = "",
+        pause_ev: Optional[threading.Event] = None,
+        limiter: Optional[_SharedRateLimiter] = None,
     ) -> Path:
+        pause_flag = pause_ev or threading.Event()
+        rate_lim = limiter or _SharedRateLimiter(0)
         probe = dict(direct_info) if (direct_info and direct_info.get("ok")) else _probe_direct_url(url)
         if not probe.get("ok"):
             raise RuntimeError(str(probe.get("error") or "Serveur distant inaccessible."))
 
         eff_url = str(probe.get("url") or url)
-        filename = str(probe.get("filename") or display_title or "telechargement.bin")
+        filename = sanitize_filename(custom_filename) if custom_filename else str(probe.get("filename") or display_title or "telechargement.bin")
         total_bytes = int(probe.get("total_bytes") or 0)
         supports_range = bool(probe.get("supports_range"))
 
@@ -1393,6 +1857,8 @@ class DownloadManager:
                 title=filename,
                 total_bytes=total_bytes,
                 cancel_ev=cancel_ev,
+                pause_ev=pause_flag,
+                limiter=rate_lim,
             )
 
         num_workers = min(MAX_CONNECTIONS, max(2, total_bytes // (1024 * 1024)))
@@ -1421,6 +1887,9 @@ class DownloadManager:
         )
 
         # Comptabiliser les octets déjà présents pour la reprise
+        seg_done = [0] * num_workers
+        seg_total = [end - start + 1 for _, start, end in segments]
+        seg_status = ["Connexion…"] * num_workers
         initial_done = 0
         for idx, start, end in segments:
             part_file = resume_dir / f"part.{idx}"
@@ -1430,7 +1899,10 @@ class DownloadManager:
                 if sz > expected_len:
                     part_file.unlink()
                 else:
+                    seg_done[idx] = sz
                     initial_done += sz
+                    if sz >= expected_len:
+                        seg_status[idx] = "Terminé"
 
         downloaded_lock = threading.Lock()
         downloaded_bytes = initial_done
@@ -1438,14 +1910,26 @@ class DownloadManager:
         started_at = time.monotonic()
         worker_errors: list[Exception] = []
 
+        def _snapshot_segments() -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": idx + 1,
+                    "downloaded": seg_done[idx],
+                    "total": seg_total[idx],
+                    "status": seg_status[idx],
+                }
+                for idx in range(num_workers)
+            ]
+
         def _report(force: bool = False, status: str = "downloading") -> None:
             nonlocal last_emit
             now = time.monotonic()
-            if not force and (now - last_emit) < PROGRESS_THROTTLE_SECONDS:
+            if not force and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
                 return
             last_emit = now
             with downloaded_lock:
                 done_now = downloaded_bytes
+                seg_snap = _snapshot_segments()
             elapsed = max(0.001, now - started_at)
             session_bytes = max(0, done_now - initial_done)
             speed_bps = session_bytes / elapsed
@@ -1456,12 +1940,15 @@ class DownloadManager:
                 "type": "download_progress",
                 "download_id": download_id,
                 "title": filename,
+                "url": eff_url,
                 "status": status,
                 "progress": max(0.0, min(1.0, frac)),
                 "downloaded_bytes": done_now,
                 "total_bytes": total_bytes,
                 "speed_mbps": speed_bps / (1024 * 1024),
                 "eta_seconds": eta,
+                "can_resume": True,
+                "segments": seg_snap,
                 "saved_path": "",
                 "error": "",
                 "mode": "direct_multi",
@@ -1473,6 +1960,8 @@ class DownloadManager:
             expected_len = end - start + 1
             existing = part_file.stat().st_size if part_file.is_file() else 0
             if existing >= expected_len:
+                with downloaded_lock:
+                    seg_status[idx] = "Terminé"
                 return
 
             req_start = start + existing
@@ -1491,17 +1980,27 @@ class DownloadManager:
                     raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
                 if status_code == 200 and req_start > 0:
                     raise RuntimeError("Le serveur a ignoré l'en-tête Range lors de la reprise.")
+                with downloaded_lock:
+                    seg_status[idx] = "Réception des données…"
                 with open(part_file, mode_open) as f:
                     while True:
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            with downloaded_lock:
+                                seg_status[idx] = "En pause"
+                            raise _DownloadPaused()
                         chunk = resp.read(HTTP_CHUNK_SIZE)
                         if not chunk:
                             break
+                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
                         f.write(chunk)
                         with downloaded_lock:
+                            seg_done[idx] += len(chunk)
                             downloaded_bytes += len(chunk)
                         _report(force=False)
+                with downloaded_lock:
+                    seg_status[idx] = "Terminé"
 
         _report(force=True, status="downloading")
         try:
@@ -1510,6 +2009,9 @@ class DownloadManager:
                 for fut in concurrent.futures.as_completed(futs):
                     try:
                         fut.result()
+                    except (_DownloadCancelled, _DownloadPaused) as ctrl_exc:
+                        worker_errors.append(ctrl_exc)
+                        break
                     except Exception as exc:
                         worker_errors.append(exc)
                         break
@@ -1517,8 +2019,10 @@ class DownloadManager:
             if cancel_ev.is_set():
                 shutil.rmtree(resume_dir, ignore_errors=True)
                 raise _DownloadCancelled()
+            if pause_flag.is_set():
+                # Conserver les segments dans resume_dir pour reprise immédiate
+                raise _DownloadPaused()
             if worker_errors:
-                # En cas d'erreur réseau, on conserve resume_dir pour permettre la reprise !
                 raise worker_errors[0]
 
             # Assemblage atomique dans le fichier final
@@ -1548,7 +2052,11 @@ class DownloadManager:
         title: str,
         total_bytes: int,
         cancel_ev: threading.Event,
+        pause_ev: Optional[threading.Event] = None,
+        limiter: Optional[_SharedRateLimiter] = None,
     ) -> Path:
+        pause_flag = pause_ev or threading.Event()
+        rate_lim = limiter or _SharedRateLimiter(0)
         resume_dir.mkdir(parents=True, exist_ok=True)
         part_file = resume_dir / "single.part"
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
@@ -1563,13 +2071,16 @@ class DownloadManager:
                     while True:
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            raise _DownloadPaused()
                         chunk = resp.read(HTTP_CHUNK_SIZE)
                         if not chunk:
                             break
+                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
                         f.write(chunk)
                         downloaded += len(chunk)
                         now = time.monotonic()
-                        if (now - last_emit) >= PROGRESS_THROTTLE_SECONDS:
+                        if (now - last_emit) >= PROGRESS_EMIT_INTERVAL:
                             last_emit = now
                             elapsed = max(0.001, now - started_at)
                             speed_bps = downloaded / elapsed
@@ -1580,12 +2091,20 @@ class DownloadManager:
                                 "type": "download_progress",
                                 "download_id": download_id,
                                 "title": title,
+                                "url": url,
                                 "status": "downloading",
                                 "progress": max(0.0, min(1.0, frac)),
                                 "downloaded_bytes": downloaded,
                                 "total_bytes": total_bytes,
                                 "speed_mbps": speed_bps / (1024 * 1024),
                                 "eta_seconds": eta,
+                                "can_resume": False,
+                                "segments": [{
+                                    "id": 1,
+                                    "downloaded": downloaded,
+                                    "total": max(1, total_bytes),
+                                    "status": "Réception des données…",
+                                }],
                                 "saved_path": "",
                                 "error": "",
                                 "mode": "direct_single",

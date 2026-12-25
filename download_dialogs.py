@@ -1,0 +1,1042 @@
+"""Fenêtres pop-up inspirées d'Internet Download Manager (IDM) pour NetDrop (thème sombre).
+
+1. DownloadInfoDialog (« Info sur fichier téléchargé ») :
+   - URL, Catégorie (+ ajout rapide), Qualité / Format, Enregistrer sous (...),
+     mémorisation du chemin par catégorie, Description, icône de type & taille estimée,
+     boutons « Plus tard », « Démarrer » et « Annuler ».
+2. DownloadProgressDialog (« XX% • Nom_du_fichier.ext ») :
+   - 3 onglets : « Statut téléchargement » (barre principale verte, Pause/Reprendre,
+     barre segmentée multi-connexions bleue/rouge Canvas, tableau N. | Téléchargé | Info),
+     « Limiteur de vitesse » (Ko/s ou Mo/s en temps réel),
+     « Options à l'achèvement » (ouvrir fichier, ouvrir dossier, envoyer vers appareil, notification).
+"""
+
+from __future__ import annotations
+
+import os
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Any, Callable, Optional
+
+import customtkinter as ctk
+
+BG_DARK = "#0b1220"
+SURFACE = "#111a2e"
+CARD_BG = "#162238"
+CARD_ALT = "#1c2b45"
+BORDER = "#263653"
+ACCENT = "#3b82f6"
+ACCENT_HOVER = "#2563eb"
+CYAN = "#38bdf8"
+GREEN = "#22c55e"
+GREEN_HOVER = "#16a34a"
+ORANGE = "#f59e0b"
+RED = "#ef4444"
+GRAY = "#64748b"
+TEXT_PRIMARY = "#f8fafc"
+TEXT_SECONDARY = "#94a3b8"
+
+DEFAULT_CATEGORIES = ["Vidéos", "Musique", "Documents", "Compressés", "Autres"]
+
+_CATEGORY_EXT_MAP = {
+    "Vidéos": {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".wmv"},
+    "Musique": {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".wma"},
+    "Documents": {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".epub"},
+    "Compressés": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".iso"},
+}
+
+
+def format_bytes_fr(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n < 1024:
+        return f"{n} o"
+    if n < 1024**2:
+        return f"{n / 1024:.1f} Ko".replace(".", ",")
+    if n < 1024**3:
+        return f"{n / (1024**2):.2f} Mo".replace(".", ",")
+    return f"{n / (1024**3):.2f} Go".replace(".", ",")
+
+
+def format_eta_fr(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total} s"
+    m, s = divmod(total, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
+
+
+def guess_category_for_file(filename_or_ext: str, is_audio: bool = False) -> str:
+    if is_audio:
+        return "Musique"
+    ext = os.path.splitext(str(filename_or_ext or ""))[1].lower()
+    if not ext and filename_or_ext and not filename_or_ext.startswith("."):
+        ext = f".{filename_or_ext.lower()}"
+    for cat, exts in _CATEGORY_EXT_MAP.items():
+        if ext in exts:
+            return cat
+    return "Autres"
+
+
+def icon_for_category(category: str) -> str:
+    return {
+        "Vidéos": "🎬",
+        "Musique": "🎵",
+        "Documents": "📄",
+        "Compressés": "📦",
+    }.get(category, "📁")
+
+
+def _safe_filename_from_title(title: str, ext: str = "mp4") -> str:
+    bad = '<>:"/\\|?*\x00-\x1f'
+    cleaned = "".join("_" if ch in bad else ch for ch in (title or "").strip()).strip(" .")
+    if not cleaned:
+        cleaned = "telechargement"
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip(" .")
+    clean_ext = (ext or "mp4").lstrip(".").lower()
+    if cleaned.lower().endswith(f".{clean_ext}"):
+        return cleaned
+    return f"{cleaned}.{clean_ext}"
+
+
+class DownloadInfoDialog(ctk.CTkToplevel):
+    """Fenêtre « Info sur fichier téléchargé » affichée avant de lancer un téléchargement."""
+
+    def __init__(
+        self,
+        master: Any,
+        url: str,
+        default_dir: str,
+        qualities: list[dict[str, Any]],
+        categories: list[str],
+        category_paths: dict[str, str],
+        initial_title: str = "",
+        initial_filesize: int = 0,
+        initial_mode: str = "ytdlp",
+        initial_direct_info: Optional[dict[str, Any]] = None,
+        on_start: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_queue: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_cancel: Optional[Callable[[], None]] = None,
+        on_add_category: Optional[Callable[[str], list[str]]] = None,
+        on_remember_category_path: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        super().__init__(master)
+        self.title("Info sur fichier téléchargé — NetDrop")
+        self.geometry("690x420")
+        self.minsize(620, 390)
+        self.configure(fg_color=BG_DARK)
+        self.resizable(True, False)
+
+        self._default_dir = default_dir
+        self._categories = list(categories) if categories else list(DEFAULT_CATEGORIES)
+        self._category_paths = dict(category_paths or {})
+        self._qualities = list(qualities)
+        self._quality_map: dict[str, dict[str, Any]] = {q["label"]: q for q in self._qualities}
+        self._mode = initial_mode
+        self._direct_info = dict(initial_direct_info) if initial_direct_info else None
+        self._title = initial_title or ""
+        self._filesize = int(initial_filesize or 0)
+        self._on_start = on_start
+        self._on_queue = on_queue
+        self._on_cancel = on_cancel
+        self._on_add_category = on_add_category
+        self._on_remember_category_path = on_remember_category_path
+        self._user_edited_path = False
+
+        try:
+            self.attributes("-topmost", True)
+            self.lift()
+            self.focus_force()
+            self.after(200, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+        except Exception:
+            pass
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        main = ctk.CTkFrame(self, fg_color=CARD_BG, corner_radius=12, border_width=1, border_color=BORDER)
+        main.grid(row=0, column=0, sticky="nsew", padx=14, pady=(14, 10))
+        main.grid_columnconfigure(0, weight=1)
+
+        # Colonne gauche : champs
+        left = ctk.CTkFrame(main, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(16, 10), pady=14)
+        left.grid_columnconfigure(1, weight=1)
+
+        # URL
+        ctk.CTkLabel(left, text="URL :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
+            row=0, column=0, sticky="w", padx=(0, 10), pady=6
+        )
+        self.entry_url = ctk.CTkEntry(left, height=32, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY)
+        self.entry_url.insert(0, url)
+        self.entry_url.grid(row=0, column=1, columnspan=2, sticky="ew", pady=6)
+
+        # Catégorie + bouton +
+        ctk.CTkLabel(left, text="Catégorie :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
+            row=1, column=0, sticky="w", padx=(0, 10), pady=6
+        )
+        first_ext = self._qualities[0].get("ext", "mp4") if self._qualities else "mp4"
+        initial_cat = guess_category_for_file(
+            initial_title or url,
+            is_audio=bool(self._qualities and self._qualities[0].get("is_audio")),
+        )
+        if initial_cat == "Autres" and initial_mode == "ytdlp":
+            initial_cat = "Vidéos"
+        if initial_cat not in self._categories:
+            self._categories.append(initial_cat)
+
+        self.var_category = tk.StringVar(value=initial_cat)
+        self.menu_category = ctk.CTkOptionMenu(
+            left,
+            values=self._categories,
+            variable=self.var_category,
+            height=32,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_HOVER,
+            dropdown_fg_color=SURFACE,
+            command=self._on_category_changed,
+        )
+        self.menu_category.grid(row=1, column=1, sticky="ew", pady=6, padx=(0, 6))
+
+        self.btn_add_cat = ctk.CTkButton(
+            left,
+            text="+",
+            width=36,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._on_add_cat_clicked,
+        )
+        self.btn_add_cat.grid(row=1, column=2, pady=6)
+
+        # Qualité / Format
+        ctk.CTkLabel(left, text="Qualité :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
+            row=2, column=0, sticky="w", padx=(0, 10), pady=6
+        )
+        q_labels = [q["label"] for q in self._qualities] or ["Meilleure qualité (MP4)"]
+        self.var_quality = tk.StringVar(value=q_labels[0])
+        self.menu_quality = ctk.CTkOptionMenu(
+            left,
+            values=q_labels,
+            variable=self.var_quality,
+            height=32,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_HOVER,
+            dropdown_fg_color=SURFACE,
+            command=self._on_quality_changed,
+        )
+        self.menu_quality.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6)
+
+        # Enregistrer sous + ...
+        ctk.CTkLabel(left, text="Enregistrer sous :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
+            row=3, column=0, sticky="w", padx=(0, 10), pady=6
+        )
+        target_dir = self._category_paths.get(initial_cat) or default_dir
+        init_name = _safe_filename_from_title(initial_title or "telechargement", first_ext)
+        self.entry_save_as = ctk.CTkEntry(left, height=32, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY)
+        self.entry_save_as.insert(0, str(Path(target_dir) / init_name))
+        self.entry_save_as.bind("<KeyRelease>", lambda _e: setattr(self, "_user_edited_path", True))
+        self.entry_save_as.grid(row=3, column=1, sticky="ew", pady=6, padx=(0, 6))
+
+        self.btn_browse = ctk.CTkButton(
+            left,
+            text="...",
+            width=36,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._browse_save_as,
+        )
+        self.btn_browse.grid(row=3, column=2, pady=6)
+
+        # Case à cocher mémoriser chemin
+        self.var_remember_path = tk.BooleanVar(value=False)
+        self.chk_remember = ctk.CTkCheckBox(
+            left,
+            text="Rappeler ce chemin pour la catégorie sélectionnée",
+            variable=self.var_remember_path,
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+        )
+        self.chk_remember.grid(row=4, column=1, columnspan=2, sticky="w", pady=(2, 6))
+
+        # Description (optionnelle)
+        ctk.CTkLabel(left, text="Description :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
+            row=5, column=0, sticky="w", padx=(0, 10), pady=6
+        )
+        self.entry_description = ctk.CTkEntry(
+            left,
+            height=32,
+            placeholder_text="Optionnel…",
+            fg_color="#0f172a",
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+        )
+        self.entry_description.grid(row=5, column=1, columnspan=2, sticky="ew", pady=6)
+
+        # Statut d'analyse en bas de la colonne gauche
+        self.lbl_analysis_status = ctk.CTkLabel(
+            left,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=CYAN,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        )
+        self.lbl_analysis_status.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        # Colonne droite : icône & taille estimée
+        right = ctk.CTkFrame(main, width=155, fg_color=SURFACE, corner_radius=10, border_width=1, border_color=BORDER)
+        right.grid(row=0, column=1, sticky="ns", padx=(4, 16), pady=14)
+        right.grid_propagate(False)
+        right.grid_columnconfigure(0, weight=1)
+
+        self.lbl_type_icon = ctk.CTkLabel(
+            right,
+            text=icon_for_category(initial_cat),
+            font=ctk.CTkFont(size=48),
+        )
+        self.lbl_type_icon.grid(row=0, column=0, pady=(42, 8))
+
+        ctk.CTkLabel(
+            right,
+            text="Taille estimée",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=1, column=0, pady=(4, 2))
+
+        size_str = format_bytes_fr(self._filesize) if self._filesize > 0 else "Inconnue"
+        self.lbl_filesize = ctk.CTkLabel(
+            right,
+            text=size_str,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        )
+        self.lbl_filesize.grid(row=2, column=0, pady=(0, 20))
+
+        # Barre inférieure : 3 boutons
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.grid(row=1, column=0, sticky="e", padx=16, pady=(0, 14))
+
+        self.btn_later = ctk.CTkButton(
+            btn_row,
+            text="Plus tard",
+            width=116,
+            height=36,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._handle_later,
+        )
+        self.btn_later.pack(side="left", padx=(0, 8))
+
+        self.btn_start = ctk.CTkButton(
+            btn_row,
+            text="Démarrer",
+            width=136,
+            height=36,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            text_color="#052e16",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._handle_start,
+        )
+        self.btn_start.pack(side="left", padx=(0, 8))
+
+        self.btn_cancel = ctk.CTkButton(
+            btn_row,
+            text="Annuler",
+            width=106,
+            height=36,
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._handle_cancel,
+        )
+        self.btn_cancel.pack(side="left")
+
+        self.protocol("WM_DELETE_WINDOW", self._handle_cancel)
+
+    def set_analyzing(self, active: bool) -> None:
+        if not self.winfo_exists():
+            return
+        if active:
+            self.lbl_analysis_status.configure(text="Analyse du lien en cours…", text_color=CYAN)
+        else:
+            self.lbl_analysis_status.configure(text="")
+
+    def apply_analysis(self, res: dict[str, Any]) -> None:
+        if not self.winfo_exists():
+            return
+        if not res.get("ok"):
+            err = str(res.get("error") or "Impossible d'analyser ce lien.")
+            self.lbl_analysis_status.configure(text=err, text_color=ORANGE)
+            return
+
+        self._mode = str(res.get("mode") or self._mode)
+        self._title = str(res.get("title") or self._title)
+        self._filesize = int(res.get("filesize") or 0)
+        if self._mode == "direct":
+            self._direct_info = {
+                "ok": True,
+                "url": str(res.get("url") or self.entry_url.get().strip()),
+                "filename": str(res.get("direct_filename") or self._title),
+                "total_bytes": self._filesize,
+                "supports_range": bool(res.get("supports_range")),
+                "content_type": "",
+            }
+
+        qualities = list(res.get("qualities") or self._qualities)
+        if qualities:
+            self._qualities = qualities
+            self._quality_map = {q["label"]: q for q in qualities}
+            labels = [q["label"] for q in qualities]
+            self.menu_quality.configure(values=labels)
+            self.var_quality.set(labels[0])
+
+        dur_str = str(res.get("duration_str") or "—")
+        uploader = str(res.get("uploader") or "")
+        info_parts = [f"Durée : {dur_str}"]
+        if uploader:
+            info_parts.append(uploader)
+        if self._mode == "direct":
+            info_parts.append("Direct multi-connexions" if res.get("supports_range") else "Direct HTTP")
+        self.lbl_analysis_status.configure(text="  •  ".join(info_parts), text_color=GREEN)
+
+        self.lbl_filesize.configure(text=format_bytes_fr(self._filesize) if self._filesize > 0 else "Inconnue")
+
+        if not self._user_edited_path:
+            ext = self._qualities[0].get("ext", "mp4") if self._qualities else "mp4"
+            fname = str(res.get("direct_filename") or _safe_filename_from_title(self._title, ext))
+            cat = guess_category_for_file(fname, is_audio=bool(self._qualities and self._qualities[0].get("is_audio")))
+            if cat in self._categories:
+                self.var_category.set(cat)
+                self.lbl_type_icon.configure(text=icon_for_category(cat))
+            target_dir = self._category_paths.get(cat) or self._default_dir
+            self.entry_save_as.delete(0, tk.END)
+            self.entry_save_as.insert(0, str(Path(target_dir) / fname))
+
+    def _on_category_changed(self, cat: str) -> None:
+        self.lbl_type_icon.configure(text=icon_for_category(cat))
+        current_path = self.entry_save_as.get().strip()
+        filename = Path(current_path).name if current_path else "telechargement.mp4"
+        new_dir = self._category_paths.get(cat) or self._default_dir
+        self.entry_save_as.delete(0, tk.END)
+        self.entry_save_as.insert(0, str(Path(new_dir) / filename))
+
+    def _on_quality_changed(self, label: str) -> None:
+        q = self._quality_map.get(label)
+        if not q:
+            return
+        is_audio = bool(q.get("is_audio"))
+        ext = str(q.get("ext") or "mp4").lstrip(".")
+        current_path = self.entry_save_as.get().strip()
+        p = Path(current_path) if current_path else Path(self._default_dir) / "telechargement.mp4"
+        new_name = f"{p.stem}.{ext}"
+        if is_audio and "Musique" in self._categories:
+            self.var_category.set("Musique")
+            self.lbl_type_icon.configure(text=icon_for_category("Musique"))
+            target_dir = self._category_paths.get("Musique") or str(p.parent)
+        else:
+            target_dir = str(p.parent)
+        self.entry_save_as.delete(0, tk.END)
+        self.entry_save_as.insert(0, str(Path(target_dir) / new_name))
+
+    def _on_add_cat_clicked(self) -> None:
+        dlg = ctk.CTkInputDialog(text="Nom de la nouvelle catégorie :", title="Ajouter une catégorie")
+        name = (dlg.get_input() or "").strip()
+        if not name:
+            return
+        if self._on_add_category is not None:
+            self._categories = list(self._on_add_category(name))
+        elif name not in self._categories:
+            self._categories.append(name)
+        self.menu_category.configure(values=self._categories)
+        self.var_category.set(name)
+        self.lbl_type_icon.configure(text=icon_for_category(name))
+
+    def _browse_save_as(self) -> None:
+        current_path = self.entry_save_as.get().strip()
+        p = Path(current_path) if current_path else Path(self._default_dir) / "telechargement.mp4"
+        chosen = filedialog.asksaveasfilename(
+            parent=self,
+            title="Enregistrer sous",
+            initialdir=str(p.parent) if p.parent.exists() else self._default_dir,
+            initialfile=p.name,
+        )
+        if chosen:
+            self._user_edited_path = True
+            self.entry_save_as.delete(0, tk.END)
+            self.entry_save_as.insert(0, chosen)
+
+    def _collect_payload(self) -> Optional[dict[str, Any]]:
+        url = self.entry_url.get().strip()
+        if not url or not url.lower().startswith(("http://", "https://")):
+            messagebox.showwarning("URL invalide", "Saisissez une URL commençant par http:// ou https://.", parent=self)
+            return None
+        save_as_str = self.entry_save_as.get().strip()
+        if not save_as_str:
+            messagebox.showwarning("Chemin requis", "Indiquez un chemin d'enregistrement.", parent=self)
+            return None
+        save_path = Path(save_as_str)
+        dest_dir = str(save_path.parent)
+        custom_filename = save_path.name
+        category = self.var_category.get()
+        if self.var_remember_path.get() and self._on_remember_category_path is not None:
+            self._category_paths[category] = dest_dir
+            self._on_remember_category_path(category, dest_dir)
+        quality = self._quality_map.get(self.var_quality.get()) or (self._qualities[0] if self._qualities else {"id": "best", "format_spec": "best", "is_audio": False, "ext": "mp4"})
+        return {
+            "url": url,
+            "dest_dir": dest_dir,
+            "custom_filename": custom_filename,
+            "category": category,
+            "description": self.entry_description.get().strip(),
+            "quality": dict(quality),
+            "title": self._title or custom_filename,
+            "mode": self._mode,
+            "direct_info": self._direct_info,
+            "total_bytes": self._filesize,
+        }
+
+    def _handle_start(self) -> None:
+        payload = self._collect_payload()
+        if payload is None:
+            return
+        cb = self._on_start
+        self.destroy()
+        if cb is not None:
+            cb(payload)
+
+    def _handle_later(self) -> None:
+        payload = self._collect_payload()
+        if payload is None:
+            return
+        cb = self._on_queue
+        self.destroy()
+        if cb is not None:
+            cb(payload)
+
+    def _handle_cancel(self) -> None:
+        cb = self._on_cancel
+        self.destroy()
+        if cb is not None:
+            cb()
+
+
+class DownloadProgressDialog(ctk.CTkToplevel):
+    """Fenêtre de progression temps réel style IDM à 3 onglets."""
+
+    def __init__(
+        self,
+        master: Any,
+        download_id: str,
+        url: str,
+        filename: str,
+        peers: list[dict[str, Any]],
+        on_pause: Callable[[str], None],
+        on_resume: Callable[[str], None],
+        on_cancel: Callable[[str], None],
+        on_rate_limit: Callable[[str, int], None],
+        on_open_file: Callable[[str], None],
+        on_open_folder: Callable[[str], None],
+        on_close: Callable[[str], None],
+    ) -> None:
+        super().__init__(master)
+        self.download_id = download_id
+        self.url = url
+        self.filename = filename
+        self.saved_path = ""
+        self._is_paused = False
+        self._is_finished = False
+        self._details_visible = True
+        self._last_ui_update = 0.0
+        self._last_status = ""
+
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._on_cancel = on_cancel
+        self._on_rate_limit = on_rate_limit
+        self._on_open_file = on_open_file
+        self._on_open_folder = on_open_folder
+        self._on_close = on_close
+
+        self.title(f"0% • {filename}")
+        self.geometry("670x510")
+        self.minsize(580, 340)
+        self.configure(fg_color=BG_DARK)
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        self.tabs = ctk.CTkTabview(
+            self,
+            fg_color=BG_DARK,
+            segmented_button_fg_color=SURFACE,
+            segmented_button_selected_color=ACCENT,
+            segmented_button_selected_hover_color=ACCENT_HOVER,
+            segmented_button_unselected_color=CARD_BG,
+            segmented_button_unselected_hover_color="#223252",
+            corner_radius=10,
+        )
+        self.tabs.grid(row=0, column=0, sticky="nsew", padx=12, pady=(8, 12))
+
+        self.tab_status = self.tabs.add("Statut téléchargement")
+        self.tab_limiter = self.tabs.add("Limiteur de vitesse")
+        self.tab_complete = self.tabs.add("Options à l'achèvement")
+
+        self._build_status_tab()
+        self._build_limiter_tab()
+        self._build_completion_tab(peers)
+
+        self.protocol("WM_DELETE_WINDOW", self._handle_window_close)
+
+    def _build_status_tab(self) -> None:
+        self.tab_status.grid_columnconfigure(0, weight=1)
+        self.tab_status.grid_rowconfigure(3, weight=1)
+
+        info_card = ctk.CTkFrame(self.tab_status, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        info_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 8))
+        info_card.grid_columnconfigure(1, weight=1)
+
+        labels = [
+            ("URL :", "lbl_url", self.url, TEXT_SECONDARY),
+            ("Statut :", "lbl_statut", "Démarrage…", CYAN),
+            ("Taille totale :", "lbl_total", "Inconnue", TEXT_PRIMARY),
+            ("Téléchargé :", "lbl_downloaded", "0 o (0%)", TEXT_PRIMARY),
+            ("Vitesse :", "lbl_speed", "0,00 Mo/s", TEXT_PRIMARY),
+            ("Temps restant :", "lbl_eta", "—", TEXT_PRIMARY),
+            ("Fonction reprise :", "lbl_resume", "Oui", GREEN),
+        ]
+        for row_idx, (caption, attr, init_val, color) in enumerate(labels):
+            ctk.CTkLabel(
+                info_card,
+                text=caption,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+                width=120,
+            ).grid(row=row_idx, column=0, sticky="w", padx=(12, 6), pady=2)
+            lbl = ctk.CTkLabel(
+                info_card,
+                text=init_val,
+                font=ctk.CTkFont(size=11, weight="bold" if attr == "lbl_statut" else "normal"),
+                text_color=color,
+                anchor="w",
+            )
+            lbl.grid(row=row_idx, column=1, sticky="ew", padx=(0, 12), pady=2)
+            setattr(self, attr, lbl)
+
+        # Grande barre de progression verte
+        self.main_progress = ctk.CTkProgressBar(
+            self.tab_status,
+            height=18,
+            corner_radius=6,
+            fg_color="#0f172a",
+            progress_color=GREEN,
+        )
+        self.main_progress.set(0.0)
+        self.main_progress.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
+
+        # 3 boutons : Cacher détails | Pause/Reprendre | Annuler
+        ctrl_row = ctk.CTkFrame(self.tab_status, fg_color="transparent")
+        ctrl_row.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 8))
+        ctrl_row.grid_columnconfigure(1, weight=1)
+
+        self.btn_toggle_details = ctk.CTkButton(
+            ctrl_row,
+            text="<< Cacher les détails",
+            width=165,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._toggle_details,
+        )
+        self.btn_toggle_details.grid(row=0, column=0, sticky="w")
+
+        self.right_btns = ctk.CTkFrame(ctrl_row, fg_color="transparent")
+        self.right_btns.grid(row=0, column=2, sticky="e")
+
+        self.btn_pause = ctk.CTkButton(
+            self.right_btns,
+            text="Pause",
+            width=110,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._toggle_pause,
+        )
+        self.btn_pause.pack(side="left", padx=(0, 6))
+
+        self.btn_cancel = ctk.CTkButton(
+            self.right_btns,
+            text="Annuler",
+            width=96,
+            height=32,
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._on_cancel(self.download_id),
+        )
+        self.btn_cancel.pack(side="left")
+
+        self.btn_open_done = ctk.CTkButton(
+            self.right_btns,
+            text="Ouvrir",
+            width=82,
+            height=32,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            text_color="#052e16",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._on_open_file(self.saved_path),
+        )
+        self.btn_folder_done = ctk.CTkButton(
+            self.right_btns,
+            text="Ouvrir le dossier",
+            width=126,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_open_folder(self.saved_path),
+        )
+        self.btn_close_done = ctk.CTkButton(
+            self.right_btns,
+            text="Fermer",
+            width=82,
+            height=32,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._handle_window_close,
+        )
+
+        # Panneau détails (Canvas segmenté + tableau N. | Téléchargé | Info)
+        self.details_frame = ctk.CTkFrame(self.tab_status, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        self.details_frame.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        self.details_frame.grid_columnconfigure(0, weight=1)
+        self.details_frame.grid_rowconfigure(1, weight=1)
+
+        self.seg_canvas = tk.Canvas(
+            self.details_frame,
+            height=26,
+            bg="#0f172a",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.seg_canvas.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 6))
+        self.seg_canvas.bind("<Configure>", lambda _e: self._draw_segments(getattr(self, "_last_segments", [])))
+
+        table_wrap = ctk.CTkFrame(self.details_frame, fg_color="#0f172a", corner_radius=6, border_width=1, border_color=BORDER)
+        table_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        table_wrap.grid_columnconfigure(0, weight=1)
+        table_wrap.grid_rowconfigure(1, weight=1)
+
+        hdr = ctk.CTkFrame(table_wrap, fg_color=SURFACE, corner_radius=0, height=24)
+        hdr.grid(row=0, column=0, sticky="ew")
+        hdr.grid_columnconfigure(2, weight=1)
+        ctk.CTkLabel(hdr, text="N.", width=42, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY).grid(row=0, column=0, padx=6, pady=2)
+        ctk.CTkLabel(hdr, text="Téléchargé", width=110, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=1, padx=6, pady=2)
+        ctk.CTkLabel(hdr, text="Info", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=2, sticky="w", padx=6, pady=2)
+
+        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=110)
+        self.seg_rows_scroll.grid(row=1, column=0, sticky="nsew")
+        self.seg_rows_scroll.grid_columnconfigure(2, weight=1)
+        self._seg_row_widgets: dict[int, tuple[ctk.CTkLabel, ctk.CTkLabel, ctk.CTkLabel]] = {}
+        self._last_segments: list[dict[str, Any]] = []
+
+    def _build_limiter_tab(self) -> None:
+        card = ctk.CTkFrame(self.tab_limiter, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        card.pack(fill="x", padx=8, pady=12)
+
+        self.var_limit_enabled = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            card,
+            text="Utiliser le limiteur de vitesse",
+            variable=self.var_limit_enabled,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            command=self._apply_rate_limit,
+        ).pack(anchor="w", padx=16, pady=(16, 10))
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 14))
+
+        ctk.CTkLabel(row, text="Vitesse maximale :", font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY).pack(side="left", padx=(0, 8))
+        self.entry_limit_val = ctk.CTkEntry(row, width=100, height=32, fg_color="#0f172a", border_color=BORDER)
+        self.entry_limit_val.insert(0, "500")
+        self.entry_limit_val.pack(side="left", padx=(0, 6))
+
+        self.var_limit_unit = tk.StringVar(value="Ko/s")
+        ctk.CTkOptionMenu(
+            row,
+            values=["Ko/s", "Mo/s"],
+            variable=self.var_limit_unit,
+            width=84,
+            height=32,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            command=lambda _v: self._apply_rate_limit(),
+        ).pack(side="left", padx=(0, 10))
+
+        ctk.CTkButton(
+            row,
+            text="Appliquer",
+            width=96,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._apply_rate_limit,
+        ).pack(side="left")
+
+        self.lbl_limit_status = ctk.CTkLabel(card, text="Limiteur désactivé (vitesse maximale).", font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
+        self.lbl_limit_status.pack(anchor="w", padx=16, pady=(0, 16))
+
+    def _build_completion_tab(self, peers: list[dict[str, Any]]) -> None:
+        card = ctk.CTkFrame(self.tab_complete, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        card.pack(fill="x", padx=8, pady=12)
+
+        self.var_open_file = tk.BooleanVar(value=False)
+        self.var_open_folder = tk.BooleanVar(value=False)
+        self.var_send_peer = tk.BooleanVar(value=False)
+        self.var_notify_done = tk.BooleanVar(value=True)
+
+        ctk.CTkCheckBox(card, text="Ouvrir le fichier à la fin", variable=self.var_open_file, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(16, 8))
+        ctk.CTkCheckBox(card, text="Ouvrir le dossier à la fin", variable=self.var_open_folder, fg_color=ACCENT).pack(anchor="w", padx=16, pady=8)
+
+        peer_row = ctk.CTkFrame(card, fg_color="transparent")
+        peer_row.pack(fill="x", padx=16, pady=8)
+        ctk.CTkCheckBox(
+            peer_row,
+            text="Envoyer automatiquement vers :",
+            variable=self.var_send_peer,
+            fg_color=ACCENT,
+        ).pack(side="left", padx=(0, 10))
+
+        self._peer_label_map: dict[str, str] = {}
+        peer_labels: list[str] = []
+        for p in peers:
+            pid = str(p.get("id") or "")
+            pname = str(p.get("name") or pid)
+            if pid:
+                lbl = f"{pname} ({pid})"
+                peer_labels.append(lbl)
+                self._peer_label_map[lbl] = pid
+        if not peer_labels:
+            peer_labels = ["Aucun appareil appairé"]
+
+        self.var_target_peer = tk.StringVar(value=peer_labels[0])
+        ctk.CTkOptionMenu(
+            peer_row,
+            values=peer_labels,
+            variable=self.var_target_peer,
+            width=220,
+            height=30,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+        ).pack(side="left")
+
+        ctk.CTkCheckBox(card, text="Afficher la notification de fin", variable=self.var_notify_done, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(8, 16))
+
+    def get_completion_options(self) -> dict[str, Any]:
+        target_id = self._peer_label_map.get(self.var_target_peer.get(), "")
+        return {
+            "open_file": bool(self.var_open_file.get()),
+            "open_folder": bool(self.var_open_folder.get()),
+            "send_to_peer": bool(self.var_send_peer.get()) and bool(target_id),
+            "target_peer_id": target_id,
+            "notify": bool(self.var_notify_done.get()),
+        }
+
+    def _apply_rate_limit(self) -> None:
+        if not self.var_limit_enabled.get():
+            self._on_rate_limit(self.download_id, 0)
+            self.lbl_limit_status.configure(text="Limiteur désactivé (vitesse maximale).", text_color=TEXT_SECONDARY)
+            return
+        raw = self.entry_limit_val.get().strip().replace(",", ".")
+        try:
+            val = float(raw)
+            if val <= 0:
+                raise ValueError
+        except ValueError:
+            self.lbl_limit_status.configure(text="Veuillez entrer un nombre positif.", text_color=ORANGE)
+            return
+        unit = self.var_limit_unit.get()
+        bps = int(val * (1024 * 1024 if unit == "Mo/s" else 1024))
+        self._on_rate_limit(self.download_id, bps)
+        self.lbl_limit_status.configure(text=f"Limite appliquée : {val:g} {unit}", text_color=GREEN)
+
+    def _toggle_details(self) -> None:
+        self._details_visible = not self._details_visible
+        if self._details_visible:
+            self.details_frame.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
+            self.btn_toggle_details.configure(text="<< Cacher les détails")
+            self.geometry("670x510")
+        else:
+            self.details_frame.grid_forget()
+            self.btn_toggle_details.configure(text="Afficher les détails >>")
+            self.geometry("670x315")
+
+    def _toggle_pause(self) -> None:
+        if self._is_finished:
+            return
+        if self._is_paused:
+            self._is_paused = False
+            self.btn_pause.configure(text="Pause")
+            self._on_resume(self.download_id)
+        else:
+            self._is_paused = True
+            self.btn_pause.configure(text="Reprendre")
+            self._on_pause(self.download_id)
+
+    def _draw_segments(self, segments: list[dict[str, Any]]) -> None:
+        if not self.winfo_exists():
+            return
+        c = self.seg_canvas
+        c.delete("all")
+        w = max(20, c.winfo_width())
+        h = max(16, c.winfo_height())
+        if not segments:
+            return
+        count = len(segments)
+        slot_w = w / float(count)
+        for idx, seg in enumerate(segments):
+            x0 = idx * slot_w
+            x1 = (idx + 1) * slot_w
+            total = int(seg.get("total") or 0)
+            done = int(seg.get("downloaded") or 0)
+            frac = min(1.0, done / total) if total > 0 else 0.0
+            fill_x = x0 + (x1 - x0) * frac
+            if fill_x > x0:
+                c.create_rectangle(x0, 0, fill_x, h, fill=ACCENT, outline="")
+            if idx > 0:
+                c.create_line(x0, 0, x0, h, fill=RED, width=2)
+
+    def _update_segment_rows(self, segments: list[dict[str, Any]]) -> None:
+        for idx, seg in enumerate(segments, start=1):
+            done_txt = format_bytes_fr(int(seg.get("downloaded") or 0))
+            info_txt = str(seg.get("status") or "Réception des données…")
+            if idx not in self._seg_row_widgets:
+                l_num = ctk.CTkLabel(self.seg_rows_scroll, text=str(idx), width=42, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
+                l_done = ctk.CTkLabel(self.seg_rows_scroll, text=done_txt, width=110, font=ctk.CTkFont(size=11), text_color=TEXT_PRIMARY, anchor="w")
+                l_info = ctk.CTkLabel(self.seg_rows_scroll, text=info_txt, font=ctk.CTkFont(size=11), text_color=CYAN, anchor="w")
+                l_num.grid(row=idx - 1, column=0, padx=6, pady=1)
+                l_done.grid(row=idx - 1, column=1, padx=6, pady=1, sticky="w")
+                l_info.grid(row=idx - 1, column=2, padx=6, pady=1, sticky="w")
+                self._seg_row_widgets[idx] = (l_num, l_done, l_info)
+            else:
+                _, l_done, l_info = self._seg_row_widgets[idx]
+                l_done.configure(text=done_txt)
+                l_info.configure(text=info_txt)
+
+    def update_state(self, event: dict[str, Any]) -> None:
+        if not self.winfo_exists():
+            return
+        import time
+        status = str(event.get("status") or "")
+        now = time.monotonic()
+        if status == "downloading" and self._last_status == "downloading" and (now - self._last_ui_update) < 0.18:
+            return
+        self._last_ui_update = now
+        self._last_status = status
+
+        title = str(event.get("title") or "")
+        if title:
+            self.filename = title
+        progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+        pct = int(round(progress * 100))
+        downloaded = int(event.get("downloaded_bytes") or 0)
+        total = int(event.get("total_bytes") or 0)
+        speed = float(event.get("speed_mbps") or 0.0)
+        eta = event.get("eta_seconds")
+        can_resume = bool(event.get("can_resume", True))
+        saved = str(event.get("saved_path") or "")
+        if saved:
+            self.saved_path = saved
+
+        self.title(f"{pct}% • {self.filename}")
+        self.main_progress.set(progress)
+        self.lbl_total.configure(text=format_bytes_fr(total) if total > 0 else "Inconnue")
+        self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct}%)")
+        self.lbl_speed.configure(text=f"{speed:.2f} Mo/s".replace(".", ","))
+        self.lbl_eta.configure(text=format_eta_fr(eta))
+        self.lbl_resume.configure(text="Oui" if can_resume else "Non", text_color=GREEN if can_resume else ORANGE)
+
+        segments = list(event.get("segments") or [])
+        if segments:
+            self._last_segments = segments
+            self._draw_segments(segments)
+            self._update_segment_rows(segments)
+
+        if status == "starting":
+            self.lbl_statut.configure(text="Connexion…", text_color=ORANGE)
+        elif status == "downloading":
+            self._is_paused = False
+            self.btn_pause.configure(text="Pause")
+            self.lbl_statut.configure(text="Réception des données…", text_color=CYAN)
+        elif status == "merging":
+            self.lbl_statut.configure(text="Fusion audio/vidéo (ffmpeg)…", text_color=ORANGE)
+        elif status == "paused":
+            self._is_paused = True
+            self.btn_pause.configure(text="Reprendre")
+            self.lbl_statut.configure(text="En pause", text_color=ORANGE)
+        elif status == "completed":
+            self._is_finished = True
+            self.title(f"100% • {self.filename}")
+            self.main_progress.set(1.0)
+            self.lbl_statut.configure(text="Terminé ✓", text_color=GREEN)
+            self.btn_pause.pack_forget()
+            self.btn_cancel.pack_forget()
+            if self.saved_path:
+                self.btn_open_done.pack(side="left", padx=(0, 6))
+                self.btn_folder_done.pack(side="left", padx=(0, 6))
+            self.btn_close_done.pack(side="left")
+        elif status == "cancelled":
+            self._is_finished = True
+            self.lbl_statut.configure(text="Annulé", text_color=GRAY)
+            self.btn_pause.pack_forget()
+            self.btn_cancel.pack_forget()
+            self.btn_close_done.pack(side="left")
+        elif status == "error":
+            self._is_finished = True
+            err = str(event.get("error") or "Erreur de téléchargement.")
+            self.lbl_statut.configure(text=err, text_color=RED)
+            self.btn_pause.pack_forget()
+            self.btn_cancel.pack_forget()
+            self.btn_close_done.pack(side="left")
+
+    def _handle_window_close(self) -> None:
+        cb = self._on_close
+        self.destroy()
+        if cb is not None:
+            cb(self.download_id)

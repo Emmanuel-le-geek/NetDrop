@@ -54,6 +54,11 @@ from p2p_engine import (
     is_windows_admin,
     list_local_drives,
 )
+from download_dialogs import (
+    DEFAULT_CATEGORIES,
+    DownloadInfoDialog,
+    DownloadProgressDialog,
+)
 from video_downloader import (
     BrowserBridgeServer,
     DownloadManager,
@@ -70,7 +75,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -442,6 +447,11 @@ def load_config() -> dict[str, Any]:
         "shared_roots": [{"name": "Dossier NetDrop", "path": default_receive}],
         "stun_servers": list(DEFAULT_STUN_SERVERS),
         "ignored_nearby_ids": [],
+        "yt_cookies_mode": "none",
+        "yt_cookies_file": "",
+        "show_download_popups": True,
+        "download_categories": list(DEFAULT_CATEGORIES),
+        "category_paths": {},
         "peers": [],
     }
     if not path.exists():
@@ -804,6 +814,9 @@ class DownloadCard(ctk.CTkFrame):
         on_dismiss: Any,
         on_send_pc: Any,
         on_send_phone: Any,
+        on_pause: Any = None,
+        on_resume: Any = None,
+        on_open_details: Any = None,
     ) -> None:
         super().__init__(
             master,
@@ -820,6 +833,9 @@ class DownloadCard(ctk.CTkFrame):
         self._on_dismiss = on_dismiss
         self._on_send_pc = on_send_pc
         self._on_send_phone = on_send_phone
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._on_open_details = on_open_details
         self._last_ui_update = 0.0
         self._last_status = ""
 
@@ -921,6 +937,32 @@ class DownloadCard(ctk.CTkFrame):
             command=lambda: self._on_send_phone(self.saved_path),
         )
 
+        self.btn_details = ctk.CTkButton(
+            self.actions_frame,
+            text="Détails",
+            width=62,
+            height=26,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11),
+            command=lambda: self._on_open_details(self.download_id) if self._on_open_details else None,
+        )
+        if self._on_open_details is not None:
+            self.btn_details.pack(side="left", padx=(6, 0))
+
+        self.btn_resume = ctk.CTkButton(
+            self.actions_frame,
+            text="Reprendre",
+            width=78,
+            height=26,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_resume(self.download_id) if self._on_resume else None,
+        )
+
         self.btn_action = ctk.CTkButton(
             self.actions_frame,
             text="Annuler",
@@ -934,6 +976,7 @@ class DownloadCard(ctk.CTkFrame):
         self.btn_action.pack(side="left", padx=(6, 0))
 
     def _show_completed_buttons(self) -> None:
+        self.btn_resume.pack_forget()
         self.btn_action.pack_forget()
         self.btn_open_file.pack(side="left", padx=(6, 0))
         self.btn_open_dir.pack(side="left", padx=(6, 0))
@@ -977,11 +1020,25 @@ class DownloadCard(ctk.CTkFrame):
         pct = int(round(progress * 100))
         mode_tag = "⚡ Multi-connexions • " if mode == "direct_multi" else ""
 
-        if status == "starting":
+        if status == "queued":
+            self.lbl_status.configure(text="En file d'attente", text_color=TEXT_SECONDARY)
+            self.progress.configure(progress_color=GRAY)
+            self.lbl_meta.configure(text="Ajouté (« Plus tard ») — prêt à démarrer.")
+            self.btn_resume.configure(text="Démarrer")
+            self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
+        elif status == "paused":
+            self.lbl_status.configure(text="En pause", text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.lbl_meta.configure(text="Téléchargement en pause — reprenez quand vous voulez.")
+            self.btn_resume.configure(text="Reprendre")
+            self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
+        elif status == "starting":
+            self.btn_resume.pack_forget()
             self.lbl_status.configure(text="Démarrage...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text=f"{mode_tag}Connexion à la source...")
         elif status == "downloading":
+            self.btn_resume.pack_forget()
             self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
             self.progress.configure(progress_color=ACCENT)
             total_txt = format_bytes(total) if total > 0 else "—"
@@ -1192,6 +1249,10 @@ class NetDropApp(_BaseWindow):
         self.transfer_cards: dict[str, TransferCard] = {}
         self.phone_transfer_cards: dict[str, TransferCard] = {}
         self.download_cards: dict[str, DownloadCard] = {}
+        self.progress_dialogs: dict[str, DownloadProgressDialog] = {}
+        self._active_info_dialogs: dict[str, DownloadInfoDialog] = {}
+        self._dl_completion_opts: dict[str, dict[str, Any]] = {}
+        self._dl_last_events: dict[str, dict[str, Any]] = {}
         self._dl_analysis: Optional[dict[str, Any]] = None
         self._dl_quality_map: dict[str, dict[str, Any]] = {}
         self._dl_analyzing = False
@@ -1264,6 +1325,10 @@ class NetDropApp(_BaseWindow):
         )
         self.engine.start()
         self.downloader = DownloadManager(on_event=self.event_queue.put)
+        self.downloader.set_cookies_config(
+            str(self.config_data.get("yt_cookies_mode") or "none"),
+            str(self.config_data.get("yt_cookies_file") or ""),
+        )
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
         self.browser_bridge.start()
 
@@ -2455,6 +2520,66 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_open_extension.pack(side="left", padx=(6, 0))
 
+        # Barre secondaire : Cookies YouTube (anti-bot) & pop-ups IDM
+        dl_prefs_row = ctk.CTkFrame(url_card, fg_color="transparent")
+        dl_prefs_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        dl_prefs_row.grid_columnconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            dl_prefs_row,
+            text="Cookies YouTube :",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, padx=(0, 6))
+
+        cookie_label_map = {
+            "none": "Aucun (Auto)",
+            "chrome": "Chrome",
+            "edge": "Edge",
+            "brave": "Brave",
+            "firefox": "Firefox",
+            "file": "Fichier cookies.txt",
+        }
+        cur_ck_mode = str(self.config_data.get("yt_cookies_mode") or "none").lower()
+        self.var_yt_cookies = tk.StringVar(value=cookie_label_map.get(cur_ck_mode, "Aucun (Auto)"))
+        self.menu_yt_cookies = ctk.CTkOptionMenu(
+            dl_prefs_row,
+            values=["Aucun (Auto)", "Chrome", "Edge", "Brave", "Firefox", "Importer cookies.txt…"],
+            variable=self.var_yt_cookies,
+            width=172,
+            height=28,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_HOVER,
+            dropdown_fg_color=CARD_BG,
+            command=self._dl_on_cookies_changed,
+        )
+        self.menu_yt_cookies.grid(row=0, column=1, padx=(0, 8))
+
+        cur_ck_file = str(self.config_data.get("yt_cookies_file") or "")
+        ck_hint = f"({Path(cur_ck_file).name})" if (cur_ck_mode == "file" and cur_ck_file) else ""
+        self.lbl_cookies_file = ctk.CTkLabel(
+            dl_prefs_row,
+            text=ck_hint,
+            font=ctk.CTkFont(size=10),
+            text_color=CYAN,
+            anchor="w",
+        )
+        self.lbl_cookies_file.grid(row=0, column=2, sticky="w")
+
+        self.var_show_dl_popups = tk.BooleanVar(value=bool(self.config_data.get("show_download_popups", True)))
+        self.chk_show_dl_popups = ctk.CTkCheckBox(
+            dl_prefs_row,
+            text="Fenêtres pop-up (style IDM)",
+            variable=self.var_show_dl_popups,
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self._dl_toggle_popups,
+        )
+        self.chk_show_dl_popups.grid(row=0, column=3, sticky="e")
+
         input_row = ctk.CTkFrame(url_card, fg_color="transparent")
         input_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
@@ -2685,6 +2810,59 @@ class NetDropApp(_BaseWindow):
             self.entry_dl_dest.delete(0, tk.END)
             self.entry_dl_dest.insert(0, folder)
 
+    def _dl_on_cookies_changed(self, label: str) -> None:
+        mapping = {
+            "Aucun (Auto)": "none",
+            "Chrome": "chrome",
+            "Edge": "edge",
+            "Brave": "brave",
+            "Firefox": "firefox",
+        }
+        if label == "Importer cookies.txt…":
+            chosen = filedialog.askopenfilename(
+                title="Choisir un fichier cookies.txt (format Netscape)",
+                filetypes=[("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")],
+            )
+            if not chosen:
+                cur_mode = str(self.config_data.get("yt_cookies_mode") or "none")
+                inv = {"none": "Aucun (Auto)", "chrome": "Chrome", "edge": "Edge", "brave": "Brave", "firefox": "Firefox", "file": "Fichier cookies.txt"}
+                self.var_yt_cookies.set(inv.get(cur_mode, "Aucun (Auto)"))
+                return
+            self.config_data["yt_cookies_mode"] = "file"
+            self.config_data["yt_cookies_file"] = chosen
+            self.var_yt_cookies.set("Fichier cookies.txt")
+            if hasattr(self, "lbl_cookies_file"):
+                self.lbl_cookies_file.configure(text=f"({Path(chosen).name})")
+        else:
+            mode = mapping.get(label, "none")
+            self.config_data["yt_cookies_mode"] = mode
+            if hasattr(self, "lbl_cookies_file"):
+                self.lbl_cookies_file.configure(text="")
+        save_config(self.config_data)
+        self.downloader.set_cookies_config(
+            str(self.config_data.get("yt_cookies_mode") or "none"),
+            str(self.config_data.get("yt_cookies_file") or ""),
+        )
+
+    def _dl_toggle_popups(self) -> None:
+        self.config_data["show_download_popups"] = bool(self.var_show_dl_popups.get())
+        save_config(self.config_data)
+
+    def _dl_add_category(self, name: str) -> list[str]:
+        cats = list(self.config_data.get("download_categories") or DEFAULT_CATEGORIES)
+        clean = name.strip()
+        if clean and clean not in cats:
+            cats.append(clean)
+            self.config_data["download_categories"] = cats
+            save_config(self.config_data)
+        return cats
+
+    def _dl_remember_category_path(self, category: str, folder: str) -> None:
+        cat_paths = dict(self.config_data.get("category_paths") or {})
+        cat_paths[category] = folder
+        self.config_data["category_paths"] = cat_paths
+        save_config(self.config_data)
+
     def _dl_analyze_clicked(self) -> None:
         if self._dl_analyzing:
             return
@@ -2697,10 +2875,12 @@ class NetDropApp(_BaseWindow):
         self.btn_dl_analyze.configure(state="disabled", text="Analyse...")
         self.lbl_dl_title.configure(text="Analyse du lien en cours...", text_color=CYAN)
         self.lbl_dl_info.configure(text="Récupération du titre, de la durée et des qualités...", text_color=TEXT_SECONDARY)
+        ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
+        ck_file = str(self.config_data.get("yt_cookies_file") or "")
 
         def _worker() -> None:
-            res = analyze_url(url)
-            self.event_queue.put({"type": "url_analysis_result", "result": res})
+            res = analyze_url(url, cookies_mode=ck_mode, cookies_file=ck_file)
+            self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
 
         threading.Thread(target=_worker, name="NetDropAnalyzeURL", daemon=True).start()
 
@@ -2737,6 +2917,136 @@ class NetDropApp(_BaseWindow):
         self.menu_dl_quality.configure(values=labels)
         self.var_dl_quality.set(labels[0])
 
+    def _open_download_info_dialog(
+        self,
+        url: str,
+        initial_title: str = "",
+        analysis: Optional[dict[str, Any]] = None,
+    ) -> DownloadInfoDialog:
+        qualities = list((analysis or {}).get("qualities") or default_quality_options())
+        default_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
+        mode = str((analysis or {}).get("mode") or "ytdlp")
+        fsize = int((analysis or {}).get("filesize") or 0)
+        direct_info = None
+        if analysis and mode == "direct":
+            direct_info = {
+                "ok": True,
+                "url": str(analysis.get("url") or url),
+                "filename": str(analysis.get("direct_filename") or initial_title),
+                "total_bytes": fsize,
+                "supports_range": bool(analysis.get("supports_range")),
+                "content_type": "",
+            }
+
+        def _on_start_payload(payload: dict[str, Any]) -> None:
+            did = self.downloader.start_download(
+                url=payload["url"],
+                quality=payload["quality"],
+                dest_dir=payload["dest_dir"],
+                title=payload["title"],
+                mode=payload["mode"],
+                direct_info=payload.get("direct_info"),
+                custom_filename=payload.get("custom_filename", ""),
+                category=payload.get("category", "Autres"),
+                description=payload.get("description", ""),
+            )
+            self._open_progress_dialog(did, payload["url"], payload.get("custom_filename") or payload["title"])
+
+        def _on_queue_payload(payload: dict[str, Any]) -> None:
+            self.downloader.queue_download(
+                url=payload["url"],
+                quality=payload["quality"],
+                dest_dir=payload["dest_dir"],
+                title=payload["title"],
+                mode=payload["mode"],
+                direct_info=payload.get("direct_info"),
+                custom_filename=payload.get("custom_filename", ""),
+                category=payload.get("category", "Autres"),
+                description=payload.get("description", ""),
+            )
+
+        dlg = DownloadInfoDialog(
+            master=self,
+            url=url,
+            default_dir=default_dir,
+            qualities=qualities,
+            categories=list(self.config_data.get("download_categories") or DEFAULT_CATEGORIES),
+            category_paths=dict(self.config_data.get("category_paths") or {}),
+            initial_title=str((analysis or {}).get("title") or initial_title),
+            initial_filesize=fsize,
+            initial_mode=mode,
+            initial_direct_info=direct_info,
+            on_start=_on_start_payload,
+            on_queue=_on_queue_payload,
+            on_add_category=self._dl_add_category,
+            on_remember_category_path=self._dl_remember_category_path,
+        )
+        self._active_info_dialogs[url] = dlg
+        if analysis:
+            dlg.apply_analysis(analysis)
+        else:
+            dlg.set_analyzing(True)
+            ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
+            ck_file = str(self.config_data.get("yt_cookies_file") or "")
+
+            def _bg_analyze() -> None:
+                res = analyze_url(url, cookies_mode=ck_mode, cookies_file=ck_file)
+                self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
+
+            threading.Thread(target=_bg_analyze, name="NetDropAnalyzePopup", daemon=True).start()
+        return dlg
+
+    def _open_progress_dialog(self, download_id: str, url: str = "", filename: str = "") -> DownloadProgressDialog:
+        existing = self.progress_dialogs.get(download_id)
+        if existing is not None and existing.winfo_exists():
+            try:
+                existing.lift()
+                existing.focus_force()
+            except Exception:
+                pass
+            return existing
+
+        last_ev = self._dl_last_events.get(download_id) or {}
+        eff_url = url or str(last_ev.get("url") or "")
+        eff_name = filename or str(last_ev.get("title") or "Téléchargement")
+        peers = [p for p in self.config_data.get("peers", []) if isinstance(p, dict) and p.get("id")]
+        dlg = DownloadProgressDialog(
+            master=self,
+            download_id=download_id,
+            url=eff_url,
+            filename=eff_name,
+            peers=peers,
+            on_pause=self._dl_pause,
+            on_resume=self._dl_resume,
+            on_cancel=self._dl_cancel,
+            on_rate_limit=self._dl_rate_limit,
+            on_open_file=open_file_default,
+            on_open_folder=open_in_explorer,
+            on_close=self._on_progress_dialog_closed,
+        )
+        self.progress_dialogs[download_id] = dlg
+        if last_ev:
+            dlg.update_state(last_ev)
+        return dlg
+
+    def _on_progress_dialog_closed(self, download_id: str) -> None:
+        dlg = self.progress_dialogs.get(download_id)
+        if dlg is not None:
+            try:
+                self._dl_completion_opts[download_id] = dlg.get_completion_options()
+            except Exception:
+                pass
+        self.progress_dialogs.pop(download_id, None)
+
+    def _dl_pause(self, download_id: str) -> None:
+        self.downloader.pause_download(download_id)
+
+    def _dl_resume(self, download_id: str) -> None:
+        self.downloader.resume_download(download_id)
+
+    def _dl_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
+        self.downloader.set_rate_limit(download_id, bytes_per_sec)
+
     def _dl_start_clicked(self) -> None:
         url = self.entry_dl_url.get().strip()
         if not url:
@@ -2747,10 +3057,13 @@ class NetDropApp(_BaseWindow):
             messagebox.showwarning("Destination requise", "Choisissez un dossier de destination.")
             return
 
+        analysis = self._dl_analysis if (self._dl_analysis and self._dl_analysis.get("url") == url) else None
+        if self.config_data.get("show_download_popups", True):
+            self._open_download_info_dialog(url=url, initial_title=str((analysis or {}).get("title") or ""), analysis=analysis)
+            return
+
         chosen_label = self.var_dl_quality.get()
         quality = self._dl_quality_map.get(chosen_label) or default_quality_options()[0]
-
-        analysis = self._dl_analysis if (self._dl_analysis and self._dl_analysis.get("url") == url) else None
         mode = str(analysis.get("mode") if analysis else "ytdlp")
         title = str(analysis.get("title") if analysis else url)
         direct_info = None
@@ -2764,7 +3077,7 @@ class NetDropApp(_BaseWindow):
                 "content_type": "",
             }
 
-        self.downloader.start_download(
+        did = self.downloader.start_download(
             url=url,
             quality=quality,
             dest_dir=dest_dir,
@@ -2772,6 +3085,8 @@ class NetDropApp(_BaseWindow):
             mode=mode,
             direct_info=direct_info,
         )
+        if self.config_data.get("show_download_popups", True):
+            self._open_progress_dialog(did, url, title)
 
     def _dl_cancel(self, download_id: str) -> None:
         self.downloader.cancel_download(download_id)
@@ -4453,13 +4768,21 @@ class NetDropApp(_BaseWindow):
             return
 
         if etype == "url_analysis_result":
-            self._handle_url_analysis_result(event.get("result") or {})
+            res = event.get("result") or {}
+            req_url = str(event.get("url") or res.get("url") or "")
+            self._handle_url_analysis_result(res)
+            info_dlg = self._active_info_dialogs.get(req_url)
+            if info_dlg is not None and info_dlg.winfo_exists():
+                info_dlg.apply_analysis(res)
+            elif info_dlg is not None:
+                self._active_info_dialogs.pop(req_url, None)
             return
 
         if etype == "download_progress":
             did = str(event.get("download_id") or "")
             if not did:
                 return
+            self._dl_last_events[did] = dict(event)
             card = self.download_cards.get(did)
             if card is None:
                 self.lbl_no_downloads.grid_forget()
@@ -4473,6 +4796,9 @@ class NetDropApp(_BaseWindow):
                     on_dismiss=self._dl_dismiss_card,
                     on_send_pc=self._dl_send_to_pc,
                     on_send_phone=self._dl_send_to_phone,
+                    on_pause=self._dl_pause,
+                    on_resume=self._dl_resume,
+                    on_open_details=lambda d_id: self._open_progress_dialog(d_id),
                 )
                 first_card = next(iter(self.download_cards.values()), None)
                 if first_card is not None and first_card.winfo_manager() == "pack":
@@ -4481,6 +4807,9 @@ class NetDropApp(_BaseWindow):
                     card.pack(fill="x", padx=2, pady=4)
                 self.download_cards[did] = card
             card.update_state(event)
+            pdlg = self.progress_dialogs.get(did)
+            if pdlg is not None and pdlg.winfo_exists():
+                pdlg.update_state(event)
             return
 
         if etype == "download_completed":
@@ -4488,8 +4817,27 @@ class NetDropApp(_BaseWindow):
             saved_path = str(event.get("saved_path") or "")
             t_name = str(event.get("title") or "Fichier")
             sz = format_bytes(int(event.get("total_bytes") or 0))
-            if self.config_data.get("notifications_enabled", True):
+            pdlg = self.progress_dialogs.get(did)
+            comp_opts = self._dl_completion_opts.pop(did, None) or {}
+            if pdlg is not None and pdlg.winfo_exists():
+                try:
+                    comp_opts = pdlg.get_completion_options()
+                except Exception:
+                    pass
+            should_notify = comp_opts.get("notify", self.config_data.get("notifications_enabled", True))
+            if should_notify:
                 self._notify(title="NetDrop — Téléchargement terminé", message=f"{t_name} ({sz}) est prêt.")
+            if saved_path and Path(saved_path).is_file():
+                if comp_opts.get("open_file"):
+                    open_file_default(saved_path)
+                if comp_opts.get("open_folder"):
+                    open_in_explorer(saved_path)
+                if comp_opts.get("send_to_peer") and comp_opts.get("target_peer_id"):
+                    tp_id = str(comp_opts["target_peer_id"])
+                    try:
+                        self.engine.send_paths([saved_path], [tp_id])
+                    except Exception as exc:
+                        logger.warning("Envoi auto après téléchargement échoué: %s", exc)
             sendback = self._remote_dl_sendback.pop(did, None)
             if sendback and saved_path and Path(saved_path).is_file():
                 pid = sendback["peer_id"]
@@ -4515,7 +4863,10 @@ class NetDropApp(_BaseWindow):
             self.entry_dl_url.insert(0, url)
             if title:
                 self.lbl_dl_title.configure(text=title, text_color=TEXT_PRIMARY)
-            self._dl_analyze_clicked()
+            if self.config_data.get("show_download_popups", True):
+                self._open_download_info_dialog(url=url, initial_title=title, analysis=None)
+            else:
+                self._dl_analyze_clicked()
             return
 
         if etype == "remote_dl_request":
