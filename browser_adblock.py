@@ -146,7 +146,7 @@ def get_browser_data_path() -> Path:
 
 
 class AdBlocker:
-    """Filtre réseau & anti-pop-up configurable (ON/OFF + liste blanche par domaine)."""
+    """Filtre réseau & anti-pop-up alimenté par les vraies listes communautaires (cache 7 jours)."""
 
     def __init__(self, enabled: bool = True, whitelist: Optional[list[str]] = None) -> None:
         self._lock = threading.Lock()
@@ -156,6 +156,39 @@ class AdBlocker:
             for h in (whitelist or [])
             if str(h).strip()
         }
+        self._blocked_domains: set[str] = {_extract_host(f"https://{d}") or d.lower() for d in ADBLOCK_DOMAINS}
+        self._exception_domains: set[str] = set()
+        self._path_tokens: tuple[str, ...] = ()
+        self._cosmetic_selectors: tuple[str, ...] = ()
+        self.snapshot_version: str = "baseline"
+        self.domain_count: int = len(self._blocked_domains)
+        self.reload_filter_lists(trigger_refresh=True)
+
+    def reload_filter_lists(self, trigger_refresh: bool = False) -> None:
+        try:
+            import filter_lists
+            snap = filter_lists.load_filter_snapshot()
+            merged_domains = {_extract_host(f"https://{d}") or d.lower() for d in ADBLOCK_DOMAINS}
+            for d in snap.get("domains") or []:
+                norm = str(d).strip().lower().strip(".")
+                if norm:
+                    merged_domains.add(norm)
+            exc_domains = {str(d).strip().lower().strip(".") for d in (snap.get("exceptions") or []) if str(d).strip()}
+            merged_domains -= exc_domains
+            path_tokens = tuple(str(t).strip().lower() for t in (snap.get("path_tokens") or []) if str(t).strip())
+            cosmetics = tuple(str(s).strip() for s in (snap.get("cosmetic_selectors") or []) if str(s).strip())
+            with self._lock:
+                self._blocked_domains = merged_domains
+                self._exception_domains = exc_domains
+                self._path_tokens = path_tokens
+                self._cosmetic_selectors = cosmetics
+                self.snapshot_version = str(snap.get("version") or "baseline")
+                self.domain_count = len(merged_domains)
+            if trigger_refresh:
+                filter_lists.refresh_filter_snapshot_async(on_done=lambda res: self.reload_filter_lists(trigger_refresh=False) if res.get("updated") else None)
+        except Exception:
+            with self._lock:
+                self.domain_count = len(self._blocked_domains)
 
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -192,7 +225,17 @@ class AdBlocker:
         host = _extract_host(url)
         if not host:
             return False
-        return any(_host_matches_domain(host, d) for d in ADBLOCK_DOMAINS)
+        labels = host.split(".")
+        with self._lock:
+            blocked = self._blocked_domains
+            exceptions = self._exception_domains
+        for i in range(len(labels) - 1):
+            cand = ".".join(labels[i:])
+            if cand in exceptions:
+                return False
+            if cand in blocked:
+                return True
+        return False
 
     def is_ad_url(self, req_url: str, page_url: str = "") -> bool:
         """Retourne True si req_url doit être bloqué par AdBlock."""
@@ -210,6 +253,12 @@ class AdBlocker:
             return False
         if AD_PATH_RE.search(url):
             return True
+        low = url.lower()
+        with self._lock:
+            tokens = self._path_tokens
+        for tok in tokens:
+            if tok in low:
+                return True
         return False
 
     def should_block_popup(self, target_url: str, page_url: str = "") -> bool:
@@ -237,11 +286,32 @@ class AdBlocker:
         low = (url or "").strip().lower()
         return any(low.startswith(s) for s in BLOCKED_EXTERNAL_SCHEMES)
 
+    def get_cosmetic_css(self) -> str:
+        with self._lock:
+            sels = self._cosmetic_selectors
+        if not sels:
+            return ""
+        return ",".join(sels) + "{display:none!important;visibility:hidden!important;pointer-events:none!important;}"
+
     @staticmethod
-    def build_wk_content_rule_list_json() -> str:
-        """Génère les règles WKContentRuleList JSON pour macOS WKWebView."""
+    def build_wk_content_rule_list_json(max_rules: int = 35000) -> str:
+        """Génère les règles WKContentRuleList JSON pour macOS WKWebView (baseline + snapshot officiel)."""
+        domains_ordered: list[str] = list(ADBLOCK_DOMAINS)
+        seen: set[str] = {d.lower() for d in domains_ordered}
+        try:
+            import filter_lists
+            snap = filter_lists.load_filter_snapshot()
+            for d in snap.get("domains") or []:
+                norm = str(d).strip().lower()
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    domains_ordered.append(norm)
+                    if len(domains_ordered) >= max_rules:
+                        break
+        except Exception:
+            pass
         rules: list[dict[str, Any]] = []
-        for dom in ADBLOCK_DOMAINS:
+        for dom in domains_ordered[:max_rules]:
             esc = re.escape(dom)
             rules.append({
                 "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc}(/|$|:)"},

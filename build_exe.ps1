@@ -39,6 +39,8 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     --collect-submodules pythonnet `
     --hidden-import browser_view `
     --hidden-import browser_adblock `
+    --hidden-import ubol_manager `
+    --hidden-import filter_lists `
     --hidden-import ui_icons `
     --hidden-import websockets.asyncio.server `
     --hidden-import websockets.asyncio.client `

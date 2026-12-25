@@ -1060,7 +1060,25 @@ def run_browser_worker(argv: list[str]) -> int:
         "last_cookie_export": 0.0,
         "anchor_window": None,
         "quitting": False,
+        "ubol_dir": "",
+        "ubol_ext": None,
+        "ubol_id": "",
+        "ubol_name": "",
+        "ubol_enabled": False,
     }
+
+    # Préparer uBlock Origin Lite sur Windows (téléchargement unique dans %APPDATA%\NetDrop\extensions\ubol\)
+    if sys.platform == "win32" and not is_private:
+        try:
+            import ubol_manager
+            ubol_res = ubol_manager.ensure_ubol_installed(force_update=False, timeout=15)
+            if ubol_res.get("ok") and ubol_res.get("path"):
+                state["ubol_dir"] = str(ubol_res["path"])
+                logger.info("uBlock Origin Lite prête : %s (v%s, cached=%s)", state["ubol_dir"], ubol_res.get("version"), ubol_res.get("cached"))
+            else:
+                logger.warning("uBlock Origin Lite indisponible, repli sur listes communautaires : %s", ubol_res.get("error"))
+        except Exception as exc:
+            logger.warning("Initialisation uBOL échouée (repli listes intégrées) : %s", exc)
 
     def _get_tab_by_uid(uid: str) -> Optional[dict[str, Any]]:
         with tabs_lock:
@@ -1101,9 +1119,239 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception as move_exc:
                     logger.debug("Patch BrowserForm.move ignoré : %s", move_exc)
 
+            _orig_ec_init = ec.EdgeChrome.__init__
             _orig_on_new_window = ec.EdgeChrome.on_new_window_request
             _orig_on_req = ec.EdgeChrome.on_web_resource_request
             _orig_on_ready = ec.EdgeChrome.on_webview_ready
+
+            def _patched_ec_init(self_ec: Any, form: Any, window: Any, cache_dir: str) -> None:
+                # Si uBlock Origin Lite est disponible, initialiser directement WebView2 avec
+                # AreBrowserExtensionsEnabled = True AVANT tout appel à EnsureCoreWebView2Async(None)
+                # (sinon WebView2 verrouille le user_data_folder en mode sans extensions -> 0x8007139F).
+                if state["ubol_dir"] and not is_private:
+                    try:
+                        from threading import Semaphore
+                        import System.Windows.Forms as WinForms  # type: ignore
+                        from System import Action  # type: ignore
+                        from System.Drawing import Color as DrawColor  # type: ignore
+                        from System.Threading.Tasks import Task, TaskScheduler  # type: ignore
+                        from Microsoft.Web.WebView2.Core import CoreWebView2Environment, CoreWebView2EnvironmentOptions  # type: ignore
+                        from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
+
+                        self_ec.pywebview_window = window
+                        self_ec.user_data_folder = cache_dir
+                        self_ec.form = form
+                        self_ec.js_results = {}
+                        self_ec.js_result_semaphore = Semaphore(0)
+                        self_ec.syncContextTaskScheduler = TaskScheduler.FromCurrentSynchronizationContext()
+                        self_ec.url = None
+                        self_ec.ishtml = False
+                        self_ec.html = ""
+
+                        new_wv = WebView2()
+                        new_wv.Dock = WinForms.DockStyle.Fill
+                        new_wv.DefaultBackgroundColor = DrawColor.FromArgb(
+                            255,
+                            int(window.background_color.lstrip("#")[0:2], 16),
+                            int(window.background_color.lstrip("#")[2:4], 16),
+                            int(window.background_color.lstrip("#")[4:6], 16),
+                        )
+                        form.Controls.Add(new_wv)
+                        new_wv.BringToFront()
+                        new_wv.CoreWebView2InitializationCompleted += self_ec.on_webview_ready
+                        new_wv.NavigationStarting += self_ec.on_navigation_start
+                        new_wv.NavigationCompleted += self_ec.on_navigation_completed
+                        new_wv.WebMessageReceived += self_ec.on_script_notify
+                        self_ec.webview = new_wv
+
+                        cached_env = state.get("shared_wv2_env")
+                        if cached_env is not None:
+                            new_wv.EnsureCoreWebView2Async(cached_env)
+                            return
+
+                        env_opts = CoreWebView2EnvironmentOptions()
+                        env_opts.AreBrowserExtensionsEnabled = True
+                        env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll"
+
+                        env_task = CoreWebView2Environment.CreateAsync(None, cache_dir, env_opts)
+
+                        def _on_env_ready(t_env: Any) -> None:
+                            try:
+                                if not t_env.IsFaulted and t_env.Result is not None:
+                                    state["shared_wv2_env"] = t_env.Result
+                                    new_wv.EnsureCoreWebView2Async(t_env.Result)
+                                else:
+                                    logger.warning("CoreWebView2Environment.CreateAsync faulted: %s", t_env.Exception)
+                                    new_wv.EnsureCoreWebView2Async(None)
+                            except Exception as exc_e:
+                                logger.warning("EnsureCoreWebView2Async(env) erreur : %s", exc_e)
+                                try:
+                                    new_wv.EnsureCoreWebView2Async(None)
+                                except Exception:
+                                    pass
+
+                        env_task.ContinueWith(Action[Task[CoreWebView2Environment]](_on_env_ready), self_ec.syncContextTaskScheduler)
+                        return
+                    except Exception as exc_init:
+                        logger.warning("Activation AreBrowserExtensionsEnabled ignorée : %s", exc_init)
+                _orig_ec_init(self_ec, form, window, cache_dir)
+
+            def _toggle_ubol_extension(enabled_flag: bool) -> None:
+                ext = state.get("ubol_ext")
+                if ext is None:
+                    return
+                # Exécuter EnableAsync sur le thread STA WinForms d'un onglet actif
+                target_form = state.get("ubol_form")
+                if target_form is None:
+                    with tabs_lock:
+                        for t_item in tabs.values():
+                            if t_item.get("form") is not None:
+                                target_form = t_item["form"]
+                                break
+                sched = state.get("ubol_scheduler")
+
+                def _do_toggle() -> None:
+                    try:
+                        from System import Action  # type: ignore
+                        from System.Threading.Tasks import Task  # type: ignore
+
+                        t_en = ext.EnableAsync(bool(enabled_flag))
+
+                        def _after(_t: Any) -> None:
+                            try:
+                                cur_en = bool(ext.IsEnabled)
+                                state["ubol_enabled"] = cur_en
+                                logger.info("uBlock Origin Lite EnableAsync(%s) -> IsEnabled=%s", enabled_flag, cur_en)
+                                _emit_ipc({
+                                    "event": "ubol_status",
+                                    "loaded": True,
+                                    "id": str(ext.Id),
+                                    "name": str(ext.Name),
+                                    "enabled": cur_en,
+                                    "mode": "ubol_native",
+                                })
+                            except Exception as exc_af:
+                                logger.warning("uBOL _after erreur : %s", exc_af)
+
+                        if sched is not None:
+                            t_en.ContinueWith(Action[Task](_after), sched)
+                        else:
+                            t_en.ContinueWith(Action[Task](_after))
+                    except Exception as exc_tg:
+                        logger.warning("EnableAsync erreur : %s", exc_tg)
+
+                if target_form is not None:
+                    try:
+                        from System import Action  # type: ignore
+                        target_form.BeginInvoke(Action(_do_toggle))
+                        return
+                    except Exception:
+                        pass
+                _do_toggle()
+
+            def _ensure_ubol_loaded(cwv: Any, self_ec: Any) -> None:
+                if state.get("ubol_ext") is not None:
+                    return
+                ubol_dir = str(state.get("ubol_dir") or "")
+                if not ubol_dir or is_private:
+                    _emit_ipc({
+                        "event": "ubol_status",
+                        "loaded": False,
+                        "enabled": adblocker.is_enabled(),
+                        "mode": "filter_lists",
+                        "domains": adblocker.domain_count,
+                    })
+                    return
+                try:
+                    profile = getattr(cwv, "Profile", None)
+                    if profile is None or not hasattr(profile, "AddBrowserExtensionAsync"):
+                        _emit_ipc({
+                            "event": "ubol_status",
+                            "loaded": False,
+                            "enabled": adblocker.is_enabled(),
+                            "mode": "filter_lists",
+                            "domains": adblocker.domain_count,
+                        })
+                        return
+                    from System import Action  # type: ignore
+                    from System.Threading.Tasks import Task  # type: ignore
+                    from System.Collections.Generic import IReadOnlyList  # type: ignore
+                    from Microsoft.Web.WebView2.Core import CoreWebView2BrowserExtension  # type: ignore
+
+                    def _register_ext(ext: Any) -> None:
+                        state["ubol_ext"] = ext
+                        state["ubol_id"] = str(ext.Id)
+                        state["ubol_name"] = str(ext.Name)
+                        state["ubol_form"] = self_ec.form
+                        state["ubol_scheduler"] = self_ec.syncContextTaskScheduler
+                        cur_en = bool(ext.IsEnabled)
+                        state["ubol_enabled"] = cur_en
+                        logger.info("uBlock Origin Lite chargé : id=%s name=%s IsEnabled=%s", ext.Id, ext.Name, cur_en)
+                        want_en = adblocker.is_enabled()
+                        if cur_en != want_en:
+                            _toggle_ubol_extension(want_en)
+                        else:
+                            _emit_ipc({
+                                "event": "ubol_status",
+                                "loaded": True,
+                                "id": str(ext.Id),
+                                "name": str(ext.Name),
+                                "enabled": cur_en,
+                                "mode": "ubol_native",
+                            })
+
+                    def _on_get_exts(t_list: Any) -> None:
+                        try:
+                            if not t_list.IsFaulted and t_list.Result is not None:
+                                for existing in t_list.Result:
+                                    nm = str(getattr(existing, "Name", "") or "")
+                                    if "ublock" in nm.lower() or "ubo" in nm.lower():
+                                        _register_ext(existing)
+                                        return
+                        except Exception:
+                            pass
+                        try:
+                            t_add = profile.AddBrowserExtensionAsync(ubol_dir)
+
+                            def _on_added(t_res: Any) -> None:
+                                try:
+                                    if not t_res.IsFaulted and t_res.Result is not None:
+                                        _register_ext(t_res.Result)
+                                        return
+                                    err_msg = str(t_res.Exception) if t_res.Exception is not None else "inconnue"
+                                    logger.warning("AddBrowserExtensionAsync échoué : %s", err_msg)
+                                except Exception as exc_add:
+                                    logger.warning("AddBrowserExtensionAsync callback erreur : %s", exc_add)
+                                _emit_ipc({
+                                    "event": "ubol_status",
+                                    "loaded": False,
+                                    "enabled": adblocker.is_enabled(),
+                                    "mode": "filter_lists",
+                                    "domains": adblocker.domain_count,
+                                })
+
+                            t_add.ContinueWith(Action[Task[CoreWebView2BrowserExtension]](_on_added), self_ec.syncContextTaskScheduler)
+                        except Exception as exc_a:
+                            logger.warning("AddBrowserExtensionAsync erreur : %s", exc_a)
+                            _emit_ipc({
+                                "event": "ubol_status",
+                                "loaded": False,
+                                "enabled": adblocker.is_enabled(),
+                                "mode": "filter_lists",
+                                "domains": adblocker.domain_count,
+                            })
+
+                    t_get = profile.GetBrowserExtensionsAsync()
+                    t_get.ContinueWith(Action[Task[IReadOnlyList[CoreWebView2BrowserExtension]]](_on_get_exts), self_ec.syncContextTaskScheduler)
+                except Exception as exc_ext:
+                    logger.warning("Chargement uBOL WebView2 impossible : %s", exc_ext)
+                    _emit_ipc({
+                        "event": "ubol_status",
+                        "loaded": False,
+                        "enabled": adblocker.is_enabled(),
+                        "mode": "filter_lists",
+                        "domains": adblocker.domain_count,
+                    })
 
             def _patched_new_window(self_ec: Any, sender: Any, args: Any) -> None:
                 args.set_Handled(True)
@@ -1159,6 +1407,7 @@ def run_browser_worker(argv: list[str]) -> int:
                 if tab is not None:
                     tab["cwv"] = cwv
                     tab["wv_ctrl"] = sender
+                _ensure_ubol_loaded(cwv, self_ec)
                 try:
                     shield_js = (
                         f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
@@ -1293,13 +1542,14 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception as exc:
                     logger.debug("WebView2 extra events: %s", exc)
 
+            ec.EdgeChrome.__init__ = _patched_ec_init
             ec.EdgeChrome.on_new_window_request = _patched_new_window
             ec.EdgeChrome.on_web_resource_request = _patched_web_resource_request
             ec.EdgeChrome.on_webview_ready = _patched_on_webview_ready
         except Exception as exc:
             logger.warning("Patch EdgeChrome échoué : %s", exc)
 
-    # Patch macOS WKWebView (createWebViewWithConfiguration + WKContentRuleList)
+    # Patch macOS WKWebView (createWebViewWithConfiguration + WKContentRuleList officiel + WKWebExtension 15.4+)
     if sys.platform == "darwin":
         try:
             from webview.platforms import cocoa as mac_cocoa
@@ -1320,6 +1570,41 @@ def run_browser_worker(argv: list[str]) -> int:
                 return orig_cwv(self_wk, wv, cfg, action, feats)
 
             mac_cocoa.BrowserView.WebKitHost.webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_ = _mac_new_window
+
+            # Compiler et mettre en cache le WKContentRuleList officiel (EasyList/EasyPrivacy/Liste FR/uBlock)
+            try:
+                import WebKit  # type: ignore
+                state["mac_wk_web_ext_available"] = bool(hasattr(WebKit, "WKWebExtension"))
+                rule_id = f"netdrop-ubol-{adblocker.snapshot_version}"
+                rule_json = AdBlocker.build_wk_content_rule_list_json()
+                store_wk = WebKit.WKContentRuleListStore.defaultStore()
+
+                def _on_rules_compiled(rule_list: Any, err: Any) -> None:
+                    if rule_list is not None and err is None:
+                        state["mac_content_rule_list"] = rule_list
+                        _emit_ipc({
+                            "event": "ubol_status",
+                            "loaded": True,
+                            "enabled": adblocker.is_enabled(),
+                            "mode": "wk_content_rule_list",
+                            "version": adblocker.snapshot_version,
+                            "domains": adblocker.domain_count,
+                            "wk_web_extension_available": state["mac_wk_web_ext_available"],
+                        })
+                    else:
+                        _emit_ipc({
+                            "event": "ubol_status",
+                            "loaded": False,
+                            "enabled": adblocker.is_enabled(),
+                            "mode": "filter_lists",
+                            "domains": adblocker.domain_count,
+                        })
+
+                store_wk.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler_(
+                    rule_id, rule_json, _on_rules_compiled
+                )
+            except Exception as wk_exc:
+                logger.debug("WKContentRuleList compilation ignorée : %s", wk_exc)
         except Exception as exc:
             logger.debug("Patch macOS WKWebView ignoré : %s", exc)
 
@@ -1631,6 +1916,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     adblocker.set_enabled(en)
                     if "whitelist" in cmd and isinstance(cmd["whitelist"], list):
                         adblocker.whitelist = {str(x).lower().removeprefix("www.") for x in cmd["whitelist"]}
+                    if sys.platform == "win32" and state.get("ubol_ext") is not None:
+                        _toggle_ubol_extension(en)
                     with tabs_lock:
                         snap = list(tabs.values())
                     for t in snap:
@@ -1641,6 +1928,32 @@ def run_browser_worker(argv: list[str]) -> int:
                             )
                         except Exception:
                             pass
+                elif action == "open_ubol_settings":
+                    ext_id = str(state.get("ubol_id") or "")
+                    if ext_id:
+                        import ubol_manager
+                        settings_url = ubol_manager.get_ubol_settings_url(ext_id)
+                        _emit_ipc({"event": "open_new_tab", "tab_id": state["active_tab_id"], "url": settings_url})
+                elif action == "update_ubol_and_filters":
+                    def _bg_update() -> None:
+                        try:
+                            import filter_lists
+                            f_res = filter_lists.refresh_filter_snapshot(force=True)
+                            adblocker.reload_filter_lists(trigger_refresh=False)
+                        except Exception:
+                            f_res = {"ok": False}
+                        u_res: dict[str, Any] = {"ok": False}
+                        if sys.platform == "win32":
+                            try:
+                                import ubol_manager
+                                u_res = ubol_manager.ensure_ubol_installed(force_update=True, timeout=20)
+                                if u_res.get("ok") and u_res.get("path"):
+                                    state["ubol_dir"] = str(u_res["path"])
+                            except Exception:
+                                pass
+                        _emit_ipc({"event": "ubol_updated", "filters": f_res, "ubol": u_res})
+
+                    threading.Thread(target=_bg_update, daemon=True).start()
                 elif action == "set_mute" and tab:
                     muted = bool(cmd.get("muted", False))
                     tab["muted"] = muted
@@ -1810,6 +2123,10 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._pulse_phase = False
         self._suggest_win: Optional[ctk.CTkToplevel] = None
         self._active_dl_count = 0
+        self._ubol_loaded = False
+        self._ubol_id = ""
+        self._ubol_enabled = bool(self.adblocker.is_enabled())
+        self._adblock_mode = "filter_lists"
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
@@ -2170,13 +2487,26 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         url = str(t.get("url") or "") if t else ""
         menu = Menu(self, tearoff=0)
         en = self.adblocker.is_enabled()
-        menu.add_command(label="Désactiver AdBlock" if en else "Activer AdBlock", command=self._toggle_adblock)
+        mode_lbl = "uBlock Origin Lite (actif)" if self._ubol_loaded else f"Filtres officiels ({self.adblocker.domain_count} domaines)"
+        menu.add_command(label=mode_lbl, state="disabled")
+        menu.add_separator()
+        menu.add_command(label="Désactiver le bouclier" if en else "Activer le bouclier", command=self._toggle_adblock)
         if url.startswith(("http://", "https://")):
             wl = self.adblocker.is_whitelisted(url)
             menu.add_command(
                 label="Retirer ce site de la liste blanche" if wl else "Autoriser les pubs sur ce site",
                 command=lambda: self._toggle_whitelist(url),
             )
+        if self._ubol_loaded and self._ubol_id:
+            menu.add_separator()
+            menu.add_command(
+                label="Réglages uBlock Origin Lite (Optimal / Complet)",
+                command=lambda: self._send_to_proc(self._proc, {"cmd": "open_ubol_settings"}),
+            )
+        menu.add_command(
+            label="Mettre à jour uBlock Origin Lite & filtres",
+            command=lambda: self._send_to_proc(self._proc, {"cmd": "update_ubol_and_filters"}),
+        )
         menu.tk_popup(event.x_root, event.y_root)
 
     def _toggle_whitelist(self, url: str) -> None:
@@ -2508,6 +2838,12 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             tab["blocked"] = int(msg.get("count") or 0)
             if tid == self._active_tab_id:
                 self._refresh_adblock_ui()
+        elif ev == "ubol_status":
+            self._ubol_loaded = bool(msg.get("loaded"))
+            self._ubol_id = str(msg.get("id") or "")
+            self._ubol_enabled = bool(msg.get("enabled"))
+            self._adblock_mode = str(msg.get("mode") or "filter_lists")
+            self._refresh_adblock_ui()
         elif ev == "open_new_tab":
             target = str(msg.get("url") or "").strip()
             if target:

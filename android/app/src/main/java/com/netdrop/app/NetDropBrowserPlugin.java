@@ -226,6 +226,13 @@ public class NetDropBrowserPlugin extends Plugin {
     private volatile String defaultUserAgent = "";
     private volatile boolean adblockEnabled = true;
     private final Set<String> adblockWhitelist = Collections.synchronizedSet(new HashSet<>());
+    private NetDropFilterEngine filterEngine;
+
+    @Override
+    public void load() {
+        super.load();
+        filterEngine = NetDropFilterEngine.getInstance(getContext());
+    }
 
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -322,6 +329,9 @@ public class NetDropBrowserPlugin extends Plugin {
             return false;
         }
         if (isAdDomain(reqUrl)) {
+            return true;
+        }
+        if (filterEngine != null && filterEngine.shouldBlock(reqUrl, pageUrl)) {
             return true;
         }
         if (LEGIT_VIDEO_RE.matcher(reqUrl).find()) {
@@ -915,6 +925,16 @@ public class NetDropBrowserPlugin extends Plugin {
                 }
                 boolean adOn = adblockEnabled && !isWhitelisted(tab.url);
                 view.evaluateJavascript("window.__ndAdblock=" + adOn + ";" + INJECT_JS, null);
+                if (adOn && filterEngine != null) {
+                    String extraCss = filterEngine.getCosmeticCss();
+                    if (!TextUtils.isEmpty(extraCss)) {
+                        String jsCss = "(function(){var id='nd-ubol-cosmetic',el=document.getElementById(id);if(el)return;"
+                            + "el=document.createElement('style');el.id=id;el.textContent="
+                            + JSONObject.quote(extraCss)
+                            + ";(document.head||document.documentElement).appendChild(el);})();";
+                        view.evaluateJavascript(jsCss, null);
+                    }
+                }
                 if (tab == activeTab) {
                     syncToolbarToActiveTab();
                 }
