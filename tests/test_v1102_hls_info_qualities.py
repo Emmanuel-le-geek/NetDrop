@@ -32,7 +32,7 @@ import video_downloader as vd
 def test_extension_prefers_master_and_forwards_pair() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.10.3"
+    assert manifest["version"] == "1.10.4"
 
     for fname in ("background.js", "content.js", "popup.js"):
         proc = subprocess.run(["node", "--check", str(ext_dir / fname)], capture_output=True, text=True)
@@ -230,7 +230,8 @@ def test_22m55_master_and_single_track_dialog() -> None:
             assert res_s["filesize_is_estimate"] is True
             s_labels = [q["label"] for q in res_s["qualities"]]
             assert s_labels == [
-                "720p (HLS multi-connexions)",
+                "720p MP4 (HLS — direct, ~852 Mo)",
+                "480p MP4 (réencodé H.264)",
                 "Audio MP3 (320 kbps)",
             ], s_labels
 

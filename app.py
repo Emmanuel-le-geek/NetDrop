@@ -55,6 +55,7 @@ from p2p_engine import (
     list_local_drives,
 )
 from download_dialogs import (
+    ANALYZING_QUALITY_LABEL,
     DEFAULT_CATEGORIES,
     DownloadInfoDialog,
     DownloadProgressDialog,
@@ -75,7 +76,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.10.3"
+APP_VERSION = "1.10.4"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -3048,6 +3049,8 @@ class NetDropApp(_BaseWindow):
         self._dl_analyzing = True
         self._dl_analysis = None
         self.btn_dl_analyze.configure(state="disabled", text="Analyse...")
+        self.menu_dl_quality.configure(values=[ANALYZING_QUALITY_LABEL], state="disabled")
+        self.var_dl_quality.set(ANALYZING_QUALITY_LABEL)
         self.lbl_dl_title.configure(text="Analyse du lien en cours...", text_color=CYAN)
         self.lbl_dl_info.configure(text="Récupération du titre, de la durée et des qualités...", text_color=TEXT_SECONDARY)
         ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
@@ -3063,6 +3066,11 @@ class NetDropApp(_BaseWindow):
         self._dl_analyzing = False
         self.btn_dl_analyze.configure(state="normal", text="Analyser")
         if not res.get("ok"):
+            fallback_opts = list(self._dl_quality_map.values()) or default_quality_options()
+            fb_labels = [q["label"] for q in fallback_opts]
+            self.menu_dl_quality.configure(values=fb_labels, state="normal")
+            if self.var_dl_quality.get() == ANALYZING_QUALITY_LABEL:
+                self.var_dl_quality.set(fb_labels[0])
             err = str(res.get("error") or "Impossible d'analyser ce lien.")
             self.lbl_dl_title.configure(text="Échec de l'analyse", text_color=RED)
             self.lbl_dl_info.configure(text=err, text_color=ORANGE)
@@ -3089,7 +3097,7 @@ class NetDropApp(_BaseWindow):
         qualities = list(res.get("qualities") or default_quality_options())
         self._dl_quality_map = {q["label"]: q for q in qualities}
         labels = [q["label"] for q in qualities]
-        self.menu_dl_quality.configure(values=labels)
+        self.menu_dl_quality.configure(values=labels, state="normal")
         self.var_dl_quality.set(labels[0])
 
     def _open_download_info_dialog(
@@ -3161,12 +3169,12 @@ class NetDropApp(_BaseWindow):
             on_queue=_on_queue_payload,
             on_add_category=self._dl_add_category,
             on_remember_category_path=self._dl_remember_category_path,
+            analyzing=(analysis is None),
         )
         self._active_info_dialogs[url] = dlg
         if analysis:
             dlg.apply_analysis(analysis)
         else:
-            dlg.set_analyzing(True)
             ck_mode = str(self.config_data.get("yt_cookies_mode") or "none")
             ck_file = str(self.config_data.get("yt_cookies_file") or "")
 

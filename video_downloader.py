@@ -558,6 +558,18 @@ def _probe_hls_size_and_resolution(
     return max(0, est_bytes), max(0, detected_height)
 
 
+def _format_compact_size_fr(num_bytes: int) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n < 1024**2:
+        return f"{n / 1024:.0f} Ko"
+    mb = n / (1024**2)
+    if n < 1024**3:
+        if mb >= 100:
+            return f"{mb:.0f} Mo"
+        return f"{mb:.1f} Mo".replace(".", ",")
+    return f"{n / (1024**3):.2f} Go".replace(".", ",")
+
+
 def _build_hls_qualities(
     variants: list[dict[str, Any]],
     total_duration: float = 0.0,
@@ -565,6 +577,7 @@ def _build_hls_qualities(
     detected_height: int = 0,
 ) -> list[dict[str, Any]]:
     options: list[dict[str, Any]] = []
+    sorted_variants: list[dict[str, Any]] = []
     if variants:
         # Dédupliquer par hauteur (garder le plus haut bitrate par résolution), tri décroissant
         best_by_key: dict[tuple[int, int], dict[str, Any]] = {}
@@ -580,6 +593,8 @@ def _build_hls_qualities(
             key=lambda x: (int(x.get("height") or 0), int(x.get("avg_bandwidth") or x.get("bandwidth") or 0)),
             reverse=True,
         )
+
+    if len(sorted_variants) >= 2:
         for idx, v in enumerate(sorted_variants):
             h = int(v.get("height") or 0)
             eff_bw = int(v.get("avg_bandwidth") or v.get("bandwidth") or 0)
@@ -600,13 +615,25 @@ def _build_hls_qualities(
                 "variant_url": str(v.get("url") or ""),
                 "estimated_size": v_est,
                 "is_estimated": v_est > 0,
+                "is_reencode": False,
+                "reencode_height": None,
             })
     else:
-        if detected_height > 0:
-            label = f"{detected_height}p (HLS multi-connexions)"
-            qid = f"{detected_height}p"
+        v0 = sorted_variants[0] if sorted_variants else None
+        native_height = int(v0.get("height") or 0) if v0 else int(detected_height or 0)
+        native_var_url = str(v0.get("url") or "") if v0 else ""
+        eff_bw = int(v0.get("avg_bandwidth") or v0.get("bandwidth") or 0) if v0 else 0
+        if eff_bw > 0 and total_duration > 0.0:
+            native_est = int(round((eff_bw / 8.0) * total_duration))
         else:
-            label = "Meilleure qualité (HLS multi-connexions)"
+            native_est = int(fallback_est_bytes or 0)
+
+        size_suffix = f", ~{_format_compact_size_fr(native_est)}" if native_est > 0 else ""
+        if native_height > 0:
+            label = f"{native_height}p MP4 (HLS — direct{size_suffix})"
+            qid = f"{native_height}p"
+        else:
+            label = f"Meilleure qualité MP4 (HLS — direct{size_suffix})"
             qid = "best"
         options.append({
             "id": qid,
@@ -614,9 +641,42 @@ def _build_hls_qualities(
             "format_spec": "best",
             "is_audio": False,
             "ext": "mp4",
-            "estimated_size": int(fallback_est_bytes or 0),
-            "is_estimated": int(fallback_est_bytes or 0) > 0,
+            "variant_url": native_var_url,
+            "estimated_size": native_est,
+            "is_estimated": native_est > 0,
+            "is_reencode": False,
+            "reencode_height": None,
         })
+
+        # Proposer le réencodage H.264 vers les résolutions inférieures (720p / 480p)
+        reenc_specs = (
+            (720, 2_200_000, 0.55, 0.50),
+            (480, 1_000_000, 0.28, 0.25),
+        )
+        for target_h, bps, cap_ratio, fallback_ratio in reenc_specs:
+            if native_height > 0 and target_h >= native_height:
+                continue
+            if total_duration > 0.0:
+                reenc_est = int(round((bps / 8.0) * total_duration))
+                if native_est > 0:
+                    reenc_est = min(reenc_est, int(round(native_est * cap_ratio)))
+            elif native_est > 0:
+                reenc_est = int(round(native_est * fallback_ratio))
+            else:
+                reenc_est = 0
+            options.append({
+                "id": f"{target_h}p_reencode",
+                "label": f"{target_h}p MP4 (réencodé H.264)",
+                "format_spec": f"hls_reencode:{target_h}",
+                "is_audio": False,
+                "ext": "mp4",
+                "variant_url": native_var_url,
+                "max_height": None,
+                "reencode_height": target_h,
+                "is_reencode": True,
+                "estimated_size": reenc_est,
+                "is_estimated": reenc_est > 0,
+            })
 
     audio_est = int(round((320_000 / 8.0) * total_duration)) if total_duration > 0.0 else 0
     options.append({
@@ -627,6 +687,7 @@ def _build_hls_qualities(
         "ext": "mp3",
         "estimated_size": audio_est,
         "is_estimated": audio_est > 0,
+        "is_reencode": False,
     })
     return options
 
@@ -1401,6 +1462,8 @@ def probe_media_codecs(file_path: Path) -> dict[str, Any]:
         "video_codec": "",
         "pix_fmt": "",
         "audio_codec": "",
+        "width": 0,
+        "height": 0,
     }
     if not file_path.is_file():
         return result
@@ -1434,6 +1497,11 @@ def probe_media_codecs(file_path: Path) -> dict[str, Any]:
                         result["has_video"] = True
                         result["video_codec"] = cname
                         result["pix_fmt"] = str(st.get("pix_fmt") or "").lower()
+                        try:
+                            result["width"] = int(st.get("width") or 0)
+                            result["height"] = int(st.get("height") or 0)
+                        except (TypeError, ValueError):
+                            pass
                     elif ctype == "audio" and not result["has_audio"]:
                         result["has_audio"] = True
                         result["audio_codec"] = cname
@@ -2907,11 +2975,15 @@ class DownloadManager:
         limiter: _SharedRateLimiter,
     ) -> Path:
         """Télécharge un flux HLS (.m3u8) en 6–8 connexions parallèles avec estimation réelle et remux MP4."""
-        max_h_raw = quality.get("max_height")
-        if max_h_raw is None:
-            q_id = str(quality.get("id") or "best")
-            max_h_raw = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}.get(q_id)
-        max_h = int(max_h_raw) if max_h_raw else None
+        reencode_h = int(quality.get("reencode_height") or 0) or None
+        if reencode_h:
+            max_h = None
+        else:
+            max_h_raw = quality.get("max_height")
+            if max_h_raw is None:
+                q_id = str(quality.get("id") or "best")
+                max_h_raw = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}.get(q_id)
+            max_h = int(max_h_raw) if max_h_raw else None
 
         playlist = _fetch_and_parse_hls(url, headers=http_headers, max_height=max_h)
         if not playlist.get("ok"):
@@ -3362,7 +3434,82 @@ class DownloadManager:
 
             ffmpeg_path = find_ffmpeg()
             out_stage_file = combined_ts
-            if ffmpeg_path:
+            if reencode_h:
+                if not ffmpeg_path:
+                    raise RuntimeError("ffmpeg est requis pour réencoder la vidéo en H.264.")
+                conv_rows = _build_worker_rows(est_final, default_status=f"Réencodage H.264 {reencode_h}p (ffmpeg)...")
+                self._emit({
+                    "type": "download_progress",
+                    "download_id": download_id,
+                    "title": clean_title,
+                    "url": url,
+                    "status": "converting",
+                    "progress": 0.99,
+                    "downloaded_bytes": est_final,
+                    "total_bytes": est_final,
+                    "speed_mbps": 0.0,
+                    "eta_seconds": 0.0,
+                    "can_resume": False,
+                    "segments": conv_rows,
+                    "saved_path": "",
+                    "error": "",
+                    "mode": "hls",
+                })
+                src_info = probe_media_codecs(combined_ts)
+                src_h = int(src_info.get("height") or 0)
+                reencoded_mp4 = stage_dir / f"{clean_stem}.mp4"
+                cmd = [
+                    ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(combined_ts),
+                ]
+                if src_h == 0 or src_h > reencode_h:
+                    cmd.extend(["-vf", f"scale=-2:{reencode_h}"])
+                cmd.extend([
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-preset", "veryfast",
+                    "-crf", "22",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    str(reencoded_mp4),
+                ])
+                with _suppress_windows_console_popups():
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        **_win_subprocess_kwargs(),
+                    )
+                    t_enc_start = time.monotonic()
+                    while proc.poll() is None:
+                        if cancel_ev.is_set():
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                            raise _DownloadCancelled()
+                        if time.monotonic() - t_enc_start > 1800:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            raise RuntimeError(f"Réencodage H.264 {reencode_h}p expiré (timeout 1800 s).")
+                        time.sleep(0.25)
+                    _out_s, err_s = proc.communicate()
+                if proc.returncode != 0 or not reencoded_mp4.is_file() or reencoded_mp4.stat().st_size <= 0:
+                    reencoded_mp4.unlink(missing_ok=True)
+                    raise RuntimeError(f"Réencodage H.264 {reencode_h}p échoué : {(err_s or _out_s or '').strip()}")
+                combined_ts.unlink(missing_ok=True)
+                out_stage_file = reencoded_mp4
+            elif ffmpeg_path:
                 merged_mp4 = stage_dir / f"{clean_stem}.mp4"
                 remux_cmds = [
                     [
@@ -3407,6 +3554,7 @@ class DownloadManager:
                     "connections": num_workers,
                     "segments_total": total_segments,
                     "est_total_bytes": est_final,
+                    **({"reencode_height": reencode_h} if reencode_h else {}),
                 }
 
             final_name = clean_title if out_stage_file.suffix.lower() == ".mp4" else f"{clean_stem}{out_stage_file.suffix}"

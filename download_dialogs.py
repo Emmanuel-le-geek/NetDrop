@@ -40,6 +40,7 @@ TEXT_PRIMARY = "#f8fafc"
 TEXT_SECONDARY = "#94a3b8"
 
 DEFAULT_CATEGORIES = ["Vidéos", "Musique", "Documents", "Compressés", "Autres"]
+ANALYZING_QUALITY_LABEL = "Analyse des qualités..."
 
 _CATEGORY_EXT_MAP = {
     "Vidéos": {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".wmv"},
@@ -143,6 +144,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         on_cancel: Optional[Callable[[], None]] = None,
         on_add_category: Optional[Callable[[str], list[str]]] = None,
         on_remember_category_path: Optional[Callable[[str, str], None]] = None,
+        analyzing: bool = False,
     ) -> None:
         super().__init__(master)
         self.title("Info sur fichier téléchargé — NetDrop")
@@ -162,6 +164,8 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._title = initial_title or ""
         self._filesize = int(initial_filesize or 0)
         self._filesize_is_estimate = False
+        self._filesize_is_reencode = False
+        self._analyzing = bool(analyzing)
         self._on_start = on_start
         self._on_queue = on_queue
         self._on_cancel = on_cancel
@@ -247,18 +251,33 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             row=2, column=0, sticky="w", padx=(0, 10), pady=6
         )
         q_labels = [q["label"] for q in self._qualities] or ["Meilleure qualité (MP4)"]
-        self.var_quality = tk.StringVar(value=q_labels[0])
-        self.menu_quality = ctk.CTkOptionMenu(
-            left,
-            values=q_labels,
-            variable=self.var_quality,
-            height=32,
-            fg_color=CARD_ALT,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
-            dropdown_fg_color=SURFACE,
-            command=self._on_quality_changed,
-        )
+        if self._analyzing:
+            self.var_quality = tk.StringVar(value=ANALYZING_QUALITY_LABEL)
+            self.menu_quality = ctk.CTkOptionMenu(
+                left,
+                values=[ANALYZING_QUALITY_LABEL],
+                variable=self.var_quality,
+                state="disabled",
+                height=32,
+                fg_color=CARD_ALT,
+                button_color=ACCENT,
+                button_hover_color=ACCENT_HOVER,
+                dropdown_fg_color=SURFACE,
+                command=self._on_quality_changed,
+            )
+        else:
+            self.var_quality = tk.StringVar(value=q_labels[0])
+            self.menu_quality = ctk.CTkOptionMenu(
+                left,
+                values=q_labels,
+                variable=self.var_quality,
+                height=32,
+                fg_color=CARD_ALT,
+                button_color=ACCENT,
+                button_hover_color=ACCENT_HOVER,
+                dropdown_fg_color=SURFACE,
+                command=self._on_quality_changed,
+            )
         self.menu_quality.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6)
 
         # Enregistrer sous + ...
@@ -316,7 +335,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         # Statut d'analyse en bas de la colonne gauche
         self.lbl_analysis_status = ctk.CTkLabel(
             left,
-            text="",
+            text="Analyse du lien en cours…" if self._analyzing else "",
             font=ctk.CTkFont(size=11),
             text_color=CYAN,
             anchor="w",
@@ -402,13 +421,24 @@ class DownloadInfoDialog(ctk.CTkToplevel):
     def set_analyzing(self, active: bool) -> None:
         if not self.winfo_exists():
             return
+        self._analyzing = bool(active)
         if active:
+            self.menu_quality.configure(values=[ANALYZING_QUALITY_LABEL], state="disabled")
+            self.var_quality.set(ANALYZING_QUALITY_LABEL)
             self.lbl_analysis_status.configure(text="Analyse du lien en cours…", text_color=CYAN)
         else:
+            q_labels = [q["label"] for q in self._qualities] or ["Meilleure qualité (MP4)"]
+            self.menu_quality.configure(values=q_labels, state="normal")
+            if self.var_quality.get() == ANALYZING_QUALITY_LABEL:
+                self.var_quality.set(q_labels[0])
             self.lbl_analysis_status.configure(text="")
 
     @staticmethod
-    def _format_display_size(size: int, is_est: bool) -> str:
+    def _format_display_size(size: int, is_est: bool, is_reencode: bool = False) -> str:
+        if is_reencode:
+            if size > 0:
+                return f"~ {format_bytes_fr(size)}\n(estimée)"
+            return "Variable\n(estimée)"
         if size <= 0:
             return "Inconnue"
         txt = format_bytes_fr(size)
@@ -417,7 +447,12 @@ class DownloadInfoDialog(ctk.CTkToplevel):
     def apply_analysis(self, res: dict[str, Any]) -> None:
         if not self.winfo_exists():
             return
+        self._analyzing = False
         if not res.get("ok"):
+            q_labels = [q["label"] for q in self._qualities] or ["Meilleure qualité (MP4)"]
+            self.menu_quality.configure(values=q_labels, state="normal")
+            if self.var_quality.get() == ANALYZING_QUALITY_LABEL:
+                self.var_quality.set(q_labels[0])
             err = str(res.get("error") or "Impossible d'analyser ce lien.")
             self.lbl_analysis_status.configure(text=err, text_color=ORANGE)
             return
@@ -428,6 +463,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             self._title = incoming_title
         self._filesize = int(res.get("filesize") or 0)
         self._filesize_is_estimate = bool(res.get("filesize_is_estimate"))
+        self._filesize_is_reencode = False
         if self._mode == "direct":
             self._direct_info = {
                 "ok": True,
@@ -443,12 +479,18 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             self._qualities = qualities
             self._quality_map = {q["label"]: q for q in qualities}
             labels = [q["label"] for q in qualities]
-            self.menu_quality.configure(values=labels)
+            self.menu_quality.configure(values=labels, state="normal")
             self.var_quality.set(labels[0])
             q0_size = int(qualities[0].get("estimated_size") or 0)
+            self._filesize_is_reencode = bool(qualities[0].get("is_reencode"))
             if q0_size > 0:
                 self._filesize = q0_size
                 self._filesize_is_estimate = bool(qualities[0].get("is_estimated", True))
+        else:
+            q_labels = [q["label"] for q in self._qualities] or ["Meilleure qualité (MP4)"]
+            self.menu_quality.configure(values=q_labels, state="normal")
+            if self.var_quality.get() == ANALYZING_QUALITY_LABEL:
+                self.var_quality.set(q_labels[0])
 
         dur_str = str(res.get("duration_str") or "—")
         uploader = str(res.get("uploader") or "")
@@ -459,7 +501,9 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             info_parts.append("Direct multi-connexions" if res.get("supports_range") else "Direct HTTP")
         self.lbl_analysis_status.configure(text="  •  ".join(info_parts), text_color=GREEN)
 
-        self.lbl_filesize.configure(text=self._format_display_size(self._filesize, self._filesize_is_estimate))
+        self.lbl_filesize.configure(
+            text=self._format_display_size(self._filesize, self._filesize_is_estimate, self._filesize_is_reencode)
+        )
 
         if not self._user_edited_path:
             ext = self._qualities[0].get("ext", "mp4") if self._qualities else "mp4"
@@ -481,14 +525,19 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self.entry_save_as.insert(0, str(Path(new_dir) / filename))
 
     def _on_quality_changed(self, label: str) -> None:
+        if label == ANALYZING_QUALITY_LABEL:
+            return
         q = self._quality_map.get(label)
         if not q:
             return
-        if "estimated_size" in q:
+        if "estimated_size" in q or "is_reencode" in q:
             q_size = int(q.get("estimated_size") or 0)
             self._filesize = q_size
             self._filesize_is_estimate = bool(q.get("is_estimated", q_size > 0))
-            self.lbl_filesize.configure(text=self._format_display_size(self._filesize, self._filesize_is_estimate))
+            self._filesize_is_reencode = bool(q.get("is_reencode", False))
+            self.lbl_filesize.configure(
+                text=self._format_display_size(self._filesize, self._filesize_is_estimate, self._filesize_is_reencode)
+            )
         is_audio = bool(q.get("is_audio"))
         ext = str(q.get("ext") or "mp4").lstrip(".")
         current_path = self.entry_save_as.get().strip()
@@ -546,7 +595,11 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         if self.var_remember_path.get() and self._on_remember_category_path is not None:
             self._category_paths[category] = dest_dir
             self._on_remember_category_path(category, dest_dir)
-        quality = self._quality_map.get(self.var_quality.get()) or (self._qualities[0] if self._qualities else {"id": "best", "format_spec": "best", "is_audio": False, "ext": "mp4"})
+        chosen_label = self.var_quality.get()
+        if chosen_label == ANALYZING_QUALITY_LABEL:
+            quality = self._qualities[0] if self._qualities else {"id": "best", "format_spec": "best", "is_audio": False, "ext": "mp4"}
+        else:
+            quality = self._quality_map.get(chosen_label) or (self._qualities[0] if self._qualities else {"id": "best", "format_spec": "best", "is_audio": False, "ext": "mp4"})
         return {
             "url": url,
             "dest_dir": dest_dir,
