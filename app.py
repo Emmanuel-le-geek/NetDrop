@@ -66,6 +66,7 @@ from video_downloader import (
     analyze_url,
     default_quality_options,
     download_ffmpeg_binary,
+    ensure_permanent_ca_bundle,
     find_ffmpeg,
     get_ytdlp_version,
     update_ytdlp,
@@ -76,7 +77,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.10.4"
+APP_VERSION = "1.10.5"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1343,6 +1344,7 @@ class NetDropApp(_BaseWindow):
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
+        ensure_permanent_ca_bundle()
 
         self.config_data = load_config()
         self._start_hidden = bool(start_minimized_cli or self.config_data.get("start_minimized", False))
@@ -6294,6 +6296,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    ensure_permanent_ca_bundle()
     parser = argparse.ArgumentParser(description="NetDrop — Transfert de fichiers P2P")
     parser.add_argument(
         "--minimized",

@@ -86,6 +86,8 @@ jobs:
             --collect-binaries av \
             --collect-submodules aiortc \
             --collect-all yt_dlp \
+            --collect-data certifi \
+            --hidden-import certifi \
             --hidden-import websockets.asyncio.server \
             --hidden-import websockets.asyncio.client \
             "${EXTRA_ARGS[@]}" \

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -437,6 +438,9 @@ def _probe_hls_size_and_resolution(
         try:
             import requests
             session = requests.Session()
+            ca_path = ensure_permanent_ca_bundle()
+            if ca_path:
+                session.verify = ca_path
             session.headers.update(eff_headers)
         except Exception:
             session = None
@@ -1261,6 +1265,141 @@ def get_tools_dir() -> Path:
         base = Path.home() / ".netdrop" / "bin"
     base.mkdir(parents=True, exist_ok=True)
     return base
+
+
+_ca_bundle_lock = threading.Lock()
+_CACHED_CACERT_BYTES: Optional[bytes] = None
+
+
+def get_certs_dir() -> Path:
+    """Retourne le dossier permanent des certificats TLS (jamais dans %TEMP%/_MEIxxxxxx)."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop" / "certs"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "NetDrop" / "certs") if appdata else (Path.home() / ".netdrop" / "certs")
+    else:
+        base = Path.home() / ".netdrop" / "certs"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_permanent_cacert_path() -> Path:
+    """Retourne le chemin permanent de cacert.pem."""
+    return get_certs_dir() / "cacert.pem"
+
+
+def _export_system_ca_bundle_pem() -> bytes:
+    """Exporte les certificats racine du système au format PEM en dernier repli."""
+    try:
+        ctx = ssl.create_default_context()
+        der_certs = ctx.get_ca_certs(binary_form=True)
+        if not der_certs:
+            return b""
+        parts = [ssl.DER_cert_to_PEM_cert(der) for der in der_certs]
+        return "".join(parts).encode("ascii", errors="ignore")
+    except Exception as exc:
+        logger.debug("Export des certificats système impossible : %s", exc)
+        return b""
+
+
+def _write_cacert_atomic(perm_path: Path, data: bytes) -> None:
+    perm_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = perm_path.with_name(f"{perm_path.name}.tmp")
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, perm_path)
+
+
+def ensure_permanent_ca_bundle(force_refresh: bool = False) -> str:
+    """Garantit un fichier cacert.pem permanent et configure SSL_CERT_FILE / REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE."""
+    global _CACHED_CACERT_BYTES
+    with _ca_bundle_lock:
+        perm_path = get_permanent_cacert_path()
+        src_bytes: Optional[bytes] = None
+
+        try:
+            import certifi
+            where_str = certifi.where()
+            if where_str:
+                where_path = Path(where_str)
+                if where_path.is_file() and where_path.stat().st_size > 1024:
+                    src_bytes = where_path.read_bytes()
+                    _CACHED_CACERT_BYTES = src_bytes
+        except Exception as exc:
+            logger.debug("Lecture certifi.where() impossible : %s", exc)
+
+        try:
+            if src_bytes is not None:
+                need_write = force_refresh or (not perm_path.is_file())
+                if not need_write:
+                    try:
+                        need_write = perm_path.stat().st_size != len(src_bytes) or perm_path.read_bytes() != src_bytes
+                    except OSError:
+                        need_write = True
+                if need_write:
+                    _write_cacert_atomic(perm_path, src_bytes)
+            elif perm_path.is_file() and perm_path.stat().st_size > 1024:
+                try:
+                    _CACHED_CACERT_BYTES = perm_path.read_bytes()
+                except OSError:
+                    pass
+            elif _CACHED_CACERT_BYTES and len(_CACHED_CACERT_BYTES) > 1024:
+                _write_cacert_atomic(perm_path, _CACHED_CACERT_BYTES)
+            else:
+                sys_pem = _export_system_ca_bundle_pem()
+                if len(sys_pem) > 1024:
+                    _CACHED_CACERT_BYTES = sys_pem
+                    _write_cacert_atomic(perm_path, sys_pem)
+        except Exception as exc:
+            logger.warning("Écriture du bundle CA permanent impossible (%s) : %s", perm_path, exc)
+
+        if perm_path.is_file() and perm_path.stat().st_size > 1024:
+            ca_str = str(perm_path)
+            os.environ["SSL_CERT_FILE"] = ca_str
+            os.environ["REQUESTS_CA_BUNDLE"] = ca_str
+            os.environ["CURL_CA_BUNDLE"] = ca_str
+            return ca_str
+        return ""
+
+
+def is_tls_ca_bundle_error(exc_or_msg: Any) -> bool:
+    """Détecte une erreur de bundle CA TLS manquant ou chemin _MEI invalide."""
+    low = str(exc_or_msg or "").lower()
+    if "could not find a suitable tls ca certificate bundle" in low:
+        return True
+    if "requests_ca_bundle" in low or "ssl_cert_file" in low:
+        return True
+    if "invalid path" in low and any(tok in low for tok in ("cacert", "cert", ".pem", "_mei", "tls", "ssl")):
+        return True
+    return False
+
+
+def _recover_tls_session(session: Any) -> str:
+    """Restaure le certificat CA permanent (ou truststore système) et met à jour session.verify."""
+    ca_path = ensure_permanent_ca_bundle(force_refresh=True)
+    if session is not None:
+        if ca_path and Path(ca_path).is_file():
+            session.verify = ca_path
+        else:
+            try:
+                import truststore
+                truststore.inject_into_ssl()
+                session.verify = True
+            except Exception as exc:
+                logger.warning("Fallback truststore indisponible : %s", exc)
+    return ca_path
+
+
+# Initialise immédiatement le certificat TLS permanent et précharge requests sur le thread principal
+# (évite tout deadlock GC tkinter.font.Font.__del__ lors d'un import paresseux depuis un worker HLS).
+try:
+    ensure_permanent_ca_bundle()
+except Exception:
+    pass
+try:
+    import requests as _requests_preload  # noqa: F401
+except Exception:
+    pass
 
 
 def _win_subprocess_kwargs() -> dict[str, Any]:
@@ -3037,6 +3176,9 @@ class DownloadManager:
             from requests.adapters import HTTPAdapter
 
             http_session = requests.Session()
+            ca_path = ensure_permanent_ca_bundle()
+            if ca_path:
+                http_session.verify = ca_path
             adapter = HTTPAdapter(
                 pool_connections=HLS_MAX_CONNECTIONS,
                 pool_maxsize=HLS_MAX_CONNECTIONS,
@@ -3059,14 +3201,24 @@ class DownloadManager:
             with key_lock:
                 if key_uri in key_cache:
                     return key_cache[key_uri]
-            if http_session is not None:
-                with http_session.get(key_uri, headers=eff_headers, timeout=(10, 20)) as resp:
-                    resp.raise_for_status()
-                    kbytes = resp.content[:64]
-            else:
-                req_k = urllib.request.Request(key_uri, headers=eff_headers, method="GET")
-                with urllib.request.urlopen(req_k, timeout=20) as resp:
-                    kbytes = resp.read(64)
+            kbytes = b""
+            for k_attempt in range(2):
+                try:
+                    if http_session is not None:
+                        with http_session.get(key_uri, headers=eff_headers, timeout=(10, 20)) as resp:
+                            resp.raise_for_status()
+                            kbytes = resp.content[:64]
+                    else:
+                        req_k = urllib.request.Request(key_uri, headers=eff_headers, method="GET")
+                        with urllib.request.urlopen(req_k, timeout=20) as resp:
+                            kbytes = resp.read(64)
+                    break
+                except Exception as exc:
+                    if k_attempt == 0 and is_tls_ca_bundle_error(exc):
+                        logger.warning("Bundle CA TLS manquant pour la clé AES, récupération : %s", exc)
+                        _recover_tls_session(http_session)
+                        continue
+                    raise
             if len(kbytes) != 16:
                 raise RuntimeError(f"Clé AES-128 invalide ({len(kbytes)} octets).")
             with key_lock:
@@ -3353,6 +3505,19 @@ class DownloadManager:
                             worker_done[worker_idx] = before_worker_done
                             downloaded_bytes = max(0, downloaded_bytes - delta_rb)
                             worker_inflight_frac[worker_idx] = 0.0
+                        if is_tls_ca_bundle_error(exc):
+                            recovered_ca = _recover_tls_session(http_session)
+                            logger.warning(
+                                "Erreur bundle CA TLS sur segment HLS %d (tentative %d/6), "
+                                "restauration vers %s et relance du segment : %s",
+                                seg["index"] + 1,
+                                attempt + 1,
+                                recovered_ca or "certificats système",
+                                exc,
+                            )
+                            if attempt < 5:
+                                time.sleep(0.15)
+                                continue
                         if attempt < 5:
                             time.sleep(min(2.5, 0.35 * (attempt + 1)))
                 if last_err is not None:
@@ -3390,14 +3555,23 @@ class DownloadManager:
                 hdrs_m = dict(eff_headers)
                 if init_map_range is not None:
                     hdrs_m["Range"] = f"bytes={init_map_range[0]}-{init_map_range[1]}"
-                if http_session is not None:
-                    with http_session.get(init_map_url, headers=hdrs_m, timeout=(10, 20)) as resp:
-                        resp.raise_for_status()
-                        init_map_bytes = resp.content
-                else:
-                    req_m = urllib.request.Request(init_map_url, headers=hdrs_m, method="GET")
-                    with urllib.request.urlopen(req_m, timeout=20) as resp:
-                        init_map_bytes = resp.read()
+                for m_attempt in range(2):
+                    try:
+                        if http_session is not None:
+                            with http_session.get(init_map_url, headers=hdrs_m, timeout=(10, 20)) as resp:
+                                resp.raise_for_status()
+                                init_map_bytes = resp.content
+                        else:
+                            req_m = urllib.request.Request(init_map_url, headers=hdrs_m, method="GET")
+                            with urllib.request.urlopen(req_m, timeout=20) as resp:
+                                init_map_bytes = resp.read()
+                        break
+                    except Exception as exc:
+                        if m_attempt == 0 and is_tls_ca_bundle_error(exc):
+                            logger.warning("Bundle CA TLS manquant pour init_map fMP4, récupération : %s", exc)
+                            _recover_tls_session(http_session)
+                            continue
+                        raise
 
             # Phase d'assemblage et remux MP4 universel H.264/AAC
             with lock:
