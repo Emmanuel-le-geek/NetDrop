@@ -92,7 +92,7 @@ def test_youtube_cookies_and_bot_errors() -> None:
 
         opts_f = vd._apply_cookies_to_ydl_opts({}, "file", cookie_path, alt_clients=True)
         assert opts_f["cookiefile"] == cookie_path
-        assert opts_f["extractor_args"] == {"youtube": {"player_client": ["web_safari", "web_embedded", "-tv_downgraded"]}}
+        assert opts_f["extractor_args"] == {"youtube": {"player_client": ["web_safari", "-tv_downgraded"]}}
 
         opts_p = vd._apply_cookies_to_ydl_opts({}, "none", "", player_clients=["android_vr"])
         assert opts_p["extractor_args"] == {"youtube": {"player_client": ["android_vr"]}}
@@ -133,9 +133,9 @@ def test_youtube_cookies_and_bot_errors() -> None:
     assert res["ok"] is True
     assert res["title"] == "Recovered Video"
     assert seen_profiles == [
-        ["default", "web_embedded", "-tv_downgraded"],
-        ["web_safari", "web_embedded", "-tv_downgraded"],
-        ["android_vr"],
+        ["web_embedded", "default", "-tv_downgraded"],
+        ["web_safari", "-tv_downgraded"],
+        ["tv", "web"],
     ], f"Séquence fallback inattendue: {seen_profiles}"
 
     # Vérifier le repli format='best' sur 'Requested format is not available'

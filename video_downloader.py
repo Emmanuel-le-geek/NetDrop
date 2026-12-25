@@ -63,13 +63,16 @@ FFMPEG_MAC_URLS = [
     "https://evermeet.cx/ffmpeg/getrelease/zip",
 ]
 YTDLP_WIN_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+YTDLP_WIN_NIGHTLY_URL = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe"
 YTDLP_MAC_BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+YTDLP_MAC_NIGHTLY_URL = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_macos"
 
 YOUTUBE_COOKIE_BROWSERS = ("chrome", "edge", "brave", "firefox")
 YOUTUBE_PLAYER_CLIENT_PROFILES: list[list[str]] = [
-    ["default", "web_embedded", "-tv_downgraded"],
-    ["web_safari", "web_embedded", "-tv_downgraded"],
-    ["android_vr"],
+    ["web_embedded", "default", "-tv_downgraded"],
+    ["web_safari", "-tv_downgraded"],
+    ["tv", "web"],
+    ["android"],
 ]
 PROGRESS_EMIT_INTERVAL = 0.15
 
@@ -174,8 +177,71 @@ def is_format_unavailable_error(err: str) -> bool:
     return "requested format is not available" in low or "format is not available" in low
 
 
+def is_http_403_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "http error 403",
+            "403: forbidden",
+            "403 forbidden",
+        )
+    ) or ("unable to download video data" in low and "403" in low)
+
+
 def is_youtube_retryable_error(err: str) -> bool:
-    return is_youtube_bot_error(err) or is_youtube_reload_error(err) or is_format_unavailable_error(err)
+    return (
+        is_youtube_bot_error(err)
+        or is_youtube_reload_error(err)
+        or is_format_unavailable_error(err)
+        or is_http_403_error(err)
+    )
+
+
+def _clear_ytdlp_cache(ydl: Any = None) -> None:
+    """Vide le cache yt-dlp (tokens/signatures expirés) sans jamais lever d'erreur."""
+    try:
+        if ydl is not None and hasattr(ydl, "cache") and ydl.cache is not None:
+            ydl.cache.remove()
+            return
+    except Exception as exc:
+        logger.debug("ydl.cache.remove() échoué: %s", exc)
+    try:
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as tmp_ydl:
+            tmp_ydl.cache.remove()
+    except Exception as exc:
+        logger.debug("Suppression cache yt-dlp échouée: %s", exc)
+    # Filet de sécurité : nettoyer aussi les dossiers de cache standard
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for env_key in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(Path(base) / "yt-dlp" / "cache")
+    else:
+        candidates.append(Path.home() / ".cache" / "yt-dlp")
+    for cdir in candidates:
+        try:
+            if cdir.is_dir():
+                shutil.rmtree(cdir, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _cleanup_stage_partials(stage_dir: Path) -> None:
+    """Supprime les fichiers .part / .ytdl corrompus dans stage_dir avant une relance 403."""
+    if not stage_dir.is_dir():
+        return
+    for p in list(stage_dir.iterdir()):
+        if not p.is_file():
+            continue
+        low = p.name.lower()
+        if low.endswith((".part", ".ytdl")) or ".part-frag" in low:
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
 
 def is_cookie_db_locked_error(err: str) -> bool:
@@ -837,21 +903,28 @@ def get_ytdlp_version() -> str:
 def update_ytdlp(
     progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[bool, str]:
-    """Met à jour yt-dlp (pip en dev, binaire officiel standalone en exécutable figé)."""
+    """Met à jour yt-dlp vers la toute dernière version (nightly si dispo, sinon stable)."""
     if not getattr(sys, "frozen", False):
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                [sys.executable, "-m", "pip", "install", "--upgrade", "--pre", "yt-dlp"],
                 capture_output=True,
                 text=True,
                 timeout=180,
                 **_win_subprocess_kwargs(),
             )
             if proc.returncode != 0:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    **_win_subprocess_kwargs(),
+                )
+            if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
                 msg = detail[-1] if detail else f"code {proc.returncode}"
                 return False, f"Échec mise à jour yt-dlp : {msg}"
-            # Recharger la version fraîche depuis un sous-processus Python
             vproc = subprocess.run(
                 [sys.executable, "-c", "import yt_dlp; print(yt_dlp.version.__version__)"],
                 capture_output=True,
@@ -864,12 +937,12 @@ def update_ytdlp(
         except Exception as exc:
             return False, f"Échec mise à jour yt-dlp : {exc}"
 
-    # Mode compilé (.exe / .app) : téléchargement du binaire officiel standalone
+    # Mode compilé (.exe / .app) : nightly prioritaire, repli stable
     if sys.platform == "win32":
-        dl_url = YTDLP_WIN_BIN_URL
+        dl_urls = [YTDLP_WIN_NIGHTLY_URL, YTDLP_WIN_BIN_URL]
         bin_name = "yt-dlp.exe"
     elif sys.platform == "darwin":
-        dl_url = YTDLP_MAC_BIN_URL
+        dl_urls = [YTDLP_MAC_NIGHTLY_URL, YTDLP_MAC_BIN_URL]
         bin_name = "yt-dlp_macos"
     else:
         return False, "Mise à jour automatique yt-dlp non supportée sur cette plateforme."
@@ -877,31 +950,34 @@ def update_ytdlp(
     tools_dir = get_tools_dir()
     target = tools_dir / bin_name
     tmp_path = tools_dir / f"{bin_name}.tmp"
-    try:
-        size = _download_file_stream(dl_url, tmp_path, progress_cb=progress_cb, timeout=180)
-        if size < 500 * 1024:
-            raise ValueError("Binaire yt-dlp incomplet.")
-        _make_executable(tmp_path)
-        vproc = subprocess.run(
-            [str(tmp_path), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            **_win_subprocess_kwargs(),
-        )
-        if vproc.returncode != 0 or not vproc.stdout.strip():
-            raise ValueError("Le binaire yt-dlp téléchargé ne répond pas correctement.")
-        ver = vproc.stdout.strip().splitlines()[0]
-        os.replace(tmp_path, target)
-        _make_executable(target)
-        return True, f"yt-dlp mis à jour ({ver})"
-    except Exception as exc:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        return False, f"Échec mise à jour yt-dlp : {exc}"
+    last_err = "Aucune source accessible."
+    for dl_url in dl_urls:
+        try:
+            size = _download_file_stream(dl_url, tmp_path, progress_cb=progress_cb, timeout=180)
+            if size < 500 * 1024:
+                raise ValueError("Binaire yt-dlp incomplet.")
+            _make_executable(tmp_path)
+            vproc = subprocess.run(
+                [str(tmp_path), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                **_win_subprocess_kwargs(),
+            )
+            if vproc.returncode != 0 or not vproc.stdout.strip():
+                raise ValueError("Le binaire yt-dlp téléchargé ne répond pas correctement.")
+            ver = vproc.stdout.strip().splitlines()[0]
+            os.replace(tmp_path, target)
+            _make_executable(target)
+            return True, f"yt-dlp mis à jour ({ver})"
+        except Exception as exc:
+            last_err = str(exc)
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    return False, f"Échec mise à jour yt-dlp : {last_err}"
 
 
 # ---------------------------------------------------------------------------
@@ -1395,6 +1471,7 @@ class DownloadManager:
         self._rate_limiters: dict[str, _SharedRateLimiter] = {}
         self._specs: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._last_progress_snap: dict[str, dict[str, Any]] = {}
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
         self._cookies_file: str = ""
@@ -1409,6 +1486,22 @@ class DownloadManager:
             return self._cookies_mode, self._cookies_file
 
     def _emit(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "download_progress" and event.get("download_id"):
+            did = str(event["download_id"])
+            st = str(event.get("status") or "")
+            if st in ("downloading", "merging", "converting", "starting"):
+                with self._lock:
+                    prev = self._last_progress_snap.get(did) or {}
+                    dl_b = max(int(event.get("downloaded_bytes") or 0), int(prev.get("downloaded_bytes") or 0))
+                    tot_b = max(int(event.get("total_bytes") or 0), int(prev.get("total_bytes") or 0))
+                    prog = max(float(event.get("progress") or 0.0), float(prev.get("progress") or 0.0))
+                    segs = list(event.get("segments") or prev.get("segments") or [])
+                    self._last_progress_snap[did] = {
+                        "downloaded_bytes": dl_b,
+                        "total_bytes": tot_b,
+                        "progress": prog,
+                        "segments": segs,
+                    }
         try:
             self._on_event(event)
         except Exception as exc:
@@ -1759,17 +1852,42 @@ class DownloadManager:
             self._cleanup_task(download_id, keep_spec=False)
 
     def _emit_error(self, download_id: str, title: str, mode: str, error: str) -> None:
+        with self._lock:
+            snap = dict(self._last_progress_snap.get(download_id) or {})
+        dl_b = int(snap.get("downloaded_bytes") or 0)
+        tot_b = int(snap.get("total_bytes") or 0)
+        prog = float(snap.get("progress") or 0.0)
+        short_err = "Erreur : HTTP 403" if is_http_403_error(error) else f"Erreur : {str(error)[:60]}"
+        prev_segs = list(snap.get("segments") or [])
+        if prev_segs:
+            err_segs = [
+                {
+                    "id": s.get("id", idx + 1),
+                    "downloaded": int(s.get("downloaded") or 0),
+                    "total": int(s.get("total") or max(1, tot_b or dl_b)),
+                    "status": short_err,
+                }
+                for idx, s in enumerate(prev_segs)
+            ]
+        else:
+            err_segs = [{
+                "id": 1,
+                "downloaded": dl_b,
+                "total": max(1, tot_b or dl_b),
+                "status": short_err,
+            }]
         self._emit({
             "type": "download_progress",
             "download_id": download_id,
             "title": title,
             "status": "error",
-            "progress": 0.0,
-            "downloaded_bytes": 0,
-            "total_bytes": 0,
+            "progress": prog,
+            "downloaded_bytes": dl_b,
+            "total_bytes": tot_b,
             "speed_mbps": 0.0,
             "eta_seconds": None,
             "can_resume": False,
+            "segments": err_segs,
             "saved_path": "",
             "error": error,
             "mode": mode,
@@ -1783,6 +1901,7 @@ class DownloadManager:
             if not keep_spec:
                 self._specs.pop(download_id, None)
                 self._rate_limiters.pop(download_id, None)
+                self._last_progress_snap.pop(download_id, None)
 
     # ------------------------------------------------------------------
     # Téléchargement via yt-dlp (librairie embarquée ou binaire externe)
@@ -1903,6 +2022,7 @@ class DownloadManager:
             player_clients: Optional[list[str]],
             fmt_override: Optional[str] = None,
             cookies_profile: Optional[str] = None,
+            clear_cache: bool = False,
         ) -> Path:
             eff_format = fmt_override if fmt_override is not None else format_spec
             last_emit = 0.0
@@ -2037,14 +2157,20 @@ class DownloadManager:
                 "quiet": True,
                 "no_warnings": True,
                 "nocolor": True,
-                "continuedl": True,
-                "concurrent_fragment_downloads": 4,
+                "continuedl": not clear_cache,
+                "concurrent_fragment_downloads": 1,
                 "socket_timeout": 30,
-                "retries": 5,
-                "fragment_retries": 5,
+                "retries": 10,
+                "fragment_retries": 10,
+                "file_access_retries": 5,
+                "geo_bypass": True,
+                "nocheckcertificate": False,
                 "progress_hooks": [_progress_hook],
                 "postprocessor_hooks": [_postprocessor_hook],
             }
+            if clear_cache:
+                _clear_ytdlp_cache()
+                _cleanup_stage_partials(stage_dir)
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 ydl_opts["ratelimit"] = cur_rate
@@ -2095,10 +2221,11 @@ class DownloadManager:
             list(YOUTUBE_PLAYER_CLIENT_PROFILES) if is_youtube_url(url) else [None]
         )
         last_exc: Optional[Exception] = None
+        next_clear_cache = False
         try:
             for idx, profile in enumerate(profiles):
                 try:
-                    return _finalize_from_stage(_run_attempt(player_clients=profile))
+                    return _finalize_from_stage(_run_attempt(player_clients=profile, clear_cache=next_clear_cache))
                 except _DownloadPaused:
                     keep_stage = True
                     raise
@@ -2106,6 +2233,17 @@ class DownloadManager:
                     raise
                 except Exception as exc:
                     last_exc = exc
+                    if is_http_403_error(str(exc)):
+                        _clear_ytdlp_cache()
+                        _cleanup_stage_partials(stage_dir)
+                        next_clear_cache = True
+                        if idx + 1 < len(profiles):
+                            logger.warning(
+                                "HTTP 403 détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                                profile,
+                                profiles[idx + 1],
+                            )
+                            continue
                     eff_ck_mode = (cookies_mode or "none").strip().lower()
                     if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
                         tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
@@ -2114,6 +2252,7 @@ class DownloadManager:
                                 return _finalize_from_stage(_run_attempt(
                                     player_clients=profile,
                                     cookies_profile=str(tmp_profile),
+                                    clear_cache=next_clear_cache,
                                 ))
                             except _DownloadPaused:
                                 keep_stage = True
@@ -2127,7 +2266,11 @@ class DownloadManager:
                     if is_format_unavailable_error(str(exc)) and format_spec != "best":
                         logger.info("Format indisponible (%s), repli automatique sur format='best'...", format_spec)
                         try:
-                            return _finalize_from_stage(_run_attempt(player_clients=profile, fmt_override="best"))
+                            return _finalize_from_stage(_run_attempt(
+                                player_clients=profile,
+                                fmt_override="best",
+                                clear_cache=next_clear_cache,
+                            ))
                         except _DownloadPaused:
                             keep_stage = True
                             raise
@@ -2135,6 +2278,10 @@ class DownloadManager:
                             raise
                         except Exception as best_exc:
                             last_exc = best_exc
+                            if is_http_403_error(str(best_exc)):
+                                _clear_ytdlp_cache()
+                                _cleanup_stage_partials(stage_dir)
+                                next_clear_cache = True
                             if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
                                 continue
                             raise best_exc
@@ -2185,6 +2332,7 @@ class DownloadManager:
             player_clients: Optional[list[str]],
             fmt_override: Optional[str] = None,
             cookies_profile: Optional[str] = None,
+            clear_cache: bool = False,
         ) -> Path:
             eff_format = fmt_override if fmt_override is not None else format_spec
             cmd: list[str] = [
@@ -2194,8 +2342,11 @@ class DownloadManager:
                 "--no-color",
                 "--no-playlist",
                 "--no-warnings",
-                "--continue",
-                "--concurrent-fragments", "4",
+                "--retries", "10",
+                "--fragment-retries", "10",
+                "--file-access-retries", "5",
+                "--concurrent-fragments", "1",
+                "--geo-bypass",
                 "--socket-timeout", "30",
                 "--progress-template",
                 "download:NETDROP_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
@@ -2204,6 +2355,11 @@ class DownloadManager:
                 "-o", outtmpl,
                 "--print", "after_move:NETDROP_FILE:%(filepath)s",
             ]
+            if clear_cache:
+                cmd.append("--rm-cache-dir")
+                _cleanup_stage_partials(dest_dir)
+            else:
+                cmd.append("--continue")
             cur_rate = rate_lim.get_rate()
             if cur_rate > 0:
                 cmd.extend(["--limit-rate", str(cur_rate)])
@@ -2393,13 +2549,25 @@ class DownloadManager:
             list(YOUTUBE_PLAYER_CLIENT_PROFILES) if is_youtube_url(url) else [None]
         )
         last_exc: Optional[Exception] = None
+        next_clear_cache = False
         for idx, profile in enumerate(profiles):
             try:
-                return _run_cli(player_clients=profile)
+                return _run_cli(player_clients=profile, clear_cache=next_clear_cache)
             except (_DownloadCancelled, _DownloadPaused):
                 raise
             except Exception as exc:
                 last_exc = exc
+                if is_http_403_error(str(exc)):
+                    _clear_ytdlp_cache()
+                    _cleanup_stage_partials(dest_dir)
+                    next_clear_cache = True
+                    if idx + 1 < len(profiles):
+                        logger.warning(
+                            "HTTP 403 CLI détecté sur %s — cache vidé et .part nettoyés, relance sur %s",
+                            profile,
+                            profiles[idx + 1],
+                        )
+                        continue
                 eff_ck_mode = (cookies_mode or "none").strip().lower()
                 if eff_ck_mode in ("chrome", "edge", "brave") and is_cookie_db_locked_error(str(exc)):
                     tmp_profile = _try_copy_chromium_cookies_profile(eff_ck_mode)
@@ -2408,6 +2576,7 @@ class DownloadManager:
                             return _run_cli(
                                 player_clients=profile,
                                 cookies_profile=str(tmp_profile),
+                                clear_cache=next_clear_cache,
                             )
                         except (_DownloadCancelled, _DownloadPaused):
                             raise
@@ -2417,11 +2586,15 @@ class DownloadManager:
                             shutil.rmtree(tmp_profile, ignore_errors=True)
                 if is_format_unavailable_error(str(exc)) and format_spec != "best":
                     try:
-                        return _run_cli(player_clients=profile, fmt_override="best")
+                        return _run_cli(player_clients=profile, fmt_override="best", clear_cache=next_clear_cache)
                     except (_DownloadCancelled, _DownloadPaused):
                         raise
                     except Exception as best_exc:
                         last_exc = best_exc
+                        if is_http_403_error(str(best_exc)):
+                            _clear_ytdlp_cache()
+                            _cleanup_stage_partials(dest_dir)
+                            next_clear_cache = True
                         if idx + 1 < len(profiles) and is_youtube_retryable_error(str(best_exc)):
                             continue
                         raise best_exc

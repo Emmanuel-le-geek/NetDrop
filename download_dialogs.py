@@ -577,6 +577,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._target_progress = 0.0
         self._display_progress = 0.0
         self._smooth_speed = 0.0
+        self._last_downloaded_bytes = 0
+        self._last_total_bytes = 0
+        self._last_progress = 0.0
         self._anim_after_id: Optional[str] = None
         self._anim_active = False
         self._pulse_phase = 0.0
@@ -961,14 +964,14 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             if idx > 0:
                 c.create_line(x0, 0, x0, h, fill=RED, width=2)
 
-    def _update_segment_rows(self, segments: list[dict[str, Any]]) -> None:
+    def _update_segment_rows(self, segments: list[dict[str, Any]], info_color: str = CYAN) -> None:
         for idx, seg in enumerate(segments, start=1):
             done_txt = format_bytes_fr(int(seg.get("downloaded") or 0))
             info_txt = str(seg.get("status") or "Réception des données…")
             if idx not in self._seg_row_widgets:
                 l_num = ctk.CTkLabel(self.seg_rows_scroll, text=str(idx), width=42, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
                 l_done = ctk.CTkLabel(self.seg_rows_scroll, text=done_txt, width=110, font=ctk.CTkFont(size=11), text_color=TEXT_PRIMARY, anchor="w")
-                l_info = ctk.CTkLabel(self.seg_rows_scroll, text=info_txt, font=ctk.CTkFont(size=11), text_color=CYAN, anchor="w")
+                l_info = ctk.CTkLabel(self.seg_rows_scroll, text=info_txt, font=ctk.CTkFont(size=11), text_color=info_color, anchor="w")
                 l_num.grid(row=idx - 1, column=0, padx=6, pady=1)
                 l_done.grid(row=idx - 1, column=1, padx=6, pady=1, sticky="w")
                 l_info.grid(row=idx - 1, column=2, padx=6, pady=1, sticky="w")
@@ -976,7 +979,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             else:
                 _, l_done, l_info = self._seg_row_widgets[idx]
                 l_done.configure(text=done_txt)
-                l_info.configure(text=info_txt)
+                l_info.configure(text=info_txt, text_color=info_color)
 
     def _start_progress_anim(self) -> None:
         if self._anim_active or not self.winfo_exists():
@@ -1031,10 +1034,32 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         title = str(event.get("title") or "")
         if title:
             self.filename = title
-        progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+
+        # Source de vérité unique partagée entre le résumé du haut, la barre et le tableau du bas
+        segments = list(event.get("segments") or [])
+        seg_sum = sum(int(s.get("downloaded") or 0) for s in segments) if segments else 0
+        seg_tot = sum(int(s.get("total") or 0) for s in segments) if segments else 0
+
+        raw_downloaded = int(event.get("downloaded_bytes") or 0)
+        raw_total = int(event.get("total_bytes") or 0)
+        raw_progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
+
+        if status in ("error", "cancelled", "paused"):
+            downloaded = raw_downloaded or seg_sum or self._last_downloaded_bytes
+            total = raw_total or (seg_tot if seg_tot > 1 else 0) or self._last_total_bytes
+            progress = raw_progress or self._last_progress
+        else:
+            downloaded = max(raw_downloaded, seg_sum)
+            total = max(raw_total, seg_tot) if (raw_total == 0 and seg_tot > 1) else raw_total
+            progress = raw_progress
+            if total > 0:
+                progress = max(progress, min(1.0, downloaded / total))
+
+        self._last_downloaded_bytes = downloaded
+        self._last_total_bytes = total
+        self._last_progress = progress
+
         pct = int(round(progress * 100))
-        downloaded = int(event.get("downloaded_bytes") or 0)
-        total = int(event.get("total_bytes") or 0)
         raw_speed = float(event.get("speed_mbps") or 0.0)
         if raw_speed > 0:
             self._smooth_speed = raw_speed if self._smooth_speed <= 0 else (0.35 * raw_speed + 0.65 * self._smooth_speed)
@@ -1046,15 +1071,40 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.saved_path = saved
 
         self._target_progress = progress
-        self.title(f"{pct}% • {self.filename}")
+        if status == "error":
+            self.title(f"Erreur • {self.filename}")
+        elif status == "cancelled":
+            self.title(f"Annulé • {self.filename}")
+        else:
+            self.title(f"{pct}% • {self.filename}")
+
         self.lbl_total.configure(text=format_bytes_fr(total) if total > 0 else "Inconnue")
-        self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct}%)")
+        if total > 0:
+            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct}%)")
+        elif downloaded > 0:
+            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)}")
+        else:
+            self.lbl_downloaded.configure(text="0 o (0%)")
         self.lbl_speed.configure(text=f"{speed:.2f} Mo/s".replace(".", ","))
         self.lbl_eta.configure(text=format_eta_fr(eta))
         self.lbl_resume.configure(text="Oui" if can_resume else "Non", text_color=GREEN if can_resume else ORANGE)
 
-        segments = list(event.get("segments") or [])
-        if not segments and status in ("starting", "downloading", "merging", "converting", "completed"):
+        seg_info_color = CYAN
+        if status == "error":
+            err_msg = str(event.get("error") or "Erreur de téléchargement.")
+            short_err = "Erreur : HTTP 403" if ("403" in err_msg) else f"Erreur : {err_msg[:60]}"
+            seg_info_color = RED
+            base_segs = segments or self._last_segments or [{"id": 1, "downloaded": downloaded, "total": max(1, total or downloaded)}]
+            segments = [
+                {
+                    "id": s.get("id", idx + 1),
+                    "downloaded": max(int(s.get("downloaded") or 0), downloaded if len(base_segs) == 1 else 0),
+                    "total": int(s.get("total") or max(1, total or downloaded)),
+                    "status": short_err,
+                }
+                for idx, s in enumerate(base_segs)
+            ]
+        elif not segments and status in ("starting", "downloading", "merging", "converting", "completed"):
             if status == "starting":
                 seg_st = "Connexion…"
             elif status == "converting":
@@ -1074,15 +1124,17 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         if segments:
             self._last_segments = segments
             self._draw_segments(segments)
-            self._update_segment_rows(segments)
+            self._update_segment_rows(segments, info_color=seg_info_color)
 
         if status == "starting":
             self._smooth_speed = 0.0
+            self.main_progress.configure(progress_color=GREEN)
             self.lbl_statut.configure(text="Connexion…", text_color=ORANGE)
             self._start_progress_anim()
         elif status == "downloading":
             self._is_paused = False
             self.btn_pause.configure(text="Pause")
+            self.main_progress.configure(progress_color=GREEN)
             self.lbl_statut.configure(text="Réception des données…", text_color=CYAN)
             self._start_progress_anim()
         elif status == "merging":
@@ -1102,6 +1154,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._display_progress = 1.0
             self._is_finished = True
             self.title(f"100% • {self.filename}")
+            self.main_progress.configure(progress_color=GREEN)
             self.main_progress.set(1.0)
             self.lbl_statut.configure(text="Terminé ✓", text_color=GREEN)
             self.btn_pause.pack_forget()
@@ -1113,13 +1166,20 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         elif status == "cancelled":
             self._stop_progress_anim()
             self._is_finished = True
+            self.main_progress.configure(progress_color=GRAY)
             self.lbl_statut.configure(text="Annulé", text_color=GRAY)
+            self.lbl_speed.configure(text="0,00 Mo/s")
+            self.lbl_eta.configure(text="—")
             self.btn_pause.pack_forget()
             self.btn_cancel.pack_forget()
             self.btn_close_done.pack(side="left")
         elif status == "error":
             self._stop_progress_anim()
             self._is_finished = True
+            self.main_progress.configure(progress_color=RED)
+            self.main_progress.set(max(0.0, min(1.0, self._display_progress or progress)))
+            self.lbl_speed.configure(text="0,00 Mo/s")
+            self.lbl_eta.configure(text="—")
             err = str(event.get("error") or "Erreur de téléchargement.")
             self.lbl_statut.configure(text=err, text_color=RED)
             self.btn_pause.pack_forget()
