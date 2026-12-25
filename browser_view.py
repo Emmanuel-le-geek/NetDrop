@@ -45,21 +45,33 @@ from video_downloader import (
 
 logger = logging.getLogger("netdrop.browser")
 
-# Thème sombre NetDrop
-BG_DARK = "#0b1220"
-SURFACE = "#111a2e"
-CARD_BG = "#162238"
-CARD_ALT = "#1c2b45"
-BORDER = "#263653"
-ACCENT = "#3b82f6"
-ACCENT_HOVER = "#2563eb"
-CYAN = "#38bdf8"
-GREEN = "#22c55e"
-GREEN_HOVER = "#16a34a"
-ORANGE = "#f59e0b"
-RED = "#ef4444"
-TEXT_PRIMARY = "#f8fafc"
-TEXT_SECONDARY = "#94a3b8"
+from ui_icons import (
+    ACCENT,
+    ACCENT_HOVER,
+    ACCENT_SUBTLE,
+    BG_DARK,
+    BORDER,
+    CARD_ALT,
+    CARD_BG,
+    CYAN,
+    GREEN,
+    GREEN_HOVER,
+    GREEN_SUBTLE,
+    HOVER_BG,
+    INPUT_BG,
+    ORANGE,
+    ORANGE_SUBTLE,
+    PURPLE,
+    PURPLE_SUBTLE,
+    RED,
+    RED_HOVER,
+    SURFACE,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TEXT_WHITE,
+    get_icon,
+    style_scrollable_frame,
+)
 
 HOME_SHORTCUTS: list[tuple[str, str, str]] = [
     ("YouTube", "https://www.youtube.com", "▶"),
@@ -137,11 +149,11 @@ def build_home_html(private: bool = False) -> str:
         )
     cards_html = "\n".join(cards)
     mode_badge = (
-        '<div class="priv-badge">🕵 Navigation privée active — aucun historique ni cookie enregistré</div>'
+        '<div class="priv-badge">Navigation privée active — aucun historique ni cookie enregistré</div>'
         if private
         else '<div class="subtitle">Bouclier AdBlock actif • Blocage pop-ups externe • Détection vidéo automatique</div>'
     )
-    bg = "#0f0e1b" if private else "#0b1220"
+    bg = "#0E0D1A" if private else "#0B0F17"
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -522,7 +534,7 @@ INJECTED_DETECTOR_JS = r"""
       ].join(";");
 
       var dlSpan = document.createElement("span");
-      dlSpan.textContent = "⬇ Télécharger avec NetDrop";
+      dlSpan.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:6px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>Télécharger avec NetDrop';
       dlSpan.style.cssText = "white-space:nowrap;";
       dlSpan.onclick = function(ev) {
         ev.preventDefault(); ev.stopPropagation();
@@ -1449,97 +1461,103 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(5, weight=1)
 
-        # Ligne 0 : Barre d'onglets style Chrome
-        self.tab_strip = ctk.CTkFrame(self, fg_color="#0a101d", corner_radius=0, height=34)
+        # Ligne 0 : Barre d'onglets style Chrome / Arc
+        self.tab_strip = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0, height=38)
         self.tab_strip.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
         self.tab_strip.grid_columnconfigure(0, weight=1)
 
         self.tab_buttons_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
-        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4), pady=3)
+        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4), pady=4)
 
         strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent")
-        strip_actions.grid(row=0, column=1, sticky="e", padx=4, pady=3)
+        strip_actions.grid(row=0, column=1, sticky="e", padx=4, pady=4)
 
         self.btn_new_tab = ctk.CTkButton(
-            strip_actions, text="+", width=28, height=26, corner_radius=6,
-            fg_color=CARD_ALT, hover_color="#25344f", font=ctk.CTkFont(size=14, weight="bold"),
+            strip_actions, text="", image=get_icon("plus", 15, TEXT_PRIMARY),
+            width=30, height=28, corner_radius=8,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
             command=lambda: self.new_tab(""),
         )
-        self.btn_new_tab.pack(side="left", padx=(0, 3))
+        self.btn_new_tab.pack(side="left", padx=(0, 4))
 
         self.btn_new_private_tab = ctk.CTkButton(
-            strip_actions, text="🕵+", width=36, height=26, corner_radius=6,
-            fg_color="#312e81", hover_color="#3730a3", font=ctk.CTkFont(size=11, weight="bold"),
+            strip_actions, text="", image=get_icon("incognito", 15, "#DDD6FE"),
+            width=32, height=28, corner_radius=8,
+            fg_color=PURPLE_SUBTLE, hover_color="#2D2454", border_width=1, border_color="#4C3B8B",
             command=lambda: self.new_tab("", private=True),
         )
         self.btn_new_private_tab.pack(side="left")
 
         # Ligne 1 : Barre d'outils principale
-        nav = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=10, border_width=1, border_color=BORDER)
+        nav = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER)
         nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 0))
         nav.grid_columnconfigure(5, weight=1)
 
         btn_cfg = {
-            "width": 30, "height": 30, "fg_color": CARD_ALT, "hover_color": "#25344f",
-            "border_width": 1, "border_color": BORDER, "font": ctk.CTkFont(size=13, weight="bold"),
+            "width": 32, "height": 32, "corner_radius": 8,
+            "fg_color": "transparent", "hover_color": HOVER_BG,
+            "border_width": 0, "text": "",
         }
-        ctk.CTkButton(nav, text="←", command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 2), pady=5)
-        ctk.CTkButton(nav, text="→", command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=2, pady=5)
-        self.btn_reload_stop = ctk.CTkButton(nav, text="↻", command=self._on_reload_or_stop, **btn_cfg)
-        self.btn_reload_stop.grid(row=0, column=2, padx=2, pady=5)
-        ctk.CTkButton(nav, text="⌂", command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(2, 4), pady=5)
+        ctk.CTkButton(nav, image=get_icon("arrow_left", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 1), pady=6)
+        ctk.CTkButton(nav, image=get_icon("arrow_right", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1, pady=6)
+        self.btn_reload_stop = ctk.CTkButton(nav, image=get_icon("refresh", 14, TEXT_PRIMARY), command=self._on_reload_or_stop, **btn_cfg)
+        self.btn_reload_stop.grid(row=0, column=2, padx=1, pady=6)
+        ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4), pady=6)
 
-        self.lbl_sec = ctk.CTkLabel(nav, text="🔒", font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY, width=22)
+        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_icon("lock", 14, TEXT_SECONDARY), width=24)
         self.lbl_sec.grid(row=0, column=4, padx=(2, 2))
 
         self.entry_url = ctk.CTkEntry(
-            nav, height=30, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY,
+            nav, height=34, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
             placeholder_text="Rechercher sur Google ou saisir une URL…",
         )
-        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 4), pady=5)
+        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6), pady=6)
         self.entry_url.bind("<Return>", lambda _e: (self._hide_suggestions(), self.navigate(self.entry_url.get())))
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
 
         self.btn_star = ctk.CTkButton(
-            nav, text="☆", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f",
-            border_width=1, border_color=BORDER, text_color=ORANGE, font=ctk.CTkFont(size=14),
+            nav, text="", image=get_icon("star", 15, TEXT_SECONDARY),
+            width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
             command=self._toggle_bookmark,
         )
-        self.btn_star.grid(row=0, column=6, padx=2, pady=5)
+        self.btn_star.grid(row=0, column=6, padx=2, pady=6)
 
         self.btn_adblock = ctk.CTkButton(
-            nav, text="🛡 ON", width=86, height=30, corner_radius=8,
-            fg_color="#14532d", hover_color="#166534", border_width=1, border_color=GREEN,
-            font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_adblock,
+            nav, text="ON", image=get_icon("shield", 14, GREEN), compound="left",
+            width=74, height=32, corner_radius=8,
+            fg_color=GREEN_SUBTLE, hover_color="#11382C", border_width=1, border_color="#1D5D48",
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_adblock,
         )
-        self.btn_adblock.grid(row=0, column=7, padx=2, pady=5)
+        self.btn_adblock.grid(row=0, column=7, padx=2, pady=6)
         self.btn_adblock.bind("<Button-3>", self._show_adblock_menu)
 
-        ctk.CTkButton(nav, text="−", width=26, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(3, 1), pady=5)
-        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY, width=34)
+        ctk.CTkButton(nav, text="", image=get_icon("minus", 13, TEXT_SECONDARY), width=26, height=30, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(4, 1), pady=6)
+        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(size=10, weight="bold"), text_color=TEXT_SECONDARY, width=36)
         self.lbl_zoom.grid(row=0, column=9, padx=1)
-        ctk.CTkButton(nav, text="+", width=26, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 3), pady=5)
+        ctk.CTkButton(nav, text="", image=get_icon("plus", 13, TEXT_SECONDARY), width=26, height=30, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 4), pady=6)
 
-        ctk.CTkButton(nav, text="🕒", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=self._open_history_dialog).grid(row=0, column=11, padx=2, pady=5)
-        ctk.CTkButton(nav, text="⛶", width=30, height=30, fg_color=CARD_ALT, hover_color="#25344f", border_width=1, border_color=BORDER, command=self.toggle_fullscreen).grid(row=0, column=12, padx=2, pady=5)
+        ctk.CTkButton(nav, text="", image=get_icon("clock", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self._open_history_dialog).grid(row=0, column=11, padx=1, pady=6)
+        ctk.CTkButton(nav, text="", image=get_icon("maximize", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self.toggle_fullscreen).grid(row=0, column=12, padx=1, pady=6)
 
         self.btn_downloads_shortcut = ctk.CTkButton(
-            nav, text="⬇", width=44, height=30, fg_color=CARD_ALT, hover_color="#25344f",
-            border_width=1, border_color=BORDER, font=ctk.CTkFont(size=11, weight="bold"),
+            nav, text="", image=get_icon("download", 15, TEXT_PRIMARY), compound="left",
+            width=40, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_open_downloads_clicked,
         )
-        self.btn_downloads_shortcut.grid(row=0, column=13, padx=2, pady=5)
+        self.btn_downloads_shortcut.grid(row=0, column=13, padx=2, pady=6)
 
-        self.lbl_stream_badge = ctk.CTkLabel(nav, text="", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN)
-        self.lbl_stream_badge.grid(row=0, column=14, padx=(3, 3), pady=5)
+        self.lbl_stream_badge = ctk.CTkLabel(nav, text="", font=ctk.CTkFont(size=11, weight="bold"), text_color=GREEN)
+        self.lbl_stream_badge.grid(row=0, column=14, padx=(3, 4), pady=6)
 
         self.btn_download_video = ctk.CTkButton(
-            nav, text="⬇ Télécharger", height=30, fg_color=GREEN, hover_color=GREEN_HOVER,
-            text_color="#052e16", font=ctk.CTkFont(size=11, weight="bold"), width=116,
+            nav, text="Télécharger", image=get_icon("download", 14, TEXT_WHITE), compound="left",
+            height=32, corner_radius=9, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE, font=ctk.CTkFont(size=11, weight="bold"), width=116,
             command=self._on_download_clicked,
         )
-        self.btn_download_video.grid(row=0, column=15, padx=(2, 6), pady=5)
+        self.btn_download_video.grid(row=0, column=15, padx=(2, 8), pady=6)
 
         # Ligne 2 : Barre de progression fine bleue
         self.loading_bar = ctk.CTkProgressBar(self, height=3, corner_radius=0, fg_color=BG_DARK, progress_color=ACCENT)
@@ -1561,7 +1579,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         ctk.CTkButton(self.find_bar, text="▼", width=26, height=26, command=lambda: self._run_find(backwards=False)).pack(side="left", padx=2)
         self.lbl_find_status = ctk.CTkLabel(self.find_bar, text="", font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY)
         self.lbl_find_status.pack(side="left", padx=6)
-        ctk.CTkButton(self.find_bar, text="✕", width=26, height=26, command=self.hide_find_bar).pack(side="left", padx=(2, 6))
+        ctk.CTkButton(self.find_bar, text="", image=get_icon("x", 13, TEXT_SECONDARY), width=26, height=26, fg_color="transparent", hover_color=HOVER_BG, command=self.hide_find_bar).pack(side="left", padx=(2, 6))
 
         # Ligne 5 : Zone hôte native WebView2
         self.host_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=0, bd=0)
@@ -1599,21 +1617,22 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             if not t:
                 continue
             is_act = (tid == self._active_tab_id)
-            bg = "#312e81" if (t["private"] and is_act) else (CARD_BG if is_act else "#111a2e")
-            border = "#8b5cf6" if t["private"] else (ACCENT if is_act else BORDER)
-            pill = ctk.CTkFrame(self.tab_buttons_frame, fg_color=bg, corner_radius=8, border_width=1, border_color=border)
+            bg = PURPLE_SUBTLE if (t["private"] and is_act) else (SURFACE if is_act else INPUT_BG)
+            border = PURPLE if t["private"] else (ACCENT if is_act else BORDER)
+            pill = ctk.CTkFrame(self.tab_buttons_frame, fg_color=bg, corner_radius=9, border_width=1, border_color=border)
             pill.pack(side="left", padx=(0, 4))
 
-            icon = "🕵" if t["private"] else "🌐"
-            lbl_icon = ctk.CTkLabel(pill, text=icon, font=ctk.CTkFont(size=11))
-            lbl_icon.pack(side="left", padx=(7, 2), pady=2)
+            ico_name = "incognito" if t["private"] else "globe"
+            ico_col = "#DDD6FE" if t["private"] else (ACCENT if is_act else TEXT_SECONDARY)
+            lbl_icon = ctk.CTkLabel(pill, text="", image=get_icon(ico_name, 13, ico_col))
+            lbl_icon.pack(side="left", padx=(8, 3), pady=3)
             lbl_icon.bind("<Button-1>", lambda _e, x=tid: self.switch_tab(x))
             lbl_icon.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
 
             short_t = (t["title"] or "Nouvel onglet")[:20]
             btn_t = ctk.CTkButton(
                 pill, text=short_t, width=108, height=24, fg_color="transparent",
-                hover_color=CARD_ALT, text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
+                hover_color=HOVER_BG, text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
                 font=ctk.CTkFont(size=11, weight="bold" if is_act else "normal"),
                 anchor="w", command=lambda x=tid: self.switch_tab(x),
             )
@@ -1621,18 +1640,19 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             btn_t.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
 
             if t["playing_audio"] or t["muted"]:
-                a_txt = "🔇" if t["muted"] else "🔊"
+                a_ico = "volume_x" if t["muted"] else "volume"
+                a_col = TEXT_SECONDARY if t["muted"] else ACCENT
                 ctk.CTkButton(
-                    pill, text=a_txt, width=22, height=22, fg_color="transparent",
-                    hover_color=CARD_ALT, font=ctk.CTkFont(size=10),
+                    pill, text="", image=get_icon(a_ico, 12, a_col), width=22, height=22, fg_color="transparent",
+                    hover_color=HOVER_BG,
                     command=lambda x=tid: self.toggle_mute_tab(x),
                 ).pack(side="left", padx=0)
 
             ctk.CTkButton(
-                pill, text="×", width=22, height=22, fg_color="transparent",
-                hover_color="#7f1d1d", text_color=TEXT_SECONDARY, font=ctk.CTkFont(size=12, weight="bold"),
+                pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=22, height=22, fg_color="transparent",
+                hover_color="#2B1418",
                 command=lambda x=tid: self.close_tab(x),
-            ).pack(side="left", padx=(0, 3))
+            ).pack(side="left", padx=(0, 4))
 
     def _render_bookmarks_bar(self) -> None:
         for child in self.bookmarks_bar.winfo_children():
@@ -1659,15 +1679,18 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self.entry_url.insert(0, url)
         # Indicateur sécurité HTTPS
         if url.lower().startswith("https://"):
-            self.lbl_sec.configure(text="🔒", text_color=GREEN)
+            self.lbl_sec.configure(image=get_icon("lock", 14, GREEN), text="")
         elif url.lower().startswith("http://"):
-            self.lbl_sec.configure(text="⚠", text_color=ORANGE)
+            self.lbl_sec.configure(image=get_icon("alert", 14, ORANGE), text="")
         else:
-            self.lbl_sec.configure(text="•", text_color=TEXT_SECONDARY)
+            self.lbl_sec.configure(image=get_icon("globe", 14, TEXT_SECONDARY), text="")
         # Étoile favori
-        self.btn_star.configure(text="★" if self.data_store.is_bookmarked(url) else "☆")
+        if self.data_store.is_bookmarked(url):
+            self.btn_star.configure(image=get_icon("star_filled", 15, ORANGE), text="")
+        else:
+            self.btn_star.configure(image=get_icon("star", 15, TEXT_SECONDARY), text="")
         # Reload / Stop
-        self.btn_reload_stop.configure(text="×" if t["loading"] else "↻")
+        self.btn_reload_stop.configure(image=get_icon("x" if t["loading"] else "refresh", 14, TEXT_PRIMARY), text="")
         # Zoom
         self.lbl_zoom.configure(text=f"{int(round(t['zoom'] * 100))}%")
         # Badge flux vidéo
@@ -1687,12 +1710,12 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         cnt = int(t.get("blocked") or 0) if t else 0
         url = str(t.get("url") or "") if t else ""
         if not self.adblocker.is_enabled():
-            self.btn_adblock.configure(text="🛡 OFF", fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT_SECONDARY)
+            self.btn_adblock.configure(text="OFF", image=get_icon("shield_off", 14, TEXT_SECONDARY), fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT_SECONDARY)
         elif self.adblocker.is_whitelisted(url):
-            self.btn_adblock.configure(text="🛡 Pause", fg_color="#78350f", border_color=ORANGE, text_color="#fde68a")
+            self.btn_adblock.configure(text="Pause", image=get_icon("shield", 14, ORANGE), fg_color=ORANGE_SUBTLE, border_color=ORANGE, text_color="#FDE68A")
         else:
-            label = f"🛡 {cnt}" if cnt > 0 else "🛡 ON"
-            self.btn_adblock.configure(text=label, fg_color="#14532d", border_color=GREEN, text_color="#dcfce7")
+            label = str(cnt) if cnt > 0 else "ON"
+            self.btn_adblock.configure(text=label, image=get_icon("shield", 14, GREEN), fg_color=GREEN_SUBTLE, border_color="#1D5D48", text_color=TEXT_PRIMARY)
 
     def _toggle_adblock(self) -> None:
         new_val = not self.adblocker.is_enabled()
@@ -1847,7 +1870,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         top.pack(fill="x", padx=12, pady=10)
         ctk.CTkLabel(top, text="Historique récent", font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
         ctk.CTkButton(top, text="Effacer tout", width=100, fg_color=RED, hover_color="#dc2626", command=lambda: (self.data_store.clear_history(), dlg.destroy())).pack(side="right")
-        scroll = ctk.CTkScrollableFrame(dlg, fg_color=SURFACE)
+        scroll = style_scrollable_frame(ctk.CTkScrollableFrame(dlg, fg_color=SURFACE))
         scroll.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         items = self.data_store.get_history(100)
         if not items:
@@ -1864,8 +1887,8 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
 
     def update_active_downloads_count(self, count: int) -> None:
         self._active_dl_count = max(0, int(count or 0))
-        txt = f"⬇ {self._active_dl_count}" if self._active_dl_count > 0 else "⬇"
-        self.btn_downloads_shortcut.configure(text=txt)
+        txt = f" {self._active_dl_count}" if self._active_dl_count > 0 else ""
+        self.btn_downloads_shortcut.configure(text=txt, width=50 if self._active_dl_count > 0 else 40)
 
     def _on_open_downloads_clicked(self) -> None:
         if self._on_open_downloads is not None:

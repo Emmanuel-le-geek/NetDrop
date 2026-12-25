@@ -8,17 +8,15 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- En-tête compact -->
+    <!-- En-tête compact fixe -->
     <header class="app-header">
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
-        <div class="brand-text">
-          <div class="brand-title">NetDrop</div>
-          <div class="brand-sub" id="lbl-version">P2P WebRTC</div>
-        </div>
+        <div class="brand-title">NetDrop</div>
+        <span class="brand-version-badge" id="lbl-version">v2.2.0</span>
       </div>
       <div class="header-actions">
-        <button id="btn-check-update" class="version-pill" title="Vérifier les mises à jour">v2.1.0 • MAJ</button>
+        <button id="btn-check-update" class="version-pill" type="button" title="Vérifier les mises à jour">MAJ</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -26,15 +24,15 @@
       </div>
     </header>
 
-    <!-- Bandeau de mise à jour APK (téléchargement et installation 100% intégrés) -->
+    <!-- Bandeau de mise à jour APK -->
     <div class="update-banner hidden" id="update-banner">
       <div class="update-banner-row">
         <div class="update-banner-text" id="update-banner-text">Nouvelle version disponible</div>
-        <button id="btn-update-apk" class="btn btn-green btn-sm" type="button">Mettre à jour</button>
+        <button id="btn-update-apk" class="btn btn-primary btn-sm" type="button">Mettre à jour</button>
       </div>
       <div class="update-progress-wrap hidden" id="update-progress-wrap">
         <div class="progress-track">
-          <div class="progress-fill done" id="update-progress-fill" style="width:0%"></div>
+          <div class="progress-fill" id="update-progress-fill" style="width:0%"></div>
         </div>
         <div class="update-progress-label" id="update-progress-label">Préparation…</div>
       </div>
@@ -48,9 +46,11 @@
           <h2 class="card-title">Fichiers à envoyer</h2>
           <label class="drop-zone" for="file-input">
             <input type="file" id="file-input" multiple class="sr-only" />
-            <div class="drop-icon">📤</div>
-            <div class="drop-label">Toucher pour choisir fichiers, photos ou vidéos</div>
-            <div class="drop-sub">Sélection multiple • 100 % P2P direct (SHA-256)</div>
+            <div class="drop-icon-wrap">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </div>
+            <div class="drop-label">Toucher pour choisir vos fichiers</div>
+            <div class="drop-sub">Photos, vidéos ou documents • 100 % P2P direct (SHA-256)</div>
           </label>
           <div class="selected-summary hidden" id="selected-summary">
             <span id="selected-summary-text">0 fichier</span>
@@ -61,7 +61,10 @@
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">⚡ Mode local rapide (Wi-Fi / Hors ligne)</h2>
+            <h2 class="card-title card-title-icon">
+              <svg class="ui-svg accent" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              Mode local rapide (Wi-Fi)
+            </h2>
             <label class="toggle-inline">
               <input type="checkbox" id="chk-lan-mode" checked />
               <span>Actif</span>
@@ -72,7 +75,7 @@
             <button class="btn btn-secondary btn-sm" id="btn-lan-ping" type="button">Tester IP</button>
           </div>
           <div class="lan-actions-row">
-            <button class="btn btn-secondary btn-sm" id="btn-lan-scan" type="button">Scanner le Wi-Fi (LAN)</button>
+            <button class="btn btn-secondary btn-sm" id="btn-lan-scan" type="button">Scanner le Wi-Fi</button>
             <span class="lan-status-text" id="lan-status-text">Découverte locale prête</span>
           </div>
         </div>
@@ -84,7 +87,8 @@
           </div>
           <div id="send-peers-list" class="peer-list"></div>
           <button class="btn btn-primary btn-block" id="btn-send" type="button">
-            Envoyer aux PC sélectionnés
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            <span>Envoyer aux PC sélectionnés</span>
           </button>
         </div>
 
@@ -97,10 +101,10 @@
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">Journal diagnostic WebRTC</h2>
+            <h2 class="card-title">Diagnostic WebRTC</h2>
             <div class="diag-actions">
               <button class="btn-link" id="btn-diag-toggle" type="button">Afficher</button>
-              <button class="btn-link" id="btn-diag-copy" type="button">Copier le diagnostic</button>
+              <button class="btn-link" id="btn-diag-copy" type="button">Copier</button>
               <button class="btn-link" id="btn-diag-clear" type="button">Effacer</button>
             </div>
           </div>
@@ -116,7 +120,7 @@
           <h2 class="card-title">Télécharger une vidéo ou un fichier</h2>
           <label class="field-label" for="input-dl-url">Lien vidéo ou fichier direct</label>
           <div class="input-with-btn">
-            <input type="url" id="input-dl-url" class="input" placeholder="https://youtube.com/..., TikTok, lien .mp4…" autocomplete="off" />
+            <input type="url" id="input-dl-url" class="input" placeholder="https://youtube.com/..., TikTok, .mp4…" autocomplete="off" />
             <button class="btn btn-secondary btn-sm" id="btn-dl-paste" type="button">Coller</button>
           </div>
 
@@ -147,8 +151,9 @@
             </label>
           </div>
 
-          <button class="btn btn-green btn-block" id="btn-dl-start" type="button" style="margin-top:12px;">
-            ⬇ Télécharger
+          <button class="btn btn-primary btn-block" id="btn-dl-start" type="button" style="margin-top:14px;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Télécharger</span>
           </button>
           <div class="dl-mode-hint" id="dl-mode-hint">
             Vidéos → <strong>Movies/NetDrop (Galerie)</strong> • Images → <strong>Pictures/NetDrop</strong> • Autres → <strong>Downloads/NetDrop</strong>.
@@ -166,9 +171,12 @@
       <!-- ONGLET NAVIGATEUR -->
       <section class="tab-panel" id="tab-browser">
         <div class="card">
-          <h2 class="card-title">🌐 Navigateur intégré NetDrop</h2>
+          <h2 class="card-title card-title-icon">
+            <svg class="ui-svg accent" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            Navigateur intégré NetDrop
+          </h2>
           <div class="hint-text">
-            Ouvrez YouTube, Facebook, TikTok ou tout site vidéo : un bouton flottant <strong>⬇ Télécharger</strong> apparaît automatiquement pour enregistrer en <strong>H.264/AAC</strong> dans <strong>Movies/NetDrop (Galerie)</strong>.
+            Ouvrez YouTube, Facebook, TikTok ou tout site vidéo : un bouton flottant <strong>Télécharger</strong> apparaît automatiquement pour enregistrer en <strong>H.264/AAC</strong> dans <strong>Movies/NetDrop</strong>.
           </div>
           <label class="field-label" for="input-browser-url">URL ou recherche Google</label>
           <div class="input-with-btn">
@@ -176,20 +184,26 @@
             <button class="btn btn-primary btn-sm" id="btn-browser-open" type="button">Ouvrir</button>
           </div>
           <div class="browser-shortcuts">
-            <button class="shortcut-chip" data-url="https://www.youtube.com" type="button">▶ YouTube</button>
-            <button class="shortcut-chip" data-url="https://www.facebook.com" type="button">f Facebook</button>
-            <button class="shortcut-chip" data-url="https://www.tiktok.com" type="button">♪ TikTok</button>
-            <button class="shortcut-chip" data-url="https://www.google.com" type="button">G Google</button>
-            <button class="shortcut-chip" data-url="https://anime-sama.tv" type="button">★ Anime-Sama</button>
+            <button class="shortcut-chip" data-url="https://www.youtube.com" type="button">YouTube</button>
+            <button class="shortcut-chip" data-url="https://www.facebook.com" type="button">Facebook</button>
+            <button class="shortcut-chip" data-url="https://www.tiktok.com" type="button">TikTok</button>
+            <button class="shortcut-chip" data-url="https://www.google.com" type="button">Google</button>
+            <button class="shortcut-chip" data-url="https://anime-sama.tv" type="button">Anime-Sama</button>
           </div>
           <label class="checkbox-row" for="chk-mobile-adblock" style="margin-bottom:0;">
             <input type="checkbox" id="chk-mobile-adblock" checked />
-            <span>🛡 Bloqueur de pubs &amp; pop-ups (AdBlock)</span>
+            <span class="label-with-svg">
+              <svg class="ui-svg ok" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+              Bloqueur de pubs &amp; pop-ups (AdBlock)
+            </span>
           </label>
         </div>
 
         <div class="card">
-          <h2 class="card-title">★ Favoris</h2>
+          <h2 class="card-title card-title-icon">
+            <svg class="ui-svg warn" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            Favoris
+          </h2>
           <div id="browser-bookmarks-list" class="browser-shortcuts" style="margin-top:0;">
             <div class="empty-state" style="padding:8px 0;">Favoris synchronisés avec le navigateur.</div>
           </div>
@@ -211,17 +225,17 @@
         <div class="card">
           <h2 class="card-title">Mon téléphone</h2>
           <div class="id-box">
-            <div>
+            <div class="id-meta">
               <div class="field-label" style="margin-top:0">Identifiant unique (ID)</div>
               <div class="my-id" id="my-device-id">ND-XXXX-XXXX</div>
             </div>
-            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier ID</button>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-id" type="button">Copier</button>
           </div>
 
           <label class="field-label" for="input-device-name">Nom du téléphone</label>
           <div class="input-with-btn">
             <input type="text" id="input-device-name" class="input" placeholder="Ex. Android Pixel" />
-            <button class="btn btn-secondary btn-sm" id="btn-copy-name" type="button">Copier nom</button>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-name" type="button">Copier</button>
           </div>
 
           <button class="btn btn-primary btn-block" id="btn-save-identity" type="button">
@@ -232,8 +246,11 @@
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">📡 Appareils à proximité</h2>
-            <button class="btn btn-secondary btn-sm" id="btn-scan-nearby" type="button">Analyser le réseau</button>
+            <h2 class="card-title card-title-icon">
+              <svg class="ui-svg accent" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+              À proximité
+            </h2>
+            <button class="btn btn-secondary btn-sm" id="btn-scan-nearby" type="button">Analyser</button>
           </div>
           <div class="hint-text" id="nearby-status-text">
             Détection automatique sur le même Wi-Fi ou réseau (sans taper d’ID).
@@ -280,26 +297,26 @@
       </section>
     </main>
 
-    <!-- Barre de navigation inférieure (5 onglets) -->
+    <!-- Barre de navigation basse moderne (style app native) -->
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="tab-send" type="button">
-        <span class="tab-icon">📤</span>
+        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         <span>Envoyer</span>
       </button>
       <button class="tab-btn" data-tab="tab-download" type="button">
-        <span class="tab-icon">⬇</span>
+        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>Télécharger</span>
       </button>
       <button class="tab-btn" data-tab="tab-browser" type="button">
-        <span class="tab-icon">🌐</span>
+        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         <span>Navigateur</span>
       </button>
       <button class="tab-btn" data-tab="tab-devices" type="button">
-        <span class="tab-icon">💻</span>
+        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
         <span>Appareils</span>
       </button>
       <button class="tab-btn" data-tab="tab-received" type="button">
-        <span class="tab-icon">📥</span>
+        <svg class="tab-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
         <span>Réception</span>
       </button>
     </nav>

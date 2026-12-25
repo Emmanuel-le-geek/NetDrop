@@ -73,12 +73,48 @@ from video_downloader import (
     update_ytdlp,
 )
 
+from ui_icons import (
+    ACCENT,
+    ACCENT_HOVER,
+    ACCENT_SUBTLE,
+    BG_DARK,
+    BORDER,
+    BORDER_HOVER,
+    CARD_ALT,
+    CARD_BG,
+    CYAN,
+    FONT_FAMILY,
+    GRAY,
+    GREEN,
+    GREEN_HOVER,
+    GREEN_SUBTLE,
+    HOVER_BG,
+    INPUT_BG,
+    MONO_FAMILY,
+    ORANGE,
+    ORANGE_SUBTLE,
+    RED,
+    RED_HOVER,
+    RED_SUBTLE,
+    SCROLLBAR,
+    SCROLLBAR_HOVER,
+    SURFACE,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TEXT_WHITE,
+    DashedDropZone,
+    get_icon,
+    set_scrollbar_visible,
+    style_scrollable_frame,
+)
+
 logger = logging.getLogger("netdrop.app")
 
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -89,24 +125,6 @@ GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/late
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "NetDrop"
-
-# ---------------------------------------------------------------------------
-# Thème & constantes visuelles
-# ---------------------------------------------------------------------------
-BG_DARK = "#0b1220"
-SURFACE = "#111a2e"
-CARD_BG = "#162238"
-CARD_ALT = "#1c2b45"
-BORDER = "#263653"
-ACCENT = "#3b82f6"
-ACCENT_HOVER = "#2563eb"
-CYAN = "#38bdf8"
-GREEN = "#22c55e"
-ORANGE = "#f59e0b"
-RED = "#ef4444"
-GRAY = "#64748b"
-TEXT_PRIMARY = "#f8fafc"
-TEXT_SECONDARY = "#94a3b8"
 
 
 def resource_path(relative_path: str) -> Path:
@@ -723,7 +741,7 @@ class TransferCard(ctk.CTkFrame):
         saved = str(event.get("saved_path") or "")
         transport = str(event.get("transport") or "")
         is_lan = transport == "lan_http"
-        mode_prefix = "⚡ Local • " if is_lan else ""
+        mode_prefix = "Local • " if is_lan else ""
         if saved:
             self.saved_path = saved
 
@@ -943,11 +961,17 @@ class DownloadCard(ctk.CTkFrame):
 
         self.btn_send_phone = ctk.CTkButton(
             self.actions_frame,
-            text="📱 Téléphone",
-            width=94,
-            height=26,
-            fg_color="#0f766e",
-            hover_color="#115e59",
+            text="Téléphone",
+            image=get_icon("smartphone", 13, TEXT_WHITE),
+            compound="left",
+            width=102,
+            height=28,
+            corner_radius=8,
+            fg_color=CARD_BG,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=11, weight="bold"),
             command=lambda: self._on_send_phone(self.saved_path),
         )
@@ -1116,7 +1140,7 @@ class DownloadCard(ctk.CTkFrame):
             self._max_percent = 100
         else:
             pct = min(99, raw_pct)
-        mode_tag = "⚡ Multi-connexions • " if mode in ("direct_multi", "hls") else ""
+        mode_tag = "Multi-connexions • " if mode in ("direct_multi", "hls") else ""
 
         if status == "queued":
             self._stop_progress_anim()
@@ -1286,12 +1310,14 @@ class UpdateDialog(ctk.CTkToplevel):
         self.btn_later = ctk.CTkButton(
             btn_row,
             text="Plus tard",
-            width=100,
-            height=36,
+            width=104,
+            height=40,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
+            text_color=TEXT_PRIMARY,
             command=self._handle_close,
         )
         self.btn_later.grid(row=0, column=0, padx=(0, 8))
@@ -1299,11 +1325,14 @@ class UpdateDialog(ctk.CTkToplevel):
         self.btn_update = ctk.CTkButton(
             btn_row,
             text="Mettre à jour maintenant",
-            width=195,
-            height=36,
-            fg_color=GREEN,
-            hover_color="#16a34a",
-            text_color="#052e16",
+            image=get_icon("update", 15, TEXT_WHITE),
+            compound="left",
+            width=210,
+            height=40,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._on_update_now,
         )
@@ -1335,6 +1364,101 @@ class UpdateDialog(ctk.CTkToplevel):
     def set_status(self, text: str, color: str = TEXT_SECONDARY, busy: bool = False, btn_text: str = "Mettre à jour maintenant") -> None:
         self.lbl_status.configure(text=text, text_color=color)
         self.btn_update.configure(state="disabled" if busy else "normal", text=btn_text)
+
+
+class SidebarTabView:
+    """Gestionnaire d'onglets latéral (sidebar fixe 220px) compatible avec l'API CTkTabview."""
+
+    def __init__(self, nav_parent: Any, content_parent: Any, footer_parent: Optional[Any] = None) -> None:
+        self._nav_parent = nav_parent
+        self._content_parent = content_parent
+        self._footer_parent = footer_parent
+        self._tab_dict: dict[str, ctk.CTkFrame] = {}
+        self._items: dict[str, tuple[ctk.CTkFrame, ctk.CTkFrame, ctk.CTkButton, str]] = {}
+        self._current: str = ""
+        self._command: Optional[Any] = None
+        self._row_idx = 0
+
+    def add(self, name: str, icon_name: str = "monitor", footer: bool = False) -> ctk.CTkFrame:
+        frame = ctk.CTkFrame(self._content_parent, fg_color=BG_DARK, corner_radius=0)
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(0, weight=1)
+        self._tab_dict[name] = frame
+
+        parent = self._footer_parent if (footer and self._footer_parent is not None) else self._nav_parent
+        row_box = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=10, height=40)
+        if footer and self._footer_parent is not None:
+            row_box.pack(fill="x", padx=12, pady=(0, 6))
+        else:
+            row_box.grid(row=self._row_idx, column=0, sticky="ew", padx=12, pady=2)
+            self._row_idx += 1
+        row_box.grid_columnconfigure(1, weight=1)
+        row_box.grid_propagate(False)
+
+        indicator = ctk.CTkFrame(row_box, width=3, height=22, corner_radius=2, fg_color="transparent")
+        indicator.grid(row=0, column=0, padx=(4, 2), pady=9)
+
+        btn = ctk.CTkButton(
+            row_box,
+            text=f"  {name}",
+            image=get_icon(icon_name, 17, TEXT_SECONDARY),
+            compound="left",
+            anchor="w",
+            height=38,
+            corner_radius=9,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="normal"),
+            command=lambda n=name: self.set(n),
+        )
+        btn.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=1)
+
+        self._items[name] = (row_box, indicator, btn, icon_name)
+        if not self._current:
+            self.set(name, trigger=False)
+        return frame
+
+    def configure(self, command: Optional[Any] = None) -> None:
+        if command is not None:
+            self._command = command
+
+    def get(self) -> str:
+        return self._current
+
+    def set(self, name: str, trigger: bool = True) -> None:
+        if name not in self._tab_dict:
+            return
+        self._current = name
+        for tname, frame in self._tab_dict.items():
+            row_box, indicator, btn, icon_name = self._items[tname]
+            if tname == name:
+                frame.grid(row=0, column=0, sticky="nsew")
+                row_box.configure(fg_color=ACCENT_SUBTLE)
+                indicator.configure(fg_color=ACCENT)
+                btn.configure(
+                    fg_color="transparent",
+                    hover_color=ACCENT_SUBTLE,
+                    text_color=TEXT_PRIMARY,
+                    image=get_icon(icon_name, 17, ACCENT),
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                )
+            else:
+                frame.grid_forget()
+                row_box.configure(fg_color="transparent")
+                indicator.configure(fg_color="transparent")
+                btn.configure(
+                    fg_color="transparent",
+                    hover_color=HOVER_BG,
+                    text_color=TEXT_SECONDARY,
+                    image=get_icon(icon_name, 17, TEXT_SECONDARY),
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="normal"),
+                )
+        if trigger and self._command is not None:
+            try:
+                self._command()
+            except Exception as exc:
+                logger.debug("SidebarTabView command error: %s", exc)
 
 
 class NetDropApp(_BaseWindow):
@@ -1404,8 +1528,8 @@ class NetDropApp(_BaseWindow):
         self._last_fs_notify_at: float = 0.0
 
         self.title(f"NetDrop v{APP_VERSION} — Transfert P2P Direct")
-        self.geometry("920x700")
-        self.minsize(780, 600)
+        self.geometry("1160x760")
+        self.minsize(960, 640)
         self.configure(fg_color=BG_DARK)
 
         if sys.platform == "win32":
@@ -1470,166 +1594,233 @@ class NetDropApp(_BaseWindow):
     # Construction de l'interface
     # ------------------------------------------------------------------
 
-    def _build_ui(self) -> None:
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+    def _build_section_header(self, parent: Any, title: str, subtitle: str, row: int = 0) -> ctk.CTkFrame:
+        hdr = ctk.CTkFrame(parent, fg_color="transparent")
+        hdr.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            hdr,
+            text=title,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=22, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            hdr,
+            text=subtitle,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        return hdr
 
-        # En-tête
-        header = ctk.CTkFrame(
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=0, minsize=220)
+        self.grid_columnconfigure(1, weight=0, minsize=1)
+        self.grid_columnconfigure(2, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        # Barre latérale fixe (220px)
+        self.sidebar = ctk.CTkFrame(
             self,
             fg_color=SURFACE,
             corner_radius=0,
-            height=64,
-            border_width=1,
-            border_color=BORDER,
+            width=220,
         )
-        header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(1, weight=1)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.grid_propagate(False)
+        self.sidebar.grid_columnconfigure(0, weight=1)
+        self.sidebar.grid_rowconfigure(2, weight=1)
 
-        brand_frame = ctk.CTkFrame(header, fg_color="transparent")
-        brand_frame.grid(row=0, column=0, padx=20, pady=12, sticky="w")
+        # Séparateur vertical subtil 1px
+        ctk.CTkFrame(self, fg_color=BORDER, width=1, corner_radius=0).grid(row=0, column=1, sticky="ns")
+
+        # En-tête de la sidebar : logo + nom + badge version discret
+        brand_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        brand_frame.grid(row=0, column=0, sticky="ew", padx=18, pady=(20, 18))
+        brand_frame.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            brand_frame,
+            text="",
+            image=get_icon("logo", 28, ACCENT),
+        ).grid(row=0, column=0, rowspan=2, padx=(0, 10), sticky="w")
 
         ctk.CTkLabel(
             brand_frame,
             text="NetDrop",
-            font=ctk.CTkFont(size=22, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=17, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w")
+            anchor="w",
+        ).grid(row=0, column=1, sticky="w")
 
-        ctk.CTkLabel(
+        ver_badge = ctk.CTkLabel(
             brand_frame,
-            text=f"v{APP_VERSION} • 100% P2P • WebRTC • Chiffrement DTLS • SHA-256",
-            font=ctk.CTkFont(size=11),
+            text=f"v{APP_VERSION}",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
             text_color=TEXT_SECONDARY,
-        ).grid(row=1, column=0, sticky="w")
+            fg_color=CARD_ALT,
+            corner_radius=6,
+            padx=7,
+            pady=1,
+        )
+        ver_badge.grid(row=1, column=1, sticky="w", pady=(1, 0))
+
+        # Menu de navigation principal
+        nav_label = ctk.CTkLabel(
+            self.sidebar,
+            text="NAVIGATION",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        nav_label.grid(row=1, column=0, sticky="w", padx=22, pady=(0, 6))
+
+        self.sidebar_nav = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        self.sidebar_nav.grid(row=2, column=0, sticky="new")
+        self.sidebar_nav.grid_columnconfigure(0, weight=1)
+
+        # Pied de sidebar : Paramètres, badge MAJ discret & pastille statut serveur
+        sidebar_footer = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        sidebar_footer.grid(row=3, column=0, sticky="ew", pady=(8, 16))
+        sidebar_footer.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkFrame(sidebar_footer, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", padx=16, pady=(0, 10))
+
+        settings_slot = ctk.CTkFrame(sidebar_footer, fg_color="transparent")
+        settings_slot.pack(fill="x")
 
         self.btn_header_update = ctk.CTkButton(
-            header,
+            sidebar_footer,
             text=f"v{APP_VERSION} • MAJ",
-            height=30,
-            corner_radius=15,
-            fg_color=CARD_BG,
-            hover_color="#25344f",
+            image=get_icon("update", 14, TEXT_SECONDARY),
+            compound="left",
+            height=34,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
             text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            width=112,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._on_header_update_clicked,
         )
-        self.btn_header_update.grid(row=0, column=2, padx=(0, 8), pady=14, sticky="e")
+        self.btn_header_update.pack(fill="x", padx=14, pady=(4, 8))
 
         status_pill = ctk.CTkFrame(
-            header,
-            fg_color=CARD_BG,
-            corner_radius=16,
+            sidebar_footer,
+            fg_color=INPUT_BG,
+            corner_radius=10,
             border_width=1,
             border_color=BORDER,
         )
-        status_pill.grid(row=0, column=3, padx=(0, 20), pady=14, sticky="e")
+        status_pill.pack(fill="x", padx=14)
 
         self.sig_dot = ctk.CTkLabel(
             status_pill,
             text="●",
-            font=ctk.CTkFont(size=13),
+            font=ctk.CTkFont(size=12),
             text_color=ORANGE,
         )
-        self.sig_dot.grid(row=0, column=0, padx=(12, 4), pady=5)
+        self.sig_dot.grid(row=0, column=0, padx=(10, 6), pady=7)
 
         self.sig_label = ctk.CTkLabel(
             status_pill,
-            text="Connexion au serveur...",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            text="Connexion...",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
         )
-        self.sig_label.grid(row=0, column=1, padx=(0, 12), pady=5)
+        self.sig_label.grid(row=0, column=1, padx=(0, 10), pady=7, sticky="w")
+
+        # Zone principale (colonne 2) avec padding généreux 24px
+        self.main_area = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0)
+        self.main_area.grid(row=0, column=2, sticky="nsew")
+        self.main_area.grid_columnconfigure(0, weight=1)
+        self.main_area.grid_rowconfigure(1, weight=1)
 
         # Bannière de mise à jour (masquée tant qu'aucune nouvelle version n'est détectée)
         self.update_banner = ctk.CTkFrame(
-            self,
-            fg_color="#1e3a8a",
-            corner_radius=10,
+            self.main_area,
+            fg_color=ACCENT_SUBTLE,
+            corner_radius=12,
             border_width=1,
-            border_color=CYAN,
+            border_color=ACCENT,
         )
         self.update_banner.grid_columnconfigure(0, weight=1)
 
         self.lbl_banner_text = ctk.CTkLabel(
             self.update_banner,
             text="",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
         )
-        self.lbl_banner_text.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
+        self.lbl_banner_text.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=10)
 
         self.btn_banner_install = ctk.CTkButton(
             self.update_banner,
-            text="Mettre à jour maintenant",
-            width=168,
-            height=28,
-            fg_color=GREEN,
-            hover_color="#16a34a",
-            text_color="#052e16",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="Mettre à jour",
+            width=142,
+            height=32,
+            corner_radius=9,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             command=self._start_or_open_update,
         )
-        self.btn_banner_install.grid(row=0, column=1, padx=4, pady=6)
+        self.btn_banner_install.grid(row=0, column=1, padx=4, pady=8)
 
         ctk.CTkButton(
             self.update_banner,
             text="Notes de version",
             width=120,
-            height=28,
-            fg_color=CARD_BG,
-            hover_color=CARD_ALT,
+            height=32,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             command=self._open_update_dialog,
-        ).grid(row=0, column=2, padx=4, pady=6)
+        ).grid(row=0, column=2, padx=4, pady=8)
 
         ctk.CTkButton(
             self.update_banner,
-            text="✕",
-            width=28,
-            height=28,
+            text="",
+            image=get_icon("x", 14, TEXT_SECONDARY),
+            width=30,
+            height=30,
             fg_color="transparent",
-            hover_color="#1e40af",
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            hover_color=HOVER_BG,
             command=self.update_banner.grid_forget,
-        ).grid(row=0, column=3, padx=(2, 8), pady=6)
+        ).grid(row=0, column=3, padx=(2, 8), pady=8)
 
         self.banner_progress = ctk.CTkProgressBar(
             self.update_banner,
             height=6,
             corner_radius=3,
-            fg_color="#172554",
-            progress_color=GREEN,
+            fg_color=INPUT_BG,
+            progress_color=ACCENT,
         )
         self.banner_progress.set(0.0)
 
-        # Onglets principaux
-        self.tabs = ctk.CTkTabview(
-            self,
-            fg_color=BG_DARK,
-            segmented_button_fg_color=SURFACE,
-            segmented_button_selected_color=ACCENT,
-            segmented_button_selected_hover_color=ACCENT_HOVER,
-            segmented_button_unselected_color=CARD_BG,
-            segmented_button_unselected_hover_color="#223252",
-            corner_radius=12,
-        )
-        self.tabs.grid(row=2, column=0, sticky="nsew", padx=16, pady=(12, 14))
+        # Conteneur des vues contrôlé par SidebarTabView (compatible avec self.tabs)
+        self.content_host = ctk.CTkFrame(self.main_area, fg_color=BG_DARK, corner_radius=0)
+        self.content_host.grid(row=1, column=0, sticky="nsew")
+        self.content_host.grid_columnconfigure(0, weight=1)
+        self.content_host.grid_rowconfigure(0, weight=1)
 
-        self.tab_send = self.tabs.add("Envoyer")
-        self.tab_phone = self.tabs.add("Téléphone")
-        self.tab_download = self.tabs.add("Télécharger")
-        self.tab_browser = self.tabs.add("Navigateur")
-        self.tab_explorer = self.tabs.add("Explorateur")
-        self.tab_devices = self.tabs.add("Appareils")
-        self.tab_settings = self.tabs.add("Paramètres")
+        self.tabs = SidebarTabView(self.sidebar_nav, self.content_host, footer_parent=settings_slot)
+
+        self.tab_send = self.tabs.add("Envoyer", icon_name="send")
+        self.tab_phone = self.tabs.add("Téléphone", icon_name="smartphone")
+        self.tab_download = self.tabs.add("Télécharger", icon_name="download")
+        self.tab_browser = self.tabs.add("Navigateur", icon_name="globe")
+        self.tab_explorer = self.tabs.add("Explorateur", icon_name="folder")
+        self.tab_devices = self.tabs.add("Appareils", icon_name="monitor")
+        self.tab_settings = self.tabs.add("Paramètres", icon_name="settings", footer=True)
         self.tabs.configure(command=self._on_tab_changed)
 
         self._build_send_tab()
@@ -1639,6 +1830,7 @@ class NetDropApp(_BaseWindow):
         self._build_explorer_tab()
         self._build_devices_tab()
         self._build_settings_tab()
+        self.tabs.set("Envoyer", trigger=False)
 
     def _build_browser_tab(self) -> None:
         self.tab_browser.grid_columnconfigure(0, weight=1)
@@ -1700,14 +1892,25 @@ class NetDropApp(_BaseWindow):
 
     def _build_send_tab(self) -> None:
         self.tab_send.grid_columnconfigure(0, weight=1)
-        self.tab_send.grid_columnconfigure(1, weight=1)
-        self.tab_send.grid_rowconfigure(3, weight=1)
+        self.tab_send.grid_rowconfigure(0, weight=1)
+        page = ctk.CTkFrame(self.tab_send, fg_color="transparent")
+        page.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        page.grid_columnconfigure(0, weight=11, uniform="send_cols")
+        page.grid_columnconfigure(1, weight=9, uniform="send_cols")
+        page.grid_rowconfigure(4, weight=1)
+
+        self._build_section_header(
+            page,
+            "Envoyer",
+            "Transférez vos fichiers et dossiers en direct vers vos PC (100 % P2P chiffré).",
+            row=0,
+        )
 
         # Bandeau d'avertissement VPN (affiché uniquement si un VPN actif est détecté)
         self.vpn_banner = ctk.CTkFrame(
-            self.tab_send,
-            fg_color="#451a03",
-            corner_radius=10,
+            page,
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=12,
             border_width=1,
             border_color=ORANGE,
         )
@@ -1716,8 +1919,8 @@ class NetDropApp(_BaseWindow):
         self.lbl_vpn_banner = ctk.CTkLabel(
             self.vpn_banner,
             text="",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#fde68a",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color="#FDE68A",
             anchor="w",
             justify="left",
             wraplength=610,
@@ -1729,235 +1932,262 @@ class NetDropApp(_BaseWindow):
             text="Revérifier",
             width=86,
             height=28,
-            fg_color="#78350f",
-            hover_color="#92400e",
+            corner_radius=8,
+            fg_color="#3D2B0F",
+            hover_color="#523A14",
             border_width=1,
             border_color=ORANGE,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._check_vpn_async,
         ).grid(row=0, column=1, padx=4, pady=6)
 
         ctk.CTkButton(
             self.vpn_banner,
-            text="✕",
+            text="",
+            image=get_icon("x", 13, "#FDE68A"),
             width=28,
             height=28,
             fg_color="transparent",
-            hover_color="#78350f",
-            text_color="#fde68a",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            hover_color="#3D2B0F",
             command=self.vpn_banner.grid_forget,
         ).grid(row=0, column=2, padx=(2, 8), pady=6)
 
-        # Zone gauche : Sélection / Glisser-déposer
+        # Colonne gauche : Zone de dépôt moderne + sélection compacte
         drop_card = ctk.CTkFrame(
-            self.tab_send,
+            page,
             fg_color=CARD_BG,
-            corner_radius=12,
-            border_width=2,
+            corner_radius=14,
+            border_width=1,
             border_color=BORDER,
         )
-        drop_card.grid(row=1, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
+        drop_card.grid(row=2, column=0, sticky="nsew", padx=(0, 10), pady=(0, 12))
         drop_card.grid_columnconfigure(0, weight=1)
-        drop_card.grid_rowconfigure(2, weight=1)
+        drop_card.grid_rowconfigure(1, weight=1)
 
         dnd_hint = (
-            "Glissez-déposez un ou plusieurs fichiers / dossiers ici"
+            "Glissez-déposez vos fichiers ici"
             if self.dnd_enabled
-            else "Ajoutez un ou plusieurs fichiers ou dossiers"
+            else "Sélectionnez vos fichiers à envoyer"
         )
-        self.lbl_drop_title = ctk.CTkLabel(
+        self.drop_zone = DashedDropZone(
             drop_card,
-            text=dnd_hint,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            title=dnd_hint,
+            subtitle="Fichiers ou dossiers • Chiffrement DTLS & SHA-256",
+            browse_text="Parcourir",
+            on_browse=self._choose_files,
+            folder_text="Dossier",
+            on_folder=self._choose_folder,
+            height=154,
         )
-        self.lbl_drop_title.grid(row=0, column=0, padx=14, pady=(12, 2))
+        self.drop_zone.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 10))
+        self.lbl_drop_title = self.drop_zone.lbl_title
+
+        list_wrap = ctk.CTkFrame(drop_card, fg_color="transparent")
+        list_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        list_wrap.grid_columnconfigure(0, weight=1)
+        list_wrap.grid_rowconfigure(1, weight=1)
 
         self.lbl_drop_summary = ctk.CTkLabel(
-            drop_card,
+            list_wrap,
             text="Aucun élément sélectionné",
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             text_color=TEXT_SECONDARY,
             anchor="w",
         )
-        self.lbl_drop_summary.grid(row=1, column=0, padx=14, pady=(0, 4))
+        self.lbl_drop_summary.grid(row=0, column=0, sticky="w", pady=(0, 4))
 
-        self.selected_files_scroll = ctk.CTkScrollableFrame(
-            drop_card,
-            fg_color=SURFACE,
-            corner_radius=8,
-            height=84,
+        self.selected_files_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                list_wrap,
+                fg_color=INPUT_BG,
+                corner_radius=10,
+                height=96,
+            )
         )
-        self.selected_files_scroll.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        self.selected_files_scroll.grid(row=1, column=0, sticky="nsew")
         self.selected_files_scroll.grid_columnconfigure(0, weight=1)
 
-        btn_row = ctk.CTkFrame(drop_card, fg_color="transparent")
-        btn_row.grid(row=3, column=0, pady=(0, 12))
-
-        ctk.CTkButton(
-            btn_row,
-            text="Choisir fichier(s)",
-            width=128,
-            height=32,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            command=self._choose_files,
-        ).grid(row=0, column=0, padx=4)
-
-        ctk.CTkButton(
-            btn_row,
-            text="Choisir dossier",
-            width=118,
-            height=32,
-            fg_color=CARD_ALT,
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            command=self._choose_folder,
-        ).grid(row=0, column=1, padx=4)
-
-        ctk.CTkButton(
-            btn_row,
-            text="Effacer",
-            width=74,
-            height=32,
-            fg_color="transparent",
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            text_color=TEXT_SECONDARY,
-            command=self._clear_selection,
-        ).grid(row=0, column=2, padx=4)
-
         if self.dnd_enabled and DND_FILES is not None:
-            for dnd_widget in (drop_card, self.lbl_drop_title, self.selected_files_scroll):
+            self.drop_zone.register_dnd(DND_FILES, self._on_drop_files)
+            for dnd_widget in (drop_card, self.selected_files_scroll):
                 try:
                     dnd_widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
                     dnd_widget.dnd_bind("<<Drop>>", self._on_drop_files)  # type: ignore[attr-defined]
                 except Exception as exc:
                     logger.warning("Enregistrement DnD échoué: %s", exc)
 
-        self._refresh_selected_files_ui()
-
-        # Zone droite : PC appairés multi-destinataires
+        # Colonne droite : PC appairés multi-destinataires
         peers_card = ctk.CTkFrame(
-            self.tab_send,
+            page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        peers_card.grid(row=1, column=1, sticky="nsew", padx=(8, 4), pady=(6, 8))
+        peers_card.grid(row=2, column=1, sticky="nsew", padx=(10, 0), pady=(0, 12))
         peers_card.grid_columnconfigure(0, weight=1)
         peers_card.grid_rowconfigure(1, weight=1)
 
         peers_header = ctk.CTkFrame(peers_card, fg_color="transparent")
-        peers_header.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        peers_header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
         peers_header.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             peers_header,
-            text="Destinataires (multi-sélection)",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            text="Destinataires",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
 
         ctk.CTkButton(
             peers_header,
             text="Scanner",
-            width=72,
-            height=26,
+            image=get_icon("radar", 13, TEXT_PRIMARY),
+            compound="left",
+            width=82,
+            height=28,
+            corner_radius=8,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._scan_nearby_devices,
         ).grid(row=0, column=1, padx=(0, 6), sticky="e")
 
         ctk.CTkButton(
             peers_header,
-            text="Tout cocher en ligne",
-            width=136,
-            height=26,
+            text="En ligne",
+            width=74,
+            height=28,
+            corner_radius=8,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._select_all_online,
         ).grid(row=0, column=2, sticky="e")
 
-        self.send_peers_scroll = ctk.CTkScrollableFrame(
-            peers_card,
-            fg_color="transparent",
-            height=130,
+        self.send_peers_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                peers_card,
+                fg_color="transparent",
+                height=190,
+            )
         )
-        self.send_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.send_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 12))
         self.send_peers_scroll.grid_columnconfigure(0, weight=1)
 
-        # Bouton principal Envoyer
-        action_bar = ctk.CTkFrame(self.tab_send, fg_color="transparent")
-        action_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 8))
-        action_bar.grid_columnconfigure(0, weight=1)
-
-        self.btn_send = ctk.CTkButton(
-            action_bar,
-            text="Envoyer aux PC sélectionnés",
-            height=42,
-            corner_radius=10,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            command=self._on_send_clicked,
-        )
-        self.btn_send.grid(row=0, column=0, sticky="ew")
-
-        # Zone transferts en cours / terminés
-        transfers_box = ctk.CTkFrame(
-            self.tab_send,
+        # Pied d'action compact aligné à droite
+        action_bar = ctk.CTkFrame(
+            page,
             fg_color=CARD_BG,
             corner_radius=12,
             border_width=1,
             border_color=BORDER,
         )
-        transfers_box.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=4, pady=(0, 4))
+        action_bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        action_bar.grid_columnconfigure(0, weight=1)
+
+        self.lbl_send_footer_count = ctk.CTkLabel(
+            action_bar,
+            text="0 fichier sélectionné",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_send_footer_count.grid(row=0, column=0, sticky="w", padx=16, pady=10)
+
+        ctk.CTkButton(
+            action_bar,
+            text="Effacer",
+            width=92,
+            height=40,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=self._clear_selection,
+        ).grid(row=0, column=1, padx=(0, 8), pady=10)
+
+        self.btn_send = ctk.CTkButton(
+            action_bar,
+            text="Envoyer",
+            image=get_icon("send", 15, TEXT_MUTED),
+            compound="left",
+            width=168,
+            height=40,
+            corner_radius=10,
+            fg_color=BORDER,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            command=self._on_send_clicked,
+        )
+        self.btn_send.grid(row=0, column=2, padx=(0, 12), pady=10)
+
+        self._refresh_selected_files_ui()
+
+        # Zone transferts en cours / terminés
+        transfers_box = ctk.CTkFrame(
+            page,
+            fg_color=CARD_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=BORDER,
+        )
+        transfers_box.grid(row=4, column=0, columnspan=2, sticky="nsew")
         transfers_box.grid_columnconfigure(0, weight=1)
         transfers_box.grid_rowconfigure(1, weight=1)
 
         ctk.CTkLabel(
             transfers_box,
             text="Transferts actifs et récents",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
 
-        self.transfers_scroll = ctk.CTkScrollableFrame(transfers_box, fg_color="transparent")
-        self.transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        self.transfers_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(transfers_box, fg_color="transparent"))
+        self.transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 12))
         self.transfers_scroll.grid_columnconfigure(0, weight=1)
 
         self.lbl_no_transfers = ctk.CTkLabel(
             self.transfers_scroll,
             text="Aucun transfert en cours. Les fichiers reçus apparaîtront ici automatiquement.",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=TEXT_SECONDARY,
         )
         self.lbl_no_transfers.grid(row=0, column=0, pady=24)
+        set_scrollbar_visible(self.transfers_scroll, False)
 
     def _build_devices_tab(self) -> None:
         self.tab_devices.grid_columnconfigure(0, weight=1)
-        self.tab_devices.grid_rowconfigure(3, weight=1)
+        self.tab_devices.grid_rowconfigure(0, weight=1)
+        dev_page = ctk.CTkFrame(self.tab_devices, fg_color="transparent")
+        dev_page.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        dev_page.grid_columnconfigure(0, weight=1)
+        dev_page.grid_rowconfigure(4, weight=1)
+
+        self._build_section_header(
+            dev_page,
+            "Appareils",
+            "Gérez votre identifiant unique, les détections Wi-Fi et vos PC ou téléphones appairés.",
+            row=0,
+        )
 
         # Mon ID
         my_card = ctk.CTkFrame(
-            self.tab_devices,
+            dev_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        my_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 10))
+        my_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
         my_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -2022,13 +2252,13 @@ class NetDropApp(_BaseWindow):
 
         # Appareils détectés à proximité (UDP 47892 + secours même IP publique)
         nearby_card = ctk.CTkFrame(
-            self.tab_devices,
+            dev_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        nearby_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 10))
+        nearby_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         nearby_card.grid_columnconfigure(0, weight=1)
 
         nearby_header = ctk.CTkFrame(nearby_card, fg_color="transparent")
@@ -2037,8 +2267,10 @@ class NetDropApp(_BaseWindow):
 
         ctk.CTkLabel(
             nearby_header,
-            text="📡  Appareils détectés à proximité",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            text="  Appareils détectés à proximité",
+            image=get_icon("radar", 16, ACCENT),
+            compound="left",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
 
@@ -2069,20 +2301,24 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_scan_nearby.grid(row=0, column=2)
 
-        self.nearby_scroll = ctk.CTkScrollableFrame(nearby_card, fg_color="transparent", height=96)
+        self.nearby_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(nearby_card, fg_color="transparent", height=84))
+        try:
+            self.nearby_scroll._parent_canvas.configure(height=84)
+        except Exception:
+            pass
         self.nearby_scroll.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
         self.nearby_scroll.grid_columnconfigure(0, weight=1)
         self._refresh_nearby_devices_ui()
 
         # Ajouter un PC distant
         add_card = ctk.CTkFrame(
-            self.tab_devices,
+            dev_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        add_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 10))
+        add_card.grid(row=3, column=0, sticky="ew", pady=(0, 12))
         add_card.grid_columnconfigure(0, weight=1)
         add_card.grid_columnconfigure(1, weight=1)
 
@@ -2135,24 +2371,24 @@ class NetDropApp(_BaseWindow):
 
         # Liste des appareils sauvegardés
         list_card = ctk.CTkFrame(
-            self.tab_devices,
+            dev_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        list_card.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        list_card.grid(row=4, column=0, sticky="nsew")
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(1, weight=1)
 
         ctk.CTkLabel(
             list_card,
             text="Appareils enregistrés (sauvegarde locale JSON)",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 6))
 
-        self.devices_scroll = ctk.CTkScrollableFrame(list_card, fg_color="transparent")
+        self.devices_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(list_card, fg_color="transparent"))
         self.devices_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.devices_scroll.grid_columnconfigure(0, weight=1)
 
@@ -2160,8 +2396,8 @@ class NetDropApp(_BaseWindow):
         self.tab_settings.grid_columnconfigure(0, weight=1)
         self.tab_settings.grid_rowconfigure(0, weight=1)
 
-        self.settings_scroll = ctk.CTkScrollableFrame(self.tab_settings, fg_color="transparent")
-        self.settings_scroll.grid(row=0, column=0, sticky="nsew")
+        self.settings_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(self.tab_settings, fg_color="transparent"))
+        self.settings_scroll.grid(row=0, column=0, sticky="nsew", padx=20, pady=16)
         self.settings_scroll.grid_columnconfigure(0, weight=1)
 
         # Carte Mises à jour & Version (en haut de l'onglet Paramètres)
@@ -2198,11 +2434,12 @@ class NetDropApp(_BaseWindow):
             update_btns,
             text="Installer",
             width=124,
-            height=34,
-            fg_color=GREEN,
-            hover_color="#16a34a",
-            text_color="#052e16",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            height=36,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             command=self._start_or_open_update,
         )
 
@@ -2589,11 +2826,13 @@ class NetDropApp(_BaseWindow):
             text_color=TEXT_PRIMARY,
         ).grid(row=5, column=0, sticky="w", padx=18, pady=(4, 4))
 
-        self.shared_roots_scroll = ctk.CTkScrollableFrame(
-            fs_card,
-            fg_color=SURFACE,
-            corner_radius=8,
-            height=96,
+        self.shared_roots_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                fs_card,
+                fg_color=INPUT_BG,
+                corner_radius=10,
+                height=96,
+            )
         )
         self.shared_roots_scroll.grid(row=6, column=0, sticky="ew", padx=18, pady=(0, 8))
         self.shared_roots_scroll.grid_columnconfigure(0, weight=1)
@@ -2649,17 +2888,28 @@ class NetDropApp(_BaseWindow):
 
     def _build_download_tab(self) -> None:
         self.tab_download.grid_columnconfigure(0, weight=1)
-        self.tab_download.grid_rowconfigure(2, weight=1)
+        self.tab_download.grid_rowconfigure(0, weight=1)
+        dl_page = ctk.CTkFrame(self.tab_download, fg_color="transparent")
+        dl_page.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        dl_page.grid_columnconfigure(0, weight=1)
+        dl_page.grid_rowconfigure(3, weight=1)
+
+        self._build_section_header(
+            dl_page,
+            "Télécharger",
+            "Récupérez des vidéos (HLS multi-connexions, YouTube, TikTok) et fichiers en H.264/AAC.",
+            row=0,
+        )
 
         # Carte saisie URL
         url_card = ctk.CTkFrame(
-            self.tab_download,
+            dl_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        url_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 6))
+        url_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         url_card.grid_columnconfigure(0, weight=1)
 
         hdr = ctk.CTkFrame(url_card, fg_color="transparent")
@@ -2853,13 +3103,13 @@ class NetDropApp(_BaseWindow):
 
         # Carte résultat & options de téléchargement
         opts_card = ctk.CTkFrame(
-            self.tab_download,
+            dl_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        opts_card.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
+        opts_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         opts_card.grid_columnconfigure(0, weight=1)
 
         info_row = ctk.CTkFrame(opts_card, fg_color="transparent")
@@ -2954,54 +3204,60 @@ class NetDropApp(_BaseWindow):
         ctk.CTkLabel(btn_col, text=" ", font=ctk.CTkFont(size=11)).pack(pady=(0, 2))
         self.btn_dl_start = ctk.CTkButton(
             btn_col,
-            text="⬇  Télécharger",
+            text="Télécharger",
+            image=get_icon("download", 15, TEXT_WHITE),
+            compound="left",
             width=158,
-            height=34,
-            fg_color=GREEN,
-            hover_color="#16a34a",
-            text_color="#052e16",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            height=40,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             command=self._dl_start_clicked,
         )
         self.btn_dl_start.pack()
 
         # Liste des téléchargements en cours et récents
         list_card = ctk.CTkFrame(
-            self.tab_download,
+            dl_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        list_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        list_card.grid(row=3, column=0, sticky="nsew")
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(1, weight=1)
 
         ctk.CTkLabel(
             list_card,
             text="Téléchargements en cours et récents",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 6))
 
-        self.downloads_scroll = ctk.CTkScrollableFrame(
-            list_card,
-            fg_color="#0f172a",
-            corner_radius=8,
-            border_width=1,
-            border_color=BORDER,
+        self.downloads_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                list_card,
+                fg_color=INPUT_BG,
+                corner_radius=10,
+                border_width=1,
+                border_color=BORDER,
+            )
         )
-        self.downloads_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        self.downloads_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
         self.downloads_scroll.grid_columnconfigure(0, weight=1)
 
         self.lbl_no_downloads = ctk.CTkLabel(
             self.downloads_scroll,
             text="Aucun téléchargement pour le moment.",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=TEXT_SECONDARY,
         )
         self.lbl_no_downloads.grid(row=0, column=0, pady=28)
+        set_scrollbar_visible(self.downloads_scroll, False)
 
         self._refresh_ffmpeg_status_ui()
         self._refresh_ytdlp_version_label()
@@ -3011,10 +3267,10 @@ class NetDropApp(_BaseWindow):
             return
         ff = find_ffmpeg()
         if ff:
-            self.lbl_ffmpeg_status.configure(text="✓ ffmpeg prêt", text_color=GREEN)
+            self.lbl_ffmpeg_status.configure(text="ffmpeg prêt", text_color=GREEN)
             self.btn_install_ffmpeg.pack_forget()
         else:
-            self.lbl_ffmpeg_status.configure(text="⚠ ffmpeg absent", text_color=ORANGE)
+            self.lbl_ffmpeg_status.configure(text="ffmpeg absent", text_color=ORANGE)
             self.btn_install_ffmpeg.pack(side="left", padx=(0, 6), before=self.btn_update_ytdlp)
 
     def _refresh_ytdlp_version_label(self) -> None:
@@ -3342,13 +3598,13 @@ class NetDropApp(_BaseWindow):
             err = self.browser_bridge.last_error or "port 47895 déjà utilisé"
             if hasattr(self, "lbl_bridge_warn"):
                 self.lbl_bridge_warn.configure(
-                    text=f"⚠ Pont extension (port 47895) indisponible : {err}",
+                    text=f"Pont extension (port 47895) indisponible : {err}",
                     text_color=ORANGE,
                 )
                 self.lbl_bridge_warn.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 8))
             if hasattr(self, "lbl_settings_bridge_status"):
                 self.lbl_settings_bridge_status.configure(
-                    text=f"⚠ Pont extension navigateur (127.0.0.1:47895) indisponible : {err}",
+                    text=f"Pont extension navigateur (127.0.0.1:47895) indisponible : {err}",
                     text_color=ORANGE,
                 )
 
@@ -3498,17 +3754,28 @@ class NetDropApp(_BaseWindow):
 
     def _build_explorer_tab(self) -> None:
         self.tab_explorer.grid_columnconfigure(0, weight=1)
-        self.tab_explorer.grid_rowconfigure(2, weight=1)
+        self.tab_explorer.grid_rowconfigure(0, weight=1)
+        exp_page = ctk.CTkFrame(self.tab_explorer, fg_color="transparent")
+        exp_page.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        exp_page.grid_columnconfigure(0, weight=1)
+        exp_page.grid_rowconfigure(3, weight=1)
+
+        self._build_section_header(
+            exp_page,
+            "Explorateur",
+            "Parcourez les dossiers partagés d'un PC distant autorisé et déposez vos fichiers en P2P.",
+            row=0,
+        )
 
         # Barre supérieure : choix PC, Retour, Actualiser
         top_bar = ctk.CTkFrame(
-            self.tab_explorer,
+            exp_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        top_bar.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 6))
+        top_bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         top_bar.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -3558,45 +3825,45 @@ class NetDropApp(_BaseWindow):
 
         # Barre de chemin (fil d'Ariane)
         path_bar = ctk.CTkFrame(
-            self.tab_explorer,
-            fg_color=SURFACE,
-            corner_radius=8,
+            exp_page,
+            fg_color=INPUT_BG,
+            corner_radius=10,
             border_width=1,
             border_color=BORDER,
         )
-        path_bar.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 6))
+        path_bar.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         path_bar.grid_columnconfigure(0, weight=1)
 
         self.lbl_explorer_path = ctk.CTkLabel(
             path_bar,
             text="Sélectionnez un PC en ligne et cliquez sur Actualiser.",
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=ctk.CTkFont(family=MONO_FAMILY, size=12),
             text_color=CYAN,
             anchor="w",
         )
-        self.lbl_explorer_path.grid(row=0, column=0, sticky="ew", padx=12, pady=7)
+        self.lbl_explorer_path.grid(row=0, column=0, sticky="ew", padx=12, pady=8)
 
         # Zone principale : liste des racines / dossiers / fichiers
         list_card = ctk.CTkFrame(
-            self.tab_explorer,
+            exp_page,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        list_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 6))
+        list_card.grid(row=3, column=0, sticky="nsew", pady=(0, 10))
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(1, weight=1)
 
         hdr = ctk.CTkFrame(list_card, fg_color="transparent")
-        hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(8, 2))
+        hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 4))
         hdr.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(hdr, text="Nom", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(hdr, text="Taille", width=100, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="e").grid(row=0, column=1, padx=8)
         ctk.CTkLabel(hdr, text="Modifié le", width=130, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="e").grid(row=0, column=2, padx=(8, 4))
 
-        self.explorer_scroll = ctk.CTkScrollableFrame(list_card, fg_color="transparent")
-        self.explorer_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.explorer_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(list_card, fg_color="transparent"))
+        self.explorer_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
         self.explorer_scroll.grid_columnconfigure(0, weight=1)
 
         if self.dnd_enabled and DND_FILES is not None:
@@ -3608,8 +3875,8 @@ class NetDropApp(_BaseWindow):
                     pass
 
         # Barre d'actions
-        actions = ctk.CTkFrame(self.tab_explorer, fg_color="transparent")
-        actions.grid(row=3, column=0, sticky="ew", padx=4, pady=(0, 4))
+        actions = ctk.CTkFrame(exp_page, fg_color="transparent")
+        actions.grid(row=4, column=0, sticky="ew", pady=(0, 6))
 
         self.btn_exp_mkdir = ctk.CTkButton(
             actions,
@@ -3678,8 +3945,8 @@ class NetDropApp(_BaseWindow):
         # Masqué tant que le PC distant n'autorise pas la suppression
 
         # Barre d'état & progression
-        status_row = ctk.CTkFrame(self.tab_explorer, fg_color="transparent")
-        status_row.grid(row=4, column=0, sticky="ew", padx=6, pady=(2, 4))
+        status_row = ctk.CTkFrame(exp_page, fg_color="transparent")
+        status_row.grid(row=5, column=0, sticky="ew", pady=(2, 0))
         status_row.grid_columnconfigure(0, weight=1)
 
         self.lbl_explorer_status = ctk.CTkLabel(
@@ -3741,6 +4008,46 @@ class NetDropApp(_BaseWindow):
         self.selected_paths = [p for p in self.selected_paths if p != path_to_remove]
         self._refresh_selected_files_ui()
 
+    def _update_send_action_state(self) -> None:
+        if hasattr(self, "btn_send") and hasattr(self, "lbl_send_footer_count"):
+            n = len(self.selected_paths)
+            if n == 0:
+                self.lbl_send_footer_count.configure(text="0 fichier sélectionné", text_color=TEXT_SECONDARY)
+                self.btn_send.configure(
+                    fg_color=BORDER,
+                    hover_color=BORDER_HOVER,
+                    text_color=TEXT_MUTED,
+                    image=get_icon("send", 15, TEXT_MUTED),
+                )
+            else:
+                lbl = "fichier sélectionné" if n == 1 else "fichiers sélectionnés"
+                self.lbl_send_footer_count.configure(text=f"{n} {lbl}", text_color=TEXT_PRIMARY)
+                self.btn_send.configure(
+                    fg_color=ACCENT,
+                    hover_color=ACCENT_HOVER,
+                    text_color=TEXT_WHITE,
+                    image=get_icon("send", 15, TEXT_WHITE),
+                )
+        if hasattr(self, "btn_send_phone") and hasattr(self, "lbl_phone_footer_count"):
+            pn = len(self.phone_selected_paths)
+            if pn == 0:
+                self.lbl_phone_footer_count.configure(text="0 fichier sélectionné", text_color=TEXT_SECONDARY)
+                self.btn_send_phone.configure(
+                    fg_color=BORDER,
+                    hover_color=BORDER_HOVER,
+                    text_color=TEXT_MUTED,
+                    image=get_icon("send", 15, TEXT_MUTED),
+                )
+            else:
+                lbl = "fichier sélectionné" if pn == 1 else "fichiers sélectionnés"
+                self.lbl_phone_footer_count.configure(text=f"{pn} {lbl}", text_color=TEXT_PRIMARY)
+                self.btn_send_phone.configure(
+                    fg_color=ACCENT,
+                    hover_color=ACCENT_HOVER,
+                    text_color=TEXT_WHITE,
+                    image=get_icon("send", 15, TEXT_WHITE),
+                )
+
     def _refresh_selected_files_ui(self) -> None:
         for w in self.selected_files_scroll.winfo_children():
             w.destroy()
@@ -3749,10 +4056,12 @@ class NetDropApp(_BaseWindow):
             self.lbl_drop_summary.configure(text="Aucun élément sélectionné", text_color=TEXT_SECONDARY)
             ctk.CTkLabel(
                 self.selected_files_scroll,
-                text="La liste des fichiers sélectionnés apparaîtra ici.",
-                font=ctk.CTkFont(size=11),
-                text_color=TEXT_SECONDARY,
-            ).grid(row=0, column=0, pady=18)
+                text="Les fichiers sélectionnés apparaîtront ici.",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=TEXT_MUTED,
+            ).grid(row=0, column=0, pady=22)
+            set_scrollbar_visible(self.selected_files_scroll, False)
+            self._update_send_action_state()
             return
 
         total_size = 0
@@ -3760,51 +4069,58 @@ class NetDropApp(_BaseWindow):
             p = Path(item_str)
             size_b = self._item_size_bytes(p)
             total_size += size_b
-            icon = "📁" if p.is_dir() else "📄"
+            ico_name = "folder" if p.is_dir() else "file"
 
             frow = ctk.CTkFrame(
                 self.selected_files_scroll,
                 fg_color=CARD_ALT,
-                corner_radius=6,
+                corner_radius=8,
                 border_width=1,
                 border_color=BORDER,
             )
             frow.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
-            frow.grid_columnconfigure(0, weight=1)
+            frow.grid_columnconfigure(1, weight=1)
 
             ctk.CTkLabel(
                 frow,
-                text=f"{icon}  {p.name}",
-                font=ctk.CTkFont(size=11, weight="bold"),
+                text="",
+                image=get_icon(ico_name, 14, ACCENT if p.is_dir() else TEXT_SECONDARY),
+            ).grid(row=0, column=0, padx=(9, 6), pady=6)
+
+            ctk.CTkLabel(
+                frow,
+                text=p.name,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
+            ).grid(row=0, column=1, sticky="w", padx=(0, 6), pady=5)
 
             ctk.CTkLabel(
                 frow,
                 text=format_bytes(size_b),
-                font=ctk.CTkFont(size=10),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10),
                 text_color=TEXT_SECONDARY,
-            ).grid(row=0, column=1, padx=4, pady=4)
+            ).grid(row=0, column=2, padx=4, pady=5)
 
             ctk.CTkButton(
                 frow,
-                text="×",
-                width=22,
-                height=22,
+                text="",
+                image=get_icon("x", 12, TEXT_SECONDARY),
+                width=24,
+                height=24,
                 fg_color="transparent",
-                hover_color="#7f1d1d",
-                text_color=TEXT_SECONDARY,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                hover_color=RED_SUBTLE,
                 command=lambda sp=item_str: self._remove_selected_path(sp),
-            ).grid(row=0, column=2, padx=(2, 6), pady=3)
+            ).grid(row=0, column=3, padx=(2, 6), pady=4)
 
         count = len(self.selected_paths)
         label = "élément" if count == 1 else "éléments"
         self.lbl_drop_summary.configure(
             text=f"{count} {label} sélectionné(s)  •  Taille totale : {format_bytes(total_size)}",
-            text_color=CYAN,
+            text_color=ACCENT,
         )
+        set_scrollbar_visible(self.selected_files_scroll, count > 2)
+        self._update_send_action_state()
 
     def _choose_files(self) -> None:
         paths = filedialog.askopenfilenames(title="Choisir un ou plusieurs fichiers")
@@ -3923,70 +4239,86 @@ class NetDropApp(_BaseWindow):
             ctk.CTkLabel(
                 self.nearby_scroll,
                 text="Aucun nouvel appareil détecté pour l'instant.\nLancez NetDrop sur le même Wi-Fi puis cliquez sur « Scanner ».",
-                font=ctk.CTkFont(size=11),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 text_color=TEXT_SECONDARY,
                 justify="center",
             ).grid(row=0, column=0, pady=18)
+            set_scrollbar_visible(self.nearby_scroll, False)
             return
 
         for idx, dev in enumerate(candidates):
             pid = str(dev.get("id") or "")
             name = str(dev.get("name") or pid)
             dtype = "mobile" if str(dev.get("type") or "pc").lower() == "mobile" else "pc"
-            icon = "📱" if dtype == "mobile" else "💻"
+            ico_name = "smartphone" if dtype == "mobile" else "monitor"
             source = str(dev.get("source") or "udp")
-            badge_text = "À proximité (Wi-Fi)" if source == "udp" else "À proximité (même réseau)"
+            badge_text = "À proximité (Wi-Fi)" if source == "udp" else "Même réseau"
 
             nrow = ctk.CTkFrame(
                 self.nearby_scroll,
                 fg_color=CARD_ALT,
-                corner_radius=8,
+                corner_radius=10,
                 border_width=1,
                 border_color=BORDER,
             )
             nrow.grid(row=idx, column=0, sticky="ew", pady=3, padx=2)
-            nrow.grid_columnconfigure(0, weight=1)
+            nrow.grid_columnconfigure(1, weight=1)
 
             ctk.CTkLabel(
                 nrow,
-                text=f"{icon}  {name}   ({pid})",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                text="",
+                image=get_icon(ico_name, 16, ACCENT),
+            ).grid(row=0, column=0, padx=(12, 8), pady=8)
+
+            ctk.CTkLabel(
+                nrow,
+                text=f"{name}  ({pid})",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).grid(row=0, column=0, sticky="w", padx=(10, 6), pady=8)
+            ).grid(row=0, column=1, sticky="w", padx=(0, 6), pady=8)
 
             ctk.CTkLabel(
                 nrow,
                 text=badge_text,
-                font=ctk.CTkFont(size=10, weight="bold"),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
                 text_color=CYAN,
-            ).grid(row=0, column=1, padx=(0, 8))
+                fg_color=ACCENT_SUBTLE,
+                corner_radius=6,
+                padx=8,
+                pady=2,
+            ).grid(row=0, column=2, padx=(0, 8))
 
             ctk.CTkButton(
                 nrow,
                 text="Masquer",
-                width=70,
-                height=26,
+                width=72,
+                height=28,
+                corner_radius=8,
                 fg_color="transparent",
-                hover_color="#25344f",
+                hover_color=HOVER_BG,
                 border_width=1,
                 border_color=BORDER,
                 text_color=TEXT_SECONDARY,
-                font=ctk.CTkFont(size=11),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 command=lambda p=pid: self._ignore_nearby_device(p),
-            ).grid(row=0, column=2, padx=(0, 6))
+            ).grid(row=0, column=3, padx=(0, 6))
 
             ctk.CTkButton(
                 nrow,
-                text="+ Ajouter",
-                width=82,
-                height=26,
-                fg_color=GREEN,
-                hover_color="#16a34a",
-                text_color="#052e16",
-                font=ctk.CTkFont(size=11, weight="bold"),
+                text="Ajouter",
+                image=get_icon("plus", 13, TEXT_WHITE),
+                compound="left",
+                width=88,
+                height=28,
+                corner_radius=8,
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                text_color=TEXT_WHITE,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
                 command=lambda d=dict(dev): self._add_nearby_device(d),
-            ).grid(row=0, column=3, padx=(0, 10))
+            ).grid(row=0, column=4, padx=(0, 10))
+        set_scrollbar_visible(self.nearby_scroll, len(candidates) > 2)
 
     def _peer_status_display(self, pid: str) -> tuple[str, str]:
         lan = self.lan_peers.get(pid)
@@ -3994,81 +4326,77 @@ class NetDropApp(_BaseWindow):
         if lan is not None:
             ip = str(lan.get("ip") or "")
             if online:
-                return CYAN, f"⚡ Local ({ip})" if ip else "⚡ Local"
-            return CYAN, f"⚡ Local (hors ligne • {ip})" if ip else "⚡ Local (hors ligne)"
+                return CYAN, f"Local ({ip})" if ip else "Local"
+            return CYAN, f"Local • {ip}" if ip else "Local (hors ligne)"
         if online:
             return GREEN, "En ligne"
         return GRAY, "Hors ligne"
 
     def _build_phone_tab(self) -> None:
         self.tab_phone.grid_columnconfigure(0, weight=1)
-        self.tab_phone.grid_columnconfigure(1, weight=1)
-        self.tab_phone.grid_rowconfigure(2, weight=1)
+        self.tab_phone.grid_rowconfigure(0, weight=1)
+        ppage = ctk.CTkFrame(self.tab_phone, fg_color="transparent")
+        ppage.grid(row=0, column=0, sticky="nsew", padx=24, pady=20)
+        ppage.grid_columnconfigure(0, weight=11, uniform="phone_cols")
+        ppage.grid_columnconfigure(1, weight=9, uniform="phone_cols")
+        ppage.grid_rowconfigure(3, weight=1)
 
-        # Zone gauche : Sélection fichiers / photos / vidéos
+        self._build_section_header(
+            ppage,
+            "Téléphone",
+            "Transférez vos photos et fichiers vers votre mobile en direct.",
+            row=0,
+        )
+
+        # Colonne gauche : Zone de dépôt moderne + sélection
         pdrop_card = ctk.CTkFrame(
-            self.tab_phone,
+            ppage,
             fg_color=CARD_BG,
-            corner_radius=12,
-            border_width=2,
+            corner_radius=14,
+            border_width=1,
             border_color=BORDER,
         )
-        pdrop_card.grid(row=0, column=0, sticky="nsew", padx=(4, 8), pady=(6, 8))
+        pdrop_card.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=(0, 12))
         pdrop_card.grid_columnconfigure(0, weight=1)
-        pdrop_card.grid_rowconfigure(2, weight=1)
+        pdrop_card.grid_rowconfigure(1, weight=1)
 
-        ctk.CTkLabel(
+        self.phone_drop_zone = DashedDropZone(
             pdrop_card,
-            text="📱  Fichiers, photos ou vidéos pour le téléphone",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, padx=14, pady=(12, 2))
+            title="Glissez-déposez vos médias ici",
+            subtitle="Photos, vidéos ou fichiers • Enregistrement direct sur mobile",
+            browse_text="Parcourir",
+            on_browse=self._choose_phone_files,
+            height=154,
+        )
+        self.phone_drop_zone.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 10))
+
+        plist_wrap = ctk.CTkFrame(pdrop_card, fg_color="transparent")
+        plist_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        plist_wrap.grid_columnconfigure(0, weight=1)
+        plist_wrap.grid_rowconfigure(1, weight=1)
 
         self.lbl_phone_drop_summary = ctk.CTkLabel(
-            pdrop_card,
+            plist_wrap,
             text="Aucun élément sélectionné",
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             text_color=TEXT_SECONDARY,
             anchor="w",
         )
-        self.lbl_phone_drop_summary.grid(row=1, column=0, padx=14, pady=(0, 4))
+        self.lbl_phone_drop_summary.grid(row=0, column=0, sticky="w", pady=(0, 4))
 
-        self.phone_files_scroll = ctk.CTkScrollableFrame(
-            pdrop_card,
-            fg_color=SURFACE,
-            corner_radius=8,
-            height=96,
+        self.phone_files_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                plist_wrap,
+                fg_color=INPUT_BG,
+                corner_radius=10,
+                height=96,
+            )
         )
-        self.phone_files_scroll.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        self.phone_files_scroll.grid(row=1, column=0, sticky="nsew")
         self.phone_files_scroll.grid_columnconfigure(0, weight=1)
 
-        pbtn_row = ctk.CTkFrame(pdrop_card, fg_color="transparent")
-        pbtn_row.grid(row=3, column=0, pady=(0, 12))
-
-        ctk.CTkButton(
-            pbtn_row,
-            text="Choisir fichiers / photos / vidéos",
-            width=210,
-            height=32,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            command=self._choose_phone_files,
-        ).grid(row=0, column=0, padx=4)
-
-        ctk.CTkButton(
-            pbtn_row,
-            text="Effacer",
-            width=74,
-            height=32,
-            fg_color="transparent",
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            text_color=TEXT_SECONDARY,
-            command=self._clear_phone_selection,
-        ).grid(row=0, column=1, padx=4)
-
         if self.dnd_enabled and DND_FILES is not None:
+            self.phone_drop_zone.register_dnd(DND_FILES, self._on_phone_drop_files)
             for dnd_widget in (pdrop_card, self.phone_files_scroll):
                 try:
                     dnd_widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
@@ -4076,138 +4404,182 @@ class NetDropApp(_BaseWindow):
                 except Exception:
                     pass
 
-        self._refresh_phone_files_ui()
-
-        # Zone droite : Téléphones appairés + ajout rapide
+        # Colonne droite : Téléphones appairés + ajout rapide
         phones_card = ctk.CTkFrame(
-            self.tab_phone,
+            ppage,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=14,
             border_width=1,
             border_color=BORDER,
         )
-        phones_card.grid(row=0, column=1, sticky="nsew", padx=(8, 4), pady=(6, 8))
+        phones_card.grid(row=1, column=1, sticky="nsew", padx=(10, 0), pady=(0, 12))
         phones_card.grid_columnconfigure(0, weight=1)
         phones_card.grid_rowconfigure(1, weight=1)
 
         phead = ctk.CTkFrame(phones_card, fg_color="transparent")
-        phead.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        phead.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
         phead.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             phead,
             text="Téléphones appairés",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
 
         ctk.CTkButton(
             phead,
             text="Scanner",
-            width=76,
-            height=26,
+            image=get_icon("radar", 13, TEXT_PRIMARY),
+            compound="left",
+            width=82,
+            height=28,
+            corner_radius=8,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._scan_nearby_devices,
         ).grid(row=0, column=1, sticky="e")
 
-        self.phone_peers_scroll = ctk.CTkScrollableFrame(
-            phones_card,
-            fg_color="transparent",
-            height=110,
+        self.phone_peers_scroll = style_scrollable_frame(
+            ctk.CTkScrollableFrame(
+                phones_card,
+                fg_color="transparent",
+                height=130,
+            )
         )
-        self.phone_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 6))
+        self.phone_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 8))
         self.phone_peers_scroll.grid_columnconfigure(0, weight=1)
 
         qadd_row = ctk.CTkFrame(phones_card, fg_color="transparent")
-        qadd_row.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 10))
+        qadd_row.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 12))
         qadd_row.grid_columnconfigure(0, weight=1)
         qadd_row.grid_columnconfigure(1, weight=1)
 
         self.entry_phone_id = ctk.CTkEntry(
             qadd_row,
-            placeholder_text="ID téléphone (ND-XXXX-XXXX)",
-            height=30,
-            fg_color=SURFACE,
+            placeholder_text="ID (ND-XXXX-XXXX)",
+            height=34,
+            corner_radius=9,
+            fg_color=INPUT_BG,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
         )
         self.entry_phone_id.grid(row=0, column=0, sticky="ew", padx=(0, 4))
 
         self.entry_phone_name = ctk.CTkEntry(
             qadd_row,
-            placeholder_text="Nom (ex: Pixel / Galaxy)",
-            height=30,
-            fg_color=SURFACE,
+            placeholder_text="Nom (ex: Pixel)",
+            height=34,
+            corner_radius=9,
+            fg_color=INPUT_BG,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
         )
         self.entry_phone_name.grid(row=0, column=1, sticky="ew", padx=(0, 4))
 
         ctk.CTkButton(
             qadd_row,
-            text="+ Ajouter",
-            width=82,
-            height=30,
+            text="Ajouter",
+            image=get_icon("plus", 13, TEXT_PRIMARY),
+            compound="left",
+            width=84,
+            height=34,
+            corner_radius=9,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._add_phone_quick,
         ).grid(row=0, column=2)
 
-        # Bouton principal Envoyer sur téléphone
-        paction = ctk.CTkFrame(self.tab_phone, fg_color="transparent")
-        paction.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 8))
-        paction.grid_columnconfigure(0, weight=1)
-
-        self.btn_send_phone = ctk.CTkButton(
-            paction,
-            text="Envoyer sur le(s) téléphone(s) sélectionné(s)",
-            height=42,
-            corner_radius=10,
-            fg_color=GREEN,
-            hover_color="#16a34a",
-            text_color="#052e16",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            command=self._on_send_phone_clicked,
-        )
-        self.btn_send_phone.grid(row=0, column=0, sticky="ew")
-
-        # Zone transferts téléphone
-        ptransfers_box = ctk.CTkFrame(
-            self.tab_phone,
+        # Pied d'action compact aligné à droite
+        paction = ctk.CTkFrame(
+            ppage,
             fg_color=CARD_BG,
             corner_radius=12,
             border_width=1,
             border_color=BORDER,
         )
-        ptransfers_box.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=4, pady=(0, 4))
+        paction.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        paction.grid_columnconfigure(0, weight=1)
+
+        self.lbl_phone_footer_count = ctk.CTkLabel(
+            paction,
+            text="0 fichier sélectionné",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_phone_footer_count.grid(row=0, column=0, sticky="w", padx=16, pady=10)
+
+        ctk.CTkButton(
+            paction,
+            text="Effacer",
+            width=92,
+            height=40,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=self._clear_phone_selection,
+        ).grid(row=0, column=1, padx=(0, 8), pady=10)
+
+        self.btn_send_phone = ctk.CTkButton(
+            paction,
+            text="Envoyer",
+            image=get_icon("send", 15, TEXT_MUTED),
+            compound="left",
+            width=168,
+            height=40,
+            corner_radius=10,
+            fg_color=BORDER,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            command=self._on_send_phone_clicked,
+        )
+        self.btn_send_phone.grid(row=0, column=2, padx=(0, 12), pady=10)
+
+        self._refresh_phone_files_ui()
+
+        # Zone transferts téléphone
+        ptransfers_box = ctk.CTkFrame(
+            ppage,
+            fg_color=CARD_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=BORDER,
+        )
+        ptransfers_box.grid(row=3, column=0, columnspan=2, sticky="nsew")
         ptransfers_box.grid_columnconfigure(0, weight=1)
         ptransfers_box.grid_rowconfigure(1, weight=1)
 
         ctk.CTkLabel(
             ptransfers_box,
             text="Transferts PC ↔ Téléphone",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
 
-        self.phone_transfers_scroll = ctk.CTkScrollableFrame(ptransfers_box, fg_color="transparent")
-        self.phone_transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        self.phone_transfers_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(ptransfers_box, fg_color="transparent"))
+        self.phone_transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 12))
         self.phone_transfers_scroll.grid_columnconfigure(0, weight=1)
 
         self.lbl_no_phone_transfers = ctk.CTkLabel(
             self.phone_transfers_scroll,
             text="Aucun transfert mobile en cours.",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=TEXT_SECONDARY,
         )
         self.lbl_no_phone_transfers.grid(row=0, column=0, pady=24)
+        set_scrollbar_visible(self.phone_transfers_scroll, False)
 
     def _add_phone_selected_paths(self, new_paths: list[str]) -> None:
         existing = {str(Path(p).resolve()) for p in self.phone_selected_paths}
@@ -4234,10 +4606,12 @@ class NetDropApp(_BaseWindow):
             self.lbl_phone_drop_summary.configure(text="Aucun élément sélectionné", text_color=TEXT_SECONDARY)
             ctk.CTkLabel(
                 self.phone_files_scroll,
-                text="Glissez ou choisissez des photos, vidéos ou fichiers.",
-                font=ctk.CTkFont(size=11),
-                text_color=TEXT_SECONDARY,
-            ).grid(row=0, column=0, pady=18)
+                text="Les photos, vidéos ou fichiers apparaîtront ici.",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=TEXT_MUTED,
+            ).grid(row=0, column=0, pady=22)
+            set_scrollbar_visible(self.phone_files_scroll, False)
+            self._update_send_action_state()
             return
         total_size = 0
         for idx, item_str in enumerate(self.phone_selected_paths):
@@ -4247,36 +4621,42 @@ class NetDropApp(_BaseWindow):
             frow = ctk.CTkFrame(
                 self.phone_files_scroll,
                 fg_color=CARD_ALT,
-                corner_radius=6,
+                corner_radius=8,
                 border_width=1,
                 border_color=BORDER,
             )
             frow.grid(row=idx, column=0, sticky="ew", pady=2, padx=2)
-            frow.grid_columnconfigure(0, weight=1)
+            frow.grid_columnconfigure(1, weight=1)
             ctk.CTkLabel(
                 frow,
-                text=f"📄  {p.name}",
-                font=ctk.CTkFont(size=11, weight="bold"),
+                text="",
+                image=get_icon("folder" if p.is_dir() else "file", 14, ACCENT if p.is_dir() else TEXT_SECONDARY),
+            ).grid(row=0, column=0, padx=(9, 6), pady=6)
+            ctk.CTkLabel(
+                frow,
+                text=p.name,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
-            ctk.CTkLabel(frow, text=format_bytes(size_b), font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY).grid(row=0, column=1, padx=4)
+            ).grid(row=0, column=1, sticky="w", padx=(0, 6), pady=5)
+            ctk.CTkLabel(frow, text=format_bytes(size_b), font=ctk.CTkFont(family=FONT_FAMILY, size=10), text_color=TEXT_SECONDARY).grid(row=0, column=2, padx=4)
             ctk.CTkButton(
                 frow,
-                text="×",
-                width=22,
-                height=22,
+                text="",
+                image=get_icon("x", 12, TEXT_SECONDARY),
+                width=24,
+                height=24,
                 fg_color="transparent",
-                hover_color="#7f1d1d",
-                text_color=TEXT_SECONDARY,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                hover_color=RED_SUBTLE,
                 command=lambda sp=item_str: self._remove_phone_selected_path(sp),
-            ).grid(row=0, column=2, padx=(2, 6), pady=3)
+            ).grid(row=0, column=3, padx=(2, 6), pady=4)
         count = len(self.phone_selected_paths)
         self.lbl_phone_drop_summary.configure(
             text=f"{count} élément(s)  •  Taille totale : {format_bytes(total_size)}",
-            text_color=CYAN,
+            text_color=ACCENT,
         )
+        set_scrollbar_visible(self.phone_files_scroll, count > 2)
+        self._update_send_action_state()
 
     def _choose_phone_files(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -4582,16 +4962,17 @@ class NetDropApp(_BaseWindow):
             is_lan_only = bool(peer.get("_lan_only", False))
             dtype = str(peer.get("device_type") or self.peer_types.get(pid) or "pc").lower()
             is_mobile = dtype == "mobile"
-            badge_icon = "📱" if is_mobile else "💻"
+            ico_name = "smartphone" if is_mobile else "monitor"
             online = self.peer_online.get(pid, False)
             is_lan = pid in self.lan_peers
             dot_color, status_text = self._peer_status_display(pid)
+            pill_bg = GREEN_SUBTLE if dot_color == GREEN else (ACCENT_SUBTLE if dot_color == CYAN else SURFACE)
 
-            # Ligne dans l'onglet Envoyer
+            # Carte appareil dans l'onglet Envoyer
             row = ctk.CTkFrame(
                 self.send_peers_scroll,
                 fg_color=CARD_ALT,
-                corner_radius=8,
+                corner_radius=12,
                 border_width=1,
                 border_color=BORDER,
             )
@@ -4603,36 +4984,54 @@ class NetDropApp(_BaseWindow):
                 var = tk.BooleanVar(value=bool(online or is_lan))
                 self.peer_checkbox_vars[pid] = var
 
-            chk = ctk.CTkCheckBox(row, text="", variable=var, width=22, checkbox_width=18, checkbox_height=18)
-            chk.grid(row=0, column=0, padx=(10, 4), pady=8)
+            chk = ctk.CTkCheckBox(
+                row, text="", variable=var, width=20, checkbox_width=18, checkbox_height=18,
+                fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=BORDER_HOVER, corner_radius=5,
+            )
+            chk.grid(row=0, column=0, padx=(10, 6), pady=10)
 
-            dot = ctk.CTkLabel(row, text="●", font=ctk.CTkFont(size=14), text_color=dot_color)
-            dot.grid(row=0, column=1, padx=(0, 6))
+            avatar = ctk.CTkFrame(row, width=34, height=34, corner_radius=10, fg_color=SURFACE, border_width=1, border_color=BORDER)
+            avatar.grid(row=0, column=1, padx=(0, 10), pady=8)
+            avatar.grid_propagate(False)
+            dot = ctk.CTkLabel(avatar, text="", image=get_icon(ico_name, 16, dot_color if (online or is_lan) else TEXT_SECONDARY))
+            dot.place(relx=0.5, rely=0.5, anchor="center")
 
-            info = ctk.CTkLabel(
-                row,
-                text=f"{badge_icon} {pname}  ({pid})",
-                font=ctk.CTkFont(size=12, weight="bold"),
+            meta = ctk.CTkFrame(row, fg_color="transparent")
+            meta.grid(row=0, column=2, sticky="ew", pady=6)
+            ctk.CTkLabel(
+                meta,
+                text=pname,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            )
-            info.grid(row=0, column=2, sticky="w")
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                meta,
+                text=pid,
+                font=ctk.CTkFont(family=MONO_FAMILY, size=10),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).pack(anchor="w")
 
             st_lbl = ctk.CTkLabel(
                 row,
                 text=status_text,
-                font=ctk.CTkFont(size=11),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
                 text_color=dot_color,
+                fg_color=pill_bg,
+                corner_radius=8,
+                padx=9,
+                pady=3,
             )
-            st_lbl.grid(row=0, column=3, padx=(6, 10))
+            st_lbl.grid(row=0, column=3, padx=(8, 12))
             self.peer_status_widgets[pid] = (dot, st_lbl)
 
-            # Ligne dans l'onglet Téléphone (uniquement appareils mobiles)
+            # Carte appareil dans l'onglet Téléphone (uniquement appareils mobiles)
             if is_mobile and hasattr(self, "phone_peers_scroll"):
                 prow = ctk.CTkFrame(
                     self.phone_peers_scroll,
                     fg_color=CARD_ALT,
-                    corner_radius=8,
+                    corner_radius=12,
                     border_width=1,
                     border_color=BORDER,
                 )
@@ -4645,49 +5044,94 @@ class NetDropApp(_BaseWindow):
                     pvar = tk.BooleanVar(value=bool(online or is_lan))
                     self.phone_checkbox_vars[pid] = pvar
 
-                ctk.CTkCheckBox(prow, text="", variable=pvar, width=22, checkbox_width=18, checkbox_height=18).grid(
-                    row=0, column=0, padx=(10, 4), pady=8
-                )
-                pdot = ctk.CTkLabel(prow, text="●", font=ctk.CTkFont(size=14), text_color=dot_color)
-                pdot.grid(row=0, column=1, padx=(0, 6))
+                ctk.CTkCheckBox(
+                    prow, text="", variable=pvar, width=20, checkbox_width=18, checkbox_height=18,
+                    fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=BORDER_HOVER, corner_radius=5,
+                ).grid(row=0, column=0, padx=(10, 6), pady=10)
+
+                pavatar = ctk.CTkFrame(prow, width=34, height=34, corner_radius=10, fg_color=SURFACE, border_width=1, border_color=BORDER)
+                pavatar.grid(row=0, column=1, padx=(0, 10), pady=8)
+                pavatar.grid_propagate(False)
+                pdot = ctk.CTkLabel(pavatar, text="", image=get_icon("smartphone", 16, dot_color if (online or is_lan) else TEXT_SECONDARY))
+                pdot.place(relx=0.5, rely=0.5, anchor="center")
+
+                pmeta = ctk.CTkFrame(prow, fg_color="transparent")
+                pmeta.grid(row=0, column=2, sticky="ew", pady=6)
                 ctk.CTkLabel(
-                    prow,
-                    text=f"📱 {pname}  ({pid})",
-                    font=ctk.CTkFont(size=12, weight="bold"),
+                    pmeta,
+                    text=pname,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
                     text_color=TEXT_PRIMARY,
                     anchor="w",
-                ).grid(row=0, column=2, sticky="w")
-                pst = ctk.CTkLabel(prow, text=status_text, font=ctk.CTkFont(size=11), text_color=dot_color)
-                pst.grid(row=0, column=3, padx=(6, 10))
+                ).pack(anchor="w")
+                ctk.CTkLabel(
+                    pmeta,
+                    text=pid,
+                    font=ctk.CTkFont(family=MONO_FAMILY, size=10),
+                    text_color=TEXT_SECONDARY,
+                    anchor="w",
+                ).pack(anchor="w")
+
+                pst = ctk.CTkLabel(
+                    prow,
+                    text=status_text,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    text_color=dot_color,
+                    fg_color=pill_bg,
+                    corner_radius=8,
+                    padx=9,
+                    pady=3,
+                )
+                pst.grid(row=0, column=3, padx=(8, 12))
                 self.phone_status_widgets[pid] = (pdot, pst)
 
             if is_lan_only:
                 continue
 
-            # Ligne dans l'onglet Appareils (appareils enregistrés uniquement)
+            # Carte appareil dans l'onglet Appareils (appareils enregistrés uniquement)
             drow = ctk.CTkFrame(
                 self.devices_scroll,
                 fg_color=CARD_ALT,
-                corner_radius=8,
+                corner_radius=12,
                 border_width=1,
                 border_color=BORDER,
             )
             drow.grid(row=idx, column=0, sticky="ew", pady=4, padx=2)
             drow.grid_columnconfigure(1, weight=1)
 
-            ddot = ctk.CTkLabel(drow, text="●", font=ctk.CTkFont(size=14), text_color=dot_color)
-            ddot.grid(row=0, column=0, padx=(12, 8), pady=10)
+            davatar = ctk.CTkFrame(drow, width=36, height=36, corner_radius=10, fg_color=SURFACE, border_width=1, border_color=BORDER)
+            davatar.grid(row=0, column=0, padx=(12, 10), pady=8)
+            davatar.grid_propagate(False)
+            ddot = ctk.CTkLabel(davatar, text="", image=get_icon(ico_name, 17, dot_color if (online or is_lan) else TEXT_SECONDARY))
+            ddot.place(relx=0.5, rely=0.5, anchor="center")
 
-            dtext = ctk.CTkLabel(
-                drow,
-                text=f"{badge_icon} {pname}   —   {pid}",
-                font=ctk.CTkFont(size=13, weight="bold"),
+            dmeta = ctk.CTkFrame(drow, fg_color="transparent")
+            dmeta.grid(row=0, column=1, sticky="ew", pady=6)
+            ctk.CTkLabel(
+                dmeta,
+                text=pname,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            )
-            dtext.grid(row=0, column=1, sticky="w")
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                dmeta,
+                text=pid,
+                font=ctk.CTkFont(family=MONO_FAMILY, size=10),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).pack(anchor="w")
 
-            dst = ctk.CTkLabel(drow, text=status_text, font=ctk.CTkFont(size=11), text_color=dot_color)
+            dst = ctk.CTkLabel(
+                drow,
+                text=status_text,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                text_color=dot_color,
+                fg_color=pill_bg,
+                corner_radius=8,
+                padx=9,
+                pady=3,
+            )
             dst.grid(row=0, column=2, padx=8)
             self.device_status_dots[pid] = (ddot, dst)
 
@@ -4704,20 +5148,23 @@ class NetDropApp(_BaseWindow):
                 variable=allow_var,
                 checkbox_width=16,
                 checkbox_height=16,
-                font=ctk.CTkFont(size=11),
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 command=lambda p=pid: self._on_peer_allow_toggled(p),
             ).grid(row=0, column=3, padx=(4, 8))
 
             ctk.CTkButton(
                 drow,
                 text="Renommer",
-                width=82,
-                height=28,
+                width=84,
+                height=30,
+                corner_radius=8,
                 fg_color=CARD_BG,
-                hover_color="#25344f",
+                hover_color=HOVER_BG,
                 border_width=1,
                 border_color=BORDER,
-                font=ctk.CTkFont(size=11),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 command=lambda p=pid, n=pname: self._rename_peer(p, n),
             ).grid(row=0, column=4, padx=(0, 6))
 
@@ -4725,12 +5172,21 @@ class NetDropApp(_BaseWindow):
                 drow,
                 text="Supprimer",
                 width=84,
-                height=28,
-                fg_color="#7f1d1d",
-                hover_color="#991b1b",
-                font=ctk.CTkFont(size=11),
+                height=30,
+                corner_radius=8,
+                fg_color=RED_SUBTLE,
+                hover_color=RED_HOVER,
+                border_width=1,
+                border_color="#4C1D24",
+                text_color=TEXT_PRIMARY,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 command=lambda p=pid: self._remove_peer(p),
-            ).grid(row=0, column=5, padx=(0, 10))
+            ).grid(row=0, column=5, padx=(0, 12))
+
+        set_scrollbar_visible(self.send_peers_scroll, len(send_candidates) > 3)
+        set_scrollbar_visible(self.devices_scroll, len(peers) > 4)
+        if hasattr(self, "phone_peers_scroll"):
+            set_scrollbar_visible(self.phone_peers_scroll, phone_row_idx > 2)
 
         if hasattr(self, "phone_peers_scroll") and phone_row_idx == 0:
             ctk.CTkLabel(
@@ -4746,18 +5202,23 @@ class NetDropApp(_BaseWindow):
     def _update_peer_status_ui(self, peer_id: str, online: bool) -> None:
         self.peer_online[peer_id] = online
         dot_color, status_text = self._peer_status_display(peer_id)
+        is_active = bool(online or peer_id in self.lan_peers)
+        pill_bg = GREEN_SUBTLE if dot_color == GREEN else (ACCENT_SUBTLE if dot_color == CYAN else SURFACE)
+        is_mob = self._is_mobile_peer(peer_id)
+        ico_name = "smartphone" if is_mob else "monitor"
+        ico_color = dot_color if is_active else TEXT_SECONDARY
         if peer_id in self.peer_status_widgets:
             dot, lbl = self.peer_status_widgets[peer_id]
-            dot.configure(text_color=dot_color)
-            lbl.configure(text=status_text, text_color=dot_color)
+            dot.configure(image=get_icon(ico_name, 16, ico_color), text="")
+            lbl.configure(text=status_text, text_color=dot_color, fg_color=pill_bg)
         if peer_id in self.phone_status_widgets:
             pdot, plbl = self.phone_status_widgets[peer_id]
-            pdot.configure(text_color=dot_color)
-            plbl.configure(text=status_text, text_color=dot_color)
+            pdot.configure(image=get_icon("smartphone", 16, ico_color), text="")
+            plbl.configure(text=status_text, text_color=dot_color, fg_color=pill_bg)
         if peer_id in self.device_status_dots:
             ddot, dlbl = self.device_status_dots[peer_id]
-            ddot.configure(text_color=dot_color)
-            dlbl.configure(text=status_text, text_color=dot_color)
+            ddot.configure(image=get_icon(ico_name, 17, ico_color), text="")
+            dlbl.configure(text=status_text, text_color=dot_color, fg_color=pill_bg)
         self._refresh_explorer_peer_menu()
 
     def _select_all_online(self) -> None:
@@ -4904,7 +5365,7 @@ class NetDropApp(_BaseWindow):
             if hasattr(self, "lbl_lan_ip"):
                 if lan_ip and port:
                     self.lbl_lan_ip.configure(
-                        text=f"⚡ Réseau local (hors ligne) : {lan_ip} (port {port})",
+                        text=f"Réseau local (hors ligne) : {lan_ip} (port {port})",
                         text_color=CYAN,
                     )
                 else:
@@ -4937,16 +5398,16 @@ class NetDropApp(_BaseWindow):
             status = event.get("status")
             if status == "connected":
                 self.sig_dot.configure(text_color=GREEN)
-                self.sig_label.configure(text="Serveur connecté")
+                self.sig_label.configure(text="Serveur connecté", text_color=TEXT_PRIMARY)
             elif status == "reconnecting":
                 self.sig_dot.configure(text_color=ORANGE)
-                self.sig_label.configure(text="Reconnexion au serveur...")
+                self.sig_label.configure(text="Reconnexion...", text_color=TEXT_SECONDARY)
             elif status == "connecting":
                 self.sig_dot.configure(text_color=ORANGE)
-                self.sig_label.configure(text="Connexion au serveur...")
+                self.sig_label.configure(text="Connexion...", text_color=TEXT_SECONDARY)
             else:
                 self.sig_dot.configure(text_color=RED)
-                self.sig_label.configure(text="Serveur déconnecté")
+                self.sig_label.configure(text="Hors ligne", text_color=TEXT_SECONDARY)
             return
 
         if etype == "presence_snapshot":
@@ -5438,22 +5899,28 @@ class NetDropApp(_BaseWindow):
             rrow.grid_columnconfigure(0, weight=1)
             ctk.CTkLabel(
                 rrow,
-                text=f"📁  {label}   ({path_str})",
-                font=ctk.CTkFont(size=11),
+                text="",
+                image=get_icon("folder", 14, ACCENT),
+            ).grid(row=0, column=0, padx=(10, 6), pady=6)
+            ctk.CTkLabel(
+                rrow,
+                text=f"{label}   ({path_str})",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).grid(row=0, column=0, sticky="w", padx=10, pady=4)
+            ).grid(row=0, column=1, sticky="w", padx=(0, 8), pady=4)
+            rrow.grid_columnconfigure(1, weight=1)
+            rrow.grid_columnconfigure(0, weight=0)
             ctk.CTkButton(
                 rrow,
-                text="×",
+                text="",
+                image=get_icon("x", 12, TEXT_SECONDARY),
                 width=24,
                 height=24,
                 fg_color="transparent",
-                hover_color="#7f1d1d",
-                text_color=TEXT_SECONDARY,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                hover_color=RED_SUBTLE,
                 command=lambda p=path_str: self._remove_shared_root(p),
-            ).grid(row=0, column=1, padx=6, pady=2)
+            ).grid(row=0, column=2, padx=6, pady=2)
 
     def _add_shared_root_entry(self, name: str, path_str: str) -> None:
         clean_path = str(Path(path_str).expanduser().resolve())
@@ -5741,7 +6208,8 @@ class NetDropApp(_BaseWindow):
             row.grid_columnconfigure(0, weight=1)
             self._explorer_row_frames[path_str] = row
 
-            icon = "🖴" if is_root else ("📁" if is_dir else "📄")
+            ico_name = "hard_drive" if is_root else ("folder" if is_dir else "file")
+            ico_col = ACCENT if (is_root or is_dir) else TEXT_SECONDARY
             if is_root:
                 total_b = int(item.get("total_bytes") or 0)
                 free_b = int(item.get("free_bytes") or 0)
@@ -5752,14 +6220,18 @@ class NetDropApp(_BaseWindow):
                 mtime = float(item.get("mtime") or 0.0)
                 date_txt = datetime.fromtimestamp(mtime).strftime("%d/%m/%Y %H:%M") if mtime > 0 else ""
 
-            lbl_name = ctk.CTkLabel(row, text=f"{icon}  {name}", font=ctk.CTkFont(size=12, weight="bold" if is_dir else "normal"), text_color=TEXT_PRIMARY, anchor="w")
-            lbl_name.grid(row=0, column=0, sticky="ew", padx=(10, 6), pady=6)
-            lbl_size = ctk.CTkLabel(row, text=size_txt, width=105, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="e")
-            lbl_size.grid(row=0, column=1, padx=6)
-            lbl_date = ctk.CTkLabel(row, text=date_txt, width=125, font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="e")
-            lbl_date.grid(row=0, column=2, padx=(6, 10))
+            row.grid_columnconfigure(1, weight=1)
+            row.grid_columnconfigure(0, weight=0)
+            lbl_icon = ctk.CTkLabel(row, text="", image=get_icon(ico_name, 15, ico_col))
+            lbl_icon.grid(row=0, column=0, padx=(10, 6), pady=7)
+            lbl_name = ctk.CTkLabel(row, text=name, font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold" if is_dir else "normal"), text_color=TEXT_PRIMARY, anchor="w")
+            lbl_name.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=7)
+            lbl_size = ctk.CTkLabel(row, text=size_txt, width=105, font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=TEXT_SECONDARY, anchor="e")
+            lbl_size.grid(row=0, column=2, padx=6)
+            lbl_date = ctk.CTkLabel(row, text=date_txt, width=125, font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=TEXT_SECONDARY, anchor="e")
+            lbl_date.grid(row=0, column=3, padx=(6, 10))
 
-            for widget in (row, lbl_name, lbl_size, lbl_date):
+            for widget in (row, lbl_icon, lbl_name, lbl_size, lbl_date):
                 widget.bind("<Button-1>", lambda e, it=item: self._select_explorer_item(it))
                 if is_dir:
                     widget.bind("<Double-Button-1>", lambda e, p=path_str: self._open_explorer_dir(p))
@@ -5997,20 +6469,20 @@ class NetDropApp(_BaseWindow):
         if latest_ver and is_newer_version(latest_ver, APP_VERSION) and release.get("has_setup_asset"):
             self._latest_release = release
             self.btn_header_update.configure(
-                text=f"MAJ disponible : v{latest_ver}",
-                fg_color=GREEN,
-                hover_color="#16a34a",
-                border_color=GREEN,
-                text_color="#052e16",
-                width=165,
+                text=f"MAJ v{latest_ver}",
+                image=get_icon("update", 14, TEXT_WHITE),
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                border_color=ACCENT,
+                text_color=TEXT_WHITE,
             )
             self.btn_install_update.configure(text=f"Installer v{latest_ver}")
             self.btn_install_update.grid(row=0, column=0)
-            self.btn_banner_install.configure(text="Mettre à jour maintenant")
+            self.btn_banner_install.configure(text="Mettre à jour")
             self.lbl_banner_text.configure(
                 text=f"Nouvelle version disponible : NetDrop v{latest_ver} (installée : v{APP_VERSION})"
             )
-            self.update_banner.grid(row=1, column=0, sticky="ew", padx=16, pady=(10, 0))
+            self.update_banner.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
             self.lbl_update_status.configure(
                 text=f"Mise à jour disponible : v{latest_ver} (installée : v{APP_VERSION})",
                 text_color=CYAN,
@@ -6029,11 +6501,11 @@ class NetDropApp(_BaseWindow):
             self._latest_release = None
             self.btn_header_update.configure(
                 text=f"v{APP_VERSION} • MAJ",
-                fg_color=CARD_BG,
-                hover_color="#25344f",
+                image=get_icon("update", 14, TEXT_SECONDARY),
+                fg_color=CARD_ALT,
+                hover_color=HOVER_BG,
                 border_color=BORDER,
                 text_color=TEXT_SECONDARY,
-                width=112,
             )
             self.btn_install_update.grid_forget()
             if manual:

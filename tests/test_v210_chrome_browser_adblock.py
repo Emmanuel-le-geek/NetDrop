@@ -256,7 +256,7 @@ def test_2_adblocker_datastore_and_chrome_ui() -> None:
     try:
         ui.update_idletasks()
         bf = ui.browser_view
-        assert bf.btn_adblock.cget("text").startswith("🛡")
+        assert bf.btn_adblock.cget("text") in ("ON", "OFF", "Pause") or str(bf.btn_adblock.cget("text")).isdigit()
         bf.update_active_downloads_count(3)
         assert "3" in bf.btn_downloads_shortcut.cget("text")
         bf._register_ui_tab("tab_a", url="https://example.org/a", title="Tab A", private=False, activate=True)
@@ -272,7 +272,7 @@ def test_2_adblocker_datastore_and_chrome_ui() -> None:
 
 def test_3_android_packaging_and_version() -> None:
     print("[Test 3] Android NetDropBrowserPlugin, web-mobile, packaging & version 2.1.0...")
-    assert app.APP_VERSION == "2.1.0"
+    assert app.APP_VERSION == "2.2.0"
     plugin = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropBrowserPlugin.java").read_text(encoding="utf-8")
     for needle in (
         "setSupportMultipleWindows(true)",
@@ -289,7 +289,7 @@ def test_3_android_packaging_and_version() -> None:
     ):
         assert needle in plugin, f"Symbole manquant dans NetDropBrowserPlugin.java: {needle}"
     html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
-    assert "anime-sama.tv" in html and "chk-mobile-adblock" in html and "browser-bookmarks-list" in html and "v2.1.0" in html
+    assert "anime-sama.tv" in html and "chk-mobile-adblock" in html and "browser-bookmarks-list" in html and "v2.2.0" in html
     proc = subprocess.run(["node", "--check", str(ROOT / "web-mobile" / "app.js")], capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0, proc.stderr
     assert "--hidden-import browser_adblock" in (ROOT / "build_exe.ps1").read_text(encoding="utf-8")

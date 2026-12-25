@@ -2,7 +2,21 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.1.0";
+  var APP_VERSION = "2.2.0";
+
+  function svgIcon(name, size) {
+    var s = size || 14;
+    var base = '<svg class="ui-svg" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">';
+    var paths = {
+      file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+      monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+      smartphone: '<rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+      download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+      check: '<polyline points="20 6 9 17 4 12"/>',
+      zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>'
+    };
+    return base + (paths[name] || paths.file) + '</svg>';
+  }
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
   var APK_ASSET_NAME = "NetDrop.apk";
@@ -270,8 +284,8 @@
   var toastEl = document.getElementById("toast");
   var toastTimer = null;
 
-  lblVersion.textContent = "v" + APP_VERSION + " • P2P WebRTC";
-  btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+  lblVersion.textContent = "v" + APP_VERSION;
+  btnCheckUpdate.textContent = "MAJ";
   myDeviceIdEl.textContent = config.deviceId;
   inputDeviceName.value = config.deviceName;
   if (chkLanMode) chkLanMode.checked = lanModeEnabled;
@@ -650,7 +664,7 @@
         var isLan = !!item.lan;
         var dotClass = isLan || online ? "dot-online" : "dot-offline";
         var statusText = isLan
-          ? (online ? "⚡ Local" : "⚡ Local (hors ligne)")
+          ? (online ? "Local" : "Local (hors ligne)")
           : (online ? "En ligne" : "Hors ligne");
         var statusColor = isLan ? "var(--cyan)" : (online ? "var(--green)" : "var(--gray)");
         var badgeHtml = isLan ? '<span class="lan-badge">Local ' + escapeHtml(item.lan.ip) + "</span>" : "";
@@ -768,7 +782,7 @@
     chkLanMode.addEventListener("change", function () {
       lanModeEnabled = !!chkLanMode.checked;
       try { localStorage.setItem("netdrop_lan_mode", lanModeEnabled ? "1" : "0"); } catch (_e) {}
-      showToast(lanModeEnabled ? "Mode local rapide activé ⚡" : "Mode local désactivé (WebRTC uniquement)");
+      showToast(lanModeEnabled ? "Mode local rapide activé" : "Mode local désactivé (WebRTC uniquement)");
     });
   }
 
@@ -796,7 +810,7 @@
         saveManualLanIps();
         lanPeers.set(peer.device_id, peer);
         selectedPeerIds.add(peer.device_id);
-        if (lanStatusText) lanStatusText.textContent = "⚡ " + peer.device_name + " (" + peer.ip + ")";
+        if (lanStatusText) lanStatusText.textContent = peer.device_name + " (" + peer.ip + ")";
         pushDiagLog("info", "PC local vérifié : " + peer.device_name + " (" + peer.ip + ":" + peer.http_port + ")");
         renderPeers();
         showToast("Connecté en local à " + peer.device_name + " ✓");
@@ -881,7 +895,7 @@
 
     var modeMsg = lanTargets.length && webrtcTargets.length
       ? "Envoi LAN + WebRTC démarré"
-      : (lanTargets.length ? "⚡ Envoi local rapide démarré" : "Envoi P2P démarré");
+      : (lanTargets.length ? "Envoi local rapide démarré" : "Envoi P2P démarré");
     showToast(modeMsg + " (" + filesToSend.length + " fichier(s))");
     selectedFiles = [];
     renderSelectedFiles();
@@ -951,7 +965,7 @@
 
     list.forEach(function (t, idx) {
       var pct = Math.max(0, Math.min(100, Math.round((t.progress || 0) * 100)));
-      var arrow = (t.transport === "lan_http" ? "⚡ " : "") + (t.direction === "receive" ? "↙" : "↗");
+      var arrow = (t.transport === "lan_http" ? "LAN " : "") + (t.direction === "receive" ? "↙" : "↗");
       var speed = t.status === "transferring"
         ? " • " + (t.speed_mbps || 0).toFixed(2) + " Mo/s"
         : (t.status === "completed" && t.avg_speed_mbps > 0
@@ -1038,8 +1052,8 @@
       var blobUrl = blobUrlsById.get(item.id) || "";
       card.innerHTML =
         '<div class="transfer-top">' +
-          '<div class="transfer-title">📄 ' + escapeHtml(item.name) + "</div>" +
-          '<span class="badge-ok">SHA-256 ✓</span>' +
+          '<div class="transfer-title">' + svgIcon("file", 14) + '<span>' + escapeHtml(item.name) + '</span></div>' +
+          '<span class="badge-ok">' + svgIcon("check", 11) + 'SHA-256</span>' +
         "</div>" +
         '<div class="transfer-meta">' +
           "<span>" + formatBytes(item.size) + " • de " + escapeHtml(item.senderName || "PC") + "</span>" +
@@ -1325,14 +1339,14 @@
           if (manual) showToast("Mise à jour v" + ver + " disponible !");
         } else {
           latestApkRelease = null;
-          btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+          btnCheckUpdate.textContent = "MAJ";
           btnCheckUpdate.classList.remove("update-ready");
           updateBanner.classList.add("hidden");
           if (manual) showToast("NetDrop est à jour (v" + APP_VERSION + ") ✓");
         }
       })
       .catch(function () {
-        btnCheckUpdate.textContent = "v" + APP_VERSION + " • MAJ";
+        btnCheckUpdate.textContent = "MAJ";
         if (manual) showToast("Impossible de joindre GitHub.");
       });
   }
@@ -1367,22 +1381,22 @@
       return;
     }
     list.forEach(function (dev) {
-      var icon = dev.type === "mobile" ? "📱" : "💻";
-      var badge = dev.source === "udp" ? "À proximité (Wi-Fi)" : "Même réseau";
+      var icon = svgIcon(dev.type === "mobile" ? "smartphone" : "monitor", 15);
+      var badge = dev.source === "udp" ? "Wi-Fi" : "Réseau";
       var row = document.createElement("div");
       row.className = "peer-row";
       row.innerHTML =
         '<div class="peer-row-left">' +
           '<span class="dot dot-online"></span>' +
           '<div class="peer-meta">' +
-            '<div class="peer-name">' + icon + " " + escapeHtml(dev.name || dev.id) +
+            '<div class="peer-name">' + icon + "<span>" + escapeHtml(dev.name || dev.id) + "</span>" +
               '<span class="lan-badge">' + escapeHtml(badge) + "</span>" +
             "</div>" +
             '<div class="peer-id">' + escapeHtml(dev.id) + "</div>" +
           "</div>" +
         "</div>" +
         '<div class="peer-actions">' +
-          '<button type="button" class="btn btn-green btn-sm btn-nearby-add">Ajouter</button>' +
+          '<button type="button" class="btn btn-primary btn-sm btn-nearby-add">Ajouter</button>' +
           '<button type="button" class="btn btn-secondary btn-sm btn-nearby-hide">×</button>' +
         "</div>";
       row.querySelector(".btn-nearby-add").addEventListener("click", function () {
@@ -1593,7 +1607,7 @@
         : "";
       card.innerHTML =
         '<div class="transfer-top">' +
-          '<div class="transfer-name dl-wrap-text">⬇ ' + escapeHtml(item.title || item.url) + "</div>" +
+          '<div class="transfer-name dl-wrap-text">' + svgIcon("download", 13) + " " + escapeHtml(item.title || item.url) + "</div>" +
           '<div class="transfer-status">' + escapeHtml(statusLabel) + "</div>" +
         "</div>" +
         '<div class="progress-track"><div class="progress-fill ' + barClass + '" style="width:' + pct + '%"></div></div>' +

@@ -23,21 +23,29 @@ from typing import Any, Callable, Optional
 
 import customtkinter as ctk
 
-BG_DARK = "#0b1220"
-SURFACE = "#111a2e"
-CARD_BG = "#162238"
-CARD_ALT = "#1c2b45"
-BORDER = "#263653"
-ACCENT = "#3b82f6"
-ACCENT_HOVER = "#2563eb"
-CYAN = "#38bdf8"
-GREEN = "#22c55e"
-GREEN_HOVER = "#16a34a"
-ORANGE = "#f59e0b"
-RED = "#ef4444"
-GRAY = "#64748b"
-TEXT_PRIMARY = "#f8fafc"
-TEXT_SECONDARY = "#94a3b8"
+from ui_icons import (
+    ACCENT,
+    ACCENT_HOVER,
+    BG_DARK,
+    BORDER,
+    CARD_ALT,
+    CARD_BG,
+    CYAN,
+    GRAY,
+    GREEN,
+    GREEN_HOVER,
+    HOVER_BG,
+    INPUT_BG,
+    ORANGE,
+    RED,
+    RED_HOVER,
+    SURFACE,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TEXT_WHITE,
+    get_icon,
+    style_scrollable_frame,
+)
 
 DEFAULT_CATEGORIES = ["Vidéos", "Musique", "Documents", "Compressés", "Autres"]
 ANALYZING_QUALITY_LABEL = "Analyse des qualités..."
@@ -88,11 +96,11 @@ def guess_category_for_file(filename_or_ext: str, is_audio: bool = False) -> str
 
 def icon_for_category(category: str) -> str:
     return {
-        "Vidéos": "🎬",
-        "Musique": "🎵",
-        "Documents": "📄",
-        "Compressés": "📦",
-    }.get(category, "📁")
+        "Vidéos": "video",
+        "Musique": "music",
+        "Documents": "file",
+        "Compressés": "archive",
+    }.get(category, "folder")
 
 
 _GENERIC_TITLES = {
@@ -200,7 +208,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         ctk.CTkLabel(left, text="URL :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
             row=0, column=0, sticky="w", padx=(0, 10), pady=6
         )
-        self.entry_url = ctk.CTkEntry(left, height=32, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY)
+        self.entry_url = ctk.CTkEntry(left, height=36, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY)
         self.entry_url.insert(0, url)
         self.entry_url.grid(row=0, column=1, columnspan=2, sticky="ew", pady=6)
 
@@ -234,14 +242,15 @@ class DownloadInfoDialog(ctk.CTkToplevel):
 
         self.btn_add_cat = ctk.CTkButton(
             left,
-            text="+",
+            text="",
+            image=get_icon("plus", 15, TEXT_PRIMARY),
             width=36,
-            height=32,
+            height=36,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
-            font=ctk.CTkFont(size=15, weight="bold"),
             command=self._on_add_cat_clicked,
         )
         self.btn_add_cat.grid(row=1, column=2, pady=6)
@@ -286,7 +295,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         )
         target_dir = self._category_paths.get(initial_cat) or default_dir
         init_name = _safe_filename_from_title(initial_title or "telechargement", first_ext)
-        self.entry_save_as = ctk.CTkEntry(left, height=32, fg_color="#0f172a", border_color=BORDER, text_color=TEXT_PRIMARY)
+        self.entry_save_as = ctk.CTkEntry(left, height=36, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY)
         self.entry_save_as.insert(0, str(Path(target_dir) / init_name))
         self.entry_save_as.bind("<KeyRelease>", lambda _e: setattr(self, "_user_edited_path", True))
         self.entry_save_as.grid(row=3, column=1, sticky="ew", pady=6, padx=(0, 6))
@@ -295,9 +304,10 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             left,
             text="...",
             width=36,
-            height=32,
+            height=36,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
             font=ctk.CTkFont(size=13, weight="bold"),
@@ -324,9 +334,10 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         )
         self.entry_description = ctk.CTkEntry(
             left,
-            height=32,
+            height=36,
+            corner_radius=10,
             placeholder_text="Optionnel…",
-            fg_color="#0f172a",
+            fg_color=INPUT_BG,
             border_color=BORDER,
             text_color=TEXT_PRIMARY,
         )
@@ -344,18 +355,21 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         )
         self.lbl_analysis_status.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        # Colonne droite : icône & taille estimée
-        right = ctk.CTkFrame(main, width=155, fg_color=SURFACE, corner_radius=10, border_width=1, border_color=BORDER)
+        # Colonne droite : icône vectorielle & taille estimée
+        right = ctk.CTkFrame(main, width=158, fg_color=CARD_ALT, corner_radius=12, border_width=1, border_color=BORDER)
         right.grid(row=0, column=1, sticky="ns", padx=(4, 16), pady=14)
         right.grid_propagate(False)
         right.grid_columnconfigure(0, weight=1)
 
+        icon_badge = ctk.CTkFrame(right, width=68, height=68, corner_radius=18, fg_color="#16223A", border_width=1, border_color=BORDER)
+        icon_badge.grid(row=0, column=0, pady=(42, 12))
+        icon_badge.grid_propagate(False)
         self.lbl_type_icon = ctk.CTkLabel(
-            right,
-            text=icon_for_category(initial_cat),
-            font=ctk.CTkFont(size=48),
+            icon_badge,
+            text="",
+            image=get_icon(icon_for_category(initial_cat), 34, ACCENT),
         )
-        self.lbl_type_icon.grid(row=0, column=0, pady=(42, 8))
+        self.lbl_type_icon.place(relx=0.5, rely=0.5, anchor="center")
 
         ctk.CTkLabel(
             right,
@@ -381,11 +395,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             btn_row,
             text="Plus tard",
             width=116,
-            height=36,
+            height=40,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._handle_later,
         )
@@ -394,11 +410,14 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self.btn_start = ctk.CTkButton(
             btn_row,
             text="Démarrer",
-            width=136,
-            height=36,
-            fg_color=GREEN,
-            hover_color=GREEN_HOVER,
-            text_color="#052e16",
+            image=get_icon("download", 15, TEXT_WHITE),
+            compound="left",
+            width=140,
+            height=40,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._handle_start,
         )
@@ -408,9 +427,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             btn_row,
             text="Annuler",
             width=106,
-            height=36,
-            fg_color="#7f1d1d",
-            hover_color="#991b1b",
+            height=40,
+            corner_radius=10,
+            fg_color="#2B1418",
+            hover_color=RED_HOVER,
+            border_width=1,
+            border_color="#4C1D24",
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._handle_cancel,
         )
@@ -511,13 +534,13 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             cat = guess_category_for_file(fname, is_audio=bool(self._qualities and self._qualities[0].get("is_audio")))
             if cat in self._categories:
                 self.var_category.set(cat)
-                self.lbl_type_icon.configure(text=icon_for_category(cat))
+                self.lbl_type_icon.configure(image=get_icon(icon_for_category(cat), 34, ACCENT))
             target_dir = self._category_paths.get(cat) or self._default_dir
             self.entry_save_as.delete(0, tk.END)
             self.entry_save_as.insert(0, str(Path(target_dir) / fname))
 
     def _on_category_changed(self, cat: str) -> None:
-        self.lbl_type_icon.configure(text=icon_for_category(cat))
+        self.lbl_type_icon.configure(image=get_icon(icon_for_category(cat), 34, ACCENT))
         current_path = self.entry_save_as.get().strip()
         filename = Path(current_path).name if current_path else "telechargement.mp4"
         new_dir = self._category_paths.get(cat) or self._default_dir
@@ -545,7 +568,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         new_name = f"{p.stem}.{ext}"
         if is_audio and "Musique" in self._categories:
             self.var_category.set("Musique")
-            self.lbl_type_icon.configure(text=icon_for_category("Musique"))
+            self.lbl_type_icon.configure(image=get_icon(icon_for_category("Musique"), 34, ACCENT))
             target_dir = self._category_paths.get("Musique") or str(p.parent)
         else:
             target_dir = str(p.parent)
@@ -563,7 +586,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             self._categories.append(name)
         self.menu_category.configure(values=self._categories)
         self.var_category.set(name)
-        self.lbl_type_icon.configure(text=icon_for_category(name))
+        self.lbl_type_icon.configure(image=get_icon(icon_for_category(name), 34, ACCENT))
 
     def _browse_save_as(self) -> None:
         current_path = self.entry_save_as.get().strip()
@@ -716,7 +739,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             segmented_button_selected_color=ACCENT,
             segmented_button_selected_hover_color=ACCENT_HOVER,
             segmented_button_unselected_color=CARD_BG,
-            segmented_button_unselected_hover_color="#223252",
+            segmented_button_unselected_hover_color=HOVER_BG,
             corner_radius=10,
         )
         self.tabs.grid(row=0, column=0, sticky="nsew", padx=12, pady=(8, 12))
@@ -770,10 +793,10 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         # Grande barre de progression verte
         self.main_progress = ctk.CTkProgressBar(
             self.tab_status,
-            height=18,
-            corner_radius=6,
-            fg_color="#0f172a",
-            progress_color=GREEN,
+            height=14,
+            corner_radius=7,
+            fg_color=INPUT_BG,
+            progress_color=ACCENT,
         )
         self.main_progress.set(0.0)
         self.main_progress.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
@@ -816,9 +839,13 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.right_btns,
             text="Annuler",
             width=96,
-            height=32,
-            fg_color="#7f1d1d",
-            hover_color="#991b1b",
+            height=34,
+            corner_radius=10,
+            fg_color="#2B1418",
+            hover_color=RED_HOVER,
+            border_width=1,
+            border_color="#4C1D24",
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=lambda: self._on_cancel(self.download_id),
         )
@@ -827,21 +854,23 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.btn_open_done = ctk.CTkButton(
             self.right_btns,
             text="Ouvrir",
-            width=82,
-            height=32,
-            fg_color=GREEN,
-            hover_color=GREEN_HOVER,
-            text_color="#052e16",
+            width=88,
+            height=34,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=lambda: self._on_open_file(self.saved_path),
         )
         self.btn_folder_done = ctk.CTkButton(
             self.right_btns,
             text="Ouvrir le dossier",
-            width=126,
-            height=32,
+            width=128,
+            height=34,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
             font=ctk.CTkFont(size=11, weight="bold"),
@@ -850,10 +879,11 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.btn_close_done = ctk.CTkButton(
             self.right_btns,
             text="Fermer",
-            width=82,
-            height=32,
+            width=84,
+            height=34,
+            corner_radius=10,
             fg_color=CARD_ALT,
-            hover_color="#25344f",
+            hover_color=HOVER_BG,
             border_width=1,
             border_color=BORDER,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -876,7 +906,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.seg_canvas.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 6))
         self.seg_canvas.bind("<Configure>", lambda _e: self._draw_segments(getattr(self, "_last_segments", [])))
 
-        table_wrap = ctk.CTkFrame(self.details_frame, fg_color="#0f172a", corner_radius=6, border_width=1, border_color=BORDER)
+        table_wrap = ctk.CTkFrame(self.details_frame, fg_color=INPUT_BG, corner_radius=8, border_width=1, border_color=BORDER)
         table_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
         table_wrap.grid_columnconfigure(0, weight=1)
         table_wrap.grid_rowconfigure(1, weight=1)
@@ -888,7 +918,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         ctk.CTkLabel(hdr, text="Téléchargé", width=110, font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=1, padx=6, pady=2)
         ctk.CTkLabel(hdr, text="Info", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(row=0, column=2, sticky="w", padx=6, pady=2)
 
-        self.seg_rows_scroll = ctk.CTkScrollableFrame(table_wrap, fg_color="#0f172a", height=215)
+        self.seg_rows_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(table_wrap, fg_color=INPUT_BG, height=215))
         self.seg_rows_scroll.grid(row=1, column=0, sticky="nsew")
         self.seg_rows_scroll.grid_columnconfigure(2, weight=1)
         self._seg_row_widgets: dict[int, tuple[ctk.CTkLabel, ctk.CTkLabel, ctk.CTkLabel]] = {}
@@ -913,7 +943,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         row.pack(fill="x", padx=16, pady=(0, 14))
 
         ctk.CTkLabel(row, text="Vitesse maximale :", font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY).pack(side="left", padx=(0, 8))
-        self.entry_limit_val = ctk.CTkEntry(row, width=100, height=32, fg_color="#0f172a", border_color=BORDER)
+        self.entry_limit_val = ctk.CTkEntry(row, width=100, height=34, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER)
         self.entry_limit_val.insert(0, "500")
         self.entry_limit_val.pack(side="left", padx=(0, 6))
 
