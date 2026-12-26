@@ -97,7 +97,7 @@ def test_1_pc_page_lock_static_and_controls() -> None:
     assert 'addEventListener("dragstart"' in ab_src
     assert "ev.button === 1" in ab_src
     assert "root.draggable = false" in bv_src
-    assert app.APP_VERSION == "2.7.2"
+    assert app.APP_VERSION == "2.8.0"
     print("  OK -> Verrouillage Windows + macOS (easy_drag=False, designMode=off, Bounds, dragstart) vérifié")
 
 
@@ -322,19 +322,19 @@ def test_3_android_quality_sheet_parsers_and_3_tabs() -> None:
     assert "MediaStore" in java_s and "scanFileForGallery" in java_s
     assert "browserOverlay.setVisibility(View.GONE);" in java_b and "MASTER_RE" in java_b
 
-    # Strictement 3 onglets dans la barre basse
+    # Strictement 4 onglets dans la barre basse (Envoyer, Télécharger, Navigateur, Carte)
     nav_m = re.search(r'<nav class="tab-bar">([\s\S]*?)</nav>', html)
     assert nav_m is not None
     tab_btns = re.findall(r'data-tab="([^"]+)"', nav_m.group(1))
-    assert tab_btns == ["tab-send", "tab-download", "tab-browser"], f"Barre basse != 3 onglets : {tab_btns}"
-    assert "repeat(3, minmax(0, 1fr))" in css
+    assert tab_btns == ["tab-send", "tab-download", "tab-browser", "tab-map"], f"Barre basse != 4 onglets : {tab_btns}"
+    assert "repeat(4, minmax(0, 1fr))" in css
 
     # Éléments unifiés dans Envoyer + Paramètres dans l'en-tête + bottom sheet
     assert 'id="btn-open-settings"' in html
     assert 'id="btn-open-add-device"' in html
     assert 'id="received-list"' in html and 'id="transfers-list"' in html
     assert 'id="quality-sheet"' in html and "Analyse des qualités…" in html
-    assert "v2.7.2" in html and 'APP_VERSION = "2.7.2"' in js
+    assert "v2.8.0" in html and 'APP_VERSION = "2.8.0"' in js
     assert "openQualitySheet(" in js
 
     # Test Node.js de parseMasterM3u8Manifest(...)

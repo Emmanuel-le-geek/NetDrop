@@ -699,6 +699,15 @@
       saveState();
     }
 
+    function canUseMapNavigation() {
+      var st = getStatus();
+      if (st.is_pro) return { allowed: true, reason: "" };
+      return {
+        allowed: false,
+        reason: "La navigation GPS « Carte » (itinéraires, heure d'arrivée et guidage vocal) est réservée à NetDrop Pro. Activez une clé ou choisissez une offre pour débloquer cette fonctionnalité."
+      };
+    }
+
     function httpRequest(method, path, bodyObj) {
       if (!fetchFn) {
         return Promise.reject(new Error("fetch indisponible"));
@@ -904,6 +913,7 @@
       canAddDevice: canAddDevice,
       canStartVideoDownload: canStartVideoDownload,
       recordVideoDownload: recordVideoDownload,
+      canUseMapNavigation: canUseMapNavigation,
       fetchConfig: fetchConfig,
       activate: activate,
       check: check,

@@ -458,16 +458,19 @@ def test_5_ui_smoke_no_ai_and_android_overflow() -> None:
         txt = (ROOT / rel).read_text(encoding="utf-8")
         assert not re.search(r"\b(IA|AI|intelligence artificielle)\b", txt), f"Mention IA trouvée dans {rel}"
 
-    # Vérifier strictement 3 onglets dans web-mobile/index.html
+    # Vérifier strictement 4 onglets dans web-mobile/index.html (Envoyer, Télécharger, Navigateur, Carte)
     html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
     nav_match = re.search(r'<nav class="tab-bar"[^>]*>(.*?)</nav>', html, re.S)
     assert nav_match is not None
     tabs = re.findall(r'class="tab-btn\b', nav_match.group(1))
-    assert len(tabs) == 3, f"Attendu 3 onglets Android, trouvé {len(tabs)}"
+    assert len(tabs) == 4, f"Attendu 4 onglets Android, trouvé {len(tabs)}"
+    assert 'data-tab="tab-map"' in nav_match.group(1)
+    assert 'id="nav-map-lock"' in nav_match.group(1)
     assert 'id="btn-header-license"' in html
     assert 'id="license-modal"' in html
     assert 'src="nacl-fast.min.js"' in html
     assert 'src="license.js"' in html
+    assert 'src="map_nav.js"' in html
 
     # Vérifier présence des hooks dans app.py sans casser les 3 onglets sidebar
     app_src = (ROOT / "app.py").read_text(encoding="utf-8")

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>NetDrop</title>
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -33,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.7.2</span>
+        <span class="brand-version-badge" id="lbl-version">v2.8.0</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -61,7 +62,7 @@
       </div>
     </div>
 
-    <!-- Contenu principal (3 onglets alignés sur le PC) -->
+    <!-- Contenu principal (4 onglets Android) -->
     <main class="tab-content">
       <!-- ONGLET 1 : ENVOYER (unifié : fichiers + appareils + transferts & fichiers reçus) -->
       <section class="tab-panel active" id="tab-send">
@@ -225,9 +226,111 @@
           </div>
         </div>
       </section>
+
+      <!-- ONGLET 4 : CARTE (Navigation GPS réservée à NetDrop Pro) -->
+      <section class="tab-panel map-tab-panel" id="tab-map">
+        <!-- Vue verrouillée (mode Gratuit expiré) -->
+        <div id="map-locked-view" class="map-locked-view hidden">
+          <div class="map-locked-card">
+            <div class="map-locked-icon">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+            </div>
+            <h2 class="map-locked-title">Navigation GPS NetDrop Pro</h2>
+            <p class="map-locked-sub">
+              Profitez d'une carte routière sombre pensée pour la conduite, incluse dans l'essai gratuit de 7 jours et tous les abonnements NetDrop Pro.
+            </p>
+            <ul class="map-benefits-list">
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Itinéraires les plus rapides avec variantes sélectionnables</span>
+              </li>
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Heure d'arrivée estimée (ETA), distance et vue conduite</span>
+              </li>
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Guidage vocal en français et recalcul automatique</span>
+              </li>
+            </ul>
+            <button id="btn-map-upgrade" class="btn btn-primary btn-block" type="button">
+              Passer à NetDrop Pro
+            </button>
+            <div class="map-locked-activate">
+              <div class="field-label" style="margin:0 0 6px;">Déjà une clé NetDrop Pro ?</div>
+              <div class="input-with-btn">
+                <input type="text" id="input-map-license-key" class="input license-key-input" placeholder="ND-PRO-XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" />
+                <button id="btn-map-activate-key" class="btn btn-secondary btn-sm" type="button">Activer</button>
+              </div>
+              <div class="feedback" id="map-license-feedback"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Vue active (Essai gratuit 7 j ou abonnement Pro actif) -->
+        <div id="map-active-view" class="map-active-view">
+          <div class="map-search-wrap">
+            <div class="map-search-bar">
+              <svg class="map-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="text" id="input-map-search" class="map-search-input" placeholder="Où allez-vous ?" autocomplete="off" />
+              <button id="btn-map-search-clear" class="map-search-clear hidden" type="button" aria-label="Effacer la recherche">×</button>
+            </div>
+            <div id="map-search-results" class="map-search-results hidden"></div>
+          </div>
+
+          <div id="map-nav-banner" class="map-nav-banner hidden">
+            <div class="map-nav-banner-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+            </div>
+            <div class="map-nav-banner-body">
+              <div id="map-nav-instruction" class="map-nav-instruction">Suivez l'itinéraire</div>
+              <div id="map-nav-step-dist" class="map-nav-step-dist"></div>
+            </div>
+          </div>
+
+          <div id="map-status-banner" class="map-status-banner hidden"></div>
+
+          <div id="map-canvas" class="map-canvas" role="region" aria-label="Carte de navigation GPS"></div>
+
+          <div class="map-fab-stack">
+            <button id="btn-map-locate" class="map-fab" type="button" title="Ma position" aria-label="Ma position">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
+            </button>
+            <button id="btn-map-drive" class="map-fab" type="button" title="Vue conduite" aria-label="Vue conduite">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+            </button>
+            <button id="btn-map-voice" class="map-fab is-active" type="button" title="Son activé" aria-label="Couper le guidage vocal">
+              <svg id="icon-map-voice-on" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <svg id="icon-map-voice-off" class="hidden" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+            </button>
+          </div>
+
+          <div id="map-route-panel" class="map-route-panel hidden">
+            <div class="map-route-head">
+              <div class="map-route-dest" id="map-route-dest">Destination</div>
+              <div class="map-route-alt-hint hidden" id="map-route-alt-hint"></div>
+            </div>
+            <div class="map-route-stats">
+              <div class="map-stat">
+                <div class="map-stat-value" id="map-route-duration">-- min</div>
+                <div class="map-stat-label">Durée</div>
+              </div>
+              <div class="map-stat">
+                <div class="map-stat-value is-accent" id="map-route-eta">--:--</div>
+                <div class="map-stat-label">Arrivée</div>
+              </div>
+              <div class="map-stat">
+                <div class="map-stat-value" id="map-route-distance">-- km</div>
+                <div class="map-stat-label">Distance</div>
+              </div>
+              <button id="btn-map-start-nav" class="btn btn-primary map-start-btn" type="button">Démarrer</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
-    <!-- Barre de navigation basse simplifiée (3 onglets alignés sur le PC) -->
+    <!-- Barre de navigation basse (4 onglets Android) -->
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="tab-send" type="button">
         <span class="tab-icon-wrap">
@@ -243,6 +346,15 @@
       <button class="tab-btn" data-tab="tab-browser" type="button">
         <svg class="tab-svg" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         <span>Navigateur</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-map" type="button">
+        <span class="tab-icon-wrap">
+          <svg class="tab-svg" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+          <span class="nav-lock-badge hidden" id="nav-map-lock" title="NetDrop Pro requis" aria-hidden="true">
+            <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </span>
+        </span>
+        <span>Carte</span>
       </button>
     </nav>
   </div>
@@ -316,7 +428,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.7.2</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.8.0</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 
@@ -455,7 +567,9 @@
 
   <script src="sha256.js"></script>
   <script src="nacl-fast.min.js"></script>
+  <script src="vendor/leaflet/leaflet.js"></script>
   <script src="license.js"></script>
+  <script src="map_nav.js"></script>
   <script src="lan_client.js"></script>
   <script src="p2p_client.js"></script>
   <script src="app.js"></script>

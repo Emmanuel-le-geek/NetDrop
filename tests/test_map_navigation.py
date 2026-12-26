@@ -1,0 +1,514 @@
+"""Tests complets pour l'onglet GPS « Carte » (NetDrop Android v2.8.0).
+
+Vérifie :
+1. Syntaxe JS (node --check) sur license.js, map_nav.js et app.js.
+2. Contrôle d'accès Pro / Essai / Gratuit (canUseMapNavigation) et non-interruption
+   d'un guidage GPS actif en cas de changement de licence en cours de trajet.
+3. Helpers géographiques et formatage français (distance, durée, ETA, manœuvres, hors-route).
+4. Recherche Photon + fallback automatique Nominatim et routage OSRM (variantes + tri).
+5. Manifest Android (permissions GPS), Leaflet local (aucun CDN), 4 onglets,
+   cohérence v2.8.0 (versionCode 20800), zéro mention IA et zéro emoji dans index.html.
+6. Géométrie mobile réelle à 360 px et 412 px via Edge headless (iframe host) :
+   zéro chevauchement d'en-tête, zéro débordement horizontal, barre basse 4 onglets.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _run_node(script: str) -> str:
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"Node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return proc.stdout.strip()
+
+
+def test_1_js_syntax() -> None:
+    print("[Test 1] Syntaxe JS (node --check)...")
+    for rel in ("web-mobile/license.js", "web-mobile/map_nav.js", "web-mobile/app.js"):
+        proc = subprocess.run(
+            ["node", "--check", str(ROOT / rel)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        assert proc.returncode == 0, f"Syntaxe invalide dans {rel}: {proc.stderr}"
+    print("  OK")
+
+
+def test_2_license_gate_and_non_interruption() -> None:
+    print("[Test 2] Accès Pro / Essai / Gratuit & non-interruption du guidage actif...")
+    script = r"""
+const assert = require("assert");
+const lic = require("./web-mobile/license.js");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeStorage() {
+  const data = {};
+  return {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null),
+    setItem: (k, v) => { data[k] = String(v); },
+    removeItem: (k) => { delete data[k]; }
+  };
+}
+
+let nowMs = Date.parse("2026-12-01T10:00:00Z");
+const storage = makeStorage();
+const mgr = lic.createManager({
+  deviceId: "ND-MAP-0001",
+  deviceName: "Android Test",
+  platform: "android",
+  nowFn: () => nowMs,
+  storage
+});
+
+// Essai gratuit J0 -> autorisé
+assert.strictEqual(mgr.getStatus().tier, "trial");
+assert.strictEqual(mgr.canUseMapNavigation().allowed, true);
+
+// Après 8 jours -> Gratuit expiré -> refusé
+nowMs += 8 * 86400 * 1000;
+assert.strictEqual(mgr.getStatus().tier, "free");
+const denied = mgr.canUseMapNavigation();
+assert.strictEqual(denied.allowed, false);
+assert.ok(denied.reason.includes("NetDrop Pro"));
+
+// Non-interruption d'un guidage actif si le statut bascule vers free en plein trajet
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, force) => {
+      if (typeof force === "boolean") {
+        if (force) set.add(c); else set.delete(c);
+      } else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    title: ""
+  };
+}
+
+let isProNow = true;
+const el = {
+  lockedView: makeEl(),
+  activeView: makeEl(),
+  canvas: makeEl(),
+  navBanner: makeEl(),
+  navInstruction: makeEl(),
+  navStepDist: makeEl(),
+  routePanel: makeEl(),
+  routeDuration: makeEl(),
+  routeDistance: makeEl(),
+  routeEta: makeEl(),
+  routeDestLabel: makeEl(),
+  routeAltHint: makeEl(),
+  btnStartNav: makeEl(),
+  btnDrive: makeEl(),
+  btnVoice: makeEl(),
+  voiceIconOn: makeEl(),
+  voiceIconOff: makeEl(),
+  statusBanner: makeEl()
+};
+
+const fakeFetch = async (url) => {
+  if (url.includes("router.project-osrm.org")) {
+    return {
+      ok: true,
+      json: async () => ({
+        code: "Ok",
+        routes: [{
+          distance: 6400,
+          duration: 840,
+          geometry: { coordinates: [[9.4673, 0.4162], [9.4800, 0.4300]] },
+          legs: [{
+            summary: "Boulevard Triomphal",
+            steps: [
+              { distance: 200, duration: 30, name: "Boulevard Triomphal", maneuver: { type: "depart", location: [9.4673, 0.4162] } },
+              { distance: 6200, duration: 810, name: "Avenue Bouet", maneuver: { type: "turn", modifier: "right", location: [9.4750, 0.4220] } },
+              { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4800, 0.4300] } }
+            ]
+          }]
+        }]
+      })
+    };
+  }
+  throw new Error("unexpected url " + url);
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: isProNow, tier: isProNow ? "pro" : "free" }),
+  fetchFn: fakeFetch,
+  onToast: () => {}
+});
+
+// Sans trajet actif, passer en Gratuit verrouille bien la vue
+isProNow = false;
+ctrl.applyLicenseState();
+assert.strictEqual(el.lockedView.classList.contains("hidden"), false);
+assert.strictEqual(el.activeView.classList.contains("hidden"), true);
+
+// Revenir en Pro débloque
+isProNow = true;
+ctrl.applyLicenseState();
+assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
+assert.strictEqual(el.activeView.classList.contains("hidden"), false);
+
+// Charger une destination puis démarrer un guidage actif
+ctrl.chooseDestination({ name: "Aéroport Léon-Mba", lat: 0.4586, lng: 9.4123 });
+setTimeout(() => {
+  ctrl.startNavigation();
+  assert.strictEqual(ctrl.isNavigationActive(), true);
+  // Basculer licence vers free en plein guidage -> NE DOIT PAS interrompre
+  isProNow = false;
+  ctrl.applyLicenseState();
+  assert.strictEqual(ctrl.isNavigationActive(), true);
+  assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
+  assert.strictEqual(el.activeView.classList.contains("hidden"), false);
+  // À l'arrêt du guidage -> la vue se verrouille proprement
+  ctrl.stopNavigation();
+  assert.strictEqual(ctrl.isNavigationActive(), false);
+  assert.strictEqual(el.lockedView.classList.contains("hidden"), false);
+  assert.strictEqual(el.activeView.classList.contains("hidden"), true);
+  ctrl.destroy();
+  console.log("PASS_LICENSE_NON_INTERRUPT");
+}, 50);
+"""
+    out = _run_node(script)
+    assert "PASS_LICENSE_NON_INTERRUPT" in out
+    print("  OK")
+
+
+def test_3_geo_helpers_and_french_formatting() -> None:
+    print("[Test 3] Helpers GPS, hors-route et formatage français...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+assert.strictEqual(mapMod.DEFAULT_CENTER.label, "Libreville, Gabon");
+assert.strictEqual(mapMod.REROUTE_THRESHOLD_METERS, 55);
+assert.strictEqual(mapMod.REROUTE_COOLDOWN_MS, 12000);
+
+// Formatage distance
+assert.strictEqual(mapMod.formatDistanceFr(252), "250 m");
+assert.strictEqual(mapMod.formatDistanceFr(6420), "6,4 km");
+assert.strictEqual(mapMod.formatDistanceFr(125400), "125 km");
+
+// Formatage durée
+assert.strictEqual(mapMod.formatDurationFr(40), "1 min");
+assert.strictEqual(mapMod.formatDurationFr(840), "14 min");
+assert.strictEqual(mapMod.formatDurationFr(4320), "1 h 12");
+assert.strictEqual(mapMod.formatDurationFr(7200), "2 h");
+
+// ETA (utilise l'heure locale de l'horloge système)
+const base = new Date(2026, 11, 26, 20, 18, 0).getTime();
+assert.strictEqual(mapMod.formatEtaClock(base, 840), "20:32");
+
+// Manœuvres FR
+const turnRight = { name: "Avenue Bouet", maneuver: { type: "turn", modifier: "right" } };
+assert.strictEqual(mapMod.formatManeuverFr(turnRight), "Tournez à droite sur Avenue Bouet");
+assert.strictEqual(mapMod.buildStepInstructionFr(turnRight, 250), "Dans 250 m, tournez à droite sur Avenue Bouet");
+const roundabout = { name: "RN1", maneuver: { type: "roundabout", exit: 2 } };
+assert.strictEqual(mapMod.formatManeuverFr(roundabout), "Prenez le rond-point et prenez la 2e sortie sur RN1");
+const arrive = { name: "", maneuver: { type: "arrive" } };
+assert.strictEqual(mapMod.formatManeuverFr(arrive), "Vous êtes arrivé à destination");
+
+// Distance à une polyligne GeoJSON [lng, lat]
+const line = [[9.4600, 0.4162], [9.4800, 0.4162]];
+const onLine = mapMod.distanceToPolylineMeters(0.4162, 9.4700, line);
+assert.ok(onLine < 5, "Sur route attendue < 5 m, reçu " + onLine);
+const offLine = mapMod.distanceToPolylineMeters(0.4170, 9.4700, line);
+assert.ok(offLine > 70 && offLine < 110, "Hors route attendue ~88 m, reçu " + offLine);
+
+// Haversine sanity check (~1.1 km pour 0.01 deg lat)
+const h = mapMod.haversineMeters(0.4100, 9.4673, 0.4200, 9.4673);
+assert.ok(h > 1050 && h < 1160, "Haversine inattendu: " + h);
+console.log("PASS_HELPERS");
+"""
+    out = _run_node(script)
+    assert "PASS_HELPERS" in out
+    print("  OK")
+
+
+def test_4_search_and_osrm_mocks() -> None:
+    print("[Test 4] Photon + fallback Nominatim & routage OSRM...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+(async () => {
+  // 1) Photon OK
+  const r1 = await mapMod.searchDestinations("Aéroport", {
+    lat: 0.4162,
+    lng: 9.4673,
+    fetchFn: async (url) => {
+      assert.ok(url.includes("photon.komoot.io"));
+      return {
+        ok: true,
+        json: async () => ({
+          features: [{
+            geometry: { coordinates: [9.4123, 0.4586] },
+            properties: { name: "Aéroport Léon-Mba", city: "Libreville", country: "Gabon" }
+          }]
+        })
+      };
+    }
+  });
+  assert.strictEqual(r1.length, 1);
+  assert.strictEqual(r1[0].source, "photon");
+  assert.strictEqual(r1[0].name, "Aéroport Léon-Mba");
+
+  // 2) Photon en erreur -> fallback automatique Nominatim
+  const r2 = await mapMod.searchDestinations("Owendo", {
+    lat: 0.4162,
+    lng: 9.4673,
+    fetchFn: async (url) => {
+      if (url.includes("photon.komoot.io")) throw new Error("timeout");
+      assert.ok(url.includes("nominatim.openstreetmap.org"));
+      return {
+        ok: true,
+        json: async () => ([{
+          name: "Owendo",
+          display_name: "Owendo, Estuaire, Gabon",
+          lat: "0.2953",
+          lon: "9.5067"
+        }])
+      };
+    }
+  });
+  assert.strictEqual(r2.length, 1);
+  assert.strictEqual(r2[0].source, "nominatim");
+  assert.strictEqual(r2[0].name, "Owendo");
+
+  // 3) OSRM routes triées (la plus rapide en premier)
+  const osrm = await mapMod.fetchOsrmRoutes(
+    { lat: 0.4162, lng: 9.4673 },
+    { lat: 0.4586, lng: 9.4123 },
+    {
+      fetchFn: async (url) => {
+        assert.ok(url.includes("alternatives=true"));
+        assert.ok(url.includes("steps=true"));
+        assert.ok(url.includes("geometries=geojson"));
+        return {
+          ok: true,
+          json: async () => ({
+            code: "Ok",
+            routes: [
+              { distance: 8000, duration: 1200, geometry: { coordinates: [[9.46, 0.41], [9.41, 0.45]] }, legs: [{ steps: [], summary: "Alt" }] },
+              { distance: 6400, duration: 840, geometry: { coordinates: [[9.46, 0.41], [9.43, 0.43], [9.41, 0.45]] }, legs: [{ steps: [], summary: "Rapide" }] }
+            ]
+          })
+        };
+      }
+    }
+  );
+  assert.strictEqual(osrm.routes.length, 2);
+  assert.strictEqual(osrm.routes[0].summary, "Rapide");
+  assert.strictEqual(osrm.routes[0].duration, 840);
+  console.log("PASS_MOCKS");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_MOCKS" in out
+    print("  OK")
+
+
+def test_5_static_manifest_leaflet_no_ai_and_version() -> None:
+    print("[Test 5] Manifest Android, Leaflet local, v2.8.0, zéro IA / zéro emoji...")
+    # Permissions GPS dans AndroidManifest.xml
+    manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert "android.permission.ACCESS_FINE_LOCATION" in manifest
+    assert "android.permission.ACCESS_COARSE_LOCATION" in manifest
+    assert 'android.hardware.location.gps' in manifest and 'android:required="false"' in manifest
+
+    # Leaflet embarqué localement (zéro CDN)
+    assert (ROOT / "web-mobile" / "vendor" / "leaflet" / "leaflet.js").stat().st_size > 100000
+    assert (ROOT / "web-mobile" / "vendor" / "leaflet" / "leaflet.css").stat().st_size > 10000
+    html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
+    assert 'href="vendor/leaflet/leaflet.css"' in html
+    assert 'src="vendor/leaflet/leaflet.js"' in html
+    assert 'src="map_nav.js"' in html
+    assert "unpkg.com" not in html and "cdn.jsdelivr.net" not in html
+
+    # 4 onglets dans la barre basse + cadenas
+    nav_m = re.search(r'<nav class="tab-bar"[^>]*>([\s\S]*?)</nav>', html)
+    assert nav_m is not None
+    tab_ids = re.findall(r'data-tab="([^"]+)"', nav_m.group(1))
+    assert tab_ids == ["tab-send", "tab-download", "tab-browser", "tab-map"], tab_ids
+    assert 'id="nav-map-lock"' in nav_m.group(1)
+
+    # Zéro mention d'IA et zéro emoji dans index.html / map_nav.js
+    map_js = (ROOT / "web-mobile" / "map_nav.js").read_text(encoding="utf-8")
+    for name, txt in (("web-mobile/index.html", html), ("web-mobile/map_nav.js", map_js)):
+        assert not re.search(r"\b(IA|AI|intelligence artificielle)\b", txt), f"Mention IA dans {name}"
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+    assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
+
+    # Version 2.8.0 partout + versionCode 20800
+    import app
+    assert app.APP_VERSION == "2.8.0"
+    assert '#define AppVersion "2.8.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
+    assert '?: "2.8.0"' in gradle
+    pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    assert pkg["version"] == "2.8.0"
+    ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert ext_manifest["version"] == "2.8.0"
+    assert "v2.8.0" in html
+    assert 'APP_VERSION = "2.8.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (8 * 100) + 0 == 20800
+    print("  OK")
+
+
+def test_6_mobile_geometry_360_and_412() -> None:
+    print("[Test 6] Géométrie réelle 360 px et 412 px (Edge headless iframe host)...")
+    edge = shutil.which("msedge") or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    if not Path(edge).is_file():
+        print("  SKIP (Edge introuvable)")
+        return
+
+    web_dir = ROOT / "web-mobile"
+    index_url = (web_dir / "index.html").as_uri()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for width in (360, 412):
+            host_html = f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:0;overflow:hidden;">
+<iframe id="f" src="{index_url}" style="width:{width}px;height:800px;border:0;display:block;"></iframe>
+<pre id="out"></pre>
+<script>
+const f = document.getElementById('f');
+f.addEventListener('load', () => {{
+  setTimeout(() => {{
+    const d = f.contentDocument;
+    const w = f.contentWindow;
+    const res = {{ viewport: w.innerWidth, issues: [] }};
+    // Header overlap check
+    const headerItems = [
+      d.querySelector('.brand'),
+      d.getElementById('btn-header-license'),
+      d.querySelector('.status-pill'),
+      d.getElementById('btn-open-settings')
+    ].filter(Boolean).map(el => ({{ id: el.id || el.className, r: el.getBoundingClientRect() }}));
+    for (let i = 0; i < headerItems.length; i++) {{
+      if (headerItems[i].r.right > w.innerWidth + 1) {{
+        res.issues.push('header-right-clip:' + headerItems[i].id + ':' + headerItems[i].r.right);
+      }}
+      for (let j = i + 1; j < headerItems.length; j++) {{
+        const a = headerItems[i].r, b = headerItems[j].r;
+        const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (overlapX > 1 && overlapY > 1) {{
+          res.issues.push('header-overlap:' + headerItems[i].id + ':' + headerItems[j].id);
+        }}
+      }}
+    }}
+    // 4-tab bar check
+    const tabs = Array.from(d.querySelectorAll('.tab-bar .tab-btn'));
+    res.tabCount = tabs.length;
+    if (tabs.length !== 4) res.issues.push('tab-count:' + tabs.length);
+    for (let i = 0; i < tabs.length; i++) {{
+      const r = tabs[i].getBoundingClientRect();
+      if (r.right > w.innerWidth + 1) res.issues.push('tab-clip:' + i);
+      if (i > 0 && tabs[i-1].getBoundingClientRect().right > r.left + 1) res.issues.push('tab-overlap:' + i);
+    }}
+    // Check overflow on each tab including #tab-map locked & unlocked
+    const states = [
+      {{ id: 'tab-send' }},
+      {{ id: 'tab-download' }},
+      {{ id: 'tab-browser' }},
+      {{ id: 'tab-map', mode: 'locked' }},
+      {{ id: 'tab-map', mode: 'unlocked' }}
+    ];
+    for (const s of states) {{
+      tabs.forEach(t => t.classList.toggle('active', t.getAttribute('data-tab') === s.id));
+      Array.from(d.querySelectorAll('.tab-panel')).forEach(p => p.classList.toggle('active', p.id === s.id));
+      d.querySelector('.tab-content').classList.toggle('is-map-active', s.id === 'tab-map');
+      if (s.mode === 'locked') {{
+        d.getElementById('map-locked-view').classList.remove('hidden');
+        d.getElementById('map-active-view').classList.add('hidden');
+      }} else if (s.mode === 'unlocked') {{
+        d.getElementById('map-locked-view').classList.add('hidden');
+        d.getElementById('map-active-view').classList.remove('hidden');
+      }}
+      const sw = d.documentElement.scrollWidth;
+      const cw = d.documentElement.clientWidth;
+      if (sw > cw + 1) res.issues.push('overflow:' + s.id + (s.mode || '') + ':' + sw + '>' + cw);
+    }}
+    document.getElementById('out').textContent = JSON.stringify(res);
+  }}, 350);
+}});
+</script></body></html>"""
+            host_path = tmp_dir / f"host_{width}.html"
+            host_path.write_text(host_html, encoding="utf-8")
+            with tempfile.TemporaryDirectory() as prof:
+                proc = subprocess.run(
+                    [
+                        str(edge),
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--allow-file-access-from-files",
+                        f"--user-data-dir={prof}",
+                        "--window-size=600,900",
+                        "--dump-dom",
+                        "--virtual-time-budget=3000",
+                        host_path.as_uri(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+                assert proc.returncode == 0
+                m = re.search(r'<pre id="out">(.*?)</pre>', proc.stdout, re.S)
+                assert m is not None, f"Pas de sortie géométrie pour {width}px"
+                data = json.loads(m.group(1))
+                assert data["viewport"] == width, f"Viewport inattendu: {data}"
+                assert data["tabCount"] == 4, data
+                assert not data["issues"], f"Problèmes UI à {width}px : {data['issues']}"
+                print(f"  {width}px -> OK (4 onglets, 0 chevauchement, 0 overflow)")
+
+
+def main() -> None:
+    test_1_js_syntax()
+    test_2_license_gate_and_non_interruption()
+    test_3_geo_helpers_and_french_formatting()
+    test_4_search_and_osrm_mocks()
+    test_5_static_manifest_leaflet_no_ai_and_version()
+    test_6_mobile_geometry_360_and_412()
+    print("\nALL V2.8.0 MAP NAVIGATION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.7.2";
+  var APP_VERSION = "2.8.0";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -444,7 +444,7 @@
     }
   }
 
-  // Navigation par onglets (3 onglets alignés sur le PC)
+  // Navigation par onglets (4 onglets Android)
   function switchToTab(targetId) {
     Array.prototype.forEach.call(document.querySelectorAll(".tab-btn"), function (b) {
       b.classList.toggle("active", b.getAttribute("data-tab") === targetId);
@@ -452,9 +452,16 @@
     Array.prototype.forEach.call(document.querySelectorAll(".tab-panel"), function (p) {
       p.classList.toggle("active", p.id === targetId);
     });
+    var tabContentEl = document.querySelector(".tab-content");
+    if (tabContentEl) {
+      tabContentEl.classList.toggle("is-map-active", targetId === "tab-map");
+    }
     if (targetId === "tab-send") {
       unreadReceivedCount = 0;
       updateReceivedBadges();
+    }
+    if (targetId === "tab-map" && mapController) {
+      mapController.onTabActivated();
     }
   }
 
@@ -2598,10 +2605,16 @@
     });
   });
 
-  // Licences & Abonnements NetDrop Pro
+  // Licences & Abonnements NetDrop Pro + Navigation GPS « Carte »
   var licenseManager = null;
+  var mapController = null;
   var selectedLicensePlan = "plus_monthly";
   var btnHeaderLicense = document.getElementById("btn-header-license");
+  var navMapLock = document.getElementById("nav-map-lock");
+  var btnMapUpgrade = document.getElementById("btn-map-upgrade");
+  var inputMapLicenseKey = document.getElementById("input-map-license-key");
+  var btnMapActivateKey = document.getElementById("btn-map-activate-key");
+  var mapLicenseFeedback = document.getElementById("map-license-feedback");
   var btnOpenLicense = document.getElementById("btn-open-license");
   var settingsLicenseStatus = document.getElementById("settings-license-status");
   var licenseModal = document.getElementById("license-modal");
@@ -2633,6 +2646,12 @@
       btnHeaderLicense.className = "license-pill " + (
         st.tier === "pro" ? (st.offline_grace ? "is-offline" : "is-pro") : (st.tier === "free" ? "is-free" : "")
       );
+    }
+    if (navMapLock) {
+      navMapLock.classList.toggle("hidden", Boolean(st.is_pro));
+    }
+    if (mapController) {
+      mapController.applyLicenseState();
     }
     if (settingsLicenseStatus) {
       if (st.tier === "pro") {
@@ -2842,6 +2861,54 @@
   if (btnLicenseWhatsapp) btnLicenseWhatsapp.addEventListener("click", openWhatsappOrder);
   if (btnLicenseSingpay) btnLicenseSingpay.addEventListener("click", openWhatsappOrder);
   if (btnLicenseLemon) btnLicenseLemon.addEventListener("click", openWhatsappOrder);
+  if (btnMapUpgrade) {
+    btnMapUpgrade.addEventListener("click", function () {
+      var reason = licenseManager && licenseManager.canUseMapNavigation
+        ? licenseManager.canUseMapNavigation().reason
+        : "La navigation GPS « Carte » est réservée à NetDrop Pro.";
+      openLicenseModal(reason);
+    });
+  }
+  if (inputMapLicenseKey && window.NetDropLicense) {
+    inputMapLicenseKey.addEventListener("input", function () {
+      var cur = inputMapLicenseKey.value;
+      var fmt = window.NetDropLicense.formatLicenseKeyInput(cur);
+      if (fmt !== cur) inputMapLicenseKey.value = fmt;
+    });
+  }
+  if (btnMapActivateKey) {
+    btnMapActivateKey.addEventListener("click", function () {
+      if (!licenseManager || !inputMapLicenseKey) return;
+      var raw = inputMapLicenseKey.value.trim();
+      if (!raw) {
+        if (mapLicenseFeedback) {
+          mapLicenseFeedback.textContent = "Saisissez votre clé d'activation.";
+          mapLicenseFeedback.style.color = "var(--orange)";
+        }
+        return;
+      }
+      btnMapActivateKey.disabled = true;
+      if (mapLicenseFeedback) {
+        mapLicenseFeedback.textContent = "Vérification en cours…";
+        mapLicenseFeedback.style.color = "var(--cyan)";
+      }
+      licenseManager.activate(raw, config.deviceName).then(function (res) {
+        btnMapActivateKey.disabled = false;
+        if (res.ok) {
+          inputMapLicenseKey.value = "";
+          if (mapLicenseFeedback) {
+            mapLicenseFeedback.textContent = res.message;
+            mapLicenseFeedback.style.color = "var(--green)";
+          }
+          refreshLicenseUi();
+          if (mapController) mapController.onTabActivated();
+        } else if (mapLicenseFeedback) {
+          mapLicenseFeedback.textContent = res.message;
+          mapLicenseFeedback.style.color = "var(--red)";
+        }
+      });
+    });
+  }
 
   // Démarrage après chargement asynchrone de l'identité persistante
   loadConfigAsync().then(function (loaded) {
@@ -2856,6 +2923,36 @@
         deviceName: config.deviceName,
         platform: "android"
       });
+      if (window.NetDropMap && typeof window.NetDropMap.createMapController === "function") {
+        mapController = window.NetDropMap.createMapController({
+          el: {
+            lockedView: document.getElementById("map-locked-view"),
+            activeView: document.getElementById("map-active-view"),
+            canvas: document.getElementById("map-canvas"),
+            searchInput: document.getElementById("input-map-search"),
+            btnSearchClear: document.getElementById("btn-map-search-clear"),
+            searchResults: document.getElementById("map-search-results"),
+            navBanner: document.getElementById("map-nav-banner"),
+            navInstruction: document.getElementById("map-nav-instruction"),
+            navStepDist: document.getElementById("map-nav-step-dist"),
+            statusBanner: document.getElementById("map-status-banner"),
+            btnLocate: document.getElementById("btn-map-locate"),
+            btnDrive: document.getElementById("btn-map-drive"),
+            btnVoice: document.getElementById("btn-map-voice"),
+            voiceIconOn: document.getElementById("icon-map-voice-on"),
+            voiceIconOff: document.getElementById("icon-map-voice-off"),
+            routePanel: document.getElementById("map-route-panel"),
+            routeDestLabel: document.getElementById("map-route-dest"),
+            routeAltHint: document.getElementById("map-route-alt-hint"),
+            routeDuration: document.getElementById("map-route-duration"),
+            routeEta: document.getElementById("map-route-eta"),
+            routeDistance: document.getElementById("map-route-distance"),
+            btnStartNav: document.getElementById("btn-map-start-nav")
+          },
+          getLicenseStatus: function () { return licenseManager.getStatus(); },
+          onToast: showToast
+        });
+      }
       refreshLicenseUi();
       setTimeout(function () {
         Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(refreshLicenseUi).catch(function () {});
