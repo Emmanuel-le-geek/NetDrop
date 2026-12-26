@@ -76,6 +76,7 @@ html, body {
   gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .brand-icon {
@@ -1351,6 +1352,58 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.license-wa-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  line-height: 1.25;
+  padding: 10px 12px;
+  text-align: center;
+}
+.license-wa-main {
+  font-size: 13px;
+  font-weight: 700;
+}
+.license-wa-sub {
+  font-size: 10.5px;
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+@media (max-width: 440px) {
+  .app-header {
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 6px;
+  }
+  .brand {
+    gap: 6px;
+  }
+  .brand-icon {
+    width: 24px;
+    height: 24px;
+  }
+  .brand-title {
+    font-size: 15px;
+  }
+  .brand-version-badge {
+    display: none;
+  }
+  .header-actions {
+    gap: 5px;
+  }
+  .license-pill {
+    padding: 4px 7px;
+    font-size: 10px;
+    max-width: 72px;
+  }
+  .status-pill {
+    padding: 4px 8px;
+    font-size: 10px;
+  }
 }
 
 .modal-scroll {

@@ -2698,7 +2698,10 @@
       licenseOffersGrid.appendChild(btn);
     });
     if (btnLicenseWhatsapp && selectedOffer) {
-      btnLicenseWhatsapp.textContent = "Commander " + selectedOffer.label + " (" + window.NetDropLicense.formatPriceFcfa(selectedOffer.price, selectedOffer.currency) + ") — Airtel / Moov";
+      var orderPrice = window.NetDropLicense.formatPriceFcfa(selectedOffer.price, selectedOffer.currency);
+      btnLicenseWhatsapp.innerHTML =
+        '<span class="license-wa-main">Commander ' + escapeHtml(selectedOffer.label) + " • " + escapeHtml(orderPrice) + "</span>" +
+        '<span class="license-wa-sub">WhatsApp (Airtel Money / Moov Money)</span>';
     }
     var pm = st.payment_methods || {};
     if (btnLicenseSingpay) btnLicenseSingpay.classList.toggle("hidden", !pm.singpay);
