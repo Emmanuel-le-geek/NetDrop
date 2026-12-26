@@ -1,13 +1,42 @@
-/* NetDrop Mobile — Navigation GPS « Carte » (réservée à NetDrop Pro) */
+/* NetDrop Mobile — Navigation GPS « Carte » (MapLibre GL JS + OpenFreeMap, réservée à NetDrop Pro) */
 (function (root) {
   "use strict";
 
   var DEFAULT_CENTER = { lat: 0.4162, lng: 9.4673, label: "Libreville, Gabon" };
-  var CARTO_DARK_TILES = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-  var OSM_FALLBACK_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+  var OPENFREEMAP_STYLE_URL = "https://tiles.openfreemap.org/styles/fiord";
+  var OPENFREEMAP_ATTRIBUTION = "OpenFreeMap © OpenMapTiles • Données © OpenStreetMap";
+  var OSM_FALLBACK_STYLE = {
+    version: 8,
+    sources: {
+      "osm-raster": {
+        type: "raster",
+        tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+        tileSize: 256,
+        attribution: "© OpenStreetMap"
+      }
+    },
+    layers: [
+      {
+        id: "osm-raster-layer",
+        type: "raster",
+        source: "osm-raster",
+        minzoom: 0,
+        maxzoom: 19
+      }
+    ]
+  };
   var PHOTON_API = "https://photon.komoot.io/api/";
   var NOMINATIM_API = "https://nominatim.openstreetmap.org/search";
   var OSRM_API = "https://router.project-osrm.org/route/v1/driving/";
+
+  var SRC_ROUTES_ALT = "nd-routes-alt";
+  var SRC_ROUTES_PRIMARY = "nd-routes-primary";
+  var SRC_GPS_ACCURACY = "nd-gps-accuracy";
+  var LAYER_ROUTES_ALT = "nd-routes-alt-layer";
+  var LAYER_ROUTES_PRIMARY_GLOW = "nd-routes-primary-glow";
+  var LAYER_ROUTES_PRIMARY = "nd-routes-primary-layer";
+  var LAYER_GPS_ACCURACY_FILL = "nd-gps-accuracy-fill";
+  var LAYER_GPS_ACCURACY_LINE = "nd-gps-accuracy-line";
 
   var REROUTE_THRESHOLD_METERS = 55;
   var REROUTE_COOLDOWN_MS = 12000;
@@ -81,6 +110,31 @@
       prev = curr;
     }
     return minDist;
+  }
+
+  function buildCircleGeoJson(lat, lng, radiusMeters) {
+    var r = Math.min(Math.max(Number(radiusMeters) || 20, 8), 250);
+    var steps = 32;
+    var ring = [];
+    var cosLat = Math.max(0.1, Math.cos(toRad(lat)));
+    for (var i = 0; i <= steps; i++) {
+      var angle = (i / steps) * 2 * Math.PI;
+      var dLat = (r * Math.sin(angle)) / 110540;
+      var dLng = (r * Math.cos(angle)) / (111320 * cosLat);
+      ring.push([lng + dLng, lat + dLat]);
+    }
+    return {
+      type: "FeatureCollection",
+      features: [{
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Polygon", coordinates: [ring] }
+      }]
+    };
+  }
+
+  function emptyFeatureCollection() {
+    return { type: "FeatureCollection", features: [] };
   }
 
   function formatDistanceFr(meters) {
@@ -324,25 +378,26 @@
       });
   }
 
-  function createArrowIconHtml(headingDeg) {
-    var deg = isFinite(Number(headingDeg)) ? Number(headingDeg) : 0;
-    return (
-      '<div class="nd-gps-marker" style="transform:rotate(' + Math.round(deg) + 'deg);">' +
-      '<svg width="32" height="32" viewBox="0 0 32 32" fill="none">' +
+  function createArrowEl() {
+    var wrap = document.createElement("div");
+    wrap.className = "nd-gps-marker";
+    wrap.innerHTML =
+      '<svg width="34" height="34" viewBox="0 0 32 32" fill="none">' +
       '<circle cx="16" cy="16" r="13" fill="rgba(59,130,246,0.22)" stroke="rgba(147,197,253,0.75)" stroke-width="1.5"/>' +
       '<path d="M16 5L23.5 23L16 19L8.5 23L16 5Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>' +
-      '</svg></div>'
-    );
+      '</svg>';
+    return wrap;
   }
 
-  function createDestIconHtml() {
-    return (
-      '<div class="nd-dest-marker">' +
+  function createDestEl() {
+    var wrap = document.createElement("div");
+    wrap.className = "nd-dest-marker";
+    wrap.innerHTML =
       '<svg width="28" height="34" viewBox="0 0 28 34" fill="none">' +
       '<path d="M14 2C7.37 2 2 7.37 2 14C2 22.5 14 32 14 32C14 32 26 22.5 26 14C26 7.37 20.63 2 14 2Z" fill="#EF4444" stroke="#FFFFFF" stroke-width="2"/>' +
       '<circle cx="14" cy="14" r="5" fill="#FFFFFF"/>' +
-      '</svg></div>'
-    );
+      '</svg>';
+    return wrap;
   }
 
   function setKeepScreenAwake(enabled, wakeLockRef) {
@@ -380,15 +435,12 @@
     var synth = cfg.speechSynthesis || (root && root.speechSynthesis) || null;
 
     var map = null;
-    var tileLayer = null;
+    var mapReady = false;
     var usingOsmFallback = false;
-    var tileLoadedOnce = false;
-    var tileErrorCount = 0;
+    var styleLoadedOnce = false;
 
     var userMarker = null;
-    var accuracyCircle = null;
     var destMarker = null;
-    var routeLayers = [];
     var currentPos = null;
     var currentHeading = 0;
     var watchHandle = null;
@@ -450,6 +502,11 @@
       el.btnDrive.title = driveMode ? "Vue conduite active" : "Activer la vue conduite";
     }
 
+    function resizeMap() {
+      if (!map) return;
+      try { map.resize(); } catch (_e) {}
+    }
+
     function applyLicenseState() {
       var st = getLicenseStatus();
       var allowed = Boolean(st && st.is_pro);
@@ -462,19 +519,80 @@
       if (el.lockedView) el.lockedView.classList.toggle("hidden", allowed);
       if (el.activeView) el.activeView.classList.toggle("hidden", !allowed);
       if (allowed && map) {
-        setTimeout(function () { if (map) map.invalidateSize(); }, 80);
+        setTimeout(resizeMap, 80);
       }
     }
 
+    function ensureOverlayLayers() {
+      if (!map || !mapReady) return;
+      try {
+        if (!map.getSource(SRC_GPS_ACCURACY)) {
+          map.addSource(SRC_GPS_ACCURACY, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_GPS_ACCURACY_FILL)) {
+          map.addLayer({
+            id: LAYER_GPS_ACCURACY_FILL,
+            type: "fill",
+            source: SRC_GPS_ACCURACY,
+            paint: { "fill-color": "#3B82F6", "fill-opacity": 0.14 }
+          });
+        }
+        if (!map.getLayer(LAYER_GPS_ACCURACY_LINE)) {
+          map.addLayer({
+            id: LAYER_GPS_ACCURACY_LINE,
+            type: "line",
+            source: SRC_GPS_ACCURACY,
+            paint: { "line-color": "#3B82F6", "line-width": 1.2, "line-opacity": 0.45 }
+          });
+        }
+
+        if (!map.getSource(SRC_ROUTES_ALT)) {
+          map.addSource(SRC_ROUTES_ALT, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_ROUTES_ALT)) {
+          map.addLayer({
+            id: LAYER_ROUTES_ALT,
+            type: "line",
+            source: SRC_ROUTES_ALT,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#64748B", "line-width": 5, "line-opacity": 0.78 }
+          });
+        }
+
+        if (!map.getSource(SRC_ROUTES_PRIMARY)) {
+          map.addSource(SRC_ROUTES_PRIMARY, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_ROUTES_PRIMARY_GLOW)) {
+          map.addLayer({
+            id: LAYER_ROUTES_PRIMARY_GLOW,
+            type: "line",
+            source: SRC_ROUTES_PRIMARY,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#2563EB", "line-width": 11, "line-opacity": 0.28 }
+          });
+        }
+        if (!map.getLayer(LAYER_ROUTES_PRIMARY)) {
+          map.addLayer({
+            id: LAYER_ROUTES_PRIMARY,
+            type: "line",
+            source: SRC_ROUTES_PRIMARY,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#3B82F6", "line-width": 6, "line-opacity": 0.97 }
+          });
+        }
+      } catch (_e) {}
+    }
+
     function switchToOsmFallback() {
-      if (!map || usingOsmFallback || !root.L) return;
+      if (!map || usingOsmFallback) return;
       usingOsmFallback = true;
-      if (tileLayer) map.removeLayer(tileLayer);
-      tileLayer = root.L.tileLayer(OSM_FALLBACK_TILES, {
-        maxZoom: 19,
-        attribution: "© OpenStreetMap"
-      }).addTo(map);
+      mapReady = false;
       if (el.canvas) el.canvas.classList.add("nd-osm-fallback");
+      try {
+        map.setStyle(OSM_FALLBACK_STYLE);
+      } catch (_e) {
+        return;
+      }
       showStatus("Fond de carte de secours activé (OpenStreetMap).", false);
       setTimeout(function () {
         if (el.statusBanner && !el.statusBanner.classList.contains("is-error")) {
@@ -483,35 +601,118 @@
       }, 3500);
     }
 
+    function syncAccuracyCircle() {
+      if (!map || !mapReady || !currentPos) return;
+      var src = map.getSource(SRC_GPS_ACCURACY);
+      if (src) {
+        src.setData(buildCircleGeoJson(currentPos.lat, currentPos.lng, currentPos.accuracy));
+      }
+    }
+
+    function syncRouteSources() {
+      if (!map || !mapReady) return;
+      var altFeatures = [];
+      var primFeatures = [];
+      routes.forEach(function (route, idx) {
+        if (!Array.isArray(route.coords) || route.coords.length < 2) return;
+        var feat = {
+          type: "Feature",
+          properties: { routeIndex: idx },
+          geometry: { type: "LineString", coordinates: route.coords }
+        };
+        if (idx === activeRouteIndex) primFeatures.push(feat);
+        else altFeatures.push(feat);
+      });
+      var altSrc = map.getSource(SRC_ROUTES_ALT);
+      if (altSrc) altSrc.setData({ type: "FeatureCollection", features: altFeatures });
+      var primSrc = map.getSource(SRC_ROUTES_PRIMARY);
+      if (primSrc) primSrc.setData({ type: "FeatureCollection", features: primFeatures });
+    }
+
+    function syncDestMarker() {
+      if (!map || !root.maplibregl) return;
+      if (!destination) {
+        if (destMarker) {
+          destMarker.remove();
+          destMarker = null;
+        }
+        return;
+      }
+      if (!destMarker) {
+        destMarker = new root.maplibregl.Marker({ element: createDestEl(), anchor: "bottom" })
+          .setLngLat([destination.lng, destination.lat])
+          .addTo(map);
+      } else {
+        destMarker.setLngLat([destination.lng, destination.lat]);
+      }
+    }
+
     function ensureMapInitialized() {
       if (map || !el.canvas) return Boolean(map);
-      if (!root.L) {
+      if (!root.maplibregl || typeof root.maplibregl.Map !== "function") {
         showStatus("Module cartographique indisponible sur cet appareil.", true);
         return false;
       }
       var startLat = currentPos ? currentPos.lat : DEFAULT_CENTER.lat;
       var startLng = currentPos ? currentPos.lng : DEFAULT_CENTER.lng;
-      map = root.L.map(el.canvas, {
-        center: [startLat, startLng],
-        zoom: currentPos ? 15 : 13,
-        zoomControl: false,
-        attributionControl: true
+      try {
+        map = new root.maplibregl.Map({
+          container: el.canvas,
+          style: OPENFREEMAP_STYLE_URL,
+          center: [startLng, startLat],
+          zoom: currentPos ? 15 : 13,
+          minZoom: 1,
+          maxZoom: 19,
+          maxPitch: 60,
+          attributionControl: false
+        });
+      } catch (_e) {
+        showStatus("Accélération graphique indisponible pour la carte sur cet appareil.", true);
+        return false;
+      }
+
+      // Attribution unique, lisible et conforme (évite la duplication source + custom)
+      if (el.canvas) {
+        var existingAttrib = el.canvas.parentNode && el.canvas.parentNode.querySelector(".map-attribution");
+        if (!existingAttrib && el.canvas.parentNode) {
+          var attribEl = document.createElement("div");
+          attribEl.className = "map-attribution";
+          attribEl.innerHTML =
+            '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> ' +
+            '© <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> ' +
+            '• Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+          el.canvas.parentNode.appendChild(attribEl);
+        }
+      }
+
+      map.on("style.load", function () {
+        mapReady = true;
+        styleLoadedOnce = true;
+        ensureOverlayLayers();
+        syncAccuracyCircle();
+        syncRouteSources();
       });
-      tileLayer = root.L.tileLayer(CARTO_DARK_TILES, {
-        maxZoom: 19,
-        subdomains: "abcd",
-        attribution: "© OpenStreetMap © CARTO"
+
+      map.on("click", LAYER_ROUTES_ALT, function (ev) {
+        var feat = ev && ev.features && ev.features[0];
+        if (!feat || !feat.properties) return;
+        var idx = Number(feat.properties.routeIndex);
+        if (isFinite(idx)) selectRoute(idx);
       });
-      tileLayer.on("tileload", function () {
-        tileLoadedOnce = true;
+
+      map.on("mouseenter", LAYER_ROUTES_ALT, function () {
+        try { map.getCanvas().style.cursor = "pointer"; } catch (_e) {}
       });
-      tileLayer.on("tileerror", function () {
-        tileErrorCount += 1;
-        if (!tileLoadedOnce && tileErrorCount >= 3 && !usingOsmFallback) {
+      map.on("mouseleave", LAYER_ROUTES_ALT, function () {
+        try { map.getCanvas().style.cursor = ""; } catch (_e) {}
+      });
+
+      map.on("error", function () {
+        if (!styleLoadedOnce && !usingOsmFallback) {
           switchToOsmFallback();
         }
       });
-      tileLayer.addTo(map);
+
       return true;
     }
 
@@ -525,42 +726,30 @@
       if (isFinite(heading) && heading >= 0) currentHeading = heading;
       currentPos = { lat: lat, lng: lng, accuracy: acc };
 
-      if (map && root.L) {
-        var latLng = [lat, lng];
+      if (map && root.maplibregl) {
+        var lngLat = [lng, lat];
         if (!userMarker) {
-          userMarker = root.L.marker(latLng, {
-            icon: root.L.divIcon({
-              className: "nd-gps-icon-wrap",
-              html: createArrowIconHtml(currentHeading),
-              iconSize: [32, 32],
-              iconAnchor: [16, 16]
-            }),
-            zIndexOffset: 1000
-          }).addTo(map);
+          userMarker = new root.maplibregl.Marker({
+            element: createArrowEl(),
+            anchor: "center",
+            rotationAlignment: "map"
+          })
+            .setLngLat(lngLat)
+            .setRotation(currentHeading)
+            .addTo(map);
         } else {
-          userMarker.setLatLng(latLng);
-          userMarker.setIcon(root.L.divIcon({
-            className: "nd-gps-icon-wrap",
-            html: createArrowIconHtml(currentHeading),
-            iconSize: [32, 32],
-            iconAnchor: [16, 16]
-          }));
+          userMarker.setLngLat(lngLat);
+          userMarker.setRotation(currentHeading);
         }
-        if (!accuracyCircle) {
-          accuracyCircle = root.L.circle(latLng, {
-            radius: Math.min(Math.max(acc, 8), 250),
-            color: "#3B82F6",
-            weight: 1,
-            opacity: 0.45,
-            fillColor: "#3B82F6",
-            fillOpacity: 0.14
-          }).addTo(map);
-        } else {
-          accuracyCircle.setLatLng(latLng);
-          accuracyCircle.setRadius(Math.min(Math.max(acc, 8), 250));
-        }
+        syncAccuracyCircle();
         if (driveMode) {
-          map.setView(latLng, Math.max(map.getZoom(), 17), { animate: true });
+          map.easeTo({
+            center: lngLat,
+            zoom: Math.max(map.getZoom(), 17),
+            pitch: 48,
+            bearing: currentHeading,
+            duration: 450
+          });
         }
       }
 
@@ -608,7 +797,11 @@
             showStatus("", false);
             updateUserPosition(pos.coords);
             if (centerMap && map) {
-              map.setView([pos.coords.latitude, pos.coords.longitude], Math.max(map.getZoom(), 16), { animate: true });
+              map.easeTo({
+                center: [pos.coords.longitude, pos.coords.latitude],
+                zoom: Math.max(map.getZoom(), 16),
+                duration: 450
+              });
             }
             return currentPos;
           })
@@ -625,7 +818,11 @@
               showStatus("", false);
               updateUserPosition(pos.coords);
               if (centerMap && map) {
-                map.setView([pos.coords.latitude, pos.coords.longitude], Math.max(map.getZoom(), 16), { animate: true });
+                map.easeTo({
+                  center: [pos.coords.longitude, pos.coords.latitude],
+                  zoom: Math.max(map.getZoom(), 16),
+                  duration: 450
+                });
               }
               resolve(currentPos);
             },
@@ -692,57 +889,24 @@
       watchType = "";
     }
 
-    function clearRouteLayers() {
-      if (map) {
-        routeLayers.forEach(function (layer) {
-          try { map.removeLayer(layer); } catch (_e) {}
-        });
+    function fitPrimaryRouteBounds() {
+      if (!map || !root.maplibregl) return;
+      var primary = routes[activeRouteIndex];
+      if (!primary || !Array.isArray(primary.coords) || primary.coords.length < 2) return;
+      var bounds = new root.maplibregl.LngLatBounds(primary.coords[0], primary.coords[0]);
+      for (var i = 1; i < primary.coords.length; i++) {
+        bounds.extend(primary.coords[i]);
       }
-      routeLayers = [];
+      map.fitBounds(bounds, {
+        padding: { top: 82, right: 56, bottom: 130, left: 40 },
+        maxZoom: 16,
+        duration: 500
+      });
     }
 
     function renderRoutes(fitBounds) {
-      if (!map || !root.L) return;
-      clearRouteLayers();
-      // Draw inactive alternatives first so primary stays on top
-      routes.forEach(function (route, idx) {
-        if (idx === activeRouteIndex) return;
-        var latLngs = route.coords.map(function (c) { return [c[1], c[0]]; });
-        var alt = root.L.polyline(latLngs, {
-          color: "#64748B",
-          weight: 5,
-          opacity: 0.72,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(map);
-        alt.on("click", function () {
-          selectRoute(idx);
-        });
-        routeLayers.push(alt);
-      });
-
-      var primary = routes[activeRouteIndex];
-      if (primary) {
-        var primLatLngs = primary.coords.map(function (c) { return [c[1], c[0]]; });
-        var glow = root.L.polyline(primLatLngs, {
-          color: "#2563EB",
-          weight: 10,
-          opacity: 0.25,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(map);
-        var line = root.L.polyline(primLatLngs, {
-          color: "#3B82F6",
-          weight: 6,
-          opacity: 0.96,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(map);
-        routeLayers.push(glow, line);
-        if (fitBounds && primLatLngs.length > 1) {
-          map.fitBounds(root.L.latLngBounds(primLatLngs), { padding: [46, 56] });
-        }
-      }
+      syncRouteSources();
+      if (fitBounds) fitPrimaryRouteBounds();
       updateRoutePanel();
     }
 
@@ -905,7 +1069,13 @@
       setKeepScreenAwake(true, wakeLockRef);
       startWatch();
       if (currentPos && map) {
-        map.setView([currentPos.lat, currentPos.lng], 17, { animate: true });
+        map.easeTo({
+          center: [currentPos.lng, currentPos.lat],
+          zoom: 17,
+          pitch: 48,
+          bearing: currentHeading,
+          duration: 500
+        });
       }
       var firstStep = active.steps && active.steps[1] ? active.steps[1] : (active.steps && active.steps[0]);
       var intro = firstStep ? buildStepInstructionFr(firstStep, firstStep.distance || 0) : "Guidage démarré";
@@ -923,6 +1093,9 @@
       driveMode = false;
       updateDriveButton();
       setKeepScreenAwake(false, wakeLockRef);
+      if (map) {
+        try { map.easeTo({ pitch: 0, bearing: 0, duration: 400 }); } catch (_e) {}
+      }
       if (etaRefreshTimer) {
         clearInterval(etaRefreshTimer);
         etaRefreshTimer = null;
@@ -981,17 +1154,7 @@
       if (el.btnSearchClear) el.btnSearchClear.classList.remove("hidden");
       clearSearchResults();
       ensureMapInitialized();
-      if (map && root.L) {
-        if (destMarker) map.removeLayer(destMarker);
-        destMarker = root.L.marker([item.lat, item.lng], {
-          icon: root.L.divIcon({
-            className: "nd-dest-icon-wrap",
-            html: createDestIconHtml(),
-            iconSize: [28, 34],
-            iconAnchor: [14, 32]
-          })
-        }).addTo(map);
-      }
+      syncDestMarker();
       showStatus("Calcul de l'itinéraire…", false);
       var originPromise = currentPos ? Promise.resolve(currentPos) : locateUser(false);
       originPromise.then(function (orig) {
@@ -1017,11 +1180,8 @@
       destination = null;
       routes = [];
       activeRouteIndex = 0;
-      clearRouteLayers();
-      if (destMarker && map) {
-        map.removeLayer(destMarker);
-        destMarker = null;
-      }
+      syncRouteSources();
+      syncDestMarker();
       if (el.searchInput) el.searchInput.value = "";
       if (el.btnSearchClear) el.btnSearchClear.classList.add("hidden");
       clearSearchResults();
@@ -1078,9 +1238,17 @@
           updateDriveButton();
           setKeepScreenAwake(driveMode || navigationActive, wakeLockRef);
           if (driveMode && currentPos && map) {
-            map.setView([currentPos.lat, currentPos.lng], Math.max(map.getZoom(), 17), { animate: true });
+            map.easeTo({
+              center: [currentPos.lng, currentPos.lat],
+              zoom: Math.max(map.getZoom(), 17),
+              pitch: 48,
+              bearing: currentHeading,
+              duration: 500
+            });
           } else if (driveMode) {
             locateUser(true);
+          } else if (map) {
+            try { map.easeTo({ pitch: 0, bearing: 0, duration: 400 }); } catch (_e) {}
           }
         });
       }
@@ -1109,7 +1277,7 @@
         if (!navigationActive) return;
       }
       if (ensureMapInitialized()) {
-        setTimeout(function () { if (map) map.invalidateSize(); }, 90);
+        setTimeout(resizeMap, 90);
         if (!currentPos) locateUser(true);
         startWatch();
       }
@@ -1119,8 +1287,16 @@
       stopNavigation();
       stopWatch();
       if (searchTimer) clearTimeout(searchTimer);
+      if (userMarker) {
+        try { userMarker.remove(); } catch (_e) {}
+        userMarker = null;
+      }
+      if (destMarker) {
+        try { destMarker.remove(); } catch (_e) {}
+        destMarker = null;
+      }
       if (map) {
-        map.remove();
+        try { map.remove(); } catch (_e) {}
         map = null;
       }
     }
@@ -1145,6 +1321,8 @@
 
   var api = {
     DEFAULT_CENTER: DEFAULT_CENTER,
+    OPENFREEMAP_STYLE_URL: OPENFREEMAP_STYLE_URL,
+    OPENFREEMAP_ATTRIBUTION: OPENFREEMAP_ATTRIBUTION,
     REROUTE_THRESHOLD_METERS: REROUTE_THRESHOLD_METERS,
     REROUTE_COOLDOWN_MS: REROUTE_COOLDOWN_MS,
     haversineMeters: haversineMeters,

@@ -1624,31 +1624,41 @@ html, body {
   z-index: 1;
 }
 
-.map-canvas.nd-osm-fallback .leaflet-tile-pane {
+.map-canvas.nd-osm-fallback .maplibregl-canvas {
   filter: invert(0.92) hue-rotate(180deg) brightness(0.88) contrast(0.92) saturate(0.75);
 }
 
-.map-canvas .leaflet-control-attribution {
-  background: rgba(11, 15, 23, 0.72);
+.map-canvas .maplibregl-ctrl-attrib {
+  display: none;
+}
+
+.map-attribution {
+  position: absolute;
+  right: 8px;
+  bottom: 4px;
+  z-index: 12;
+  background: rgba(11, 15, 23, 0.78);
   color: #94A3B8;
   font-size: 9px;
-  padding: 1px 5px;
+  line-height: 1.25;
+  padding: 2px 6px;
+  border-radius: 6px;
+  max-width: calc(100% - 16px);
+  text-align: right;
+  pointer-events: auto;
 }
 
-.map-canvas .leaflet-control-attribution a {
+.map-attribution a {
   color: #60A5FA;
-}
-
-.nd-gps-icon-wrap,
-.nd-dest-icon-wrap {
-  background: transparent;
-  border: none;
+  text-decoration: none;
 }
 
 .nd-gps-marker {
-  width: 32px;
-  height: 32px;
-  transition: transform 0.25s ease-out;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
 }
 

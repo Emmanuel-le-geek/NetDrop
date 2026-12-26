@@ -1,4 +1,4 @@
-"""Tests complets pour l'onglet GPS « Carte » (NetDrop Android v2.8.0).
+"""Tests complets pour l'onglet GPS « Carte » (NetDrop Android v2.8.1).
 
 Vérifie :
 1. Syntaxe JS (node --check) sur license.js, map_nav.js et app.js.
@@ -6,8 +6,8 @@ Vérifie :
    d'un guidage GPS actif en cas de changement de licence en cours de trajet.
 3. Helpers géographiques et formatage français (distance, durée, ETA, manœuvres, hors-route).
 4. Recherche Photon + fallback automatique Nominatim et routage OSRM (variantes + tri).
-5. Manifest Android (permissions GPS), Leaflet local (aucun CDN), 4 onglets,
-   cohérence v2.8.0 (versionCode 20800), zéro mention IA et zéro emoji dans index.html.
+5. Manifest Android (permissions GPS), MapLibre GL JS local + OpenFreeMap (zéro CARTO / CDN),
+   attribution visible, 4 onglets, cohérence v2.8.1 (versionCode 20801), zéro mention IA et zéro emoji.
 6. Géométrie mobile réelle à 360 px et 412 px via Edge headless (iframe host) :
    zéro chevauchement d'en-tête, zéro débordement horizontal, barre basse 4 onglets.
 """
@@ -343,22 +343,33 @@ const mapMod = require("./web-mobile/map_nav.js");
     print("  OK")
 
 
-def test_5_static_manifest_leaflet_no_ai_and_version() -> None:
-    print("[Test 5] Manifest Android, Leaflet local, v2.8.0, zéro IA / zéro emoji...")
+def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
+    print("[Test 5] Manifest Android, MapLibre + OpenFreeMap (zéro CARTO), v2.8.1, zéro IA / zéro emoji...")
     # Permissions GPS dans AndroidManifest.xml
     manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert "android.permission.ACCESS_FINE_LOCATION" in manifest
     assert "android.permission.ACCESS_COARSE_LOCATION" in manifest
     assert 'android.hardware.location.gps' in manifest and 'android:required="false"' in manifest
 
-    # Leaflet embarqué localement (zéro CDN)
-    assert (ROOT / "web-mobile" / "vendor" / "leaflet" / "leaflet.js").stat().st_size > 100000
-    assert (ROOT / "web-mobile" / "vendor" / "leaflet" / "leaflet.css").stat().st_size > 10000
+    # MapLibre GL JS embarqué localement (zéro CDN) + zéro CARTO dans web-mobile/
+    assert (ROOT / "web-mobile" / "vendor" / "maplibre" / "maplibre-gl.js").stat().st_size > 500000
+    assert (ROOT / "web-mobile" / "vendor" / "maplibre" / "maplibre-gl.css").stat().st_size > 20000
+    assert not (ROOT / "web-mobile" / "vendor" / "leaflet").exists(), "Ancien dossier leaflet résiduel"
     html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
-    assert 'href="vendor/leaflet/leaflet.css"' in html
-    assert 'src="vendor/leaflet/leaflet.js"' in html
+    assert 'href="vendor/maplibre/maplibre-gl.css"' in html
+    assert 'src="vendor/maplibre/maplibre-gl.js"' in html
     assert 'src="map_nav.js"' in html
     assert "unpkg.com" not in html and "cdn.jsdelivr.net" not in html
+
+    for p in (ROOT / "web-mobile").iterdir():
+        if p.is_file() and p.suffix in (".js", ".html", ".css"):
+            content = p.read_text(encoding="utf-8", errors="replace").lower()
+            assert "cartocdn.com" not in content and "carto.com" not in content, f"Référence CARTO résiduelle dans {p.name}"
+
+    map_js = (ROOT / "web-mobile" / "map_nav.js").read_text(encoding="utf-8")
+    assert "https://tiles.openfreemap.org/styles/fiord" in map_js
+    assert "OpenFreeMap © OpenMapTiles • Données © OpenStreetMap" in map_js
+    assert 'className = "map-attribution"' in map_js
 
     # 4 onglets dans la barre basse + cadenas
     nav_m = re.search(r'<nav class="tab-bar"[^>]*>([\s\S]*?)</nav>', html)
@@ -368,25 +379,24 @@ def test_5_static_manifest_leaflet_no_ai_and_version() -> None:
     assert 'id="nav-map-lock"' in nav_m.group(1)
 
     # Zéro mention d'IA et zéro emoji dans index.html / map_nav.js
-    map_js = (ROOT / "web-mobile" / "map_nav.js").read_text(encoding="utf-8")
     for name, txt in (("web-mobile/index.html", html), ("web-mobile/map_nav.js", map_js)):
         assert not re.search(r"\b(IA|AI|intelligence artificielle)\b", txt), f"Mention IA dans {name}"
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.8.0 partout + versionCode 20800
+    # Version 2.8.1 partout + versionCode 20801
     import app
-    assert app.APP_VERSION == "2.8.0"
-    assert '#define AppVersion "2.8.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.8.1"
+    assert '#define AppVersion "2.8.1"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.8.0"' in gradle
+    assert '?: "2.8.1"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.8.0"
+    assert pkg["version"] == "2.8.1"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.8.0"
-    assert "v2.8.0" in html
-    assert 'APP_VERSION = "2.8.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (8 * 100) + 0 == 20800
+    assert ext_manifest["version"] == "2.8.1"
+    assert "v2.8.1" in html
+    assert 'APP_VERSION = "2.8.1"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (8 * 100) + 1 == 20801
     print("  OK")
 
 
@@ -505,9 +515,9 @@ def main() -> None:
     test_2_license_gate_and_non_interruption()
     test_3_geo_helpers_and_french_formatting()
     test_4_search_and_osrm_mocks()
-    test_5_static_manifest_leaflet_no_ai_and_version()
+    test_5_static_manifest_maplibre_no_ai_and_version()
     test_6_mobile_geometry_360_and_412()
-    print("\nALL V2.8.0 MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.8.1 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":
