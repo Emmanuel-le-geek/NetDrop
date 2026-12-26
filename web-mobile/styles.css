@@ -1637,7 +1637,7 @@ html, body {
   right: 8px;
   bottom: 4px;
   z-index: 12;
-  background: rgba(11, 15, 23, 0.78);
+  background: rgba(11, 15, 23, 0.82);
   color: #94A3B8;
   font-size: 9px;
   line-height: 1.25;
@@ -1646,11 +1646,42 @@ html, body {
   max-width: calc(100% - 16px);
   text-align: right;
   pointer-events: auto;
+  transition: bottom 0.18s ease;
+}
+
+.map-attribution.has-route-panel {
+  bottom: 124px;
+  left: 10px;
+  right: auto;
+  text-align: left;
+  max-width: calc(100% - 68px);
 }
 
 .map-attribution a {
   color: #60A5FA;
   text-decoration: none;
+}
+
+.map-gps-weak-badge {
+  position: absolute;
+  top: 128px;
+  left: 10px;
+  z-index: 17;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(120, 53, 15, 0.92);
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  color: #FDE68A;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+body.map-tab-active .toast {
+  bottom: auto;
+  top: calc(134px + env(safe-area-inset-top));
+  z-index: 65;
 }
 
 .nd-gps-marker {
@@ -1856,11 +1887,16 @@ html, body {
 .map-fab-stack {
   position: absolute;
   right: 10px;
-  bottom: 118px;
+  bottom: 44px;
   z-index: 16;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: bottom 0.18s ease;
+}
+
+.map-fab-stack.has-route-panel {
+  bottom: 152px;
 }
 
 .map-fab {

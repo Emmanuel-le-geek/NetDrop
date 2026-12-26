@@ -216,8 +216,19 @@ const assert = require("assert");
 const mapMod = require("./web-mobile/map_nav.js");
 
 assert.strictEqual(mapMod.DEFAULT_CENTER.label, "Libreville, Gabon");
-assert.strictEqual(mapMod.REROUTE_THRESHOLD_METERS, 55);
-assert.strictEqual(mapMod.REROUTE_COOLDOWN_MS, 12000);
+assert.strictEqual(mapMod.REROUTE_THRESHOLD_METERS, 35);
+assert.strictEqual(mapMod.OFF_ROUTE_DIST_METERS, 35);
+assert.strictEqual(mapMod.STEP_GROW_THRESHOLD_METERS, 40);
+assert.strictEqual(mapMod.REROUTE_COOLDOWN_MS, 5000);
+
+// Interpolation angulaire circulaire (plus court chemin)
+assert.ok(Math.abs(mapMod.lerpAngleDeg(350, 10, 0.5) - 0) < 0.01);
+assert.ok(Math.abs(mapMod.lerpAngleDeg(10, 350, 0.5) - 0) < 0.01);
+// Cap fiable : vitesse > 1.5 m/s -> heading GPS ; sinon vecteur si >= 8 m
+assert.strictEqual(mapMod.computeReliableHeading({ lat: 0.41, lng: 9.46, speed: 5, heading: 90 }, null), 90);
+assert.strictEqual(mapMod.computeReliableHeading({ lat: 0.41, lng: 9.46, speed: 0.5, heading: 90 }, null), null);
+const movedBrg = mapMod.computeReliableHeading({ lat: 0.4102, lng: 9.46, speed: 0, heading: -1 }, { lat: 0.41, lng: 9.46 });
+assert.ok(movedBrg !== null && (movedBrg < 5 || movedBrg > 355), "Cap Nord attendu, reçu " + movedBrg);
 
 // Formatage distance
 assert.strictEqual(mapMod.formatDistanceFr(252), "250 m");
@@ -384,19 +395,24 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.8.1 partout + versionCode 20801
+    # Version 2.8.2 partout + versionCode 20802 + plugin GPS natif 1 Hz
+    gps_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
+    assert "LocationManager.GPS_PROVIDER" in gps_java and "gpsPosition" in gps_java
+    main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
+    assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
+
     import app
-    assert app.APP_VERSION == "2.8.1"
-    assert '#define AppVersion "2.8.1"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.8.2"
+    assert '#define AppVersion "2.8.2"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.8.1"' in gradle
+    assert '?: "2.8.2"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.8.1"
+    assert pkg["version"] == "2.8.2"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.8.1"
-    assert "v2.8.1" in html
-    assert 'APP_VERSION = "2.8.1"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (8 * 100) + 1 == 20801
+    assert ext_manifest["version"] == "2.8.2"
+    assert "v2.8.2" in html
+    assert 'APP_VERSION = "2.8.2"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (8 * 100) + 2 == 20802
     print("  OK")
 
 
@@ -475,6 +491,42 @@ f.addEventListener('load', () => {{
       const cw = d.documentElement.clientWidth;
       if (sw > cw + 1) res.issues.push('overflow:' + s.id + (s.mode || '') + ':' + sw + '>' + cw);
     }}
+    // Check attribution, route panel, FAB stack, and toast zero-overlap on #tab-map
+    d.body.classList.add('map-tab-active');
+    const rp = d.getElementById('map-route-panel');
+    rp.classList.remove('hidden');
+    d.getElementById('map-route-dest').textContent = 'Avorbam';
+    d.getElementById('map-route-duration').textContent = '14 min';
+    d.getElementById('map-route-eta').textContent = '22:45';
+    d.getElementById('map-route-distance').textContent = '6,4 km';
+    const fab = d.querySelector('.map-fab-stack');
+    fab.style.transition = 'none';
+    fab.classList.add('has-route-panel');
+    let attrib = d.querySelector('.map-attribution');
+    if (!attrib) {{
+      attrib = d.createElement('div');
+      attrib.className = 'map-attribution has-route-panel';
+      attrib.textContent = 'OpenFreeMap © OpenMapTiles • Données © OpenStreetMap';
+      d.getElementById('map-active-view').appendChild(attrib);
+    }} else {{
+      attrib.style.transition = 'none';
+      attrib.classList.add('has-route-panel');
+    }}
+    void fab.offsetHeight;
+    void attrib.offsetHeight;
+    const toast = d.getElementById('toast');
+    toast.classList.remove('hidden');
+    toast.textContent = 'Guidage vocal coupé';
+    const rPanel = rp.getBoundingClientRect();
+    const rAttrib = attrib.getBoundingClientRect();
+    const rFab = fab.getBoundingClientRect();
+    const rToast = toast.getBoundingClientRect();
+    const overlaps = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+    if (overlaps(rAttrib, rPanel)) res.issues.push('overlap:attrib-routePanel');
+    if (overlaps(rAttrib, rFab)) res.issues.push('overlap:attrib-fab');
+    if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
+    if (overlaps(rToast, rPanel)) res.issues.push('overlap:toast-routePanel');
+    if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
     document.getElementById('out').textContent = JSON.stringify(res);
   }}, 350);
 }});
@@ -510,6 +562,185 @@ f.addEventListener('load', () => {{
                 print(f"  {width}px -> OK (4 onglets, 0 chevauchement, 0 overflow)")
 
 
+def test_7_gps_road_simulation_bantu_to_avorbam() -> None:
+    print("[Test 7] Simulation GPS 1 Hz (Boulevard des Bantu -> Rond-point -> Avorbam)...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    title: ""
+  };
+}
+
+// Trajet réaliste : ~600 m Nord sur Boulevard des Bantu -> rond-point -> ~500 m Est vers Avorbam
+const routeCoords = [
+  [9.4600, 0.4100],
+  [9.4600, 0.4125],
+  [9.4600, 0.4150], // rond-point (~552 m)
+  [9.4622, 0.4150],
+  [9.4645, 0.4150]  // Avorbam (~500 m plus loin, total ~1052 m)
+];
+const totalDurationSec = 105; // 10 m/s (~36 km/h)
+const osrmSteps = [
+  { distance: 552, duration: 55, name: "Boulevard des Bantu", maneuver: { type: "depart", location: [9.4600, 0.4100] } },
+  { distance: 500, duration: 50, name: "Voie Avorbam", maneuver: { type: "roundabout", exit: 1, location: [9.4600, 0.4150] } },
+  { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4645, 0.4150] } }
+];
+
+let nowMs = new Date(2026, 11, 26, 22, 30, 0).getTime();
+const fetchedUrls = [];
+let holdRerouteReject = false;
+let rerouteAbortedCount = 0;
+
+const fakeFetch = (url, opts) => {
+  fetchedUrls.push(url);
+  if (opts && opts.signal) {
+    opts.signal.addEventListener("abort", () => { rerouteAbortedCount += 1; });
+  }
+  if (holdRerouteReject) {
+    return new Promise((_, reject) => setTimeout(() => reject(new Error("offline")), 15));
+  }
+  return Promise.resolve({
+    ok: true,
+    json: async () => ({
+      code: "Ok",
+      routes: [{
+        distance: 1052,
+        duration: totalDurationSec,
+        geometry: { coordinates: routeCoords },
+        legs: [{ summary: "Boulevard des Bantu", steps: osrmSteps }]
+      }]
+    })
+  });
+};
+
+const el = {
+  lockedView: makeEl(),
+  activeView: makeEl(),
+  canvas: makeEl(),
+  navBanner: makeEl(),
+  navInstruction: makeEl(),
+  navStepDist: makeEl(),
+  routePanel: makeEl(),
+  routeDuration: makeEl(),
+  routeDistance: makeEl(),
+  routeEta: makeEl(),
+  routeDestLabel: makeEl(),
+  routeAltHint: makeEl(),
+  btnStartNav: makeEl(),
+  btnDrive: makeEl(),
+  btnVoice: makeEl(),
+  voiceIconOn: makeEl(),
+  voiceIconOff: makeEl(),
+  statusBanner: makeEl(),
+  gpsWeakBadge: makeEl()
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  fetchFn: fakeFetch,
+  nowFn: () => nowMs,
+  onToast: () => {}
+});
+
+// Position initiale sur Boulevard des Bantu (cap Nord ~0 deg, vitesse 10 m/s)
+ctrl.ingestPosition({ latitude: 0.4100, longitude: 9.4600, accuracy: 8, speed: 10, heading: 2 });
+ctrl.chooseDestination({ name: "Avorbam", lat: 0.4150, lng: 9.4645 });
+
+setTimeout(() => {
+  // Vérifier que OSRM a bien reçu &bearings=2,45; pour la bonne chaussée 2x2 voies
+  assert.ok(fetchedUrls[0].includes("&bearings=2,45;"), "Paramètre bearings manquant: " + fetchedUrls[0]);
+  ctrl.startNavigation();
+
+  const etaStart = ctrl.getStateSnapshot().eta;
+  let prevDist = Infinity;
+  let prevDur = Infinity;
+  let prevStepDistOnLeg1 = Infinity;
+  let sawStepAdvance = false;
+
+  // Simuler 1 Hz sur le boulevard vers le rond-point (10 m/s pendant 60 s -> lat 0.4100 -> 0.4150)
+  for (let t = 1; t <= 62; t++) {
+    nowMs += 1000;
+    const lat = 0.4100 + Math.min(0.0050, (t * 0.0000904)); // ~10 m/s
+    ctrl.ingestPosition({ latitude: lat, longitude: 9.4600, accuracy: 7, speed: 10, heading: 0 });
+    const s = ctrl.getStateSnapshot();
+    assert.strictEqual(s.fixCount, t + 1, "Gel GPS détecté à t=" + t);
+    assert.ok(s.remainingDist <= prevDist + 0.5, "Distance non décroissante à t=" + t + ": " + s.remainingDist + " > " + prevDist);
+    assert.ok(s.remainingDur <= prevDur + 0.5, "Durée non décroissante à t=" + t);
+    assert.ok(s.traversedPoints >= 2, "Portion parcourue non calculée à t=" + t);
+    assert.ok(s.remainingPoints >= 2, "Portion restante absente à t=" + t);
+    // Vérifier absence de remontée du compteur d'étape avant passage au rond-point
+    if (s.currentStepIndex === 0) {
+      assert.ok(s.stepDist <= prevStepDistOnLeg1 + 1, "Compteur étape a remonté: " + s.stepDist + " > " + prevStepDistOnLeg1);
+      prevStepDistOnLeg1 = s.stepDist;
+    } else {
+      sawStepAdvance = true;
+    }
+    prevDist = s.remainingDist;
+    prevDur = s.remainingDur;
+  }
+  assert.strictEqual(sawStepAdvance, true, "Avancement d'étape rond-point non déclenché !");
+  // Vérifier stabilité ETA (ne dérive pas de +1 min après 1 min de conduite)
+  const etaAfterMin = ctrl.getStateSnapshot().eta;
+  assert.strictEqual(etaAfterMin, etaStart, "ETA a dérivé: " + etaStart + " -> " + etaAfterMin);
+
+  // Injecter un point aberrant (accuracy = 85 m, très loin) -> badge GPS faible visible & ZÉRO recalcul
+  const reroutesBeforeNoise = ctrl.getStateSnapshot().rerouteCount;
+  nowMs += 1000;
+  ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4620, accuracy: 85, speed: 10, heading: 90 });
+  assert.strictEqual(el.gpsWeakBadge.classList.contains("hidden"), false, "Badge signal GPS faible attendu");
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise, "Point imprécis ne doit pas déclencher un recalcul");
+
+  // Revenir à un signal propre -> badge caché
+  nowMs += 1000;
+  ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4610, accuracy: 6, speed: 10, heading: 90 });
+  assert.strictEqual(el.gpsWeakBadge.classList.contains("hidden"), true, "Badge GPS faible doit se masquer");
+
+  // Simuler une déviation volontaire de ~60 m (0.41555 vs 0.4150) pendant 2 relevés consécutifs
+  // avec OSRM en erreur réseau -> le tracé bleu DOIT rester affiché (rétention atomique)
+  holdRerouteReject = true;
+  nowMs += 1000;
+  ctrl.ingestPosition({ latitude: 0.41555, longitude: 9.4612, accuracy: 6, speed: 10, heading: 90 });
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise, "1 seul relevé ne doit pas recalculer");
+  nowMs += 1000;
+  ctrl.ingestPosition({ latitude: 0.41555, longitude: 9.4613, accuracy: 6, speed: 10, heading: 90 });
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise + 1, "2 relevés hors-route doivent recalculer");
+  assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true, "Ligne bleue disparue pendant le recalcul !");
+
+  setTimeout(() => {
+    assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true, "Ligne bleue effacée après échec OSRM !");
+    ctrl.destroy();
+    console.log("PASS_GPS_ROAD_SIM");
+  }, 50);
+}, 50);
+"""
+    out = _run_node(script)
+    assert "PASS_GPS_ROAD_SIM" in out
+    print("  OK -> 1 Hz continu, bearings OK, ETA stable, étape fluide, badge faible, rétention atomique")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -517,7 +748,8 @@ def main() -> None:
     test_4_search_and_osrm_mocks()
     test_5_static_manifest_maplibre_no_ai_and_version()
     test_6_mobile_geometry_360_and_412()
-    print("\nALL V2.8.1 MAP NAVIGATION TESTS PASSED!")
+    test_7_gps_road_simulation_bantu_to_avorbam()
+    print("\nALL V2.8.2 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

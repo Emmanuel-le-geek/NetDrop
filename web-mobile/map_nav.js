@@ -30,20 +30,55 @@
   var OSRM_API = "https://router.project-osrm.org/route/v1/driving/";
 
   var SRC_ROUTES_ALT = "nd-routes-alt";
+  var SRC_ROUTES_TRAVERSED = "nd-routes-traversed";
   var SRC_ROUTES_PRIMARY = "nd-routes-primary";
   var SRC_GPS_ACCURACY = "nd-gps-accuracy";
+  var LAYER_ROUTES_ALT_CASING = "nd-routes-alt-casing";
   var LAYER_ROUTES_ALT = "nd-routes-alt-layer";
+  var LAYER_ROUTES_TRAVERSED = "nd-routes-traversed-layer";
   var LAYER_ROUTES_PRIMARY_GLOW = "nd-routes-primary-glow";
   var LAYER_ROUTES_PRIMARY = "nd-routes-primary-layer";
   var LAYER_GPS_ACCURACY_FILL = "nd-gps-accuracy-fill";
   var LAYER_GPS_ACCURACY_LINE = "nd-gps-accuracy-line";
 
-  var REROUTE_THRESHOLD_METERS = 55;
-  var REROUTE_COOLDOWN_MS = 12000;
+  var OFF_ROUTE_DIST_METERS = 35;
+  var STEP_GROW_THRESHOLD_METERS = 40;
+  var REROUTE_THRESHOLD_METERS = OFF_ROUTE_DIST_METERS;
+  var REROUTE_COOLDOWN_MS = 5000;
+  var MAX_RELIABLE_ACCURACY_M = 50;
+  var WEAK_GPS_ACCURACY_M = 30;
+  var INTERP_DURATION_MS = 850;
   var EARTH_RADIUS_M = 6371000;
 
   function toRad(deg) {
     return (Number(deg) * Math.PI) / 180;
+  }
+
+  function toDeg(rad) {
+    return (Number(rad) * 180) / Math.PI;
+  }
+
+  function normalizeAngle360(deg) {
+    var a = Number(deg);
+    if (!isFinite(a)) return 0;
+    a = a % 360;
+    return a < 0 ? a + 360 : a;
+  }
+
+  function bearingDegrees(lat1, lng1, lat2, lng2) {
+    var p1 = toRad(lat1);
+    var p2 = toRad(lat2);
+    var dLng = toRad(lng2 - lng1);
+    var y = Math.sin(dLng) * Math.cos(p2);
+    var x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dLng);
+    return normalizeAngle360(toDeg(Math.atan2(y, x)));
+  }
+
+  function lerpAngleDeg(fromDeg, toDeg, t) {
+    var a = normalizeAngle360(fromDeg);
+    var b = normalizeAngle360(toDeg);
+    var diff = ((b - a + 540) % 360) - 180;
+    return normalizeAngle360(a + diff * t);
   }
 
   function haversineMeters(lat1, lng1, lat2, lng2) {
@@ -55,6 +90,22 @@
       Math.sin(dLng / 2) * Math.sin(dLng / 2);
     var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
     return EARTH_RADIUS_M * c;
+  }
+
+  function computeReliableHeading(currFix, prevValidFix) {
+    if (!currFix) return null;
+    var speed = Number(currFix.speed);
+    var heading = Number(currFix.heading);
+    if (isFinite(speed) && speed > 1.5 && isFinite(heading) && heading >= 0 && heading < 360) {
+      return normalizeAngle360(heading);
+    }
+    if (prevValidFix) {
+      var moved = haversineMeters(prevValidFix.lat, prevValidFix.lng, currFix.lat, currFix.lng);
+      if (moved >= 8) {
+        return bearingDegrees(prevValidFix.lat, prevValidFix.lng, currFix.lat, currFix.lng);
+      }
+    }
+    return null;
   }
 
   function normalizePoint(pt) {
@@ -75,8 +126,8 @@
     return null;
   }
 
-  function distanceToSegmentMeters(pLat, pLng, aLat, aLng, bLat, bLng) {
-    var cosLat = Math.cos(toRad(pLat));
+  function projectPointOntoSegment(pLat, pLng, aLat, aLng, bLat, bLng) {
+    var cosLat = Math.max(0.1, Math.cos(toRad(pLat)));
     var kx = cosLat * 111320;
     var ky = 110540;
     var ax = (aLng - pLng) * kx;
@@ -86,13 +137,24 @@
     var dx = bx - ax;
     var dy = by - ay;
     var lenSq = dx * dx + dy * dy;
-    if (lenSq <= 0.0001) return Math.sqrt(ax * ax + ay * ay);
-    var t = -(ax * dx + ay * dy) / lenSq;
-    if (t < 0) t = 0;
-    else if (t > 1) t = 1;
+    var t = 0;
+    if (lenSq > 0.0001) {
+      t = -(ax * dx + ay * dy) / lenSq;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+    }
     var cx = ax + t * dx;
     var cy = ay + t * dy;
-    return Math.sqrt(cx * cx + cy * cy);
+    return {
+      dist: Math.sqrt(cx * cx + cy * cy),
+      t: t,
+      projLat: aLat + (bLat - aLat) * t,
+      projLng: aLng + (bLng - aLng) * t
+    };
+  }
+
+  function distanceToSegmentMeters(pLat, pLng, aLat, aLng, bLat, bLng) {
+    return projectPointOntoSegment(pLat, pLng, aLat, aLng, bLat, bLng).dist;
   }
 
   function distanceToPolylineMeters(lat, lng, coords) {
@@ -110,6 +172,130 @@
       prev = curr;
     }
     return minDist;
+  }
+
+  function prepareRouteGeometry(route) {
+    var coords = (route && Array.isArray(route.coords)) ? route.coords : [];
+    var cumDist = [0];
+    var totalDist = 0;
+    for (var i = 1; i < coords.length; i++) {
+      var a = normalizePoint(coords[i - 1]);
+      var b = normalizePoint(coords[i]);
+      var seg = (a && b) ? haversineMeters(a.lat, a.lng, b.lat, b.lng) : 0;
+      totalDist += seg;
+      cumDist.push(totalDist);
+    }
+
+    var steps = (route && Array.isArray(route.steps)) ? route.steps : [];
+    var stepAlongDist = [];
+    var searchCursor = 0;
+    for (var s = 0; s < steps.length; s++) {
+      var loc = steps[s] && steps[s].maneuver && steps[s].maneuver.location;
+      if (!Array.isArray(loc) || loc.length < 2 || coords.length < 2) {
+        stepAlongDist.push(s === 0 ? 0 : Math.min(totalDist, stepAlongDist[s - 1] + Number((steps[s] && steps[s].distance) || 0)));
+        continue;
+      }
+      var mLng = Number(loc[0]);
+      var mLat = Number(loc[1]);
+      var bestDist = Infinity;
+      var bestAlong = searchCursor;
+      for (var j = 1; j < coords.length; j++) {
+        if (cumDist[j] < searchCursor - 25) continue;
+        var pa = normalizePoint(coords[j - 1]);
+        var pb = normalizePoint(coords[j]);
+        if (!pa || !pb) continue;
+        var proj = projectPointOntoSegment(mLat, mLng, pa.lat, pa.lng, pb.lat, pb.lng);
+        var along = cumDist[j - 1] + proj.t * (cumDist[j] - cumDist[j - 1]);
+        if (along < searchCursor - 5) continue;
+        if (proj.dist < bestDist) {
+          bestDist = proj.dist;
+          bestAlong = along;
+          if (bestDist < 3) break;
+        }
+      }
+      if (bestDist === Infinity) {
+        bestAlong = s === 0 ? 0 : Math.min(totalDist, stepAlongDist[s - 1] + Number((steps[s] && steps[s].distance) || 0));
+      }
+      searchCursor = Math.max(searchCursor, bestAlong);
+      stepAlongDist.push(searchCursor);
+    }
+
+    return {
+      coords: coords,
+      cumDist: cumDist,
+      totalDist: totalDist,
+      stepAlongDist: stepAlongDist
+    };
+  }
+
+  function scanPolylineWindow(lat, lng, geom, minAlong, maxAlong) {
+    var coords = geom.coords;
+    var cumDist = geom.cumDist;
+    var best = null;
+    for (var i = 1; i < coords.length; i++) {
+      var segStart = cumDist[i - 1];
+      var segEnd = cumDist[i];
+      if (maxAlong != null && segStart > maxAlong) continue;
+      if (minAlong != null && segEnd < minAlong) continue;
+      var a = normalizePoint(coords[i - 1]);
+      var b = normalizePoint(coords[i]);
+      if (!a || !b) continue;
+      var proj = projectPointOntoSegment(lat, lng, a.lat, a.lng, b.lat, b.lng);
+      var along = segStart + proj.t * (segEnd - segStart);
+      if (!best || proj.dist < best.perpDist) {
+        best = {
+          perpDist: proj.dist,
+          alongDist: along,
+          segIdx: i - 1,
+          projLat: proj.projLat,
+          projLng: proj.projLng,
+          segBearing: bearingDegrees(a.lat, a.lng, b.lat, b.lng)
+        };
+      }
+    }
+    return best;
+  }
+
+  function projectOntoPolyline(lat, lng, geom, minAlongDist) {
+    if (!geom || !Array.isArray(geom.coords) || geom.coords.length === 0) {
+      return { perpDist: Infinity, alongDist: 0, segIdx: 0, projLat: lat, projLng: lng, segBearing: 0 };
+    }
+    if (geom.coords.length === 1) {
+      var p0 = normalizePoint(geom.coords[0]);
+      return {
+        perpDist: p0 ? haversineMeters(lat, lng, p0.lat, p0.lng) : Infinity,
+        alongDist: 0,
+        segIdx: 0,
+        projLat: p0 ? p0.lat : lat,
+        projLng: p0 ? p0.lng : lng,
+        segBearing: 0
+      };
+    }
+    var minA = Number(minAlongDist || 0);
+    if (minA > 0) {
+      var windowed = scanPolylineWindow(lat, lng, geom, Math.max(0, minA - 40), minA + 450);
+      if (windowed && windowed.perpDist <= 45) return windowed;
+    }
+    return scanPolylineWindow(lat, lng, geom, null, null) || {
+      perpDist: Infinity,
+      alongDist: minA,
+      segIdx: 0,
+      projLat: lat,
+      projLng: lng,
+      segBearing: 0
+    };
+  }
+
+  function splitPolylineAtProgress(coords, segIdx, projLng, projLat) {
+    if (!Array.isArray(coords) || coords.length < 2) {
+      return { traversed: [], remaining: coords || [] };
+    }
+    var idx = Math.max(0, Math.min(coords.length - 2, Number(segIdx || 0)));
+    var splitPt = [Number(projLng), Number(projLat)];
+    var traversed = coords.slice(0, idx + 1);
+    traversed.push(splitPt);
+    var remaining = [splitPt].concat(coords.slice(idx + 1));
+    return { traversed: traversed, remaining: remaining };
   }
 
   function buildCircleGeoJson(lat, lng, radiusMeters) {
@@ -343,7 +529,15 @@
       d.lng.toFixed(6) + "," + d.lat.toFixed(6) +
       "?alternatives=true&steps=true&overview=full&geometries=geojson";
 
-    return fetchFn(url, { headers: { Accept: "application/json" } })
+    var brg = Number(opts.bearing);
+    if (opts.bearing !== null && opts.bearing !== undefined && isFinite(brg) && brg >= 0 && brg < 360) {
+      url += "&bearings=" + (Math.round(brg) % 360) + ",45;";
+    }
+
+    var reqOpts = { headers: { Accept: "application/json" } };
+    if (opts.signal) reqOpts.signal = opts.signal;
+
+    return fetchFn(url, reqOpts)
       .then(function (resp) {
         if (!resp || !resp.ok) throw new Error("Serveur d'itinéraires indisponible");
         return resp.json();
@@ -372,7 +566,10 @@
             steps: steps,
             summary: summary
           };
-        });
+        }).filter(function (r) { return Array.isArray(r.coords) && r.coords.length >= 2; });
+        if (routes.length === 0) {
+          throw new Error("Géométrie d'itinéraire invalide.");
+        }
         routes.sort(function (a, b) { return a.duration - b.duration; });
         return { routes: routes, origin: o, dest: d };
       });
@@ -432,6 +629,7 @@
       : function () { return { is_pro: false, tier: "free" }; };
     var onToast = typeof cfg.onToast === "function" ? cfg.onToast : function () {};
     var fetchFn = cfg.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    var nowFn = typeof cfg.nowFn === "function" ? cfg.nowFn : function () { return Date.now(); };
     var synth = cfg.speechSynthesis || (root && root.speechSynthesis) || null;
 
     var map = null;
@@ -442,24 +640,51 @@
     var userMarker = null;
     var destMarker = null;
     var currentPos = null;
+    var prevValidFix = null;
     var currentHeading = 0;
+    var smoothedBearing = 0;
+    var lastReliableHeading = null;
     var watchHandle = null;
     var watchType = "";
     var wakeLockRef = { sentinel: null };
 
+    // Interpolation fluide RAF
+    var renderedPos = null;
+    var interpStartPos = null;
+    var interpTargetPos = null;
+    var interpStartBearing = 0;
+    var interpTargetBearing = 0;
+    var interpStartMs = 0;
+    var interpRafId = null;
+
     var destination = null;
     var routes = [];
     var activeRouteIndex = 0;
+    var activeRouteGeom = null;
+    var progressAlongDist = 0;
+    var lastProj = null;
+    var traversedCoords = [];
+    var remainingCoords = [];
     var navigationActive = false;
     var driveMode = false;
     var voiceEnabled = true;
     var currentStepIndex = 0;
+    var minStepDistSeen = Infinity;
+    var consecutiveOffRoute = 0;
+    var consecutiveStepGrow = 0;
     var lastSpokenKey = "";
     var lastRerouteMs = 0;
     var rerouting = false;
+    var rerouteAbortCtrl = null;
+    var rerouteCount = 0;
     var searchTimer = null;
     var searchSeq = 0;
     var etaRefreshTimer = null;
+    var lastRemDist = 0;
+    var lastRemDur = 0;
+    var lastEtaStr = "--:--";
+    var lastStepDist = null;
+    var fixCount = 0;
 
     function showStatus(msg, isError) {
       if (!el.statusBanner) return;
@@ -471,6 +696,23 @@
       el.statusBanner.textContent = msg;
       el.statusBanner.classList.toggle("is-error", Boolean(isError));
       el.statusBanner.classList.remove("hidden");
+    }
+
+    function updateWeakGpsBadge(acc) {
+      if (!el.gpsWeakBadge) return;
+      var weak = isFinite(Number(acc)) && Number(acc) > WEAK_GPS_ACCURACY_M;
+      el.gpsWeakBadge.classList.toggle("hidden", !weak);
+    }
+
+    function syncFloatingOffsets(routeVisible) {
+      var hasPanel = Boolean(routeVisible);
+      var parent = el.canvas && el.canvas.parentNode;
+      if (parent && typeof parent.querySelector === "function") {
+        var attrib = parent.querySelector(".map-attribution");
+        if (attrib && attrib.classList) attrib.classList.toggle("has-route-panel", hasPanel);
+        var fab = parent.querySelector(".map-fab-stack");
+        if (fab && fab.classList) fab.classList.toggle("has-route-panel", hasPanel);
+      }
     }
 
     function speakFr(text) {
@@ -534,7 +776,7 @@
             id: LAYER_GPS_ACCURACY_FILL,
             type: "fill",
             source: SRC_GPS_ACCURACY,
-            paint: { "fill-color": "#3B82F6", "fill-opacity": 0.14 }
+            paint: { "fill-color": "#3B82F6", "fill-opacity": 0.1 }
           });
         }
         if (!map.getLayer(LAYER_GPS_ACCURACY_LINE)) {
@@ -542,12 +784,21 @@
             id: LAYER_GPS_ACCURACY_LINE,
             type: "line",
             source: SRC_GPS_ACCURACY,
-            paint: { "line-color": "#3B82F6", "line-width": 1.2, "line-opacity": 0.45 }
+            paint: { "line-color": "#3B82F6", "line-width": 1.0, "line-opacity": 0.28 }
           });
         }
 
         if (!map.getSource(SRC_ROUTES_ALT)) {
           map.addSource(SRC_ROUTES_ALT, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_ROUTES_ALT_CASING)) {
+          map.addLayer({
+            id: LAYER_ROUTES_ALT_CASING,
+            type: "line",
+            source: SRC_ROUTES_ALT,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#1E293B", "line-width": 8, "line-opacity": 0.65 }
+          });
         }
         if (!map.getLayer(LAYER_ROUTES_ALT)) {
           map.addLayer({
@@ -555,7 +806,20 @@
             type: "line",
             source: SRC_ROUTES_ALT,
             layout: { "line-cap": "round", "line-join": "round" },
-            paint: { "line-color": "#64748B", "line-width": 5, "line-opacity": 0.78 }
+            paint: { "line-color": "#94A3B8", "line-width": 5, "line-opacity": 0.85 }
+          });
+        }
+
+        if (!map.getSource(SRC_ROUTES_TRAVERSED)) {
+          map.addSource(SRC_ROUTES_TRAVERSED, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_ROUTES_TRAVERSED)) {
+          map.addLayer({
+            id: LAYER_ROUTES_TRAVERSED,
+            type: "line",
+            source: SRC_ROUTES_TRAVERSED,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#475569", "line-width": 5, "line-opacity": 0.42 }
           });
         }
 
@@ -601,11 +865,25 @@
       }, 3500);
     }
 
-    function syncAccuracyCircle() {
-      if (!map || !mapReady || !currentPos) return;
+    function syncAccuracyCircle(lat, lng, accuracy) {
+      if (!map || !mapReady) return;
+      var cLat = lat != null ? lat : (currentPos && currentPos.lat);
+      var cLng = lng != null ? lng : (currentPos && currentPos.lng);
+      var acc = accuracy != null ? accuracy : (currentPos && currentPos.accuracy);
+      if (cLat == null || cLng == null) return;
+      var drivingStyle = driveMode || navigationActive;
+      var visualRadius = drivingStyle ? Math.min(Number(acc) || 15, 28) : Number(acc) || 20;
+      try {
+        if (map.getLayer(LAYER_GPS_ACCURACY_FILL)) {
+          map.setPaintProperty(LAYER_GPS_ACCURACY_FILL, "fill-opacity", drivingStyle ? 0.07 : 0.12);
+        }
+        if (map.getLayer(LAYER_GPS_ACCURACY_LINE)) {
+          map.setPaintProperty(LAYER_GPS_ACCURACY_LINE, "line-opacity", drivingStyle ? 0.22 : 0.35);
+        }
+      } catch (_e) {}
       var src = map.getSource(SRC_GPS_ACCURACY);
       if (src) {
-        src.setData(buildCircleGeoJson(currentPos.lat, currentPos.lng, currentPos.accuracy));
+        src.setData(buildCircleGeoJson(cLat, cLng, visualRadius));
       }
     }
 
@@ -613,18 +891,35 @@
       if (!map || !mapReady) return;
       var altFeatures = [];
       var primFeatures = [];
+      var travFeatures = [];
       routes.forEach(function (route, idx) {
         if (!Array.isArray(route.coords) || route.coords.length < 2) return;
-        var feat = {
-          type: "Feature",
-          properties: { routeIndex: idx },
-          geometry: { type: "LineString", coordinates: route.coords }
-        };
-        if (idx === activeRouteIndex) primFeatures.push(feat);
-        else altFeatures.push(feat);
+        if (idx === activeRouteIndex) {
+          var primCoords = (navigationActive && remainingCoords.length >= 2) ? remainingCoords : route.coords;
+          primFeatures.push({
+            type: "Feature",
+            properties: { routeIndex: idx },
+            geometry: { type: "LineString", coordinates: primCoords }
+          });
+          if (navigationActive && traversedCoords.length >= 2) {
+            travFeatures.push({
+              type: "Feature",
+              properties: { routeIndex: idx },
+              geometry: { type: "LineString", coordinates: traversedCoords }
+            });
+          }
+        } else if (!navigationActive) {
+          altFeatures.push({
+            type: "Feature",
+            properties: { routeIndex: idx },
+            geometry: { type: "LineString", coordinates: route.coords }
+          });
+        }
       });
       var altSrc = map.getSource(SRC_ROUTES_ALT);
       if (altSrc) altSrc.setData({ type: "FeatureCollection", features: altFeatures });
+      var travSrc = map.getSource(SRC_ROUTES_TRAVERSED);
+      if (travSrc) travSrc.setData({ type: "FeatureCollection", features: travFeatures });
       var primSrc = map.getSource(SRC_ROUTES_PRIMARY);
       if (primSrc) primSrc.setData({ type: "FeatureCollection", features: primFeatures });
     }
@@ -672,9 +967,9 @@
       }
 
       // Attribution unique, lisible et conforme (évite la duplication source + custom)
-      if (el.canvas) {
-        var existingAttrib = el.canvas.parentNode && el.canvas.parentNode.querySelector(".map-attribution");
-        if (!existingAttrib && el.canvas.parentNode) {
+      if (el.canvas && el.canvas.parentNode) {
+        var existingAttrib = el.canvas.parentNode.querySelector(".map-attribution");
+        if (!existingAttrib) {
           var attribEl = document.createElement("div");
           attribEl.className = "map-attribution";
           attribEl.innerHTML =
@@ -716,46 +1011,149 @@
       return true;
     }
 
+    function applyRenderedMarker(lat, lng, bearingDeg) {
+      if (!map || !root.maplibregl) return;
+      var lngLat = [lng, lat];
+      if (!userMarker) {
+        userMarker = new root.maplibregl.Marker({
+          element: createArrowEl(),
+          anchor: "center",
+          rotationAlignment: "map"
+        })
+          .setLngLat(lngLat)
+          .setRotation(bearingDeg)
+          .addTo(map);
+      } else {
+        userMarker.setLngLat(lngLat);
+        userMarker.setRotation(bearingDeg);
+      }
+      syncAccuracyCircle(lat, lng, currentPos ? currentPos.accuracy : 20);
+    }
+
+    function cancelMarkerInterp() {
+      if (interpRafId !== null && typeof root.cancelAnimationFrame === "function") {
+        root.cancelAnimationFrame(interpRafId);
+      }
+      interpRafId = null;
+    }
+
+    function animateMarkerTo(targetLat, targetLng, targetBearing) {
+      if (!renderedPos || typeof root.requestAnimationFrame !== "function") {
+        renderedPos = { lat: targetLat, lng: targetLng };
+        smoothedBearing = targetBearing;
+        applyRenderedMarker(targetLat, targetLng, targetBearing);
+        return;
+      }
+      cancelMarkerInterp();
+      interpStartPos = { lat: renderedPos.lat, lng: renderedPos.lng };
+      interpTargetPos = { lat: targetLat, lng: targetLng };
+      interpStartBearing = smoothedBearing;
+      interpTargetBearing = targetBearing;
+      interpStartMs = nowFn();
+
+      function tick() {
+        var elapsed = nowFn() - interpStartMs;
+        var rawT = Math.max(0, Math.min(1, elapsed / INTERP_DURATION_MS));
+        var eased = 1 - Math.pow(1 - rawT, 3);
+        var lat = interpStartPos.lat + (interpTargetPos.lat - interpStartPos.lat) * eased;
+        var lng = interpStartPos.lng + (interpTargetPos.lng - interpStartPos.lng) * eased;
+        var brg = lerpAngleDeg(interpStartBearing, interpTargetBearing, eased);
+        renderedPos = { lat: lat, lng: lng };
+        smoothedBearing = brg;
+        applyRenderedMarker(lat, lng, brg);
+        if (rawT < 1) {
+          interpRafId = root.requestAnimationFrame(tick);
+        } else {
+          interpRafId = null;
+        }
+      }
+      interpRafId = root.requestAnimationFrame(tick);
+    }
+
+    function setActiveRouteIndex(idx) {
+      activeRouteIndex = idx;
+      activeRouteGeom = routes[idx] ? prepareRouteGeometry(routes[idx]) : null;
+      progressAlongDist = 0;
+      lastProj = null;
+      traversedCoords = [];
+      remainingCoords = routes[idx] ? routes[idx].coords.slice() : [];
+      currentStepIndex = 0;
+      minStepDistSeen = Infinity;
+      consecutiveOffRoute = 0;
+      consecutiveStepGrow = 0;
+      lastSpokenKey = "";
+    }
+
     function updateUserPosition(coords) {
       if (!coords) return;
       var lat = Number(coords.latitude != null ? coords.latitude : coords.lat);
       var lng = Number(coords.longitude != null ? coords.longitude : coords.lng);
       if (!isFinite(lat) || !isFinite(lng)) return;
-      var acc = Number(coords.accuracy || 20);
-      var heading = Number(coords.heading);
-      if (isFinite(heading) && heading >= 0) currentHeading = heading;
-      currentPos = { lat: lat, lng: lng, accuracy: acc };
+      var acc = Number(coords.accuracy != null ? coords.accuracy : 20);
+      var speed = Number(coords.speed != null ? coords.speed : 0);
+      var rawHeading = Number(coords.heading);
+
+      fixCount += 1;
+      updateWeakGpsBadge(acc);
+
+      var fix = {
+        lat: lat,
+        lng: lng,
+        accuracy: acc,
+        speed: isFinite(speed) ? speed : 0,
+        heading: isFinite(rawHeading) ? rawHeading : -1
+      };
+      var isReliableFix = !isFinite(acc) || acc <= MAX_RELIABLE_ACCURACY_M;
+      var reliableHeading = isReliableFix ? computeReliableHeading(fix, prevValidFix) : null;
+      if (reliableHeading !== null) {
+        currentHeading = reliableHeading;
+        lastReliableHeading = reliableHeading;
+      }
+
+      if (isReliableFix) {
+        if (!prevValidFix || haversineMeters(prevValidFix.lat, prevValidFix.lng, lat, lng) >= 8) {
+          prevValidFix = { lat: lat, lng: lng, accuracy: acc };
+        }
+      }
+
+      currentPos = fix;
+
+      var segTangent = null;
+      if (navigationActive && activeRouteGeom && activeRouteGeom.coords.length >= 2) {
+        var projPreview = projectOntoPolyline(lat, lng, activeRouteGeom, progressAlongDist);
+        if (projPreview && isFinite(projPreview.segBearing)) {
+          segTangent = projPreview.segBearing;
+        }
+      }
+      var targetBearing = reliableHeading !== null
+        ? lerpAngleDeg(smoothedBearing, reliableHeading, 0.35)
+        : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.3) : smoothedBearing);
 
       if (map && root.maplibregl) {
-        var lngLat = [lng, lat];
-        if (!userMarker) {
-          userMarker = new root.maplibregl.Marker({
-            element: createArrowEl(),
-            anchor: "center",
-            rotationAlignment: "map"
-          })
-            .setLngLat(lngLat)
-            .setRotation(currentHeading)
-            .addTo(map);
-        } else {
-          userMarker.setLngLat(lngLat);
-          userMarker.setRotation(currentHeading);
-        }
-        syncAccuracyCircle();
+        animateMarkerTo(lat, lng, targetBearing);
         if (driveMode) {
           map.easeTo({
-            center: lngLat,
+            center: [lng, lat],
             zoom: Math.max(map.getZoom(), 17),
-            pitch: 48,
-            bearing: currentHeading,
-            duration: 450
+            pitch: 45,
+            bearing: targetBearing,
+            padding: { top: 210, bottom: 130, left: 0, right: 0 },
+            duration: 750
           });
         }
+      } else {
+        renderedPos = { lat: lat, lng: lng };
+        smoothedBearing = targetBearing;
       }
 
       if (navigationActive && routes.length > 0) {
         updateNavigationProgress();
       }
+    }
+
+    function getNativeGpsPlugin() {
+      var cap = root && root.Capacitor;
+      return cap && cap.Plugins && cap.Plugins.NetDropGps ? cap.Plugins.NetDropGps : null;
     }
 
     function getCapacitorGeolocation() {
@@ -790,7 +1188,7 @@
             if (perm && perm.location !== "granted" && perm.coarseLocation !== "granted") {
               throw { code: 1, message: "denied" };
             }
-            return capGeo.getCurrentPosition({ enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 });
+            return capGeo.getCurrentPosition({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
           })
           .then(function (pos) {
             if (!pos || !pos.coords) throw new Error("Position vide");
@@ -830,7 +1228,7 @@
               showStatus(friendlyGeoError(err), true);
               resolve(null);
             },
-            { enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 }
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
           );
         });
       }
@@ -839,21 +1237,23 @@
       return Promise.resolve(null);
     }
 
-    function startWatch() {
-      if (watchHandle !== null) return;
+    function startWatchFallback() {
       var capGeo = getCapacitorGeolocation();
       if (capGeo && typeof capGeo.watchPosition === "function") {
         watchType = "capacitor";
-        capGeo.watchPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 2000 }, function (pos, err) {
-          if (err) {
-            if (!currentPos) showStatus(friendlyGeoError(err), true);
-            return;
+        capGeo.watchPosition(
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0, minimumUpdateInterval: 1000 },
+          function (pos, err) {
+            if (err) {
+              if (!currentPos) showStatus(friendlyGeoError(err), true);
+              return;
+            }
+            if (pos && pos.coords) {
+              showStatus("", false);
+              updateUserPosition(pos.coords);
+            }
           }
-          if (pos && pos.coords) {
-            showStatus("", false);
-            updateUserPosition(pos.coords);
-          }
-        }).then(function (id) {
+        ).then(function (id) {
           watchHandle = id;
         }).catch(function () {
           watchHandle = null;
@@ -872,16 +1272,63 @@
           function (err) {
             if (!currentPos) showStatus(friendlyGeoError(err), true);
           },
-          { enableHighAccuracy: true, timeout: 15000, maximumAge: 2000 }
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
         );
       }
     }
 
+    function startWatch() {
+      if (watchHandle !== null) return;
+      var nativeGps = getNativeGpsPlugin();
+      if (nativeGps && typeof nativeGps.addListener === "function" && typeof nativeGps.startWatch === "function") {
+        watchType = "native";
+        var capGeo = getCapacitorGeolocation();
+        var permPromise = (capGeo && typeof capGeo.checkPermissions === "function")
+          ? capGeo.checkPermissions().then(function (perm) {
+              if (perm && (perm.location === "granted" || perm.coarseLocation === "granted")) return perm;
+              return capGeo.requestPermissions();
+            })
+          : Promise.resolve({ location: "granted" });
+
+        watchHandle = "pending";
+        permPromise.then(function () {
+          return nativeGps.addListener("gpsPosition", function (pos) {
+            if (pos && isFinite(Number(pos.latitude)) && isFinite(Number(pos.longitude))) {
+              showStatus("", false);
+              updateUserPosition(pos);
+            }
+          });
+        }).then(function (listener) {
+          watchHandle = listener;
+          return nativeGps.startWatch({ intervalMs: 1000 });
+        }).catch(function () {
+          if (watchHandle && typeof watchHandle.remove === "function") {
+            try { watchHandle.remove(); } catch (_e) {}
+          }
+          watchHandle = null;
+          watchType = "";
+          startWatchFallback();
+        });
+        return;
+      }
+      startWatchFallback();
+    }
+
     function stopWatch() {
       if (watchHandle === null) return;
-      var capGeo = getCapacitorGeolocation();
-      if (watchType === "capacitor" && capGeo && typeof capGeo.clearWatch === "function") {
-        capGeo.clearWatch({ id: watchHandle }).catch(function () {});
+      if (watchType === "native") {
+        var nativeGps = getNativeGpsPlugin();
+        if (nativeGps && typeof nativeGps.stopWatch === "function") {
+          nativeGps.stopWatch().catch(function () {});
+        }
+        if (watchHandle && typeof watchHandle.remove === "function") {
+          try { watchHandle.remove(); } catch (_e) {}
+        }
+      } else if (watchType === "capacitor") {
+        var capGeo = getCapacitorGeolocation();
+        if (capGeo && typeof capGeo.clearWatch === "function") {
+          capGeo.clearWatch({ id: watchHandle }).catch(function () {});
+        }
       } else if (watchType === "browser" && root.navigator && root.navigator.geolocation) {
         root.navigator.geolocation.clearWatch(watchHandle);
       }
@@ -898,7 +1345,7 @@
         bounds.extend(primary.coords[i]);
       }
       map.fitBounds(bounds, {
-        padding: { top: 82, right: 56, bottom: 130, left: 40 },
+        padding: { top: 82, right: 56, bottom: 158, left: 40 },
         maxZoom: 16,
         duration: 500
       });
@@ -913,18 +1360,12 @@
     function estimateRemainingMetrics() {
       var active = routes[activeRouteIndex];
       if (!active) return { dist: 0, dur: 0 };
-      if (!navigationActive || !currentPos || !active.steps || active.steps.length === 0) {
+      if (!navigationActive || !activeRouteGeom || activeRouteGeom.totalDist <= 0) {
         return { dist: active.distance, dur: active.duration };
       }
-      var remDist = 0;
-      var remDur = 0;
-      for (var i = currentStepIndex; i < active.steps.length; i++) {
-        remDist += Number(active.steps[i].distance || 0);
-        remDur += Number(active.steps[i].duration || 0);
-      }
-      if (remDist <= 0) {
-        remDist = destination ? haversineMeters(currentPos.lat, currentPos.lng, destination.lat, destination.lng) : 0;
-      }
+      var remDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
+      var ratio = remDist / Math.max(1, activeRouteGeom.totalDist);
+      var remDur = Number(active.duration || 0) * ratio;
       return { dist: remDist, dur: remDur };
     }
 
@@ -933,15 +1374,22 @@
       var active = routes[activeRouteIndex];
       if (!active || !destination) {
         el.routePanel.classList.add("hidden");
+        syncFloatingOffsets(false);
         return;
       }
       var metrics = estimateRemainingMetrics();
+      lastRemDist = metrics.dist;
+      lastRemDur = metrics.dur;
+      lastEtaStr = formatEtaClock(nowFn(), metrics.dur);
       if (el.routeDuration) el.routeDuration.textContent = formatDurationFr(metrics.dur);
       if (el.routeDistance) el.routeDistance.textContent = formatDistanceFr(metrics.dist);
-      if (el.routeEta) el.routeEta.textContent = formatEtaClock(Date.now(), metrics.dur);
+      if (el.routeEta) el.routeEta.textContent = lastEtaStr;
       if (el.routeDestLabel) el.routeDestLabel.textContent = destination.name;
       if (el.routeAltHint) {
-        if (routes.length > 1) {
+        var hasRealAlt = !navigationActive && routes.length > 1 && routes.some(function (r, idx) {
+          return idx !== activeRouteIndex && Array.isArray(r.coords) && r.coords.length >= 2;
+        });
+        if (hasRealAlt) {
           el.routeAltHint.textContent = "Itinéraire " + (activeRouteIndex + 1) + "/" + routes.length + " • Touchez une route grise pour changer";
           el.routeAltHint.classList.remove("hidden");
         } else {
@@ -953,9 +1401,11 @@
         el.btnStartNav.classList.toggle("is-stop", navigationActive);
       }
       el.routePanel.classList.remove("hidden");
+      syncFloatingOffsets(true);
     }
 
     function updateNavBanner(text, distMeters) {
+      lastStepDist = distMeters != null ? Number(distMeters) : null;
       if (!el.navBanner) return;
       if (!navigationActive) {
         el.navBanner.classList.add("hidden");
@@ -966,49 +1416,103 @@
       el.navBanner.classList.remove("hidden");
     }
 
+    function triggerReroute() {
+      if (!destination || !currentPos) return;
+      var nowMs = nowFn();
+      if (nowMs - lastRerouteMs < REROUTE_COOLDOWN_MS) return;
+      if (rerouteAbortCtrl && typeof rerouteAbortCtrl.abort === "function") {
+        try { rerouteAbortCtrl.abort(); } catch (_e) {}
+      }
+      rerouteAbortCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      lastRerouteMs = nowMs;
+      rerouting = true;
+      rerouteCount += 1;
+      consecutiveOffRoute = 0;
+      consecutiveStepGrow = 0;
+      showStatus("Recalcul de l'itinéraire…", false);
+      speakFr("Recalcul de l'itinéraire");
+
+      var myCtrl = rerouteAbortCtrl;
+      var bearingOpt = lastReliableHeading !== null ? lastReliableHeading : undefined;
+      fetchOsrmRoutes(currentPos, destination, {
+        fetchFn: fetchFn,
+        bearing: bearingOpt,
+        signal: myCtrl ? myCtrl.signal : undefined
+      })
+        .then(function (res) {
+          if (myCtrl && rerouteAbortCtrl !== myCtrl) return;
+          if (!res || !Array.isArray(res.routes) || res.routes.length === 0 || res.routes[0].coords.length < 2) {
+            throw new Error("Itinéraire vide");
+          }
+          // Remplacement atomique : l'ancien tracé reste affiché jusqu'à cette ligne
+          rerouting = false;
+          rerouteAbortCtrl = null;
+          routes = res.routes;
+          setActiveRouteIndex(0);
+          showStatus("", false);
+          renderRoutes(false);
+          updateNavigationProgress();
+        })
+        .catch(function (err) {
+          if (myCtrl && rerouteAbortCtrl !== myCtrl) return;
+          rerouting = false;
+          rerouteAbortCtrl = null;
+          if (err && err.name === "AbortError") return;
+          // Ne JAMAIS effacer la ligne bleue actuelle en cas d'échec réseau
+          showStatus("Hors itinéraire : connexion requise pour recalculer.", true);
+        });
+    }
+
     function updateNavigationProgress() {
       var active = routes[activeRouteIndex];
       if (!active || !currentPos) return;
+      if (!activeRouteGeom) activeRouteGeom = prepareRouteGeometry(active);
 
-      // Off-route check with cooldown
-      var offDist = distanceToPolylineMeters(currentPos.lat, currentPos.lng, active.coords);
-      if (offDist > REROUTE_THRESHOLD_METERS && !rerouting && Date.now() - lastRerouteMs >= REROUTE_COOLDOWN_MS && destination) {
-        lastRerouteMs = Date.now();
-        rerouting = true;
-        showStatus("Recalcul de l'itinéraire…", false);
-        speakFr("Recalcul de l'itinéraire");
-        fetchOsrmRoutes(currentPos, destination, { fetchFn: fetchFn })
-          .then(function (res) {
-            rerouting = false;
-            routes = res.routes;
-            activeRouteIndex = 0;
-            currentStepIndex = 0;
-            lastSpokenKey = "";
-            showStatus("", false);
-            renderRoutes(false);
-            updateNavigationProgress();
-          })
-          .catch(function () {
-            rerouting = false;
-            showStatus("Hors itinéraire : connexion requise pour recalculer.", true);
-          });
-        return;
+      var isReliableFix = !isFinite(currentPos.accuracy) || currentPos.accuracy <= MAX_RELIABLE_ACCURACY_M;
+      var proj = projectOntoPolyline(currentPos.lat, currentPos.lng, activeRouteGeom, progressAlongDist);
+      lastProj = proj;
+
+      // Avancement monotone sur la polyline + découpage bleu restant / gris parcouru
+      if (proj.perpDist <= OFF_ROUTE_DIST_METERS && proj.alongDist >= progressAlongDist && (proj.alongDist - progressAlongDist) <= 450) {
+        progressAlongDist = proj.alongDist;
+        var split = splitPolylineAtProgress(activeRouteGeom.coords, proj.segIdx, proj.projLng, proj.projLat);
+        traversedCoords = split.traversed;
+        remainingCoords = split.remaining;
+        syncRouteSources();
+      }
+
+      if (isReliableFix) {
+        if (proj.perpDist > OFF_ROUTE_DIST_METERS) {
+          consecutiveOffRoute += 1;
+        } else {
+          consecutiveOffRoute = 0;
+        }
       }
 
       var steps = Array.isArray(active.steps) ? active.steps : [];
       if (steps.length === 0) {
         updateNavBanner("Suivez l'itinéraire tracé sur la carte", null);
         updateRoutePanel();
+        if (isReliableFix && consecutiveOffRoute >= 2) triggerReroute();
         return;
       }
 
-      // Advance step pointer if closer to next maneuver
+      // Avance automatiquement dès que < 35 m du point de manœuvre ou dépassé sur la polyline
       while (currentStepIndex < steps.length - 1) {
-        var nextMan = steps[currentStepIndex + 1].maneuver;
-        if (!nextMan || !Array.isArray(nextMan.location)) break;
-        var dNext = haversineMeters(currentPos.lat, currentPos.lng, nextMan.location[1], nextMan.location[0]);
-        if (dNext < 30) {
-          currentStepIndex += 1;
+        var nextIdx = currentStepIndex + 1;
+        var stepAlong = activeRouteGeom.stepAlongDist[nextIdx];
+        var nextMan = steps[nextIdx].maneuver;
+        var dNextHaversine = (nextMan && Array.isArray(nextMan.location))
+          ? haversineMeters(currentPos.lat, currentPos.lng, nextMan.location[1], nextMan.location[0])
+          : Infinity;
+        var passedOnLine = isFinite(stepAlong) && progressAlongDist >= stepAlong - 35;
+        if (passedOnLine || dNextHaversine <= 32) {
+          if (nextIdx === steps.length - 1 && steps[nextIdx].maneuver && steps[nextIdx].maneuver.type === "arrive") {
+            break;
+          }
+          currentStepIndex = nextIdx;
+          minStepDistSeen = Infinity;
+          consecutiveStepGrow = 0;
           lastSpokenKey = "";
         } else {
           break;
@@ -1017,10 +1521,29 @@
 
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
       var upcoming = steps[upcomingIdx];
+      var uAlong = activeRouteGeom.stepAlongDist[upcomingIdx];
       var uLoc = upcoming.maneuver && upcoming.maneuver.location;
-      var distToStep = uLoc ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) : 0;
+      var distAlongToStep = isFinite(uAlong)
+        ? Math.max(0, uAlong - progressAlongDist)
+        : (uLoc ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) : 0);
 
-      if (upcoming.maneuver && upcoming.maneuver.type === "arrive" && distToStep <= 35) {
+      // Si hors-axe, mesurer la distance réelle au point d'étape pour détecter l'éloignement (+40 m)
+      var checkStepDist = (proj.perpDist > OFF_ROUTE_DIST_METERS && uLoc)
+        ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0])
+        : distAlongToStep;
+
+      if (isReliableFix) {
+        if (checkStepDist < minStepDistSeen) {
+          minStepDistSeen = checkStepDist;
+          consecutiveStepGrow = 0;
+        } else if (checkStepDist > minStepDistSeen + STEP_GROW_THRESHOLD_METERS) {
+          consecutiveStepGrow += 1;
+        } else {
+          consecutiveStepGrow = 0;
+        }
+      }
+
+      if (upcoming.maneuver && upcoming.maneuver.type === "arrive" && (distAlongToStep <= 35 || (uLoc && haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) <= 35))) {
         updateNavBanner("Vous êtes arrivé à destination", 0);
         if (lastSpokenKey !== "arrived") {
           lastSpokenKey = "arrived";
@@ -1030,25 +1553,27 @@
         return;
       }
 
-      var instruction = buildStepInstructionFr(upcoming, distToStep);
-      updateNavBanner(instruction, distToStep);
+      var instruction = buildStepInstructionFr(upcoming, distAlongToStep);
+      updateNavBanner(instruction, distAlongToStep);
 
-      if (distToStep <= 55 && lastSpokenKey !== upcomingIdx + "_50") {
+      if (distAlongToStep <= 55 && lastSpokenKey !== upcomingIdx + "_50") {
         lastSpokenKey = upcomingIdx + "_50";
         speakFr(formatManeuverFr(upcoming));
-      } else if (distToStep <= 260 && distToStep > 100 && lastSpokenKey !== upcomingIdx + "_250") {
+      } else if (distAlongToStep <= 260 && distAlongToStep > 100 && lastSpokenKey !== upcomingIdx + "_250") {
         lastSpokenKey = upcomingIdx + "_250";
         speakFr(instruction);
       }
 
       updateRoutePanel();
+
+      if (isReliableFix && (consecutiveOffRoute >= 2 || consecutiveStepGrow >= 2)) {
+        triggerReroute();
+      }
     }
 
     function selectRoute(idx) {
       if (idx < 0 || idx >= routes.length) return;
-      activeRouteIndex = idx;
-      currentStepIndex = 0;
-      lastSpokenKey = "";
+      setActiveRouteIndex(idx);
       renderRoutes(false);
       if (navigationActive) updateNavigationProgress();
     }
@@ -1062,8 +1587,7 @@
         return;
       }
       navigationActive = true;
-      currentStepIndex = 0;
-      lastSpokenKey = "";
+      setActiveRouteIndex(activeRouteIndex);
       driveMode = true;
       updateDriveButton();
       setKeepScreenAwake(true, wakeLockRef);
@@ -1072,11 +1596,13 @@
         map.easeTo({
           center: [currentPos.lng, currentPos.lat],
           zoom: 17,
-          pitch: 48,
-          bearing: currentHeading,
-          duration: 500
+          pitch: 45,
+          bearing: smoothedBearing,
+          padding: { top: 210, bottom: 130, left: 0, right: 0 },
+          duration: 600
         });
       }
+      syncRouteSources();
       var firstStep = active.steps && active.steps[1] ? active.steps[1] : (active.steps && active.steps[0]);
       var intro = firstStep ? buildStepInstructionFr(firstStep, firstStep.distance || 0) : "Guidage démarré";
       updateNavBanner(intro, firstStep ? firstStep.distance : null);
@@ -1093,8 +1619,15 @@
       driveMode = false;
       updateDriveButton();
       setKeepScreenAwake(false, wakeLockRef);
+      if (rerouteAbortCtrl && typeof rerouteAbortCtrl.abort === "function") {
+        try { rerouteAbortCtrl.abort(); } catch (_e) {}
+      }
+      rerouteAbortCtrl = null;
+      rerouting = false;
       if (map) {
-        try { map.easeTo({ pitch: 0, bearing: 0, duration: 400 }); } catch (_e) {}
+        try {
+          map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 400 });
+        } catch (_e) {}
       }
       if (etaRefreshTimer) {
         clearInterval(etaRefreshTimer);
@@ -1103,6 +1636,9 @@
       if (synth) {
         try { synth.cancel(); } catch (_e) {}
       }
+      traversedCoords = [];
+      remainingCoords = routes[activeRouteIndex] ? routes[activeRouteIndex].coords.slice() : [];
+      syncRouteSources();
       updateNavBanner("", null);
       updateRoutePanel();
       applyLicenseState();
@@ -1162,12 +1698,11 @@
         if (!orig) {
           onToast("Position GPS indisponible : départ estimé depuis Libreville.");
         }
-        return fetchOsrmRoutes(startPt, destination, { fetchFn: fetchFn });
+        var bearingOpt = lastReliableHeading !== null ? lastReliableHeading : undefined;
+        return fetchOsrmRoutes(startPt, destination, { fetchFn: fetchFn, bearing: bearingOpt });
       }).then(function (res) {
         routes = res.routes;
-        activeRouteIndex = 0;
-        currentStepIndex = 0;
-        lastSpokenKey = "";
+        setActiveRouteIndex(0);
         showStatus("", false);
         renderRoutes(true);
       }).catch(function (err) {
@@ -1179,6 +1714,9 @@
       stopNavigation();
       destination = null;
       routes = [];
+      activeRouteGeom = null;
+      traversedCoords = [];
+      remainingCoords = [];
       activeRouteIndex = 0;
       syncRouteSources();
       syncDestMarker();
@@ -1241,14 +1779,17 @@
             map.easeTo({
               center: [currentPos.lng, currentPos.lat],
               zoom: Math.max(map.getZoom(), 17),
-              pitch: 48,
-              bearing: currentHeading,
-              duration: 500
+              pitch: 45,
+              bearing: smoothedBearing,
+              padding: { top: 210, bottom: 130, left: 0, right: 0 },
+              duration: 600
             });
           } else if (driveMode) {
             locateUser(true);
           } else if (map) {
-            try { map.easeTo({ pitch: 0, bearing: 0, duration: 400 }); } catch (_e) {}
+            try {
+              map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 400 });
+            } catch (_e) {}
           }
         });
       }
@@ -1286,6 +1827,7 @@
     function destroy() {
       stopNavigation();
       stopWatch();
+      cancelMarkerInterp();
       if (searchTimer) clearTimeout(searchTimer);
       if (userMarker) {
         try { userMarker.remove(); } catch (_e) {}
@@ -1311,10 +1853,34 @@
       applyLicenseState: applyLicenseState,
       isNavigationActive: function () { return navigationActive; },
       locateUser: locateUser,
+      ingestPosition: updateUserPosition,
       chooseDestination: chooseDestination,
       startNavigation: startNavigation,
       stopNavigation: stopNavigation,
       clearDestination: clearDestination,
+      getStateSnapshot: function () {
+        return {
+          fixCount: fixCount,
+          navigationActive: navigationActive,
+          routeCount: routes.length,
+          hasActiveRoute: Boolean(routes[activeRouteIndex] && routes[activeRouteIndex].coords.length >= 2),
+          progressAlongDist: progressAlongDist,
+          remainingDist: lastRemDist,
+          remainingDur: lastRemDur,
+          eta: lastEtaStr,
+          currentStepIndex: currentStepIndex,
+          stepDist: lastStepDist,
+          traversedPoints: traversedCoords.length,
+          remainingPoints: remainingCoords.length,
+          smoothedBearing: smoothedBearing,
+          lastReliableHeading: lastReliableHeading,
+          rerouteCount: rerouteCount,
+          rerouting: rerouting,
+          consecutiveOffRoute: consecutiveOffRoute,
+          consecutiveStepGrow: consecutiveStepGrow,
+          perpDist: lastProj ? lastProj.perpDist : null
+        };
+      },
       destroy: destroy
     };
   }
@@ -1323,10 +1889,18 @@
     DEFAULT_CENTER: DEFAULT_CENTER,
     OPENFREEMAP_STYLE_URL: OPENFREEMAP_STYLE_URL,
     OPENFREEMAP_ATTRIBUTION: OPENFREEMAP_ATTRIBUTION,
+    OFF_ROUTE_DIST_METERS: OFF_ROUTE_DIST_METERS,
+    STEP_GROW_THRESHOLD_METERS: STEP_GROW_THRESHOLD_METERS,
     REROUTE_THRESHOLD_METERS: REROUTE_THRESHOLD_METERS,
     REROUTE_COOLDOWN_MS: REROUTE_COOLDOWN_MS,
+    bearingDegrees: bearingDegrees,
+    lerpAngleDeg: lerpAngleDeg,
+    computeReliableHeading: computeReliableHeading,
     haversineMeters: haversineMeters,
     distanceToPolylineMeters: distanceToPolylineMeters,
+    prepareRouteGeometry: prepareRouteGeometry,
+    projectOntoPolyline: projectOntoPolyline,
+    splitPolylineAtProgress: splitPolylineAtProgress,
     formatDistanceFr: formatDistanceFr,
     formatDurationFr: formatDurationFr,
     formatEtaClock: formatEtaClock,

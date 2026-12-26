@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(NetDropStoragePlugin.class);
         registerPlugin(NetDropBrowserPlugin.class);
+        registerPlugin(NetDropGpsPlugin.class);
         super.onCreate(savedInstanceState);
         forwardShareIntent(getIntent());
     }

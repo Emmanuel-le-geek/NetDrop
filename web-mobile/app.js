@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.8.1";
+  var APP_VERSION = "2.8.2";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -455,6 +455,9 @@
     var tabContentEl = document.querySelector(".tab-content");
     if (tabContentEl) {
       tabContentEl.classList.toggle("is-map-active", targetId === "tab-map");
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle("map-tab-active", targetId === "tab-map");
     }
     if (targetId === "tab-send") {
       unreadReceivedCount = 0;
@@ -2936,6 +2939,7 @@
             navInstruction: document.getElementById("map-nav-instruction"),
             navStepDist: document.getElementById("map-nav-step-dist"),
             statusBanner: document.getElementById("map-status-banner"),
+            gpsWeakBadge: document.getElementById("map-gps-weak-badge"),
             btnLocate: document.getElementById("btn-map-locate"),
             btnDrive: document.getElementById("btn-map-drive"),
             btnVoice: document.getElementById("btn-map-voice"),
