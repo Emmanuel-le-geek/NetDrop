@@ -1,6 +1,6 @@
 {
   "name": "netdrop-mobile",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "private": true,
   "description": "NetDrop — Client mobile Android P2P 100% WebRTC (Capacitor)",
   "scripts": {
