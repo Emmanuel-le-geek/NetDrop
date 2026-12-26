@@ -1,4 +1,4 @@
-"""Tests UI/UX NetDrop v2.6.3 :
+"""Tests UI/UX NetDrop v2.7.0 :
 1. Palette commune (#0B0F17, #121826, #1E293B, #3B82F6, #10B981, #EF4444, #F1F5F9, #94A3B8)
    & génération nette de toutes les icônes vectorielles Lucide (ui_icons.py).
 2. PC/Mac (app.py, download_dialogs.py, browser_view.py) :
@@ -67,7 +67,7 @@ def test_1_palette_and_vector_icons() -> None:
 
 def test_2_pc_sidebar_footer_and_screenshots() -> None:
     print("[Test 2] PC Sidebar 220px, 7 onglets, pied d'action & captures d'écran...")
-    assert app.APP_VERSION == "2.6.3"
+    assert app.APP_VERSION == "2.7.0"
 
     with tempfile.TemporaryDirectory() as tmp:
         sample_file = Path(tmp) / "Presentation_NetDrop_v2.2.pdf"
@@ -156,7 +156,7 @@ def test_3_mobile_css_svg_and_responsive() -> None:
     css = (ROOT / "web-mobile" / "styles.css").read_text(encoding="utf-8")
     js = (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
 
-    assert "v2.6.3" in html and 'APP_VERSION = "2.6.3"' in js
+    assert "v2.7.0" in html and 'APP_VERSION = "2.7.0"' in js
     for tok in ("#0B0F17", "#121826", "#1E293B", "#3B82F6", "#10B981", "#EF4444", "#F1F5F9", "#94A3B8"):
         assert tok.lower() in css.lower(), f"Couleur manquante dans styles.css: {tok}"
     assert "backdrop-filter: blur(12px)" in css
@@ -307,7 +307,7 @@ def main() -> None:
     test_1_palette_and_vector_icons()
     test_2_pc_sidebar_footer_and_screenshots()
     test_3_mobile_css_svg_and_responsive()
-    print("\nALL V2.6.3 UI/UX REDESIGN TESTS PASSED!")
+    print("\nALL V2.7.0 UI/UX REDESIGN TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.3 :
+"""Tests obligatoires NetDrop v2.7.0 :
 1. PC Navigateur intégré (WebView2 réel) :
    - Suppression complète du bouton bleu "Télécharger" de la barre d'outils
    - Test sur iframe cross-origin contrôlé (avec lecteur <video> + overlay transparent
@@ -68,11 +68,13 @@ def _spawn_worker(extra_args: list[str]) -> subprocess.Popen[str]:
 
 def test_1_pc_sidebar_simplified_and_actions() -> None:
     print("[Test 1] Sidebar PC simplifiée (3 onglets + Paramètres), + Ajouter & Explorer...")
-    assert app.APP_VERSION == "2.6.3"
+    assert app.APP_VERSION == "2.7.0"
 
     with tempfile.TemporaryDirectory() as tmp:
         orig_cfg = app.get_config_path
+        orig_engine_start = app.P2PEngine.start
         app.get_config_path = lambda: Path(tmp) / "config.json"  # type: ignore[assignment]
+        app.P2PEngine.start = lambda self: None  # type: ignore[method-assign]
         try:
             cfg = app.load_config()
             cfg["start_minimized"] = False
@@ -128,6 +130,7 @@ def test_1_pc_sidebar_simplified_and_actions() -> None:
             finally:
                 ui.shutdown()
         finally:
+            app.P2PEngine.start = orig_engine_start  # type: ignore[method-assign]
             app.get_config_path = orig_cfg  # type: ignore[assignment]
 
 
@@ -434,8 +437,8 @@ def test_4_android_persistence_smart_btn_and_clean_progress() -> None:
     assert '"--concurrent-fragments", "6"' in java_s
     assert "YTDLP_FRAG_PATTERN" in java_s and "YTDLP_SPEED_PATTERN" in java_s
 
-    # Version 2.6.3
-    assert 'APP_VERSION = "2.6.3"' in js and "v2.6.3" in html and '"2.6.3"' in gradle
+    # Version 2.7.0
+    assert 'APP_VERSION = "2.7.0"' in js and "v2.7.0" in html and '"2.7.0"' in gradle
 
     # Vérifier qu'on ne laisse plus btnDlStart bloqué désactivé pendant tout le download
     assert "setTimeout(function () { btnDlStart.disabled = false; }, 500)" in js
@@ -468,7 +471,7 @@ def main() -> None:
     test_1_pc_sidebar_simplified_and_actions()
     test_2_webview2_iframe_first_click_and_play_pause()
     test_3_live_anime_sama_page_load()
-    print("\nALL V2.6.3 BROWSER UX, SIDEBAR & ANDROID TESTS PASSED!")
+    print("\nALL V2.7.0 BROWSER UX, SIDEBAR & ANDROID TESTS PASSED!")
 
 
 if __name__ == "__main__":

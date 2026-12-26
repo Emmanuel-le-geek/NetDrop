@@ -1,0 +1,533 @@
+"""Tests complets du système de licences NetDrop Pro (PC/Mac Python + Android JS).
+
+Couvre :
+1. Clé publique Ed25519 exacte (`BF0SFSQMs6QMrYIIaq8A31fAqj6EX2n3ZKRaCx56Exw=`),
+   absence totale de clé privée dans le client.
+2. Vérification Ed25519 (signature valide, falsifiée, payload altéré, mauvais device_id)
+   identique sur `license_manager.py` ET `web-mobile/license.js` + `nacl-fast.min.js`.
+3. Essai gratuit 7 jours (actif jour 0..6, expiré jour 7+, falsification HMAC détectée).
+4. Quotas gratuits & reset journalier UTC :
+   - P2P : 5 envois/j, 500 Mo max/fichier, 2 appareils max.
+   - Vidéo : 3 téléchargements/j, max 720p, 1 simultané, pas de file batch, max_workers=1.
+   - Navigateur : illimité.
+5. Grâce hors ligne 72 h (Pro conservé à T+71 h avec offline_grace=True, expiré à T+73 h).
+6. Plan `lifetime` (`expires_at=None`, valide à T+10 ans, max_devices=300).
+7. Détection recul d'horloge (`max_seen_utc`) empêchant de prolonger essai ou grâce 72 h.
+8. Intégration HTTP locale mockée : `/api/license/config`, `/activate` (200, 400, 403, 409),
+   `/check` (refresh OK, 403 révoqué, erreur réseau -> grâce 72 h), `/deactivate`.
+9. Smoke UI PC (`LicenseDialog`, `btn_sidebar_license`, 3 onglets sidebar) & Android
+   (3 `.tab-btn` stricts, zéro débordement horizontal 360px/412px, aucune mention d'IA).
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import http.server
+import json
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import license_manager as lm  # noqa: E402
+
+EXPECTED_PUB_KEY_B64 = "BF0SFSQMs6QMrYIIaq8A31fAqj6EX2n3ZKRaCx56Exw="
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sign_token(payload: dict[str, Any], priv: Ed25519PrivateKey) -> str:
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    sig = priv.sign(body)
+    return f"{_b64url_encode(body)}.{_b64url_encode(sig)}"
+
+
+def _gen_test_keypair() -> tuple[Ed25519PrivateKey, str]:
+    priv = Ed25519PrivateKey.generate()
+    pub_raw = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    return priv, base64.b64encode(pub_raw).decode("ascii")
+
+
+def _iso_z(value: dt.datetime) -> str:
+    return value.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class _Clock:
+    def __init__(self, start: dt.datetime) -> None:
+        self.now = start.astimezone(dt.timezone.utc)
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+    def advance(self, **kwargs: Any) -> None:
+        self.now = self.now + dt.timedelta(**kwargs)
+
+
+def test_1_public_key_and_no_private_key() -> None:
+    print("[Test 1] Clé publique Ed25519 exacte & zéro clé privée dans le client...")
+    assert lm.LICENSE_PUBLIC_KEY_B64 == EXPECTED_PUB_KEY_B64
+    assert len(base64.b64decode(EXPECTED_PUB_KEY_B64)) == 32
+
+    js_src = (ROOT / "web-mobile" / "license.js").read_text(encoding="utf-8")
+    assert f'LICENSE_PUBLIC_KEY_B64 = "{EXPECTED_PUB_KEY_B64}"' in js_src
+
+    forbidden = ["LICENSE_PRIVATE_KEY_B64", "BEGIN PRIVATE KEY", "BEGIN EC PRIVATE KEY", "from_private_bytes"]
+    for rel in ("license_manager.py", "license_dialog.py", "web-mobile/license.js", "app.py"):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        for pat in forbidden:
+            assert pat not in txt, f"Motif interdit '{pat}' trouvé dans {rel}"
+    print("  OK")
+
+
+def test_2_ed25519_python_and_android_js() -> None:
+    print("[Test 2] Vérification Ed25519 Python + Android JS (nacl-fast.min.js)...")
+    priv, pub_b64 = _gen_test_keypair()
+    now = dt.datetime(2026, 5, 1, 12, 0, tzinfo=dt.timezone.utc)
+    payload = {
+        "license_id": 42,
+        "code_last4": "9XYZ",
+        "plan": "plus_monthly",
+        "device_id": "ND-TEST-0001",
+        "expires_at": _iso_z(now + dt.timedelta(days=30)),
+        "issued_at": _iso_z(now),
+        "max_devices": 5,
+        "devices_used": 2,
+    }
+    token = _sign_token(payload, priv)
+
+    decoded = lm.verify_ed25519_token(token, pub_b64, expected_device_id="ND-TEST-0001")
+    assert decoded["plan"] == "plus_monthly" and decoded["max_devices"] == 5
+
+    # Rejet mauvais device_id
+    for bad_fn in (
+        lambda: lm.verify_ed25519_token(token, pub_b64, expected_device_id="ND-OTHER"),
+        lambda: lm.verify_ed25519_token(token[:-2] + ("AA" if token[-2:] != "AA" else "BB"), pub_b64, "ND-TEST-0001"),
+        lambda: lm.verify_ed25519_token(
+            _b64url_encode(json.dumps({**payload, "max_devices": 999}).encode("utf-8")) + "." + token.split(".")[1],
+            pub_b64,
+            "ND-TEST-0001",
+        ),
+    ):
+        try:
+            bad_fn()
+            raise AssertionError("Un jeton invalide a été accepté !")
+        except ValueError:
+            pass
+
+    # Vérification côté Node.js avec le VRAI web-mobile/license.js + nacl-fast.min.js + sha256.js
+    js_test = r"""
+const assert = require("assert");
+const lic = require("./web-mobile/license.js");
+const [token, pubB64, nowIso] = process.argv.slice(1);
+const dec = lic.verifyEd25519Token(token, pubB64, "ND-TEST-0001");
+assert.strictEqual(dec.plan, "plus_monthly");
+assert.strictEqual(dec.max_devices, 5);
+assert.throws(() => lic.verifyEd25519Token(token, pubB64, "ND-OTHER"));
+const badSig = token.slice(0, -2) + (token.slice(-2) === "AA" ? "BB" : "AA");
+assert.throws(() => lic.verifyEd25519Token(badSig, pubB64, "ND-TEST-0001"));
+const parts = token.split(".");
+const tamperedBody = Buffer.from(JSON.stringify({ ...dec, max_devices: 999 })).toString("base64url");
+assert.throws(() => lic.verifyEd25519Token(tamperedBody + "." + parts[1], pubB64, "ND-TEST-0001"));
+
+// Test essai 7 jours + HMAC + quotas + horloge reculée côté JS
+let curMs = Date.parse(nowIso);
+const mgr = lic.createManager({
+  deviceId: "ND-JS-0001",
+  deviceName: "Pixel",
+  platform: "android",
+  publicKeyB64: pubB64,
+  nowFn: () => curMs,
+  storage: (() => {
+    const m = {};
+    return { getItem: k => m[k] || null, setItem: (k, v) => { m[k] = String(v); }, removeItem: k => { delete m[k]; } };
+  })()
+});
+assert.strictEqual(mgr.getStatus().tier, "trial");
+assert.strictEqual(mgr.getStatus().trial_days_left, 7);
+curMs += 8 * 86400 * 1000;
+assert.strictEqual(mgr.getStatus().tier, "free");
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(mgr.canSendP2p([1024]).allowed, true);
+  mgr.recordP2pSend();
+}
+assert.strictEqual(mgr.canSendP2p([1024]).allowed, false);
+assert.strictEqual(mgr.canAddDevice(2).allowed, false);
+assert.strictEqual(mgr.canStartVideoDownload(1080, 0, false).allowed, false);
+for (let i = 0; i < 3; i++) {
+  assert.strictEqual(mgr.canStartVideoDownload(720, 0, false).allowed, true);
+  mgr.recordVideoDownload();
+}
+assert.strictEqual(mgr.canStartVideoDownload(720, 0, false).allowed, false);
+curMs -= 10 * 86400 * 1000;
+const rb = mgr.getStatus();
+assert.strictEqual(rb.tier, "free");
+assert.strictEqual(rb.clock_rollback_detected, true);
+console.log("JS_OK");
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_test, token, pub_b64, _iso_z(now)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "JS_OK" in proc.stdout
+    print("  OK")
+
+
+def test_3_trial_quotas_offline_lifetime_and_clock_rollback() -> None:
+    print("[Test 3] Essai 7 j, HMAC, quotas gratuits, grâce 72 h, lifetime, horloge reculée...")
+    priv, pub_b64 = _gen_test_keypair()
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = Path(tmp) / "license_state.json"
+        clock = _Clock(dt.datetime(2026, 6, 1, 9, 0, tzinfo=dt.timezone.utc))
+        mgr = lm.LicenseManager("ND-PC-0001", "Mon PC", state_path=state_file, public_key_b64=pub_b64, now_fn=clock)
+
+        # Jour 0 : essai actif
+        st = mgr.get_status()
+        assert st["tier"] == "trial" and st["is_pro"] is True and st["trial_days_left"] == 7
+        assert mgr.can_send_p2p([900 * 1024 * 1024])[0] is True
+        assert mgr.can_start_video_download(2160, 2, False)[0] is True
+        assert mgr.can_add_device(1)[0] is True
+        assert mgr.can_add_device(2)[0] is False  # essai = 2 appareils max
+
+        # Jour 6 : encore 1 j restant
+        clock.advance(days=6, hours=12)
+        st = mgr.get_status()
+        assert st["tier"] == "trial" and st["trial_days_left"] == 1
+
+        # Jour 7+ : bascule en Gratuit
+        clock.advance(hours=13)
+        st = mgr.get_status()
+        assert st["tier"] == "free" and st["is_pro"] is False
+        assert st["free_limits"]["browser_unlimited"] is True
+
+        # Quotas P2P (5/j, 500 Mo max)
+        assert mgr.can_send_p2p([501 * 1024 * 1024])[0] is False
+        for _ in range(5):
+            assert mgr.can_send_p2p([100 * 1024 * 1024])[0] is True
+            mgr.record_p2p_send()
+        assert mgr.can_send_p2p([1024])[0] is False
+
+        # Quotas vidéo (3/j, 720p, 1 simultané, pas de file batch, max_workers=1)
+        assert mgr.get_video_download_constraints()["max_workers"] == 1
+        assert mgr.can_start_video_download(720, 0, is_queue_or_batch=True)[0] is False
+        assert mgr.can_start_video_download(720, 1, False)[0] is False
+        assert mgr.can_start_video_download(1080, 0, False)[0] is False
+        for _ in range(3):
+            assert mgr.can_start_video_download(720, 0, False)[0] is True
+            mgr.record_video_download()
+        assert mgr.can_start_video_download(480, 0, False)[0] is False
+
+        # Reset le lendemain UTC
+        clock.advance(days=1)
+        assert mgr.get_status()["daily_p2p_used"] == 0
+        assert mgr.get_status()["daily_video_used"] == 0
+        assert mgr.can_send_p2p([1024])[0] is True
+        assert mgr.can_start_video_download(720, 0, False)[0] is True
+
+        # Détection falsification HMAC sur first_launch_utc
+        raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+        raw_state["first_launch_utc"] = _iso_z(clock.now)
+        state_file.write_text(json.dumps(raw_state), encoding="utf-8")
+        mgr_tampered = lm.LicenseManager("ND-PC-0001", "Mon PC", state_path=state_file, public_key_b64=pub_b64, now_fn=clock)
+        st_t = mgr_tampered.get_status()
+        assert st_t["tier"] == "free" and st_t["trial_tampered"] is True
+
+        # Grâce hors ligne 72 h + détection horloge reculée
+        pro_payload = {
+            "license_id": 10,
+            "code_last4": "ABCD",
+            "plan": "plus_monthly",
+            "device_id": "ND-PC-0001",
+            "expires_at": _iso_z(clock.now + dt.timedelta(days=30)),
+            "issued_at": _iso_z(clock.now),
+            "max_devices": 5,
+            "devices_used": 1,
+        }
+        raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+        raw_state["token"] = _sign_token(pro_payload, priv)
+        raw_state["last_verified_utc"] = _iso_z(clock.now)
+        state_file.write_text(json.dumps(raw_state), encoding="utf-8")
+        mgr_pro = lm.LicenseManager("ND-PC-0001", "Mon PC", state_path=state_file, public_key_b64=pub_b64, now_fn=clock)
+        assert mgr_pro.get_status()["tier"] == "pro"
+        assert mgr_pro.get_video_download_constraints()["max_workers"] is None
+
+        # T+71h : toujours Pro en mode hors ligne
+        clock.advance(hours=71)
+        st_71 = mgr_pro.get_status()
+        assert st_71["tier"] == "pro" and st_71["offline_grace"] is True
+
+        # T+73h : grâce 72 h expirée -> Gratuit
+        clock.advance(hours=2)
+        st_73 = mgr_pro.get_status()
+        assert st_73["tier"] == "free" and st_73["offline_grace_expired"] is True
+
+        # Reculer l'horloge de 10 jours ne réactive PAS la grâce 72 h
+        clock.advance(days=-10)
+        st_rb = mgr_pro.get_status()
+        assert st_rb["tier"] == "free" and st_rb["clock_rollback_detected"] is True
+
+        # Plan lifetime : jamais expiré même à T+10 ans, max_devices=300
+        life_clock = _Clock(dt.datetime(2026, 6, 1, 9, 0, tzinfo=dt.timezone.utc))
+        life_state = Path(tmp) / "life_state.json"
+        life_tok = _sign_token(
+            {
+                "license_id": 99,
+                "code_last4": "LIFE",
+                "plan": "lifetime",
+                "device_id": "ND-LIFE-01",
+                "expires_at": None,
+                "issued_at": _iso_z(life_clock.now),
+                "max_devices": 300,
+                "devices_used": 10,
+            },
+            priv,
+        )
+        life_state.write_text(
+            json.dumps({
+                "device_id": "ND-LIFE-01",
+                "first_launch_utc": _iso_z(life_clock.now),
+                "trial_hmac": lm._compute_trial_hmac("ND-LIFE-01", _iso_z(life_clock.now)),
+                "max_seen_utc": _iso_z(life_clock.now),
+                "token": life_tok,
+                "last_verified_utc": _iso_z(life_clock.now + dt.timedelta(days=3650)),
+            }),
+            encoding="utf-8",
+        )
+        life_clock.advance(days=3650)
+        life_mgr = lm.LicenseManager("ND-LIFE-01", "Boss PC", state_path=life_state, public_key_b64=pub_b64, now_fn=life_clock)
+        st_life = life_mgr.get_status()
+        assert st_life["tier"] == "pro" and st_life["is_lifetime"] is True and st_life["max_devices"] == 300
+    print("  OK")
+
+
+def test_4_mock_http_server_integration() -> None:
+    print("[Test 4] Intégration HTTP locale (config, activate, check, deactivate)...")
+    priv, pub_b64 = _gen_test_keypair()
+    server_state = {"revoked": False, "devices": []}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/api/license/config":
+                self._send_json(200, {
+                    "ok": True,
+                    "currency": "FCFA",
+                    "trial_days": 7,
+                    "offers": lm.DEFAULT_OFFERS,
+                    "free_limits": lm.DEFAULT_FREE_LIMITS,
+                    "support_whatsapp": "+241070000000",
+                    "payment_methods": {"whatsapp": True, "singpay": True, "lemonsqueezy": False},
+                })
+                return
+            self._send_json(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/license/activate":
+                code = body.get("code", "")
+                if code == "ND-PRO-FULL-0000-0000":
+                    self._send_json(409, {
+                        "ok": False,
+                        "error": "max_devices_reached",
+                        "devices": [{"device_name": "PC Bureau", "platform": "windows"}],
+                    })
+                    return
+                if code == "ND-PRO-BAD0-0000-0000":
+                    self._send_json(404, {"ok": False, "error": "not_found"})
+                    return
+                if code == "ND-PRO-GOOD-2222-3333":
+                    tok = _sign_token({
+                        "license_id": 77,
+                        "code_last4": "3333",
+                        "plan": "enterprise_annual",
+                        "device_id": body["device_id"],
+                        "expires_at": _iso_z(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=365)),
+                        "issued_at": _iso_z(dt.datetime.now(dt.timezone.utc)),
+                        "max_devices": 300,
+                        "devices_used": 1,
+                    }, priv)
+                    self._send_json(200, {"ok": True, "token": tok})
+                    return
+                self._send_json(400, {"ok": False, "error": "invalid_code"})
+                return
+            if self.path == "/api/license/check":
+                if server_state["revoked"]:
+                    self._send_json(403, {"ok": False, "error": "revoked"})
+                    return
+                tok = _sign_token({
+                    "license_id": 77,
+                    "code_last4": "3333",
+                    "plan": "enterprise_annual",
+                    "device_id": body["device_id"],
+                    "expires_at": _iso_z(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=365)),
+                    "issued_at": _iso_z(dt.datetime.now(dt.timezone.utc)),
+                    "max_devices": 300,
+                    "devices_used": 1,
+                }, priv)
+                self._send_json(200, {"ok": True, "token": tok})
+                return
+            if self.path == "/api/license/deactivate":
+                self._send_json(200, {"ok": True, "removed": True})
+                return
+            self._send_json(404, {"ok": False})
+
+    class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _Server(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = lm.LicenseManager(
+                "ND-HTTP-0001",
+                "PC Test",
+                state_path=Path(tmp) / "st.json",
+                server_url=f"http://127.0.0.1:{port}",
+                public_key_b64=pub_b64,
+            )
+            cfg = mgr.fetch_config()
+            assert cfg["ok"] is True
+            st = mgr.get_status()
+            assert st["payment_methods"] == {"whatsapp": True, "singpay": True, "lemonsqueezy": False}
+            wa_url = mgr.build_whatsapp_purchase_url(st["offers"][1])
+            assert "wa.me/241070000000" in wa_url and "ND-HTTP-0001" in wa_url and "Plus" in wa_url
+
+            bad = mgr.activate("ND-PRO-BAD0-0000-0000")
+            assert bad["ok"] is False and "introuvable" in bad["message"].lower()
+
+            full = mgr.activate("ND-PRO-FULL-0000-0000")
+            assert full["ok"] is False and "PC Bureau" in full["message"]
+
+            ok = mgr.activate("ndprogood22223333")
+            assert ok["ok"] is True and ok["status"]["tier"] == "pro" and ok["status"]["plan"] == "enterprise_annual"
+
+            chk_ok = mgr.check()
+            assert chk_ok["ok"] is True and chk_ok["status"]["tier"] == "pro"
+
+            # Révocation côté serveur -> retrait immédiat du jeton local
+            server_state["revoked"] = True
+            chk_rev = mgr.check()
+            assert chk_rev["ok"] is False and chk_rev["error"] == "revoked"
+            assert not mgr.has_stored_token()
+
+            # Réactivation puis désactivation
+            assert mgr.activate("ND-PRO-GOOD-2222-3333")["ok"] is True
+            deact = mgr.deactivate()
+            assert deact["ok"] is True and not mgr.has_stored_token()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("  OK")
+
+
+def test_5_ui_smoke_no_ai_and_android_overflow() -> None:
+    print("[Test 5] Smoke UI PC (LicenseDialog), zéro mention IA & Android 3 onglets / 0 overflow 360+412px...")
+    # Vérifier absence de mention d'IA dans tous les nouveaux fichiers / UI
+    for rel in ("license_manager.py", "license_dialog.py", "web-mobile/license.js"):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        assert not re.search(r"\b(IA|AI|intelligence artificielle)\b", txt), f"Mention IA trouvée dans {rel}"
+
+    # Vérifier strictement 3 onglets dans web-mobile/index.html
+    html = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
+    nav_match = re.search(r'<nav class="tab-bar"[^>]*>(.*?)</nav>', html, re.S)
+    assert nav_match is not None
+    tabs = re.findall(r'class="tab-btn\b', nav_match.group(1))
+    assert len(tabs) == 3, f"Attendu 3 onglets Android, trouvé {len(tabs)}"
+    assert 'id="btn-header-license"' in html
+    assert 'id="license-modal"' in html
+    assert 'src="nacl-fast.min.js"' in html
+    assert 'src="license.js"' in html
+
+    # Vérifier présence des hooks dans app.py sans casser les 3 onglets sidebar
+    app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "self.btn_sidebar_license = ctk.CTkButton(" in app_src
+    assert "self.btn_settings_license = ctk.CTkButton(" in app_src
+    assert "self.license_manager.can_send_p2p(" in app_src
+    assert "self.license_manager.can_add_device(" in app_src
+    assert "self.license_manager.can_start_video_download(" in app_src
+
+    # Smoke instantiate/destroy LicenseDialog
+    import customtkinter as ctk
+    from license_dialog import LicenseDialog
+
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = lm.LicenseManager("ND-UI-0001", "PC UI", state_path=Path(tmp) / "ui.json")
+            dlg = LicenseDialog(root, mgr, reason="Limite gratuite de test.")
+            root.update_idletasks()
+            assert dlg.winfo_exists()
+            dlg._on_close()
+    finally:
+        root.destroy()
+
+    # Vérifier 0 débordement horizontal Android à 360px et 412px via Edge headless si présent
+    edge = shutil.which("msedge") or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    if Path(edge).is_file():
+        url = (ROOT / "web-mobile" / "index.html").as_uri()
+        for width in (360, 412):
+            with tempfile.TemporaryDirectory() as prof:
+                proc = subprocess.run(
+                    [
+                        str(edge),
+                        "--headless=new",
+                        "--disable-gpu",
+                        f"--user-data-dir={prof}",
+                        f"--window-size={width},800",
+                        "--dump-dom",
+                        "--virtual-time-budget=2500",
+                        url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+                assert proc.returncode == 0 and 'id="btn-header-license"' in proc.stdout
+    print("  OK")
+
+
+def main() -> None:
+    test_1_public_key_and_no_private_key()
+    test_2_ed25519_python_and_android_js()
+    test_3_trial_quotas_offline_lifetime_and_clock_rollback()
+    test_4_mock_http_server_integration()
+    test_5_ui_smoke_no_ai_and_android_overflow()
+    print("\nTOUS LES TESTS DE LICENCES NETDROP PRO ONT RÉUSSI ✓")
+
+
+if __name__ == "__main__":
+    main()

@@ -2754,6 +2754,7 @@ class DownloadManager:
         rate_limit_bps: int = 0,
         download_id: Optional[str] = None,
         http_headers: Optional[dict[str, Any]] = None,
+        max_workers_override: Optional[int] = None,
     ) -> str:
         did = download_id or f"dl-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
@@ -2787,6 +2788,7 @@ class DownloadManager:
                 "description": description,
                 "rate_limit_bps": limiter.get_rate(),
                 "http_headers": clean_headers,
+                "max_workers_override": int(max_workers_override) if max_workers_override else None,
             }
 
         self._emit({
@@ -2822,6 +2824,7 @@ class DownloadManager:
                 pause_ev,
                 limiter,
                 clean_headers,
+                int(max_workers_override) if max_workers_override else None,
             ),
             name=f"NetDropDL-{did}",
             daemon=True,
@@ -2858,6 +2861,7 @@ class DownloadManager:
             rate_limit_bps=int(spec.get("rate_limit_bps") or 0),
             download_id=download_id,
             http_headers=spec.get("http_headers"),
+            max_workers_override=spec.get("max_workers_override"),
         )
         return True
 
@@ -2885,6 +2889,10 @@ class DownloadManager:
         with self._lock:
             return any(t.is_alive() for t in self._threads.values())
 
+    def get_active_download_count(self) -> int:
+        with self._lock:
+            return sum(1 for t in self._threads.values() if t.is_alive())
+
     def shutdown(self) -> None:
         self._shutdown_event.set()
         with self._lock:
@@ -2905,6 +2913,7 @@ class DownloadManager:
         pause_ev: threading.Event,
         limiter: _SharedRateLimiter,
         http_headers: Optional[dict[str, str]] = None,
+        max_workers_override: Optional[int] = None,
     ) -> None:
         dest_path = Path(dest_dir).expanduser()
         run_started_at = time.monotonic()
@@ -2931,6 +2940,7 @@ class DownloadManager:
                         cancel_ev=cancel_ev,
                         pause_ev=pause_ev,
                         limiter=limiter,
+                        max_workers_override=max_workers_override,
                     )
                 except (_DownloadCancelled, _DownloadPaused):
                     raise
@@ -2949,6 +2959,7 @@ class DownloadManager:
                             pause_ev=pause_ev,
                             limiter=limiter,
                             http_headers=clean_headers,
+                            max_workers_override=max_workers_override,
                         )
                     else:
                         raise
@@ -2963,6 +2974,7 @@ class DownloadManager:
                     cancel_ev=cancel_ev,
                     pause_ev=pause_ev,
                     limiter=limiter,
+                    max_workers_override=max_workers_override,
                 )
             else:
                 try:
@@ -2979,6 +2991,7 @@ class DownloadManager:
                         pause_ev=pause_ev,
                         limiter=limiter,
                         http_headers=clean_headers,
+                        max_workers_override=max_workers_override,
                     )
                 except (_DownloadCancelled, _DownloadPaused):
                     raise
@@ -2997,6 +3010,7 @@ class DownloadManager:
                             cancel_ev=cancel_ev,
                             pause_ev=pause_ev,
                             limiter=limiter,
+                            max_workers_override=max_workers_override,
                         )
                     else:
                         raise RuntimeError(format_ytdlp_error(str(exc), cookies_mode=cookies_mode))
@@ -3174,6 +3188,7 @@ class DownloadManager:
         cancel_ev: threading.Event,
         pause_ev: threading.Event,
         limiter: _SharedRateLimiter,
+        max_workers_override: Optional[int] = None,
     ) -> Path:
         """Télécharge un flux HLS (.m3u8) en 6–8 connexions parallèles avec estimation réelle et remux MP4."""
         reencode_h = int(quality.get("reencode_height") or 0) or None
@@ -3204,6 +3219,8 @@ class DownloadManager:
         else:
             target_workers = HLS_DEFAULT_CONNECTIONS
         num_workers = max(1, min(target_workers, HLS_MAX_CONNECTIONS, total_segments))
+        if max_workers_override is not None and max_workers_override >= 1:
+            num_workers = min(num_workers, int(max_workers_override))
 
         # Partition contiguë façon IDM (N. 1 .. N. 6/8)
         slices: list[list[dict[str, Any]]] = []
@@ -4263,6 +4280,7 @@ class DownloadManager:
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
         http_headers: Optional[dict[str, Any]] = None,
+        max_workers_override: Optional[int] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
@@ -4592,7 +4610,11 @@ class DownloadManager:
                 "no_warnings": True,
                 "nocolor": True,
                 "continuedl": not clear_cache,
-                "concurrent_fragment_downloads": 1 if is_youtube_url(url) else HLS_DEFAULT_CONNECTIONS,
+                "concurrent_fragment_downloads": (
+                    int(max_workers_override)
+                    if (max_workers_override is not None and max_workers_override >= 1)
+                    else (1 if is_youtube_url(url) else HLS_DEFAULT_CONNECTIONS)
+                ),
                 "http_chunk_size": YTDLP_HTTP_CHUNK_SIZE,
                 "buffersize": DISK_WRITE_BUFFER_SIZE,
                 "source_address": route.get("source_address", "0.0.0.0"),
@@ -5146,6 +5168,7 @@ class DownloadManager:
         custom_filename: str = "",
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
+        max_workers_override: Optional[int] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
@@ -5163,7 +5186,7 @@ class DownloadManager:
         resume_dir = dest_dir / f".netdrop_dl_{key_hash}"
         final_path = make_unique_path(dest_dir, filename)
 
-        if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES:
+        if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES or (max_workers_override is not None and int(max_workers_override) <= 1):
             return self._download_single_stream(
                 download_id=download_id,
                 url=eff_url,

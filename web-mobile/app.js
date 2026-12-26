@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.6.3";
+  var APP_VERSION = "2.7.0";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -908,6 +908,13 @@
       return;
     }
     var filesToSend = selectedFiles.slice();
+    if (licenseManager) {
+      var p2pCheck = licenseManager.canSendP2p(filesToSend.map(function (f) { return f.size || 0; }));
+      if (!p2pCheck.allowed) {
+        openLicenseModal(p2pCheck.reason);
+        return;
+      }
+    }
     var names = {};
     getSendPeerList().forEach(function (item) { names[item.id] = item.name; });
 
@@ -963,6 +970,11 @@
       } catch (err) {
         showToast(String((err && err.message) || err));
       }
+    }
+
+    if (licenseManager) {
+      licenseManager.recordP2pSend();
+      refreshLicenseUi();
     }
 
     var modeMsg = lanTargets.length && webrtcTargets.length
@@ -1268,6 +1280,13 @@
     if (existing) {
       existing.name = pName;
     } else {
+      if (licenseManager) {
+        var devCheck = licenseManager.canAddDevice(config.peers.length);
+        if (!devCheck.allowed) {
+          openLicenseModal(devCheck.reason);
+          return;
+        }
+      }
       config.peers.push({ id: pid, name: pName });
     }
     saveConfig(config);
@@ -1475,6 +1494,13 @@
         var pid = String(dev.id).toUpperCase();
         var exists = config.peers.find(function (p) { return String(p.id).toUpperCase() === pid; });
         if (!exists) {
+          if (licenseManager) {
+            var ndCheck = licenseManager.canAddDevice(config.peers.length);
+            if (!ndCheck.allowed) {
+              openLicenseModal(ndCheck.reason);
+              return;
+            }
+          }
           config.peers.push({ id: pid, name: dev.name || pid, device_type: dev.type || "pc" });
         }
         if (dev.ip && dev.http_port > 0) {
@@ -2085,6 +2111,24 @@
     var quality = hdrs.qualityOverride || (selectDlQuality ? selectDlQuality.value : "best");
     var dlMode = selectDlMode ? selectDlMode.value : "phone";
     var sendBack = chkDlSendBack ? chkDlSendBack.checked : true;
+    if (licenseManager) {
+      var activeDlCount = 0;
+      mobileDownloads.forEach(function (it) { if (it && it.status === "downloading") activeDlCount += 1; });
+      var reqHeight = null;
+      var hm = String(quality || "").match(/(\d{3,4})p/i);
+      if (hm) reqHeight = Number(hm[1]);
+      var vidCheck = licenseManager.canStartVideoDownload(reqHeight, activeDlCount, false);
+      if (!vidCheck.allowed) {
+        openLicenseModal(vidCheck.reason);
+        return;
+      }
+      var lSt = licenseManager.getStatus();
+      if (!lSt.is_pro && String(quality || "").toLowerCase() === "best") {
+        quality = String(lSt.free_limits.video_max_height || 720) + "p";
+      }
+      licenseManager.recordVideoDownload();
+      refreshLicenseUi();
+    }
     var dlId = "mdl-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
 
     var nativePlugin =
@@ -2539,6 +2583,248 @@
     });
   });
 
+  // Licences & Abonnements NetDrop Pro
+  var licenseManager = null;
+  var selectedLicensePlan = "plus_monthly";
+  var btnHeaderLicense = document.getElementById("btn-header-license");
+  var btnOpenLicense = document.getElementById("btn-open-license");
+  var settingsLicenseStatus = document.getElementById("settings-license-status");
+  var licenseModal = document.getElementById("license-modal");
+  var btnCloseLicense = document.getElementById("btn-close-license");
+  var licenseReasonBanner = document.getElementById("license-reason-banner");
+  var licenseTierBadge = document.getElementById("license-tier-badge");
+  var licenseOfflineBadge = document.getElementById("license-offline-badge");
+  var licenseStatusDetail = document.getElementById("license-status-detail");
+  var licenseGauges = document.getElementById("license-gauges");
+  var licenseGaugeP2pLbl = document.getElementById("license-gauge-p2p-lbl");
+  var licenseGaugeP2pBar = document.getElementById("license-gauge-p2p-bar");
+  var licenseGaugeVidLbl = document.getElementById("license-gauge-vid-lbl");
+  var licenseGaugeVidBar = document.getElementById("license-gauge-vid-bar");
+  var btnLicenseRefresh = document.getElementById("btn-license-refresh");
+  var btnLicenseDeactivate = document.getElementById("btn-license-deactivate");
+  var inputLicenseKey = document.getElementById("input-license-key");
+  var btnLicenseActivate = document.getElementById("btn-license-activate");
+  var licenseFeedback = document.getElementById("license-feedback");
+  var licenseOffersGrid = document.getElementById("license-offers-grid");
+  var btnLicenseWhatsapp = document.getElementById("btn-license-whatsapp");
+  var btnLicenseSingpay = document.getElementById("btn-license-singpay");
+  var btnLicenseLemon = document.getElementById("btn-license-lemon");
+
+  function refreshLicenseUi() {
+    if (!licenseManager) return;
+    var st = licenseManager.getStatus();
+    if (btnHeaderLicense) {
+      btnHeaderLicense.textContent = st.badge_text || "Pro";
+      btnHeaderLicense.className = "license-pill " + (
+        st.tier === "pro" ? (st.offline_grace ? "is-offline" : "is-pro") : (st.tier === "free" ? "is-free" : "")
+      );
+    }
+    if (settingsLicenseStatus) {
+      if (st.tier === "pro") {
+        var expShort = st.is_lifetime ? "À vie" : String(st.expires_at || "").slice(0, 10);
+        settingsLicenseStatus.textContent = "Pro " + st.plan_label + (st.offline_grace ? " (hors ligne)" : "") + " • " + expShort + " • " + st.devices_used + "/" + st.max_devices + " app.";
+      } else if (st.tier === "trial") {
+        settingsLicenseStatus.textContent = "Essai Pro : " + st.trial_days_left + " j restant" + (st.trial_days_left > 1 ? "s" : "");
+      } else {
+        settingsLicenseStatus.textContent = "Gratuit • P2P " + st.daily_p2p_used + "/" + st.free_limits.p2p_transfers_per_day + " • Vidéo " + st.daily_video_used + "/" + st.free_limits.video_downloads_per_day;
+      }
+    }
+    if (!licenseModal || licenseModal.classList.contains("hidden")) return;
+
+    if (licenseTierBadge) {
+      licenseTierBadge.className = "license-badge " + (st.tier === "pro" ? "is-pro" : (st.tier === "free" ? "is-free" : ""));
+      if (st.tier === "pro") licenseTierBadge.textContent = "NetDrop Pro — " + st.plan_label;
+      else if (st.tier === "trial") licenseTierBadge.textContent = "Essai Pro : " + st.trial_days_left + " j restant" + (st.trial_days_left > 1 ? "s" : "");
+      else licenseTierBadge.textContent = "Version gratuite";
+    }
+    if (licenseOfflineBadge) {
+      licenseOfflineBadge.classList.toggle("hidden", !(st.tier === "pro" && st.offline_grace));
+      if (st.offline_grace) licenseOfflineBadge.textContent = "Mode hors ligne (" + Math.floor(st.offline_grace_hours_left || 0) + " h)";
+    }
+    if (btnLicenseDeactivate) {
+      btnLicenseDeactivate.classList.toggle("hidden", st.tier !== "pro");
+    }
+    if (licenseStatusDetail) {
+      if (st.tier === "pro") {
+        var expTxt = st.is_lifetime ? "À vie (illimité)" : String(st.expires_at || "").slice(0, 10);
+        licenseStatusDetail.textContent = "Expiration : " + expTxt + " • Appareils : " + st.devices_used + "/" + st.max_devices + " • Clé : " + (st.masked_key || "—");
+      } else if (st.tier === "trial") {
+        licenseStatusDetail.textContent = "Toutes les fonctions Pro sont débloquées pendant 7 jours (jusqu'à " + st.max_devices + " appareils).";
+      } else {
+        licenseStatusDetail.textContent = "Limites : max " + st.free_limits.p2p_max_file_mb + " Mo/fichier P2P, " + st.free_limits.video_max_height + "p et " + st.free_limits.video_max_concurrent + " téléchargement simultané.";
+      }
+    }
+    if (licenseGauges) {
+      licenseGauges.classList.toggle("hidden", st.tier !== "free");
+      if (st.tier === "free") {
+        var pMax = Math.max(1, st.free_limits.p2p_transfers_per_day);
+        var vMax = Math.max(1, st.free_limits.video_downloads_per_day);
+        if (licenseGaugeP2pLbl) licenseGaugeP2pLbl.textContent = "Transferts P2P : " + st.daily_p2p_used + "/" + pMax + " aujourd'hui";
+        if (licenseGaugeP2pBar) licenseGaugeP2pBar.style.width = Math.min(100, Math.round((st.daily_p2p_used / pMax) * 100)) + "%";
+        if (licenseGaugeVidLbl) licenseGaugeVidLbl.textContent = "Téléchargements vidéo : " + st.daily_video_used + "/" + vMax + " aujourd'hui";
+        if (licenseGaugeVidBar) licenseGaugeVidBar.style.width = Math.min(100, Math.round((st.daily_video_used / vMax) * 100)) + "%";
+      }
+    }
+    renderLicenseOffers(st);
+  }
+
+  function renderLicenseOffers(st) {
+    if (!licenseOffersGrid || !window.NetDropLicense) return;
+    var offers = Array.isArray(st.offers) && st.offers.length ? st.offers : window.NetDropLicense.DEFAULT_OFFERS;
+    if (!offers.some(function (o) { return o.plan === selectedLicensePlan; })) {
+      selectedLicensePlan = offers[0].plan;
+    }
+    licenseOffersGrid.innerHTML = "";
+    var selectedOffer = null;
+    offers.forEach(function (offer) {
+      var isSel = offer.plan === selectedLicensePlan;
+      if (isSel) selectedOffer = offer;
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "license-offer-card" + (offer.highlighted ? " highlighted" : "") + (isSel ? " selected" : "");
+      var priceStr = window.NetDropLicense.formatPriceFcfa(offer.price, offer.currency);
+      var durStr = offer.duration_days === null ? "Paiement unique (à vie)" : (offer.duration_days === 30 ? "30 jours" : (offer.duration_days === 365 ? "1 an (365 jours)" : offer.duration_days + " jours"));
+      btn.innerHTML =
+        '<div class="license-offer-head">' +
+          '<span class="license-offer-name">' + escapeHtml(offer.label) + "</span>" +
+          (offer.badge ? '<span class="license-offer-tag">' + escapeHtml(offer.badge) + "</span>" : "") +
+        "</div>" +
+        '<div class="license-offer-price">' + escapeHtml(priceStr) + "</div>" +
+        '<div class="license-offer-meta">' + escapeHtml(durStr) + " • Jusqu'à " + Number(offer.max_devices || 2) + " appareils</div>";
+      btn.addEventListener("click", function () {
+        selectedLicensePlan = offer.plan;
+        renderLicenseOffers(licenseManager.getStatus());
+      });
+      licenseOffersGrid.appendChild(btn);
+    });
+    if (btnLicenseWhatsapp && selectedOffer) {
+      btnLicenseWhatsapp.textContent = "Commander " + selectedOffer.label + " (" + window.NetDropLicense.formatPriceFcfa(selectedOffer.price, selectedOffer.currency) + ") — Airtel / Moov";
+    }
+    var pm = st.payment_methods || {};
+    if (btnLicenseSingpay) btnLicenseSingpay.classList.toggle("hidden", !pm.singpay);
+    if (btnLicenseLemon) btnLicenseLemon.classList.toggle("hidden", !pm.lemonsqueezy);
+  }
+
+  function openLicenseModal(reason) {
+    if (!licenseModal) return;
+    if (licenseReasonBanner) {
+      if (reason) {
+        licenseReasonBanner.textContent = reason;
+        licenseReasonBanner.classList.remove("hidden");
+      } else {
+        licenseReasonBanner.classList.add("hidden");
+      }
+    }
+    if (settingsModal) settingsModal.classList.add("hidden");
+    licenseModal.classList.remove("hidden");
+    refreshLicenseUi();
+  }
+
+  function closeLicenseModal() {
+    if (licenseModal) licenseModal.classList.add("hidden");
+  }
+
+  function openWhatsappOrder() {
+    if (!licenseManager || !window.NetDropLicense) return;
+    var st = licenseManager.getStatus();
+    var offers = st.offers || window.NetDropLicense.DEFAULT_OFFERS;
+    var sel = offers.find(function (o) { return o.plan === selectedLicensePlan; }) || offers[0];
+    var url = licenseManager.buildWhatsappPurchaseUrl(sel);
+    if (!url) {
+      showToast("Contact de commande non chargé. Cliquez sur Actualiser.");
+      return;
+    }
+    window.open(url, "_blank");
+  }
+
+  if (btnHeaderLicense) btnHeaderLicense.addEventListener("click", function () { openLicenseModal(""); });
+  if (btnOpenLicense) btnOpenLicense.addEventListener("click", function () { openLicenseModal(""); });
+  if (btnCloseLicense) btnCloseLicense.addEventListener("click", closeLicenseModal);
+  if (licenseModal) {
+    licenseModal.addEventListener("click", function (ev) {
+      if (ev.target === licenseModal) closeLicenseModal();
+    });
+  }
+  if (inputLicenseKey && window.NetDropLicense) {
+    inputLicenseKey.addEventListener("input", function () {
+      var cur = inputLicenseKey.value;
+      var fmt = window.NetDropLicense.formatLicenseKeyInput(cur);
+      if (fmt !== cur) inputLicenseKey.value = fmt;
+    });
+  }
+  if (btnLicenseActivate) {
+    btnLicenseActivate.addEventListener("click", function () {
+      if (!licenseManager || !inputLicenseKey) return;
+      var raw = inputLicenseKey.value.trim();
+      if (!raw) {
+        if (licenseFeedback) { licenseFeedback.textContent = "Saisissez votre clé d'activation."; licenseFeedback.style.color = "var(--orange)"; }
+        return;
+      }
+      btnLicenseActivate.disabled = true;
+      if (licenseFeedback) { licenseFeedback.textContent = "Vérification en cours…"; licenseFeedback.style.color = "var(--cyan)"; }
+      var wakeT = setTimeout(function () {
+        if (btnLicenseActivate.disabled && licenseFeedback) {
+          licenseFeedback.textContent = "Serveur en cours de réveil… patientez quelques secondes.";
+          licenseFeedback.style.color = "var(--orange)";
+        }
+      }, 4000);
+      licenseManager.activate(raw, config.deviceName).then(function (res) {
+        clearTimeout(wakeT);
+        btnLicenseActivate.disabled = false;
+        if (res.ok) {
+          inputLicenseKey.value = "";
+          if (licenseReasonBanner) licenseReasonBanner.classList.add("hidden");
+          if (licenseFeedback) { licenseFeedback.textContent = res.message; licenseFeedback.style.color = "var(--green)"; }
+          refreshLicenseUi();
+        } else if (licenseFeedback) {
+          licenseFeedback.textContent = res.message;
+          licenseFeedback.style.color = "var(--red)";
+        }
+      });
+    });
+  }
+  if (btnLicenseRefresh) {
+    btnLicenseRefresh.addEventListener("click", function () {
+      if (!licenseManager) return;
+      btnLicenseRefresh.disabled = true;
+      if (licenseFeedback) { licenseFeedback.textContent = "Actualisation du statut…"; licenseFeedback.style.color = "var(--cyan)"; }
+      Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(function (arr) {
+        btnLicenseRefresh.disabled = false;
+        refreshLicenseUi();
+        var cfgR = arr[0], chkR = arr[1];
+        if (licenseFeedback) {
+          if (chkR.offline || !cfgR.ok) {
+            licenseFeedback.textContent = chkR.message || cfgR.message || "Mode hors ligne.";
+            licenseFeedback.style.color = "var(--orange)";
+          } else if (!chkR.ok) {
+            licenseFeedback.textContent = chkR.message;
+            licenseFeedback.style.color = "var(--red)";
+          } else {
+            licenseFeedback.textContent = "Statut et offres à jour ✓";
+            licenseFeedback.style.color = "var(--green)";
+          }
+        }
+      });
+    });
+  }
+  if (btnLicenseDeactivate) {
+    btnLicenseDeactivate.addEventListener("click", function () {
+      if (!licenseManager) return;
+      btnLicenseDeactivate.disabled = true;
+      licenseManager.deactivate().then(function (res) {
+        btnLicenseDeactivate.disabled = false;
+        if (licenseFeedback) {
+          licenseFeedback.textContent = res.message;
+          licenseFeedback.style.color = res.ok ? "var(--green)" : "var(--red)";
+        }
+        refreshLicenseUi();
+      });
+    });
+  }
+  if (btnLicenseWhatsapp) btnLicenseWhatsapp.addEventListener("click", openWhatsappOrder);
+  if (btnLicenseSingpay) btnLicenseSingpay.addEventListener("click", openWhatsappOrder);
+  if (btnLicenseLemon) btnLicenseLemon.addEventListener("click", openWhatsappOrder);
+
   // Démarrage après chargement asynchrone de l'identité persistante
   loadConfigAsync().then(function (loaded) {
     config = loaded;
@@ -2546,6 +2832,20 @@
     inputDeviceName.value = config.deviceName;
     client.deviceId = config.deviceId;
     client.deviceName = config.deviceName;
+    if (window.NetDropLicense) {
+      licenseManager = window.NetDropLicense.createManager({
+        deviceId: config.deviceId,
+        deviceName: config.deviceName,
+        platform: "android"
+      });
+      refreshLicenseUi();
+      setTimeout(function () {
+        Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(refreshLicenseUi).catch(function () {});
+      }, 1500);
+      setInterval(function () {
+        Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(refreshLicenseUi).catch(function () {});
+      }, window.NetDropLicense.AUTO_CHECK_INTERVAL_MS);
+    }
     syncPeersToEngine();
     renderPeers();
     renderDownloadPcMenu();

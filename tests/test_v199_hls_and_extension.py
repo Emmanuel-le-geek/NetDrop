@@ -42,7 +42,7 @@ import video_downloader as vd
 def test_extension_webrequest_and_dedup() -> None:
     ext_dir = ROOT / "browser-extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "2.6.3"
+    assert manifest["version"] == "2.7.0"
     assert "webRequest" in manifest["permissions"]
 
     for fname in ("background.js", "content.js", "popup.js"):
@@ -278,7 +278,7 @@ listeners.completed({
 
 def test_bridge_forwards_headers() -> None:
     events: list[dict] = []
-    bridge = vd.BrowserBridgeServer(app_version="2.6.3", on_enqueue=events.append, host="127.0.0.1", port=0)
+    bridge = vd.BrowserBridgeServer(app_version="2.7.0", on_enqueue=events.append, host="127.0.0.1", port=0)
     assert bridge.start() is True
     try:
         m3u8_url = "https://prx-de-w-3.vmpto.online/hls2/test/index-v1-a1.m3u8?t=xyz"

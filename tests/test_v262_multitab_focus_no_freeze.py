@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.6.3 — Multi-onglets sans gel & déblocage barre d'adresse :
+"""Tests obligatoires NetDrop v2.7.0 — Multi-onglets sans gel & déblocage barre d'adresse :
 1. Audit statique :
    - Singleton global CoreWebView2Environment (shared_wv2_env / env_task) + file d'attente FIFO (init_queue)
    - Aucun EnsureCoreWebView2Async(None) ni Navigate("") dans les patchs load_html/load_url
@@ -127,13 +127,13 @@ def _click_widget(widget, root: ctk.CTk, rx: int = 60, ry: int = 14) -> None:
 
 
 def test_1_static_architecture_checks() -> None:
-    print("[Test 1] Audit statique v2.6.3 (singleton env, FIFO queue, uBOL 1x, browser.log, focus)...")
+    print("[Test 1] Audit statique v2.7.0 (singleton env, FIFO queue, uBOL 1x, browser.log, focus)...")
     bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
     ab_src = (ROOT / "browser_adblock.py").read_text(encoding="utf-8")
     ub_src = (ROOT / "ubol_manager.py").read_text(encoding="utf-8")
     app_src = (ROOT / "app.py").read_text(encoding="utf-8")
 
-    assert app.APP_VERSION == "2.6.3", app.APP_VERSION
+    assert app.APP_VERSION == "2.7.0", app.APP_VERSION
     assert '"shared_wv2_env": None' in bv_src and '"env_task": None' in bv_src
     assert '"init_queue": []' in bv_src and "def _drain_init_queue()" in bv_src
     assert "def _patched_load_html(" in bv_src and "def _patched_load_url(" in bv_src
@@ -170,7 +170,7 @@ def test_2_e2e_multitab_no_freeze_focus_and_close() -> None:
 
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
-    root.title("NetDrop v2.6.3 Multi-Tab Focus Test")
+    root.title("NetDrop v2.7.0 Multi-Tab Focus Test")
     root.geometry("1120x780+50+35")
     root.attributes("-topmost", True)
 
@@ -349,7 +349,7 @@ def test_2_e2e_multitab_no_freeze_focus_and_close() -> None:
 def main() -> None:
     test_1_static_architecture_checks()
     test_2_e2e_multitab_no_freeze_focus_and_close()
-    print("\nALL V2.6.3 MULTITAB, FOCUS & NO-FREEZE TESTS PASSED!")
+    print("\nALL V2.7.0 MULTITAB, FOCUS & NO-FREEZE TESTS PASSED!")
 
 
 if __name__ == "__main__":

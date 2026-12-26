@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NetDrop — Téléchargeur Vidéo",
-  "version": "2.6.3",
+  "version": "2.7.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt1ysHO4nYWFGvUvWhmd7VPsebiDHmcSfaKuJv+DUFyYZtooEMo+40wNLPVvKeMICPnRJi1nekG8KXkc7q9SGnzWQf+JP8GhzUeNPQkkVd6arIDsft1NdWedv8I/DX2I+AAstd+hhRUA98jm+mgIs7qErjMXiqZxWDbcZfgU+1XNyiHUA2m/7GxOfRlGYXP/0pIE0bqG1z/GzcTiOtqcX4ITjAYx0IQBbLRGId1RjbWqIYVYbnexuNlOAKo20oCohZanib3CZkw+X1W8TvHcszz0OsIk6KajbPXbOUDd5SlP47WkWLcFvgUbfLZAjArxtsb5dirUBf5efyTjnEnwtMwIDAQAB",
   "description": "Ajoute un bouton flottant « Télécharger avec NetDrop » sur les lecteurs vidéo et envoie les liens directement à NetDrop PC.",
   "icons": {

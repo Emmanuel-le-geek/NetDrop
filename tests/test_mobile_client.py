@@ -205,7 +205,7 @@ function waitEvent(events, pred, timeoutMs = 5000) {{
 
 def test_version_sync() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'APP_VERSION = "2.6.3"' in app_js
+    assert 'APP_VERSION = "2.7.0"' in app_js
     assert 'APK_ASSET_NAME = "NetDrop.apk"' in app_js
     assert "copyText(" in app_js and "execCommand" in app_js
     assert "saveToDownloads" in app_js
@@ -215,7 +215,7 @@ def test_version_sync() -> None:
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "input-signaling-url" not in index_html
     assert "onrender.com" not in index_html
-    assert "v2.6.3" in index_html
+    assert "v2.7.0" in index_html
     p2p_js = (WEB_DIR / "p2p_client.js").read_text(encoding="utf-8")
     assert "wakeLock" in p2p_js and "setKeepScreenOn" in p2p_js and "sctpCauseCode" in p2p_js
     assert "WebSocket connecté à" not in p2p_js and "Erreur WebSocket vers" not in p2p_js

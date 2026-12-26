@@ -88,6 +88,7 @@ ICON_GRADIENTS: dict[str, tuple[str, str]] = {
     "zap": ("#FBBF24", "#38BDF8"),
     "update": ("#60A5FA", "#2563EB"),
     "check": ("#34D399", "#10B981"),
+    "crown": ("#FDE047", "#F59E0B"),
 }
 
 FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else ("SF Pro Display" if sys.platform == "darwin" else "Helvetica")
@@ -332,6 +333,9 @@ def _draw_vector_icon(name: str, px: int, color: str) -> Image.Image:
         line([(12, 3.8), (12, 14.5)])
         line([(8, 10.5), (12, 14.5), (16, 10.5)])
         circle(12, 12, 9.2)
+    elif name == "crown":
+        line([(3.5, 17.5), (5.0, 8.0), (9.5, 12.0), (12.0, 6.0), (14.5, 12.0), (19.0, 8.0), (20.5, 17.5)], closed=True)
+        line([(4.2, 19.8), (19.8, 19.8)], lw=max(1, int(round(1.6 * s))))
     else:
         circle(12, 12, 7.5)
 

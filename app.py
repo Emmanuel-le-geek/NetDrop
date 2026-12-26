@@ -60,6 +60,11 @@ from download_dialogs import (
     DownloadInfoDialog,
     DownloadProgressDialog,
 )
+from license_dialog import LicenseDialog
+from license_manager import (
+    AUTO_CHECK_INTERVAL_SECONDS,
+    LicenseManager,
+)
 from browser_view import EmbeddedBrowserFrame
 from video_downloader import (
     BrowserBridgeServer,
@@ -122,7 +127,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.6.3"
+APP_VERSION = "2.7.0"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1537,6 +1542,11 @@ class NetDropApp(_BaseWindow):
         self._latest_release: Optional[dict[str, Any]] = None
         self._downloaded_update_path: Optional[Path] = None
         self._update_dialog: Optional[UpdateDialog] = None
+        self._license_dialog: Optional[LicenseDialog] = None
+        self.license_manager = LicenseManager(
+            device_id=self.config_data["device_id"],
+            device_name=str(self.config_data.get("device_name") or ""),
+        )
         self._checking_vpn = False
         self._configuring_firewall = False
         self._active_vpns: list[dict[str, str]] = []
@@ -1569,6 +1579,7 @@ class NetDropApp(_BaseWindow):
 
         self._build_ui()
         self._refresh_peer_lists()
+        self._refresh_license_ui()
 
         # Démarrage du moteur P2P WebRTC
         peer_ids = [p["id"] for p in self.config_data.get("peers", []) if isinstance(p, dict) and p.get("id")]
@@ -1611,6 +1622,7 @@ class NetDropApp(_BaseWindow):
         self.after(50, self._poll_engine_events)
         self.after(1200, self._check_vpn_async)
         self.after(2000, lambda: self._check_for_updates(manual=False))
+        self.after(1500, self._schedule_license_sync_startup)
 
         if self._start_hidden:
             self.after(50, self._hide_to_tray)
@@ -1716,6 +1728,23 @@ class NetDropApp(_BaseWindow):
 
         settings_slot = ctk.CTkFrame(sidebar_footer, fg_color="transparent")
         settings_slot.pack(fill="x")
+
+        self.btn_sidebar_license = ctk.CTkButton(
+            sidebar_footer,
+            text="Essai Pro",
+            image=get_icon("crown", 14, ORANGE),
+            compound="left",
+            height=34,
+            corner_radius=9,
+            fg_color=ACCENT_SUBTLE,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self._open_license_dialog(),
+        )
+        self.btn_sidebar_license.pack(fill="x", padx=14, pady=(4, 4))
 
         self.btn_header_update = ctk.CTkButton(
             sidebar_footer,
@@ -2454,15 +2483,60 @@ class NetDropApp(_BaseWindow):
         self.settings_scroll.grid(row=0, column=0, sticky="nsew", padx=20, pady=16)
         self.settings_scroll.grid_columnconfigure(0, weight=1)
 
-        # Carte Mises à jour & Version (en haut de l'onglet Paramètres)
-        update_card = ctk.CTkFrame(
-            self.settings_scroll,
+        # Carte Licence NetDrop Pro & Mises à jour (en haut de l'onglet Paramètres)
+        top_settings_box = ctk.CTkFrame(self.settings_scroll, fg_color="transparent")
+        top_settings_box.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 8))
+        top_settings_box.grid_columnconfigure(0, weight=1)
+
+        license_card = ctk.CTkFrame(
+            top_settings_box,
             fg_color=CARD_BG,
             corner_radius=12,
             border_width=1,
             border_color=BORDER,
         )
-        update_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(6, 8))
+        license_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        license_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            license_card,
+            text="Licence NetDrop Pro",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
+
+        self.lbl_settings_license_status = ctk.CTkLabel(
+            license_card,
+            text="Chargement du statut...",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_settings_license_status.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
+
+        self.btn_settings_license = ctk.CTkButton(
+            license_card,
+            text="Gérer l'abonnement / Activer une clé",
+            width=238,
+            height=36,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._open_license_dialog(),
+        )
+        self.btn_settings_license.grid(row=0, column=1, rowspan=2, padx=18, pady=12, sticky="e")
+
+        # Carte Mises à jour & Version (en haut de l'onglet Paramètres)
+        update_card = ctk.CTkFrame(
+            top_settings_box,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        update_card.grid(row=1, column=0, sticky="ew", pady=0)
         update_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -3516,9 +3590,22 @@ class NetDropApp(_BaseWindow):
             }
 
         def _on_start_payload(payload: dict[str, Any]) -> None:
+            q_obj = dict(payload["quality"] or {})
+            req_h = self._extract_requested_height(q_obj)
+            allowed, reason = self.license_manager.can_start_video_download(
+                requested_height=req_h,
+                active_downloads_count=self.downloader.get_active_download_count(),
+                is_queue_or_batch=False,
+            )
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
+            constraints = self.license_manager.get_video_download_constraints()
+            if constraints.get("max_height") and not q_obj.get("is_audio") and str(q_obj.get("id") or "best") == "best":
+                q_obj["max_height"] = int(constraints["max_height"])
             did = self.downloader.start_download(
                 url=payload["url"],
-                quality=payload["quality"],
+                quality=q_obj,
                 dest_dir=payload["dest_dir"],
                 title=payload["title"],
                 mode=payload["mode"],
@@ -3527,10 +3614,21 @@ class NetDropApp(_BaseWindow):
                 category=payload.get("category", "Autres"),
                 description=payload.get("description", ""),
                 http_headers=payload.get("http_headers") or eff_headers,
+                max_workers_override=constraints.get("max_workers"),
             )
+            self.license_manager.record_video_download()
+            self._refresh_license_ui()
             self._open_progress_dialog(did, payload["url"], payload.get("custom_filename") or payload["title"])
 
         def _on_queue_payload(payload: dict[str, Any]) -> None:
+            allowed, reason = self.license_manager.can_start_video_download(
+                requested_height=self._extract_requested_height(payload.get("quality")),
+                active_downloads_count=self.downloader.get_active_download_count(),
+                is_queue_or_batch=True,
+            )
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
             self.downloader.queue_download(
                 url=payload["url"],
                 quality=payload["quality"],
@@ -3726,14 +3824,29 @@ class NetDropApp(_BaseWindow):
 
         # Lancement depuis l'interface principale : progression intégrée dans l'onglet Télécharger
         # (les fenêtres pop-up IDM sont réservées aux requêtes venant de l'extension navigateur).
+        q_obj = dict(quality or {})
+        allowed, reason = self.license_manager.can_start_video_download(
+            requested_height=self._extract_requested_height(q_obj),
+            active_downloads_count=self.downloader.get_active_download_count(),
+            is_queue_or_batch=False,
+        )
+        if not allowed:
+            self._open_license_dialog(reason=reason)
+            return
+        constraints = self.license_manager.get_video_download_constraints()
+        if constraints.get("max_height") and not q_obj.get("is_audio") and str(q_obj.get("id") or "best") == "best":
+            q_obj["max_height"] = int(constraints["max_height"])
         self.downloader.start_download(
             url=url,
-            quality=quality,
+            quality=q_obj,
             dest_dir=dest_dir,
             title=title,
             mode=mode,
             direct_info=direct_info,
+            max_workers_override=constraints.get("max_workers"),
         )
+        self.license_manager.record_video_download()
+        self._refresh_license_ui()
 
     def _dl_cancel(self, download_id: str) -> None:
         self.downloader.cancel_download(download_id)
@@ -4252,6 +4365,10 @@ class NetDropApp(_BaseWindow):
             existing["name"] = name
             existing["device_type"] = dtype
         else:
+            allowed, reason = self.license_manager.can_add_device(len(peers))
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
             peers.append({"id": pid, "name": name, "device_type": dtype})
         self.peer_types[pid] = dtype
         ignored = list(self.config_data.get("ignored_nearby_ids") or [])
@@ -4758,6 +4875,10 @@ class NetDropApp(_BaseWindow):
             if name and name != pid:
                 existing["name"] = name
         else:
+            allowed, reason = self.license_manager.can_add_device(len(peers))
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
             peers.append({"id": pid, "name": name, "device_type": "mobile"})
         self.peer_types[pid] = "mobile"
         save_config(self.config_data)
@@ -4785,6 +4906,10 @@ class NetDropApp(_BaseWindow):
                     seen_t.add(pid)
         if not targets:
             messagebox.showwarning("Aucun téléphone", "Cochez au moins un téléphone destinataire.")
+            return
+        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.phone_selected_paths))
+        if not allowed:
+            self._open_license_dialog(reason=reason)
             return
         peer_names = {p["id"]: p.get("name", p["id"]) for p in self.config_data.get("peers", [])}
         for pid, info in self.lan_peers.items():
@@ -4824,6 +4949,10 @@ class NetDropApp(_BaseWindow):
         peers: list[dict[str, str]] = self.config_data.setdefault("peers", [])
         if any(str(p.get("id", "")).upper() == pid for p in peers):
             messagebox.showinfo("Déjà présent", f"L'appareil {pid} est déjà dans votre liste.")
+            return
+        allowed, reason = self.license_manager.can_add_device(len(peers))
+        if not allowed:
+            self._open_license_dialog(reason=reason)
             return
 
         peers.append({"id": pid, "name": name, "device_type": dtype})
@@ -5327,6 +5456,10 @@ class NetDropApp(_BaseWindow):
         if not targets:
             messagebox.showwarning("Aucun destinataire", "Cochez au moins un PC destinataire.")
             return
+        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.selected_paths))
+        if not allowed:
+            self._open_license_dialog(reason=reason)
+            return
 
         offline = [
             pid for pid in targets
@@ -5795,7 +5928,18 @@ class NetDropApp(_BaseWindow):
             if not url:
                 return
             q_opts = default_quality_options()
-            chosen_q = next((q for q in q_opts if q["id"] == quality_id), q_opts[0])
+            chosen_q = dict(next((q for q in q_opts if q["id"] == quality_id), q_opts[0]))
+            allowed, reason = self.license_manager.can_start_video_download(
+                requested_height=self._extract_requested_height(chosen_q),
+                active_downloads_count=self.downloader.get_active_download_count(),
+                is_queue_or_batch=False,
+            )
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
+            constraints = self.license_manager.get_video_download_constraints()
+            if constraints.get("max_height") and not chosen_q.get("is_audio") and str(chosen_q.get("id") or "best") == "best":
+                chosen_q["max_height"] = int(constraints["max_height"])
             dest_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
             did = self.downloader.start_download(
                 url=url,
@@ -5803,7 +5947,10 @@ class NetDropApp(_BaseWindow):
                 dest_dir=dest_dir,
                 title=f"[{peer_name}] {url}",
                 mode="ytdlp",
+                max_workers_override=constraints.get("max_workers"),
             )
+            self.license_manager.record_video_download()
+            self._refresh_license_ui()
             if send_back and peer_id:
                 self._remote_dl_sendback[did] = {"peer_id": peer_id, "peer_name": peer_name}
             self.tabs.set("Télécharger")
@@ -5907,6 +6054,8 @@ class NetDropApp(_BaseWindow):
                     pending["targets"],
                     peer_names=pending.get("peer_names"),
                 )
+                self.license_manager.record_p2p_send()
+                self._refresh_license_ui()
             except Exception as exc:
                 messagebox.showerror("Erreur d'envoi", str(exc))
 
@@ -6471,6 +6620,132 @@ class NetDropApp(_BaseWindow):
     # ------------------------------------------------------------------
     # Vérificateur & installateur de mise à jour (GitHub Releases)
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Licences & Abonnements NetDrop Pro
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_paths_file_sizes(paths: list[str]) -> list[int]:
+        sizes: list[int] = []
+        for raw in paths:
+            try:
+                p = Path(raw)
+                if p.is_file():
+                    sizes.append(p.stat().st_size)
+                elif p.is_dir():
+                    for child in p.rglob("*"):
+                        if child.is_file():
+                            try:
+                                sizes.append(child.stat().st_size)
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+        return sizes
+
+    @staticmethod
+    def _extract_requested_height(quality: Optional[dict[str, Any]]) -> Optional[int]:
+        if not isinstance(quality, dict) or quality.get("is_audio"):
+            return None
+        for key in ("reencode_height", "max_height", "height"):
+            val = quality.get(key)
+            if val:
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    pass
+        q_id = str(quality.get("id") or "").lower()
+        return {"2160p": 2160, "4k": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(q_id)
+
+    def _schedule_license_sync_startup(self) -> None:
+        if self._quitting:
+            return
+
+        def _worker() -> None:
+            try:
+                self.license_manager.fetch_config()
+                self.license_manager.check()
+            except Exception:
+                pass
+            if not self._quitting:
+                try:
+                    self.after(0, self._refresh_license_ui)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="NetDropLicenseSync", daemon=True).start()
+        try:
+            self.after(int(AUTO_CHECK_INTERVAL_SECONDS * 1000), self._schedule_license_sync_startup)
+        except Exception:
+            pass
+
+    def _refresh_license_ui(self, status: Optional[dict[str, Any]] = None) -> None:
+        st = status if isinstance(status, dict) else self.license_manager.get_status()
+        tier = st.get("tier")
+        badge = str(st.get("badge_text") or "Abonnement")
+        if hasattr(self, "btn_sidebar_license"):
+            if tier == "pro":
+                fg = ORANGE_SUBTLE if st.get("offline_grace") else GREEN_SUBTLE
+                bcol = ORANGE if st.get("offline_grace") else GREEN
+                tcol = "#FDE68A" if st.get("offline_grace") else GREEN
+                ico_col = ORANGE if st.get("offline_grace") else GREEN
+            elif tier == "trial":
+                fg = ACCENT_SUBTLE
+                bcol = BORDER_HOVER
+                tcol = TEXT_PRIMARY
+                ico_col = ORANGE
+            else:
+                fg = CARD_ALT
+                bcol = BORDER_HOVER
+                tcol = TEXT_PRIMARY
+                ico_col = ORANGE
+            self.btn_sidebar_license.configure(
+                text=badge,
+                fg_color=fg,
+                border_color=bcol,
+                text_color=tcol,
+                image=get_icon("crown", 14, ico_col),
+            )
+        if hasattr(self, "lbl_settings_license_status"):
+            if tier == "pro":
+                exp = "À vie" if st.get("is_lifetime") else str(st.get("expires_at") or "")[:10]
+                extra = " (mode hors ligne)" if st.get("offline_grace") else ""
+                txt = (
+                    f"NetDrop Pro — {st.get('plan_label')}{extra}  •  "
+                    f"Expiration : {exp}  •  Appareils : {st.get('devices_used')}/{st.get('max_devices')}"
+                )
+                col = ORANGE if st.get("offline_grace") else GREEN
+            elif tier == "trial":
+                days = int(st.get("trial_days_left") or 1)
+                txt = f"Essai gratuit actif : {days} jour{'s' if days > 1 else ''} restant{'s' if days > 1 else ''} (fonctions Pro débloquées)."
+                col = CYAN
+            else:
+                lim = st.get("free_limits") or {}
+                txt = (
+                    f"Version gratuite  •  P2P : {st.get('daily_p2p_used')}/{lim.get('p2p_transfers_per_day', 5)} aujourd'hui  •  "
+                    f"Vidéo : {st.get('daily_video_used')}/{lim.get('video_downloads_per_day', 3)} aujourd'hui"
+                )
+                col = TEXT_SECONDARY
+            self.lbl_settings_license_status.configure(text=txt, text_color=col)
+
+    def _open_license_dialog(self, reason: str = "") -> None:
+        if self._license_dialog is not None:
+            try:
+                if self._license_dialog.winfo_exists():
+                    self._license_dialog.set_reason(reason)
+                    self._license_dialog.refresh_view()
+                    self._license_dialog.lift()
+                    self._license_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+        self._license_dialog = LicenseDialog(
+            master=self,
+            license_manager=self.license_manager,
+            reason=reason,
+            on_status_changed=self._refresh_license_ui,
+        )
 
     def _on_header_update_clicked(self) -> None:
         if self._latest_release is not None:

@@ -43,7 +43,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          python -c "import tkinter, customtkinter, aiortc, websockets, PIL, yt_dlp, webview; print('Core imports OK')"
+          python -c "import tkinter, customtkinter, aiortc, websockets, PIL, yt_dlp, webview, cryptography; print('Core imports OK')"
 
       - name: Generate macOS .icns icon
         run: |
@@ -94,6 +94,9 @@ jobs:
             --hidden-import ubol_manager \
             --hidden-import filter_lists \
             --hidden-import ui_icons \
+            --hidden-import license_manager \
+            --hidden-import license_dialog \
+            --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 \
             --hidden-import websockets.asyncio.server \
             --hidden-import websockets.asyncio.client \
             "${EXTRA_ARGS[@]}" \

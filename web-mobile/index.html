@@ -33,9 +33,10 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.6.3</span>
+        <span class="brand-version-badge" id="lbl-version">v2.7.0</span>
       </div>
       <div class="header-actions">
+        <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
         <div class="status-pill">
           <span class="dot dot-connecting" id="sig-dot"></span>
           <span id="sig-label">Connexion…</span>
@@ -315,8 +316,17 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.6.3</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.7.0</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
+      </div>
+
+      <div class="subsection-divider"></div>
+      <div class="card-header-row" style="margin-bottom:6px;">
+        <div style="min-width:0;flex:1;">
+          <div class="field-label" style="margin:0;">Abonnement / Licence</div>
+          <div class="hint-text" id="settings-license-status" style="margin:2px 0 0;">Chargement…</div>
+        </div>
+        <button id="btn-open-license" class="btn btn-primary btn-sm" type="button" style="flex-shrink:0;">NetDrop Pro</button>
       </div>
 
       <div class="subsection-divider"></div>
@@ -372,6 +382,60 @@
     </div>
   </div>
 
+  <!-- Modale : NetDrop Pro (Abonnement, Essai 7 j & Activation) -->
+  <div class="modal-backdrop hidden" id="license-modal">
+    <div class="modal modal-scroll license-modal">
+      <div class="card-header-row">
+        <h3 class="card-title">NetDrop Pro</h3>
+        <button class="icon-btn" id="btn-close-license" type="button" aria-label="Fermer">×</button>
+      </div>
+
+      <div id="license-reason-banner" class="license-reason-banner hidden"></div>
+
+      <div class="license-status-card">
+        <div class="license-status-top">
+          <span id="license-tier-badge" class="license-badge">Essai gratuit</span>
+          <span id="license-offline-badge" class="license-offline-badge hidden">Mode hors ligne</span>
+        </div>
+        <div id="license-status-detail" class="hint-text" style="margin:6px 0 0;"></div>
+
+        <div id="license-gauges" class="license-gauges hidden">
+          <div class="license-gauge-item">
+            <div class="license-gauge-label" id="license-gauge-p2p-lbl">Transferts P2P : 0/5 aujourd'hui</div>
+            <div class="progress-track"><div class="progress-fill" id="license-gauge-p2p-bar" style="width:0%"></div></div>
+          </div>
+          <div class="license-gauge-item">
+            <div class="license-gauge-label" id="license-gauge-vid-lbl">Téléchargements vidéo : 0/3 aujourd'hui</div>
+            <div class="progress-track"><div class="progress-fill" id="license-gauge-vid-bar" style="width:0%"></div></div>
+          </div>
+          <div class="license-browser-note">Navigateur intégré et bloqueur de publicités : illimités.</div>
+        </div>
+
+        <div class="license-status-actions">
+          <button id="btn-license-refresh" class="btn btn-secondary btn-sm" type="button">Actualiser le statut</button>
+          <button id="btn-license-deactivate" class="btn btn-danger-outline btn-sm hidden" type="button">Désactiver cet appareil</button>
+        </div>
+      </div>
+
+      <div class="subsection-divider"></div>
+      <div class="field-label" style="margin-top:0;">Activer une clé NetDrop Pro</div>
+      <div class="input-with-btn">
+        <input type="text" id="input-license-key" class="input license-key-input" placeholder="ND-PRO-XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" />
+        <button id="btn-license-activate" class="btn btn-primary btn-sm" type="button" style="flex-shrink:0;">Activer</button>
+      </div>
+      <div class="feedback" id="license-feedback"></div>
+
+      <div class="subsection-divider"></div>
+      <div class="field-label" style="margin-top:0;">Offres NetDrop Pro</div>
+      <div id="license-offers-grid" class="license-offers-grid"></div>
+      <div class="license-pay-actions">
+        <button id="btn-license-whatsapp" class="btn btn-primary btn-block" type="button">Commander via WhatsApp (Airtel / Moov Money)</button>
+        <button id="btn-license-singpay" class="btn btn-secondary btn-block hidden" type="button">Payer avec SingPay</button>
+        <button id="btn-license-lemon" class="btn btn-secondary btn-block hidden" type="button">Carte bancaire (Lemon Squeezy)</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modale de renommage -->
   <div class="modal-backdrop hidden" id="rename-modal">
     <div class="modal">
@@ -387,6 +451,8 @@
   <div class="toast hidden" id="toast"></div>
 
   <script src="sha256.js"></script>
+  <script src="nacl-fast.min.js"></script>
+  <script src="license.js"></script>
   <script src="lan_client.js"></script>
   <script src="p2p_client.js"></script>
   <script src="app.js"></script>

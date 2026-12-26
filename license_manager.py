@@ -1,0 +1,1020 @@
+"""NetDrop — Gestionnaire centralisé des licences, essai gratuit 7 jours et quotas.
+
+- Vérification cryptographique hors ligne via Ed25519 (clé publique uniquement ;
+  aucune clé privée n'est jamais embarquée dans le client).
+- Essai gratuit de 7 jours avec empreinte d'intégrité HMAC-SHA256 liée à device_id.
+- Détection du recul d'horloge système (max_seen_utc) empêchant de prolonger
+  l'essai ou la fenêtre de grâce hors ligne de 72 heures.
+- Contrôles de quotas exécutés uniquement AVANT le lancement d'une nouvelle action
+  (un transfert ou téléchargement déjà démarré n'est jamais interrompu).
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+logger = logging.getLogger("netdrop.license")
+
+# Constantes internes (ne jamais afficher l'URL serveur dans l'interface ni dans les logs utilisateur)
+LICENSE_SERVER_URL = "https://netdrop-signaling.onrender.com"
+LICENSE_PUBLIC_KEY_B64 = "BF0SFSQMs6QMrYIIaq8A31fAqj6EX2n3ZKRaCx56Exw="
+
+TRIAL_DAYS = 7
+OFFLINE_GRACE_HOURS = 72
+AUTO_CHECK_INTERVAL_SECONDS = 12 * 3600
+HTTP_TIMEOUT_SECONDS = 60
+CLOCK_ROLLBACK_TOLERANCE_SECONDS = 300  # 5 minutes
+
+# Sel applicatif interne pour l'empreinte d'intégrité HMAC-SHA256 de la date de premier lancement
+_TRIAL_HMAC_SALT = b"NetDrop::TrialIntegrity::v1::8e4f9a2c"
+
+_CODE_PREFIX = "ND-PRO"
+_CODE_GROUP_LEN = 4
+_CODE_GROUPS = 3
+
+DEFAULT_OFFERS: list[dict[str, Any]] = [
+    {
+        "plan": "starter_monthly",
+        "label": "Essentiel",
+        "price": 1000,
+        "currency": "FCFA",
+        "duration_days": 30,
+        "max_devices": 2,
+        "highlighted": False,
+        "badge": "",
+    },
+    {
+        "plan": "plus_monthly",
+        "label": "Plus",
+        "price": 2000,
+        "currency": "FCFA",
+        "duration_days": 30,
+        "max_devices": 5,
+        "highlighted": True,
+        "badge": "Populaire",
+    },
+    {
+        "plan": "business_monthly",
+        "label": "Business",
+        "price": 10000,
+        "currency": "FCFA",
+        "duration_days": 30,
+        "max_devices": 90,
+        "highlighted": False,
+        "badge": "",
+    },
+    {
+        "plan": "enterprise_annual",
+        "label": "Entreprise Annuel",
+        "price": 40000,
+        "currency": "FCFA",
+        "duration_days": 365,
+        "max_devices": 300,
+        "highlighted": True,
+        "badge": "Meilleure valeur",
+    },
+    {
+        "plan": "lifetime",
+        "label": "À vie",
+        "price": 100000,
+        "currency": "FCFA",
+        "duration_days": None,
+        "max_devices": 300,
+        "highlighted": False,
+        "badge": "",
+    },
+]
+
+DEFAULT_FREE_LIMITS: dict[str, Any] = {
+    "p2p_transfers_per_day": 5,
+    "p2p_max_file_mb": 500,
+    "max_paired_devices": 2,
+    "video_downloads_per_day": 3,
+    "video_max_height": 720,
+    "video_max_concurrent": 1,
+    "browser_unlimited": True,
+}
+
+PLAN_LABELS_FR: dict[str, str] = {
+    "starter_monthly": "Essentiel",
+    "plus_monthly": "Plus",
+    "business_monthly": "Business",
+    "enterprise_annual": "Entreprise Annuel",
+    "lifetime": "À vie",
+    "trial": "Essai gratuit 7 jours",
+    "monthly": "Mensuel",
+    "quarterly": "Trimestriel",
+    "yearly": "Annuel",
+}
+
+# Codes d'erreur serveur entraînant la révocation immédiate du jeton local
+_TERMINAL_CHECK_ERRORS = frozenset({
+    "revoked",
+    "license_revoked",
+    "expired",
+    "license_expired",
+    "invalid_token",
+    "device_mismatch",
+    "not_found",
+    "license_not_found",
+    "device_not_registered",
+})
+
+
+def _b64url_decode(data: str) -> bytes:
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode((data + pad).encode("ascii"))
+
+
+def _default_config_dir() -> Path:
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "NetDrop"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "NetDrop"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "netdrop"
+
+
+def _default_platform_name() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _to_iso_utc(value: dt.datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=dt.timezone.utc)
+    else:
+        value = value.astimezone(dt.timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: Any) -> Optional[dt.datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def normalize_license_code(raw: str) -> str:
+    """Normalise une clé saisie (majuscules, espaces retirés, tirets normalisés)."""
+    text = str(raw or "").strip().upper()
+    text = text.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    text = re.sub(r"\s+", "", text)
+    compact = re.sub(r"[^A-Z0-9]", "", text)
+    if compact.startswith("NDPRO") and len(compact) == 5 + (_CODE_GROUP_LEN * _CODE_GROUPS):
+        body = compact[5:]
+        return f"{_CODE_PREFIX}-" + "-".join(
+            body[i : i + _CODE_GROUP_LEN] for i in range(0, len(body), _CODE_GROUP_LEN)
+        )
+    if "-" not in text and len(compact) == _CODE_GROUP_LEN * _CODE_GROUPS:
+        return f"{_CODE_PREFIX}-" + "-".join(
+            compact[i : i + _CODE_GROUP_LEN] for i in range(0, len(compact), _CODE_GROUP_LEN)
+        )
+    return re.sub(r"-+", "-", text).strip("-")
+
+
+def format_license_key_input(raw: str) -> str:
+    """Formate progressivement la saisie utilisateur vers `ND-PRO-XXXX-XXXX-XXXX`."""
+    text = str(raw or "").upper()
+    text = text.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    compact = re.sub(r"[^A-Z0-9]", "", text)
+    if not compact:
+        return ""
+    if compact.startswith("NDPRO"):
+        body = compact[5:17]
+    elif compact.startswith("NDP") and len(compact) <= 5:
+        if len(compact) <= 2:
+            return compact
+        return "ND-" + compact[2:]
+    elif compact == "N":
+        return "N"
+    elif compact == "ND":
+        return "ND"
+    else:
+        body = compact[:12]
+    groups = [body[i : i + 4] for i in range(0, len(body), 4)]
+    if not groups:
+        return "ND-PRO-"
+    return "ND-PRO-" + "-".join(groups)
+
+
+def mask_license_key(code: str) -> str:
+    """Masque une clé de licence en conservant uniquement les 4 derniers caractères."""
+    norm = normalize_license_code(code)
+    compact = re.sub(r"[^A-Z0-9]", "", norm)
+    last4 = compact[-4:] if len(compact) >= 4 else compact
+    return f"ND-PRO-****-****-{last4 or '****'}"
+
+
+def _compute_trial_hmac(device_id: str, first_launch_iso: str) -> str:
+    key = _TRIAL_HMAC_SALT + str(device_id or "").strip().encode("utf-8")
+    msg = str(first_launch_iso or "").strip().encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_ed25519_token(
+    token: str,
+    public_key_b64: str = LICENSE_PUBLIC_KEY_B64,
+    expected_device_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Vérifie strictement la signature Ed25519 d'un jeton `<b64url_json>.<b64url_sig>`.
+
+    Attention : le serveur signe les octets JSON UTF-8 décodés du premier segment,
+    et non la chaîne base64url brute.
+    """
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("Format de jeton de licence invalide.")
+    try:
+        body_bytes = _b64url_decode(parts[0])
+        sig_bytes = _b64url_decode(parts[1])
+    except Exception as exc:
+        raise ValueError("Encodage base64url du jeton invalide.") from exc
+    if len(sig_bytes) != 64:
+        raise ValueError("Longueur de signature Ed25519 invalide.")
+    try:
+        pub_raw = base64.b64decode(str(public_key_b64 or "").strip())
+        if len(pub_raw) != 32:
+            raise ValueError("Clé publique Ed25519 invalide.")
+        pub_key = Ed25519PublicKey.from_public_bytes(pub_raw)
+        pub_key.verify(sig_bytes, body_bytes)
+    except InvalidSignature as exc:
+        raise ValueError("Signature Ed25519 invalide.") from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Erreur de vérification Ed25519 : {exc}") from exc
+
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Contenu JSON du jeton invalide.") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Contenu du jeton invalide.")
+    if expected_device_id is not None:
+        if str(payload.get("device_id") or "") != str(expected_device_id):
+            raise ValueError("Ce jeton est lié à un autre appareil.")
+    return payload
+
+
+def _get_ca_bundle_path() -> Optional[str]:
+    try:
+        from video_downloader import ensure_permanent_ca_bundle
+        ca = ensure_permanent_ca_bundle()
+        if ca and Path(ca).is_file():
+            return str(ca)
+    except Exception:
+        pass
+    try:
+        import certifi
+        ca = certifi.where()
+        if ca and Path(ca).is_file():
+            return str(ca)
+    except Exception:
+        pass
+    return None
+
+
+def _enrich_offers(raw_offers: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_offers, list) or not raw_offers:
+        return [dict(o) for o in DEFAULT_OFFERS]
+    highlight_map = {
+        "plus_monthly": (True, "Populaire"),
+        "enterprise_annual": (True, "Meilleure valeur"),
+    }
+    enriched: list[dict[str, Any]] = []
+    for item in raw_offers:
+        if not isinstance(item, dict):
+            continue
+        plan = str(item.get("plan") or "").strip()
+        if not plan:
+            continue
+        hl, badge = highlight_map.get(plan, (False, ""))
+        enriched.append({
+            "plan": plan,
+            "label": str(item.get("label") or PLAN_LABELS_FR.get(plan, plan)),
+            "price": int(item.get("price") or 0),
+            "currency": str(item.get("currency") or "FCFA"),
+            "duration_days": None if (plan == "lifetime" or item.get("duration_days") is None) else int(item["duration_days"]),
+            "max_devices": int(item.get("max_devices") or 2),
+            "highlighted": bool(item.get("highlighted", hl)),
+            "badge": str(item.get("badge") if item.get("badge") is not None else badge),
+        })
+    return enriched or [dict(o) for o in DEFAULT_OFFERS]
+
+
+def _translate_server_error(code: str, server_message: str, payload: Optional[dict[str, Any]] = None) -> str:
+    err = str(code or "").strip().lower()
+    if err in ("invalid_code", "not_found", "license_not_found"):
+        return "Clé introuvable ou invalide. Vérifiez le format ND-PRO-XXXX-XXXX-XXXX."
+    if err in ("revoked", "license_revoked"):
+        return "Cette licence a été révoquée. Contactez le support pour assistance."
+    if err in ("expired", "license_expired"):
+        return "Cette licence a expiré. Renouvelez votre abonnement pour continuer en mode Pro."
+    if err in ("max_devices_reached", "device_limit_reached"):
+        devices = (payload or {}).get("devices") or []
+        names: list[str] = []
+        if isinstance(devices, list):
+            for dev in devices:
+                if isinstance(dev, dict):
+                    dname = str(dev.get("device_name") or dev.get("device_id") or "").strip()
+                    plat = str(dev.get("platform") or "").strip()
+                    if dname:
+                        names.append(f"{dname} ({plat})" if plat else dname)
+        suffix = f" Appareils actifs : {', '.join(names)}." if names else ""
+        return (
+            "Nombre maximal d'appareils atteint pour cette clé."
+            f"{suffix} Désactivez un ancien appareil depuis NetDrop pour libérer une place."
+        )
+    if err == "rate_limited":
+        retry = (payload or {}).get("retry_after")
+        if retry:
+            return f"Trop de tentatives. Réessayez dans {retry} s."
+        return "Trop de tentatives. Patientez une minute puis réessayez."
+    if err == "device_mismatch":
+        return "Cette licence est associée à un autre appareil."
+    if server_message:
+        return str(server_message)
+    return "Impossible de vérifier la licence pour le moment."
+
+
+class LicenseManager:
+    """Gestionnaire thread-safe de l'état de licence, de l'essai 7 j et des quotas."""
+
+    def __init__(
+        self,
+        device_id: str,
+        device_name: str = "",
+        platform_name: Optional[str] = None,
+        state_path: Optional[Path] = None,
+        server_url: str = LICENSE_SERVER_URL,
+        public_key_b64: str = LICENSE_PUBLIC_KEY_B64,
+        now_fn: Optional[Callable[[], dt.datetime]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.device_id = str(device_id or "").strip()
+        self.device_name = str(device_name or self.device_id).strip()
+        self.platform_name = str(platform_name or _default_platform_name()).strip().lower()
+        self.state_path = Path(state_path) if state_path is not None else (_default_config_dir() / "license_state.json")
+        self._server_url = str(server_url or LICENSE_SERVER_URL).rstrip("/")
+        self._public_key_b64 = str(public_key_b64 or LICENSE_PUBLIC_KEY_B64).strip()
+        self._now_fn: Callable[[], dt.datetime] = now_fn or _utc_now
+        self._last_check_offline = False
+        self._state: dict[str, Any] = {}
+        self._load_or_init()
+
+    def _effective_now_locked(self, update_max: bool = True) -> tuple[dt.datetime, bool]:
+        raw_now = self._now_fn()
+        if raw_now.tzinfo is None:
+            raw_now = raw_now.replace(tzinfo=dt.timezone.utc)
+        else:
+            raw_now = raw_now.astimezone(dt.timezone.utc)
+
+        max_seen = _parse_iso_utc(self._state.get("max_seen_utc"))
+        rollback = bool(self._state.get("clock_rollback_detected", False))
+        dirty = False
+
+        if max_seen is not None:
+            if raw_now < max_seen - dt.timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_SECONDS):
+                rollback = True
+                if not self._state.get("clock_rollback_detected"):
+                    self._state["clock_rollback_detected"] = True
+                    dirty = True
+                eff_now = max_seen
+            else:
+                eff_now = max(raw_now, max_seen)
+                if update_max and raw_now > max_seen:
+                    self._state["max_seen_utc"] = _to_iso_utc(raw_now)
+                    dirty = True
+        else:
+            eff_now = raw_now
+            if update_max:
+                self._state["max_seen_utc"] = _to_iso_utc(raw_now)
+                dirty = True
+
+        if dirty:
+            self._save_locked()
+        return eff_now, rollback
+
+    def _load_or_init(self) -> None:
+        with self._lock:
+            loaded: dict[str, Any] = {}
+            if self.state_path.is_file():
+                try:
+                    raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        loaded = raw
+                except Exception:
+                    loaded = {}
+
+            now = self._now_fn()
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=dt.timezone.utc)
+            else:
+                now = now.astimezone(dt.timezone.utc)
+            now_iso = _to_iso_utc(now)
+
+            self._state = loaded
+            dirty = False
+
+            if not self._state.get("device_id"):
+                self._state["device_id"] = self.device_id
+                dirty = True
+
+            if not self._state.get("first_launch_utc"):
+                self._state["first_launch_utc"] = now_iso
+                self._state["trial_hmac"] = _compute_trial_hmac(self.device_id, now_iso)
+                dirty = True
+
+            if not self._state.get("max_seen_utc"):
+                self._state["max_seen_utc"] = now_iso
+                dirty = True
+
+            if not isinstance(self._state.get("daily_counters"), dict):
+                self._state["daily_counters"] = {
+                    "date": now.strftime("%Y-%m-%d"),
+                    "p2p_sent": 0,
+                    "video_downloads": 0,
+                }
+                dirty = True
+
+            if not isinstance(self._state.get("cached_config"), dict):
+                self._state["cached_config"] = {}
+                dirty = True
+
+            if dirty:
+                self._save_locked()
+
+    def _save_locked(self) -> None:
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.state_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, self.state_path)
+        except Exception as exc:
+            logger.debug("Impossible d'enregistrer license_state.json : %s", exc)
+
+    def _ensure_daily_counters_locked(self, eff_now: dt.datetime) -> dict[str, Any]:
+        today = eff_now.strftime("%Y-%m-%d")
+        counters = self._state.get("daily_counters")
+        if not isinstance(counters, dict) or counters.get("date") != today:
+            counters = {"date": today, "p2p_sent": 0, "video_downloads": 0}
+            self._state["daily_counters"] = counters
+            self._save_locked()
+        return counters
+
+    def _get_free_limits_locked(self) -> dict[str, Any]:
+        cached = (self._state.get("cached_config") or {}).get("free_limits")
+        limits = dict(DEFAULT_FREE_LIMITS)
+        if isinstance(cached, dict):
+            for key in (
+                "p2p_transfers_per_day",
+                "p2p_max_file_mb",
+                "max_paired_devices",
+                "video_downloads_per_day",
+                "video_max_height",
+                "video_max_concurrent",
+            ):
+                if key in cached and cached[key] is not None:
+                    try:
+                        limits[key] = int(cached[key])
+                    except (TypeError, ValueError):
+                        pass
+            if "browser_unlimited" in cached:
+                limits["browser_unlimited"] = bool(cached["browser_unlimited"])
+        return limits
+
+    def _is_trial_intact_locked(self) -> tuple[bool, Optional[dt.datetime]]:
+        first_iso = str(self._state.get("first_launch_utc") or "").strip()
+        stored_hmac = str(self._state.get("trial_hmac") or "").strip()
+        first_dt = _parse_iso_utc(first_iso)
+        if first_dt is None or not stored_hmac:
+            return False, None
+        expected = _compute_trial_hmac(self.device_id, first_iso)
+        if not hmac.compare_digest(stored_hmac, expected):
+            return False, first_dt
+        return True, first_dt
+
+    def get_status(self) -> dict[str, Any]:
+        """Évalue et retourne le statut complet de licence (Ed25519 + essai + grâce 72 h)."""
+        with self._lock:
+            eff_now, rollback = self._effective_now_locked(update_max=True)
+            counters = self._ensure_daily_counters_locked(eff_now)
+            free_limits = self._get_free_limits_locked()
+            cached_cfg = self._state.get("cached_config") or {}
+            offers = _enrich_offers(cached_cfg.get("offers"))
+            support_whatsapp = str(cached_cfg.get("support_whatsapp") or "").strip()
+            raw_pm = cached_cfg.get("payment_methods")
+            payment_methods = {
+                "whatsapp": bool(support_whatsapp) if not isinstance(raw_pm, dict) else bool(raw_pm.get("whatsapp", bool(support_whatsapp))),
+                "singpay": bool(raw_pm.get("singpay", False)) if isinstance(raw_pm, dict) else False,
+                "lemonsqueezy": bool(raw_pm.get("lemonsqueezy", False)) if isinstance(raw_pm, dict) else False,
+            }
+
+            trial_intact, first_dt = self._is_trial_intact_locked()
+            trial_tampered = not trial_intact
+            trial_days_left = 0
+            if trial_intact and first_dt is not None:
+                trial_end = first_dt + dt.timedelta(days=TRIAL_DAYS)
+                remaining_sec = (trial_end - eff_now).total_seconds()
+                if remaining_sec > 0:
+                    trial_days_left = max(1, int(math.ceil(remaining_sec / 86400.0)))
+
+            # 1) Vérification du jeton Ed25519 Pro
+            token = str(self._state.get("token") or "").strip()
+            last_verified_dt = _parse_iso_utc(self._state.get("last_verified_utc"))
+            offline_grace_expired = False
+            token_expired = False
+
+            if token:
+                try:
+                    payload = verify_ed25519_token(
+                        token,
+                        public_key_b64=self._public_key_b64,
+                        expected_device_id=self.device_id,
+                    )
+                    exp_raw = payload.get("expires_at")
+                    is_lifetime = exp_raw is None
+                    exp_dt = None if is_lifetime else _parse_iso_utc(exp_raw)
+                    not_expired = is_lifetime or (exp_dt is not None and exp_dt > eff_now)
+
+                    if not not_expired:
+                        token_expired = True
+                    elif last_verified_dt is None:
+                        offline_grace_expired = True
+                    else:
+                        age_hours = max(0.0, (eff_now - last_verified_dt).total_seconds() / 3600.0)
+                        if age_hours <= OFFLINE_GRACE_HOURS:
+                            plan = str(payload.get("plan") or "starter_monthly")
+                            plan_label = PLAN_LABELS_FR.get(plan, plan)
+                            max_dev = int(payload.get("max_devices") or 2)
+                            used_dev = int(payload.get("devices_used") or 1)
+                            code_last4 = str(payload.get("code_last4") or "****")
+                            masked_key = str(self._state.get("masked_key") or f"ND-PRO-****-****-{code_last4}")
+                            offline_grace = bool(self._last_check_offline or age_hours >= 12.5)
+                            hours_left = max(0.0, OFFLINE_GRACE_HOURS - age_hours)
+                            badge = "Pro (Hors ligne)" if offline_grace else f"Pro • {plan_label}"
+                            return {
+                                "tier": "pro",
+                                "is_pro": True,
+                                "offline_grace": offline_grace,
+                                "offline_grace_expired": False,
+                                "offline_grace_hours_left": round(hours_left, 1),
+                                "token_expired": False,
+                                "trial_days_left": 0,
+                                "trial_tampered": trial_tampered,
+                                "clock_rollback_detected": rollback,
+                                "plan": plan,
+                                "plan_label": plan_label,
+                                "expires_at": None if is_lifetime else _to_iso_utc(exp_dt) if exp_dt else None,
+                                "is_lifetime": is_lifetime,
+                                "max_devices": max_dev,
+                                "devices_used": used_dev,
+                                "masked_key": masked_key,
+                                "device_id": self.device_id,
+                                "free_limits": free_limits,
+                                "daily_p2p_used": int(counters.get("p2p_sent") or 0),
+                                "daily_video_used": int(counters.get("video_downloads") or 0),
+                                "offers": offers,
+                                "support_whatsapp": support_whatsapp,
+                                "payment_methods": payment_methods,
+                                "badge_text": badge,
+                                "last_verified_utc": _to_iso_utc(last_verified_dt),
+                            }
+                        else:
+                            offline_grace_expired = True
+                except ValueError:
+                    # Jeton invalide / falsifié -> ignoré (ne donne aucun droit Pro)
+                    token_expired = False
+
+            # 2) Essai gratuit 7 jours (si intègre et non expiré)
+            if trial_days_left > 0:
+                return {
+                    "tier": "trial",
+                    "is_pro": True,
+                    "offline_grace": False,
+                    "offline_grace_expired": offline_grace_expired,
+                    "offline_grace_hours_left": 0.0,
+                    "token_expired": token_expired,
+                    "trial_days_left": trial_days_left,
+                    "trial_tampered": trial_tampered,
+                    "clock_rollback_detected": rollback,
+                    "plan": "trial",
+                    "plan_label": "Essai gratuit 7 jours",
+                    "expires_at": _to_iso_utc(first_dt + dt.timedelta(days=TRIAL_DAYS)) if first_dt else None,
+                    "is_lifetime": False,
+                    "max_devices": int(free_limits.get("max_paired_devices", 2)),
+                    "devices_used": 1,
+                    "masked_key": "",
+                    "device_id": self.device_id,
+                    "free_limits": free_limits,
+                    "daily_p2p_used": int(counters.get("p2p_sent") or 0),
+                    "daily_video_used": int(counters.get("video_downloads") or 0),
+                    "offers": offers,
+                    "support_whatsapp": support_whatsapp,
+                    "payment_methods": payment_methods,
+                    "badge_text": f"Essai Pro • {trial_days_left} j",
+                    "last_verified_utc": _to_iso_utc(last_verified_dt) if last_verified_dt else None,
+                }
+
+            # 3) Version gratuite
+            return {
+                "tier": "free",
+                "is_pro": False,
+                "offline_grace": False,
+                "offline_grace_expired": offline_grace_expired,
+                "offline_grace_hours_left": 0.0,
+                "token_expired": token_expired,
+                "trial_days_left": 0,
+                "trial_tampered": trial_tampered,
+                "clock_rollback_detected": rollback,
+                "plan": "free",
+                "plan_label": "Version gratuite",
+                "expires_at": None,
+                "is_lifetime": False,
+                "max_devices": int(free_limits.get("max_paired_devices", 2)),
+                "devices_used": 1,
+                "masked_key": str(self._state.get("masked_key") or ""),
+                "device_id": self.device_id,
+                "free_limits": free_limits,
+                "daily_p2p_used": int(counters.get("p2p_sent") or 0),
+                "daily_video_used": int(counters.get("video_downloads") or 0),
+                "offers": offers,
+                "support_whatsapp": support_whatsapp,
+                "payment_methods": payment_methods,
+                "badge_text": "Passer à Pro",
+                "last_verified_utc": _to_iso_utc(last_verified_dt) if last_verified_dt else None,
+            }
+
+    def has_stored_token(self) -> bool:
+        with self._lock:
+            return bool(str(self._state.get("token") or "").strip())
+
+    def set_device_name(self, device_name: str) -> None:
+        with self._lock:
+            self.device_name = str(device_name or self.device_id).strip()
+
+    # ------------------------------------------------------------------
+    # Contrôles de quotas (lecture avant action, incrément après lancement)
+    # ------------------------------------------------------------------
+
+    def can_send_p2p(self, file_sizes_bytes: list[int]) -> tuple[bool, str]:
+        status = self.get_status()
+        if status["is_pro"]:
+            return True, ""
+        limits = status["free_limits"]
+        max_per_day = int(limits.get("p2p_transfers_per_day", 5))
+        max_file_mb = int(limits.get("p2p_max_file_mb", 500))
+        used = int(status["daily_p2p_used"])
+        if used >= max_per_day:
+            return False, (
+                f"Limite gratuite atteinte : {used}/{max_per_day} transferts P2P envoyés aujourd'hui. "
+                "Passez à NetDrop Pro pour envoyer en illimité."
+            )
+        max_bytes = max_file_mb * 1024 * 1024
+        largest = max((int(s or 0) for s in file_sizes_bytes), default=0)
+        if largest > max_bytes:
+            largest_mb = largest / (1024 * 1024)
+            return False, (
+                f"Fichier trop volumineux pour la version gratuite ({largest_mb:.0f} Mo > {max_file_mb} Mo). "
+                "Passez à NetDrop Pro pour transférer des fichiers sans limite de taille."
+            )
+        return True, ""
+
+    def record_p2p_send(self) -> None:
+        with self._lock:
+            eff_now, _ = self._effective_now_locked(update_max=True)
+            counters = self._ensure_daily_counters_locked(eff_now)
+            counters["p2p_sent"] = int(counters.get("p2p_sent") or 0) + 1
+            self._save_locked()
+
+    def can_add_device(self, current_paired_count: int) -> tuple[bool, str]:
+        status = self.get_status()
+        max_dev = int(status["max_devices"])
+        if int(current_paired_count) >= max_dev:
+            if status["tier"] == "pro":
+                return False, (
+                    f"Limite atteinte pour votre offre {status['plan_label']} ({current_paired_count}/{max_dev} appareils). "
+                    "Passez à une offre supérieure pour connecter davantage d'appareils."
+                )
+            return False, (
+                f"Limite atteinte : {current_paired_count}/{max_dev} appareils appairés maximum "
+                "en version gratuite/essai. Passez à NetDrop Pro pour en ajouter davantage."
+            )
+        return True, ""
+
+    def can_start_video_download(
+        self,
+        requested_height: Optional[int],
+        active_downloads_count: int,
+        is_queue_or_batch: bool = False,
+    ) -> tuple[bool, str]:
+        status = self.get_status()
+        if status["is_pro"]:
+            return True, ""
+        limits = status["free_limits"]
+        max_per_day = int(limits.get("video_downloads_per_day", 3))
+        max_height = int(limits.get("video_max_height", 720))
+        max_concurrent = int(limits.get("video_max_concurrent", 1))
+        used = int(status["daily_video_used"])
+
+        if is_queue_or_batch:
+            return False, (
+                "La file d'attente et le téléchargement par lot sont réservés à NetDrop Pro. "
+                "Lancez un téléchargement unique ou passez à Pro."
+            )
+        if int(active_downloads_count) >= max_concurrent:
+            return False, (
+                f"Limite gratuite atteinte : {max_concurrent} téléchargement vidéo simultané maximum. "
+                "Attendez la fin du téléchargement en cours ou passez à NetDrop Pro."
+            )
+        if used >= max_per_day:
+            return False, (
+                f"Limite gratuite atteinte : {used}/{max_per_day} téléchargements vidéo effectués aujourd'hui. "
+                "Passez à NetDrop Pro pour télécharger sans limite."
+            )
+        if requested_height is not None and int(requested_height) > max_height:
+            return False, (
+                f"La résolution {int(requested_height)}p est réservée à NetDrop Pro "
+                f"(version gratuite limitée à {max_height}p)."
+            )
+        return True, ""
+
+    def record_video_download(self) -> None:
+        with self._lock:
+            eff_now, _ = self._effective_now_locked(update_max=True)
+            counters = self._ensure_daily_counters_locked(eff_now)
+            counters["video_downloads"] = int(counters.get("video_downloads") or 0) + 1
+            self._save_locked()
+
+    def get_video_download_constraints(self) -> dict[str, Any]:
+        status = self.get_status()
+        if status["is_pro"]:
+            return {"max_height": None, "max_workers": None, "allow_queue": True}
+        limits = status["free_limits"]
+        return {
+            "max_height": int(limits.get("video_max_height", 720)),
+            "max_workers": int(limits.get("video_max_concurrent", 1)),
+            "allow_queue": False,
+        }
+
+    # ------------------------------------------------------------------
+    # Appels réseau (60 s timeout, bundle CA permanent)
+    # ------------------------------------------------------------------
+
+    def _http_request(self, method: str, path: str, json_body: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+        import requests
+
+        url = f"{self._server_url}{path}"
+        ca_bundle = _get_ca_bundle_path()
+        verify: Any = ca_bundle if ca_bundle else True
+        resp = requests.request(
+            method=method.upper(),
+            url=url,
+            json=json_body,
+            timeout=HTTP_TIMEOUT_SECONDS,
+            verify=verify,
+        )
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        return int(resp.status_code), data
+
+    def fetch_config(self) -> dict[str, Any]:
+        """Récupère les offres, limites gratuites et moyens de paiement actifs."""
+        try:
+            status_code, data = self._http_request("GET", "/api/license/config")
+            if status_code == 200 and data.get("ok"):
+                with self._lock:
+                    self._state["cached_config"] = {
+                        "offers": data.get("offers"),
+                        "free_limits": data.get("free_limits"),
+                        "support_whatsapp": str(data.get("support_whatsapp") or "").strip(),
+                        "payment_methods": data.get("payment_methods"),
+                        "trial_days": data.get("trial_days", TRIAL_DAYS),
+                        "currency": data.get("currency", "FCFA"),
+                        "updated_at": _to_iso_utc(self._now_fn()),
+                    }
+                    self._save_locked()
+                return {"ok": True, "status": self.get_status()}
+            return {"ok": False, "error": "server_error", "message": "Impossible d'actualiser les offres."}
+        except Exception:
+            return {
+                "ok": False,
+                "error": "network_error",
+                "message": "Serveur temporairement inaccessible (il est peut-être en cours de réveil).",
+            }
+
+    def activate(self, code: str, device_name: Optional[str] = None) -> dict[str, Any]:
+        """Active une clé `ND-PRO-XXXX-XXXX-XXXX` et vérifie strictement le jeton Ed25519."""
+        norm_code = normalize_license_code(code)
+        if not norm_code or len(norm_code) < 8:
+            return {
+                "ok": False,
+                "error": "invalid_code",
+                "message": "Veuillez saisir une clé valide au format ND-PRO-XXXX-XXXX-XXXX.",
+            }
+        eff_name = str(device_name or self.device_name or self.device_id).strip()
+        try:
+            status_code, data = self._http_request(
+                "POST",
+                "/api/license/activate",
+                json_body={
+                    "code": norm_code,
+                    "device_id": self.device_id,
+                    "device_name": eff_name,
+                    "platform": self.platform_name,
+                },
+            )
+        except Exception:
+            return {
+                "ok": False,
+                "error": "network_error",
+                "message": (
+                    "Impossible de joindre le serveur de licences. Vérifiez votre connexion internet "
+                    "(le serveur gratuit peut prendre jusqu'à 60 s pour se réveiller)."
+                ),
+            }
+
+        if status_code == 200 and data.get("ok") and data.get("token"):
+            token = str(data["token"]).strip()
+            try:
+                verify_ed25519_token(
+                    token,
+                    public_key_b64=self._public_key_b64,
+                    expected_device_id=self.device_id,
+                )
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "error": "invalid_token",
+                    "message": f"Réponse de licence rejetée : {exc}",
+                }
+            with self._lock:
+                eff_now, _ = self._effective_now_locked(update_max=True)
+                self.device_name = eff_name
+                self._state["token"] = token
+                self._state["masked_key"] = mask_license_key(norm_code)
+                self._state["last_verified_utc"] = _to_iso_utc(eff_now)
+                self._last_check_offline = False
+                self._save_locked()
+            return {"ok": True, "status": self.get_status(), "message": "Licence NetDrop Pro activée avec succès !"}
+
+        err_code = str(data.get("error") or f"http_{status_code}")
+        msg = _translate_server_error(err_code, str(data.get("message") or ""), data)
+        return {"ok": False, "error": err_code, "message": msg, "devices": data.get("devices")}
+
+    def check(self) -> dict[str, Any]:
+        """Vérifie et rafraîchit le jeton auprès du serveur (avec tolérance 72 h hors ligne)."""
+        with self._lock:
+            token = str(self._state.get("token") or "").strip()
+        if not token:
+            return {"ok": True, "offline": False, "status": self.get_status()}
+
+        try:
+            status_code, data = self._http_request(
+                "POST",
+                "/api/license/check",
+                json_body={"token": token, "device_id": self.device_id},
+            )
+        except Exception:
+            with self._lock:
+                self._last_check_offline = True
+            return {
+                "ok": False,
+                "offline": True,
+                "error": "network_error",
+                "message": "Mode hors ligne : votre licence reste active pendant le délai de grâce (72 h).",
+                "status": self.get_status(),
+            }
+
+        if status_code == 200 and data.get("ok") and data.get("token"):
+            new_token = str(data["token"]).strip()
+            try:
+                verify_ed25519_token(
+                    new_token,
+                    public_key_b64=self._public_key_b64,
+                    expected_device_id=self.device_id,
+                )
+            except ValueError as exc:
+                return {"ok": False, "offline": False, "error": "invalid_token", "message": str(exc), "status": self.get_status()}
+            with self._lock:
+                eff_now, _ = self._effective_now_locked(update_max=True)
+                self._state["token"] = new_token
+                self._state["last_verified_utc"] = _to_iso_utc(eff_now)
+                self._last_check_offline = False
+                self._save_locked()
+            return {"ok": True, "offline": False, "status": self.get_status()}
+
+        err_code = str(data.get("error") or "").strip().lower()
+        if status_code in (401, 403, 404) or err_code in _TERMINAL_CHECK_ERRORS:
+            with self._lock:
+                self._state.pop("token", None)
+                self._state.pop("last_verified_utc", None)
+                self._last_check_offline = False
+                self._save_locked()
+            msg = _translate_server_error(err_code, str(data.get("message") or ""), data)
+            return {"ok": False, "offline": False, "error": err_code or "revoked", "message": msg, "status": self.get_status()}
+
+        # Erreur temporaire serveur (5xx / réveil) -> conserve la grâce hors ligne 72 h
+        with self._lock:
+            self._last_check_offline = True
+        return {
+            "ok": False,
+            "offline": True,
+            "error": err_code or f"http_{status_code}",
+            "message": "Serveur temporairement indisponible. Mode hors ligne maintenu (72 h max).",
+            "status": self.get_status(),
+        }
+
+    def deactivate(self) -> dict[str, Any]:
+        """Désactive cet appareil sur le serveur et supprime le jeton local."""
+        with self._lock:
+            token = str(self._state.get("token") or "").strip()
+        if not token:
+            return {"ok": True, "status": self.get_status(), "message": "Aucune licence active sur cet appareil."}
+
+        try:
+            status_code, data = self._http_request(
+                "POST",
+                "/api/license/deactivate",
+                json_body={"token": token, "device_id": self.device_id},
+            )
+        except Exception:
+            return {
+                "ok": False,
+                "error": "network_error",
+                "message": "Impossible de joindre le serveur pour désactiver cet appareil. Réessayez avec une connexion internet.",
+            }
+
+        err_code = str(data.get("error") or "").strip().lower()
+        if (status_code == 200 and data.get("ok")) or status_code in (401, 403, 404) or err_code in _TERMINAL_CHECK_ERRORS:
+            with self._lock:
+                self._state.pop("token", None)
+                self._state.pop("last_verified_utc", None)
+                self._state.pop("masked_key", None)
+                self._last_check_offline = False
+                self._save_locked()
+            return {"ok": True, "status": self.get_status(), "message": "Appareil désactivé. Cette place est maintenant libre."}
+
+        msg = _translate_server_error(err_code, str(data.get("message") or ""), data)
+        return {"ok": False, "error": err_code or f"http_{status_code}", "message": msg}
+
+    def build_whatsapp_purchase_url(self, offer: dict[str, Any]) -> str:
+        """Construit un lien WhatsApp pré-rempli pour payer via Airtel Money / Moov Money."""
+        status = self.get_status()
+        raw_phone = str(status.get("support_whatsapp") or "")
+        digits = re.sub(r"[^0-9]", "", raw_phone)
+        if not digits:
+            return ""
+        label = str(offer.get("label") or offer.get("plan") or "NetDrop Pro")
+        price = int(offer.get("price") or 0)
+        price_str = f"{price:,}".replace(",", " ")
+        currency = str(offer.get("currency") or "FCFA")
+        max_dev = int(offer.get("max_devices") or 2)
+        dur = offer.get("duration_days")
+        dur_str = "À vie" if dur is None else f"{int(dur)} jours"
+        msg = (
+            f"Bonjour, je souhaite activer l'offre NetDrop Pro « {label} » "
+            f"({price_str} {currency} — {dur_str} — {max_dev} appareils) "
+            f"via Mobile Money (Airtel Money / Moov Money).\n"
+            f"ID appareil : {self.device_id}"
+        )
+        return f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}"

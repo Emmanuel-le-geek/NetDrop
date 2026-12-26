@@ -42,6 +42,9 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     --hidden-import ubol_manager `
     --hidden-import filter_lists `
     --hidden-import ui_icons `
+    --hidden-import license_manager `
+    --hidden-import license_dialog `
+    --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 `
     --hidden-import websockets.asyncio.server `
     --hidden-import websockets.asyncio.client `
     app.py
