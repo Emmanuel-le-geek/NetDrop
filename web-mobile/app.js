@@ -1848,9 +1848,18 @@
       });
       nativePlugin.addListener("directDownloadProgress", function (ev) {
         if (!ev || !ev.downloadId) return;
+        if (ev.codecLog) {
+          pushDiagLog("info", "[Codec] " + ev.codecLog);
+        }
         var item = mobileDownloads.get(ev.downloadId);
         if (!item) return;
         item.title = ev.fileName || item.title;
+        if (ev.statusText) {
+          if (ev.pct) item.pct = Math.max(Number(item.pct || 0), Number(ev.pct));
+          item.meta = ev.statusText;
+          renderMobileDownloads();
+          return;
+        }
         var clean = formatCleanDownloadMeta(ev, item.pct);
         item.pct = clean.pct;
         item.meta = clean.meta;
@@ -2169,6 +2178,9 @@
           })
             .then(function (res) {
               var item = mobileDownloads.get(dlId);
+              if (res && res.codecSummary) {
+                pushDiagLog("info", "[Vidéo] " + (res.fileName || "fichier") + " — " + res.codecSummary);
+              }
               if (item) {
                 item.title = (res && res.fileName) || item.title;
                 item.status = "completed";
@@ -2261,6 +2273,9 @@
         })
           .then(function (res) {
             var item = mobileDownloads.get(dlId);
+            if (res && res.codecSummary) {
+              pushDiagLog("info", "[Vidéo] " + (res.fileName || "fichier") + " — " + res.codecSummary);
+            }
             if (item) {
               item.title = (res && res.fileName) || item.title;
               item.status = "completed";

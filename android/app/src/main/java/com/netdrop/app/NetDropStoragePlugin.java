@@ -10,6 +10,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
@@ -18,6 +20,7 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
+import android.util.Log;
 import android.view.WindowManager;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
@@ -113,7 +116,10 @@ public class NetDropStoragePlugin extends Plugin {
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private final Object ytDlLock = new Object();
     private volatile boolean ytDlInitialized = false;
+    private static final String TAG = "NetDropStorage";
     private static final String IDENTITY_FILENAME = "netdrop_identity.json";
+    private static final String FORMAT_SORT_UNIVERSAL = "vcodec:h264,acodec:aac,ext:mp4";
+    private static final String CODEC_PRINT_PREFIX = "NETDROP_CODEC:";
     private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+", Pattern.CASE_INSENSITIVE);
     private static final Pattern YTDLP_SIZE_PATTERN = Pattern.compile("of\\s+(~?\\s*)([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)", Pattern.CASE_INSENSITIVE);
     private static final Pattern YTDLP_SPEED_PATTERN = Pattern.compile("at\\s+([0-9]+(?:\\.[0-9]+)?)\\s*(KiB|MiB|GiB|KB|MB|GB|B)/s", Pattern.CASE_INSENSITIVE);
@@ -654,6 +660,363 @@ public class NetDropStoragePlugin extends Plugin {
             || low.contains("not a bot");
     }
 
+    private static String buildUniversalFormatSelector(String resH) {
+        if (resH != null && !resH.trim().isEmpty()) {
+            String h = resH.trim();
+            return "bestvideo[vcodec^=avc1][height<=" + h + "]+bestaudio[acodec^=mp4a]"
+                + "/best[ext=mp4][vcodec^=avc1][height<=" + h + "]"
+                + "/best[vcodec^=avc1]"
+                + "/best[vcodec!=av01][vcodec!=vp9][vcodec!^=av01][vcodec!^=vp09][vcodec!^=vp9]"
+                + "/bestvideo[vcodec!^=av01][vcodec!^=vp09][vcodec!^=vp9][height<=" + h + "]+bestaudio"
+                + "/best";
+        }
+        return "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]"
+            + "/best[ext=mp4][vcodec^=avc1]"
+            + "/best[vcodec^=avc1]"
+            + "/best[vcodec!=av01][vcodec!=vp9][vcodec!^=av01][vcodec!^=vp09][vcodec!^=vp9]"
+            + "/bestvideo[vcodec!^=av01][vcodec!^=vp09][vcodec!^=vp9]+bestaudio"
+            + "/best";
+    }
+
+    private static class CodecCheckResult {
+        final boolean hasVideo;
+        final boolean hasAudio;
+        final String videoMime;
+        final String audioMime;
+        final String vcodecLabel;
+        final String acodecLabel;
+        final boolean isH264;
+        final boolean isAac;
+        final boolean needsTranscode;
+
+        CodecCheckResult(
+            boolean hasVideo,
+            boolean hasAudio,
+            String videoMime,
+            String audioMime,
+            String vcodecLabel,
+            String acodecLabel,
+            boolean isH264,
+            boolean isAac
+        ) {
+            this.hasVideo = hasVideo;
+            this.hasAudio = hasAudio;
+            this.videoMime = videoMime;
+            this.audioMime = audioMime;
+            this.vcodecLabel = vcodecLabel;
+            this.acodecLabel = acodecLabel;
+            this.isH264 = isH264;
+            this.isAac = isAac;
+            this.needsTranscode = (hasVideo && !isH264) || (hasAudio && !isAac);
+        }
+    }
+
+    private static class UniversalVideoResult {
+        final File file;
+        final String vcodec;
+        final String acodec;
+        final boolean transcoded;
+        final String summary;
+
+        UniversalVideoResult(File file, String vcodec, String acodec, boolean transcoded, String summary) {
+            this.file = file;
+            this.vcodec = vcodec;
+            this.acodec = acodec;
+            this.transcoded = transcoded;
+            this.summary = summary;
+        }
+    }
+
+    private static String[] parseYtDlpCodecLine(String outText) {
+        String vcodec = "";
+        String acodec = "";
+        if (outText == null || outText.isEmpty()) {
+            return new String[]{vcodec, acodec};
+        }
+        String[] lines = outText.split("\\r?\\n");
+        for (String ln : lines) {
+            int idx = ln.indexOf(CODEC_PRINT_PREFIX);
+            if (idx >= 0) {
+                String payload = ln.substring(idx + CODEC_PRINT_PREFIX.length()).trim();
+                String[] parts = payload.split("\\|");
+                if (parts.length >= 1) vcodec = parts[0].trim();
+                if (parts.length >= 2) acodec = parts[1].trim();
+            }
+        }
+        return new String[]{vcodec, acodec};
+    }
+
+    private static boolean isH264Hint(String codec) {
+        String low = codec == null ? "" : codec.trim().toLowerCase(java.util.Locale.ROOT);
+        return low.startsWith("avc1") || low.startsWith("avc3") || low.startsWith("h264") || low.equals("video/avc");
+    }
+
+    private static boolean isAacHint(String codec) {
+        String low = codec == null ? "" : codec.trim().toLowerCase(java.util.Locale.ROOT);
+        return low.startsWith("mp4a") || low.startsWith("aac") || low.equals("audio/mp4a-latm");
+    }
+
+    private static boolean isUnsupportedGalleryVideoHint(String codec) {
+        String low = codec == null ? "" : codec.trim().toLowerCase(java.util.Locale.ROOT);
+        return low.startsWith("av01") || low.startsWith("av1") || low.startsWith("vp09") || low.startsWith("vp9")
+            || low.startsWith("vp08") || low.startsWith("vp8") || low.startsWith("hev1") || low.startsWith("hvc1")
+            || low.startsWith("hevc") || low.contains("on2.vp9") || low.contains("video/av01");
+    }
+
+    private static CodecCheckResult inspectMediaFile(File file, String ytVcodec, String ytAcodec) {
+        boolean hasVideo = false;
+        boolean hasAudio = false;
+        String videoMime = "";
+        String audioMime = "";
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(file.getAbsolutePath());
+            int count = extractor.getTrackCount();
+            for (int i = 0; i < count; i++) {
+                MediaFormat fmt = extractor.getTrackFormat(i);
+                String mime = fmt.getString(MediaFormat.KEY_MIME);
+                if (mime == null) continue;
+                String low = mime.toLowerCase(java.util.Locale.ROOT);
+                if (low.startsWith("video/") && !hasVideo) {
+                    hasVideo = true;
+                    videoMime = low;
+                } else if (low.startsWith("audio/") && !hasAudio) {
+                    hasAudio = true;
+                    audioMime = low;
+                }
+            }
+        } catch (Exception exc) {
+            Log.w(TAG, "MediaExtractor indisponible pour " + file.getName() + ": " + exc.getMessage());
+        } finally {
+            try {
+                extractor.release();
+            } catch (Exception ignored) {
+            }
+        }
+
+        boolean ytHasV = ytVcodec != null && !ytVcodec.isEmpty() && !"none".equalsIgnoreCase(ytVcodec) && !"NA".equalsIgnoreCase(ytVcodec);
+        boolean ytHasA = ytAcodec != null && !ytAcodec.isEmpty() && !"none".equalsIgnoreCase(ytAcodec) && !"NA".equalsIgnoreCase(ytAcodec);
+        if (!hasVideo && ytHasV) hasVideo = true;
+        if (!hasAudio && ytHasA) hasAudio = true;
+
+        boolean isH264;
+        if (!videoMime.isEmpty()) {
+            isH264 = "video/avc".equals(videoMime);
+        } else if (ytHasV) {
+            isH264 = isH264Hint(ytVcodec) && !isUnsupportedGalleryVideoHint(ytVcodec);
+        } else {
+            isH264 = !hasVideo;
+        }
+        if (isH264 && ytHasV && isUnsupportedGalleryVideoHint(ytVcodec)) {
+            isH264 = false;
+        }
+
+        boolean isAac;
+        if (!audioMime.isEmpty()) {
+            isAac = "audio/mp4a-latm".equals(audioMime) || audioMime.contains("aac");
+        } else if (ytHasA) {
+            isAac = isAacHint(ytAcodec);
+        } else {
+            isAac = !hasAudio;
+        }
+
+        String vLabel = !videoMime.isEmpty() ? videoMime : (ytHasV ? ytVcodec : "none");
+        String aLabel = !audioMime.isEmpty() ? audioMime : (ytHasA ? ytAcodec : "none");
+        return new CodecCheckResult(hasVideo, hasAudio, videoMime, audioMime, vLabel, aLabel, isH264, isAac);
+    }
+
+    private File findBundledFfmpegExecutable() {
+        Context ctx = getContext();
+        File[] candidates = new File[]{
+            new File(ctx.getNoBackupFilesDir(), "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
+            new File(ctx.getFilesDir(), "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
+            new File(ctx.getApplicationInfo().nativeLibraryDir, "libffmpeg.so")
+        };
+        for (File cand : candidates) {
+            if (cand != null && cand.isFile() && cand.canExecute()) {
+                return cand;
+            }
+        }
+        for (File cand : candidates) {
+            if (cand != null && cand.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                cand.setExecutable(true);
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    private String buildFfmpegLdLibraryPath() {
+        Context ctx = getContext();
+        List<String> dirs = new ArrayList<>();
+        File nbLib = new File(ctx.getNoBackupFilesDir(), "youtubedl-android/packages/ffmpeg/usr/lib");
+        if (nbLib.isDirectory()) dirs.add(nbLib.getAbsolutePath());
+        File fLib = new File(ctx.getFilesDir(), "youtubedl-android/packages/ffmpeg/usr/lib");
+        if (fLib.isDirectory()) dirs.add(fLib.getAbsolutePath());
+        String nativeDir = ctx.getApplicationInfo().nativeLibraryDir;
+        if (nativeDir != null && !nativeDir.isEmpty()) dirs.add(nativeDir);
+        String existing = System.getenv("LD_LIBRARY_PATH");
+        if (existing != null && !existing.isEmpty()) dirs.add(existing);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < dirs.size(); i++) {
+            if (i > 0) sb.append(':');
+            sb.append(dirs.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void emitCodecProgress(String downloadId, String statusText, String codecLog, int pct) {
+        JSObject ev = new JSObject();
+        ev.put("downloadId", downloadId);
+        if (pct > 0) ev.put("pct", pct);
+        if (statusText != null && !statusText.isEmpty()) ev.put("statusText", statusText);
+        if (codecLog != null && !codecLog.isEmpty()) ev.put("codecLog", codecLog);
+        notifyListeners("directDownloadProgress", ev);
+    }
+
+    private UniversalVideoResult ensureUniversalMp4(
+        File inputFile,
+        File stagingDir,
+        String ytVcodec,
+        String ytAcodec,
+        String downloadId,
+        AtomicBoolean cancelled
+    ) {
+        CodecCheckResult check = inspectMediaFile(inputFile, ytVcodec, ytAcodec);
+        String detectedMsg = "yt-dlp vcodec=" + (ytVcodec == null || ytVcodec.isEmpty() ? "?" : ytVcodec)
+            + " acodec=" + (ytAcodec == null || ytAcodec.isEmpty() ? "?" : ytAcodec)
+            + " | réel video=" + check.vcodecLabel + " audio=" + check.acodecLabel;
+        Log.i(TAG, detectedMsg);
+        emitCodecProgress(downloadId, "", detectedMsg, 0);
+
+        if (!check.hasVideo) {
+            return new UniversalVideoResult(inputFile, check.vcodecLabel, check.acodecLabel, false, detectedMsg);
+        }
+
+        try {
+            ensureYoutubeDlInit();
+        } catch (Exception ignored) {
+        }
+        File ffmpegBin = findBundledFfmpegExecutable();
+        if (ffmpegBin == null) {
+            String warn = detectedMsg + " | ffmpeg embarqué introuvable (fichier conservé tel quel)";
+            Log.w(TAG, warn);
+            emitCodecProgress(downloadId, "", warn, 0);
+            return new UniversalVideoResult(inputFile, check.vcodecLabel, check.acodecLabel, false, warn);
+        }
+
+        String baseName = inputFile.getName();
+        int dot = baseName.lastIndexOf('.');
+        String stem = dot > 0 ? baseName.substring(0, dot) : baseName;
+        File outFile = new File(stagingDir, stem + "_universal.mp4");
+        if (outFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            outFile.delete();
+        }
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(ffmpegBin.getAbsolutePath());
+        cmd.add("-y");
+        cmd.add("-i");
+        cmd.add(inputFile.getAbsolutePath());
+        if (check.needsTranscode) {
+            emitCodecProgress(
+                downloadId,
+                "Conversion vidéo compatible Galerie (H.264 + AAC)…",
+                "Reconversion automatique (" + check.vcodecLabel + "/" + check.acodecLabel + " -> H.264/AAC)",
+                99
+            );
+            cmd.add("-c:v");
+            cmd.add("libx264");
+            cmd.add("-pix_fmt");
+            cmd.add("yuv420p");
+            cmd.add("-preset");
+            cmd.add("veryfast");
+            cmd.add("-crf");
+            cmd.add("23");
+            cmd.add("-c:a");
+            cmd.add("aac");
+            cmd.add("-b:a");
+            cmd.add("128k");
+            cmd.add("-movflags");
+            cmd.add("+faststart");
+        } else {
+            emitCodecProgress(
+                downloadId,
+                "Optimisation MP4 (+faststart)…",
+                "Déjà H.264 + AAC — remux rapide (-c copy -movflags +faststart)",
+                99
+            );
+            cmd.add("-c");
+            cmd.add("copy");
+            cmd.add("-movflags");
+            cmd.add("+faststart");
+        }
+        cmd.add(outFile.getAbsolutePath());
+
+        Process proc = null;
+        StringBuilder tailLog = new StringBuilder();
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            String ldPath = buildFfmpegLdLibraryPath();
+            if (!ldPath.isEmpty()) {
+                pb.environment().put("LD_LIBRARY_PATH", ldPath);
+            }
+            proc = pb.start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String ln;
+                while ((ln = br.readLine()) != null) {
+                    if (cancelled != null && cancelled.get()) {
+                        proc.destroy();
+                        break;
+                    }
+                    if (tailLog.length() > 4000) {
+                        tailLog.delete(0, tailLog.length() - 2000);
+                    }
+                    tailLog.append(ln).append('\n');
+                }
+            }
+            int code = proc.waitFor();
+            if (code == 0 && outFile.isFile() && outFile.length() > 0) {
+                File renamedTarget = new File(stagingDir, stem + ".mp4");
+                if (renamedTarget.exists() && !renamedTarget.equals(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    renamedTarget.delete();
+                }
+                if (inputFile.exists() && !inputFile.equals(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    inputFile.delete();
+                }
+                File finalOut = outFile.renameTo(renamedTarget) ? renamedTarget : outFile;
+                String finalV = check.needsTranscode ? "h264 (yuv420p)" : check.vcodecLabel;
+                String finalA = check.needsTranscode ? "aac (128k)" : check.acodecLabel;
+                String summary = check.needsTranscode
+                    ? ("Converti en H.264/AAC (depuis " + check.vcodecLabel + "/" + check.acodecLabel + ")")
+                    : ("Remux MP4 faststart (H.264/AAC)");
+                Log.i(TAG, summary + " -> " + finalOut.getName());
+                emitCodecProgress(downloadId, "", summary, 0);
+                return new UniversalVideoResult(finalOut, finalV, finalA, check.needsTranscode, summary);
+            }
+            Log.w(TAG, "ffmpeg exit=" + code + " | " + tailLog.toString());
+            String failMsg = detectedMsg + " | ffmpeg code " + code + " (fichier original conservé)";
+            emitCodecProgress(downloadId, "", failMsg, 0);
+        } catch (Exception exc) {
+            Log.w(TAG, "Erreur ffmpeg: " + exc.getMessage());
+            emitCodecProgress(downloadId, "", detectedMsg + " | erreur ffmpeg: " + exc.getMessage(), 0);
+        } finally {
+            if (proc != null) {
+                try { proc.destroy(); } catch (Exception ignored) {}
+            }
+            if (outFile.exists() && !outFile.equals(inputFile) && outFile.length() == 0) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+        }
+        return new UniversalVideoResult(inputFile, check.vcodecLabel, check.acodecLabel, false, detectedMsg);
+    }
+
     private static String guessMimeFromName(String fileName) {
         String low = fileName != null ? fileName.toLowerCase() : "";
         if (low.endsWith(".mp4") || low.endsWith(".m4v")) return "video/mp4";
@@ -1008,6 +1371,8 @@ public class NetDropStoragePlugin extends Plugin {
                 final long[] lastEmitRef = new long[]{0L};
                 Exception lastErr = null;
                 boolean succeeded = false;
+                String reportedVcodec = "";
+                String reportedAcodec = "";
 
                 for (int attempt = 0; attempt < ytProfiles.length; attempt++) {
                     if (cancelled.get()) {
@@ -1020,6 +1385,8 @@ public class NetDropStoragePlugin extends Plugin {
                     req.addOption("--concurrent-fragments", "6");
                     req.addOption("--retries", "10");
                     req.addOption("--fragment-retries", "10");
+                    req.addOption("--no-simulate");
+                    req.addOption("--print", "after_move:" + CODEC_PRINT_PREFIX + "%(vcodec)s|%(acodec)s|%(ext)s");
                     req.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
 
                     Matcher hm = HEIGHT_OPT_PATTERN.matcher(effQuality);
@@ -1029,12 +1396,12 @@ public class NetDropStoragePlugin extends Plugin {
                         req.addOption("--audio-quality", "0");
                     } else if (hm.find()) {
                         String resH = hm.group(1);
-                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                        req.addOption("-f", "bestvideo[vcodec^=avc1][height<=" + resH + "]+bestaudio[acodec^=mp4a]/best[ext=mp4][vcodec^=avc1][height<=" + resH + "]/bestvideo[height<=" + resH + "]+bestaudio/best[height<=" + resH + "]/best");
+                        req.addOption("-S", FORMAT_SORT_UNIVERSAL);
+                        req.addOption("-f", buildUniversalFormatSelector(resH));
                         req.addOption("--merge-output-format", "mp4");
                     } else {
-                        req.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                        req.addOption("-f", "best[ext=mp4][vcodec^=avc1][acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best");
+                        req.addOption("-S", FORMAT_SORT_UNIVERSAL);
+                        req.addOption("-f", buildUniversalFormatSelector(null));
                         req.addOption("--merge-output-format", "mp4");
                     }
 
@@ -1112,7 +1479,10 @@ public class NetDropStoragePlugin extends Plugin {
                     };
 
                     try {
-                        YoutubeDL.getInstance().execute(req, downloadId, cb);
+                        YoutubeDLResponse ytResp = YoutubeDL.getInstance().execute(req, downloadId, cb);
+                        String[] parsedC = parseYtDlpCodecLine(ytResp != null ? ytResp.getOut() : "");
+                        reportedVcodec = parsedC[0];
+                        reportedAcodec = parsedC[1];
                         succeeded = true;
                         break;
                     } catch (Exception exc) {
@@ -1121,7 +1491,7 @@ public class NetDropStoragePlugin extends Plugin {
                             throw new Exception("CANCELLED");
                         }
                         String msg = exc.getMessage() != null ? exc.getMessage() : "";
-                        // Repli immédiat sur -f best si format demandé indisponible
+                        // Repli immédiat sans AV1/VP9 si le format demandé est indisponible
                         if ((msg.toLowerCase().contains("requested format is not available")
                                 || msg.toLowerCase().contains("format is not available"))
                                 && !"mp3".equals(effQuality)) {
@@ -1133,14 +1503,28 @@ public class NetDropStoragePlugin extends Plugin {
                                 bestReq.addOption("--concurrent-fragments", "6");
                                 bestReq.addOption("--retries", "10");
                                 bestReq.addOption("--fragment-retries", "10");
+                                bestReq.addOption("--no-simulate");
+                                bestReq.addOption("--print", "after_move:" + CODEC_PRINT_PREFIX + "%(vcodec)s|%(acodec)s|%(ext)s");
                                 bestReq.addOption("-o", new File(stagingDir, "%(title).80B.%(ext)s").getAbsolutePath());
-                                bestReq.addOption("-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a");
-                                bestReq.addOption("-f", "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best");
+                                bestReq.addOption("-S", FORMAT_SORT_UNIVERSAL);
+                                bestReq.addOption("-f", buildUniversalFormatSelector(null));
                                 bestReq.addOption("--merge-output-format", "mp4");
                                 if (!ytProfiles[attempt].isEmpty()) {
                                     bestReq.addOption("--extractor-args", "youtube:player_client=" + ytProfiles[attempt]);
                                 }
-                                YoutubeDL.getInstance().execute(bestReq, downloadId, cb);
+                                if (refererHdr != null && !refererHdr.trim().isEmpty()) {
+                                    bestReq.addOption("--referer", refererHdr.trim());
+                                }
+                                if (userAgentHdr != null && !userAgentHdr.trim().isEmpty()) {
+                                    bestReq.addOption("--user-agent", userAgentHdr.trim());
+                                }
+                                if (cookieHdr != null && !cookieHdr.trim().isEmpty()) {
+                                    bestReq.addOption("--add-header", "Cookie:" + cookieHdr.trim());
+                                }
+                                YoutubeDLResponse bestResp = YoutubeDL.getInstance().execute(bestReq, downloadId, cb);
+                                String[] parsedC = parseYtDlpCodecLine(bestResp != null ? bestResp.getOut() : "");
+                                reportedVcodec = parsedC[0];
+                                reportedAcodec = parsedC[1];
                                 succeeded = true;
                                 break;
                             } catch (Exception bestExc) {
@@ -1175,6 +1559,12 @@ public class NetDropStoragePlugin extends Plugin {
                 }
                 if (resultFile == null) {
                     throw new Exception("Fichier final introuvable après téléchargement.");
+                }
+
+                UniversalVideoResult univ = null;
+                if (!"mp3".equals(effQuality) && isVideoFile(resultFile.getName(), guessMimeFromName(resultFile.getName()))) {
+                    univ = ensureUniversalMp4(resultFile, stagingDir, reportedVcodec, reportedAcodec, downloadId, cancelled);
+                    resultFile = univ.file;
                 }
 
                 String finalName = sanitizeName(resultFile.getName());
@@ -1272,6 +1662,12 @@ public class NetDropStoragePlugin extends Plugin {
                 res.put("contentUri", mediaUri != null ? mediaUri.toString() : "");
                 res.put("size", fileSize);
                 res.put("mimeType", mimeType);
+                if (univ != null) {
+                    res.put("vcodec", univ.vcodec);
+                    res.put("acodec", univ.acodec);
+                    res.put("transcoded", univ.transcoded);
+                    res.put("codecSummary", univ.summary);
+                }
                 call.resolve(res);
             } catch (Exception exc) {
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur";
@@ -1306,9 +1702,12 @@ public class NetDropStoragePlugin extends Plugin {
             OutputStream os = null;
             Uri mediaUri = null;
             File fallbackFile = null;
+            File directStageDir = null;
+            File stagedFile = null;
             ContentResolver resolver = getContext().getContentResolver();
             boolean isMediaStore = false;
             String savedPath = "";
+            UniversalVideoResult univ = null;
             try {
                 conn = openWithRedirects(urlStr.trim(), 6, refererHdr, userAgentHdr, cookieHdr);
                 int code = conn.getResponseCode();
@@ -1323,42 +1722,54 @@ public class NetDropStoragePlugin extends Plugin {
                     mimeType = mimeType.substring(0, mimeType.indexOf(';')).trim();
                 }
                 String fileName = extractFilenameFromHeaders(conn.getURL().toString(), conn);
+                boolean isDirectVideo = isVideoFile(fileName, mimeType);
 
-                StringBuilder msError = new StringBuilder();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
-                    if (target != null) {
-                        mediaUri = target.uri;
-                        savedPath = target.displayPath;
-                        OutputStream rawOs = resolver.openOutputStream(mediaUri, "w");
-                        if (rawOs != null) {
-                            os = new BufferedOutputStream(rawOs, 256 * 1024);
-                            isMediaStore = true;
-                        } else {
-                            resolver.delete(mediaUri, null, null);
-                            mediaUri = null;
-                        }
+                if (isDirectVideo) {
+                    directStageDir = new File(getContext().getCacheDir(), "nd_direct_" + sanitizeName(downloadId));
+                    if (directStageDir.exists()) {
+                        deleteRecursive(directStageDir);
                     }
-                    if (os == null) {
-                        String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
-                        throw new Exception(
-                            "Impossible d'enregistrer dans le stockage public (" + detail
-                            + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
-                        );
-                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    directStageDir.mkdirs();
+                    stagedFile = new File(directStageDir, sanitizeName(fileName));
+                    os = new BufferedOutputStream(new FileOutputStream(stagedFile), 256 * 1024);
                 } else {
-                    if (!hasLegacyWritePermission()) {
-                        throw new Exception(
-                            "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
-                        );
+                    StringBuilder msError = new StringBuilder();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
+                        if (target != null) {
+                            mediaUri = target.uri;
+                            savedPath = target.displayPath;
+                            OutputStream rawOs = resolver.openOutputStream(mediaUri, "w");
+                            if (rawOs != null) {
+                                os = new BufferedOutputStream(rawOs, 256 * 1024);
+                                isMediaStore = true;
+                            } else {
+                                resolver.delete(mediaUri, null, null);
+                                mediaUri = null;
+                            }
+                        }
+                        if (os == null) {
+                            String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
+                            throw new Exception(
+                                "Impossible d'enregistrer dans le stockage public (" + detail
+                                + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
+                            );
+                        }
+                    } else {
+                        if (!hasLegacyWritePermission()) {
+                            throw new Exception(
+                                "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
+                            );
+                        }
+                        File dir = getPublicFallbackDirForFile(fileName, mimeType);
+                        if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
+                            throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
+                        }
+                        fallbackFile = makeUniqueFile(dir, fileName);
+                        savedPath = fallbackFile.getAbsolutePath();
+                        os = new BufferedOutputStream(new FileOutputStream(fallbackFile), 256 * 1024);
                     }
-                    File dir = getPublicFallbackDirForFile(fileName, mimeType);
-                    if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
-                        throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
-                    }
-                    fallbackFile = makeUniqueFile(dir, fileName);
-                    savedPath = fallbackFile.getAbsolutePath();
-                    os = new BufferedOutputStream(new FileOutputStream(fallbackFile), 256 * 1024);
                 }
 
                 long downloaded = 0L;
@@ -1378,7 +1789,7 @@ public class NetDropStoragePlugin extends Plugin {
                             lastEmit = now;
                             double elapsedSec = Math.max(0.001, (now - startedAt) / 1000.0);
                             double speedMbps = (downloaded / (1024.0 * 1024.0)) / elapsedSec;
-                            int pct = total > 0 ? (int) Math.min(100, Math.round((downloaded * 100.0) / total)) : 0;
+                            int pct = total > 0 ? (int) Math.min(isDirectVideo ? 98 : 100, Math.round((downloaded * 100.0) / total)) : 0;
                             JSObject ev = new JSObject();
                             ev.put("downloadId", downloadId);
                             ev.put("fileName", fileName);
@@ -1394,7 +1805,52 @@ public class NetDropStoragePlugin extends Plugin {
                 os.close();
                 os = null;
 
-                if (isMediaStore && mediaUri != null) {
+                if (isDirectVideo && stagedFile != null && directStageDir != null) {
+                    univ = ensureUniversalMp4(stagedFile, directStageDir, "", "", downloadId, cancelled);
+                    stagedFile = univ.file;
+                    fileName = sanitizeName(stagedFile.getName());
+                    mimeType = guessMimeFromName(fileName);
+                    downloaded = stagedFile.length();
+
+                    StringBuilder msErr = new StringBuilder();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msErr);
+                        if (target != null) {
+                            mediaUri = target.uri;
+                            savedPath = target.displayPath;
+                            copyFileToMediaStoreUri(resolver, stagedFile, mediaUri);
+                            finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
+                            isMediaStore = true;
+                        } else {
+                            String detail = msErr.length() > 0 ? msErr.toString() : "MediaStore inaccessible";
+                            throw new Exception(
+                                "Impossible d'enregistrer dans Movies/NetDrop (" + detail
+                                + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
+                            );
+                        }
+                    } else {
+                        if (!hasLegacyWritePermission()) {
+                            throw new Exception(
+                                "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
+                            );
+                        }
+                        File dir = getPublicFallbackDirForFile(fileName, mimeType);
+                        if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
+                            throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
+                        }
+                        fallbackFile = makeUniqueFile(dir, fileName);
+                        try (InputStream fis = new FileInputStream(stagedFile);
+                             OutputStream fos = new FileOutputStream(fallbackFile)) {
+                            int m;
+                            while ((m = fis.read(buf)) != -1) {
+                                fos.write(buf, 0, m);
+                            }
+                            fos.flush();
+                        }
+                        scanFileForGallery(fallbackFile, mimeType);
+                        savedPath = fallbackFile.getAbsolutePath();
+                    }
+                } else if (isMediaStore && mediaUri != null) {
                     finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
                 } else if (fallbackFile != null) {
                     scanFileForGallery(fallbackFile, mimeType);
@@ -1408,6 +1864,12 @@ public class NetDropStoragePlugin extends Plugin {
                 res.put("contentUri", mediaUri != null ? mediaUri.toString() : "");
                 res.put("size", downloaded);
                 res.put("mimeType", mimeType);
+                if (univ != null) {
+                    res.put("vcodec", univ.vcodec);
+                    res.put("acodec", univ.acodec);
+                    res.put("transcoded", univ.transcoded);
+                    res.put("codecSummary", univ.summary);
+                }
                 call.resolve(res);
             } catch (Exception exc) {
                 if (os != null) {
@@ -1428,6 +1890,9 @@ public class NetDropStoragePlugin extends Plugin {
                 }
             } finally {
                 directDownloadCancels.remove(downloadId);
+                if (directStageDir != null) {
+                    deleteRecursive(directStageDir);
+                }
                 if (conn != null) {
                     conn.disconnect();
                 }

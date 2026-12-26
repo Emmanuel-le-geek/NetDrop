@@ -268,11 +268,22 @@ def test_android_h264_and_mobile_css() -> None:
     plugin_java = (ROOT / "android/app/src/main/java/com/netdrop/app/NetDropStoragePlugin.java").read_text(encoding="utf-8")
     assert "vcodec^=avc1" in plugin_java
     assert "acodec^=mp4a" in plugin_java
-    assert '"-S", "vcodec:h264,ext:mp4:m4a,acodec:m4a"' in plugin_java
+    assert "vcodec!=av01" in plugin_java and "vcodec!=vp9" in plugin_java
+    assert 'FORMAT_SORT_UNIVERSAL = "vcodec:h264,acodec:aac,ext:mp4"' in plugin_java
+    assert '"--merge-output-format", "mp4"' in plugin_java
+    assert "MediaExtractor" in plugin_java
+    assert "ensureUniversalMp4(" in plugin_java
+    assert '"libx264"' in plugin_java and '"yuv420p"' in plugin_java and '"23"' in plugin_java
+    assert '"aac"' in plugin_java and '"128k"' in plugin_java and '"+faststart"' in plugin_java
+    assert '"copy"' in plugin_java
+    assert "NETDROP_CODEC:" in plugin_java and "codecLog" in plugin_java
+
+    app_js = (ROOT / "web-mobile/app.js").read_text(encoding="utf-8")
+    assert "ev.codecLog" in app_js and "res.codecSummary" in app_js
 
     css = (ROOT / "web-mobile/styles.css").read_text(encoding="utf-8")
     assert "transition: width 0.2s linear;" in css or "transition: width 0.2s ease;" in css
-    print("[PASS] 4/4 Android H.264/AAC format priority & CSS transition 0.2s linear OK")
+    print("[PASS] 4/4 Android H.264/AAC format priority, AV1/VP9 exclusion, FFmpeg transcode & codec logging OK")
 
 
 if __name__ == "__main__":
