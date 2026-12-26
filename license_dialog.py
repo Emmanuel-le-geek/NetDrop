@@ -81,6 +81,8 @@ class LicenseDialog(ctk.CTkToplevel):
         self._formatting_key = False
         self._selected_plan: str = "plus_monthly"
         self._offer_cards: dict[str, ctk.CTkFrame] = {}
+        self._offer_title_labels: dict[str, ctk.CTkLabel] = {}
+        self._offer_badge_labels: dict[str, ctk.CTkLabel] = {}
         self._offer_data: dict[str, dict[str, Any]] = {}
         self._wake_timer_id: Optional[str] = None
 
@@ -425,8 +427,11 @@ class LicenseDialog(ctk.CTkToplevel):
 
         self.offers_grid = ctk.CTkFrame(offers_card, fg_color="transparent")
         self.offers_grid.pack(fill="x", padx=14, pady=(0, 10))
-        for col in range(3):
-            self.offers_grid.grid_columnconfigure(col, weight=1, uniform="offers")
+        self.offers_grid.grid_columnconfigure(0, weight=1)
+        self._offers_row1 = ctk.CTkFrame(self.offers_grid, fg_color="transparent", width=1, height=1)
+        self._offers_row1.pack(fill="x", expand=True)
+        self._offers_row2 = ctk.CTkFrame(self.offers_grid, fg_color="transparent", width=1, height=1)
+        self._offers_row2.pack(fill="x", expand=True)
 
         # Boutons de paiement
         self.payments_frame = ctk.CTkFrame(offers_card, fg_color="transparent")
@@ -500,9 +505,12 @@ class LicenseDialog(ctk.CTkToplevel):
                 self._formatting_key = False
 
     def _rebuild_offers_grid(self, offers: list[dict[str, Any]]) -> None:
-        for w in self.offers_grid.winfo_children():
-            w.destroy()
+        for container in (self._offers_row1, self._offers_row2):
+            for w in container.winfo_children():
+                w.destroy()
         self._offer_cards.clear()
+        self._offer_title_labels.clear()
+        self._offer_badge_labels.clear()
         self._offer_data.clear()
 
         if not offers:
@@ -511,83 +519,105 @@ class LicenseDialog(ctk.CTkToplevel):
         if not any(o.get("plan") == self._selected_plan for o in offers):
             self._selected_plan = str(offers[0].get("plan") or "plus_monthly")
 
-        for idx, offer in enumerate(offers):
-            plan = str(offer.get("plan") or "")
-            self._offer_data[plan] = offer
-            r = idx // 3
-            c = idx % 3
-            is_hl = bool(offer.get("highlighted"))
-            badge = str(offer.get("badge") or "")
-            is_sel = plan == self._selected_plan
+        # 2 rangées équilibrées : 3 cartes en haut, 2 cartes pleine largeur (50/50) en bas
+        row1_offers = offers[:3]
+        row2_offers = offers[3:]
 
-            card = ctk.CTkFrame(
-                self.offers_grid,
-                fg_color=ACCENT_SUBTLE if is_sel else CARD_ALT,
-                corner_radius=10,
-                border_width=2 if is_sel else 1,
-                border_color=ACCENT if is_sel else (BORDER_HOVER if is_hl else BORDER),
-                cursor="hand2",
-                height=118,
-            )
-            card.grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
-            card.grid_propagate(False)
-            self._offer_cards[plan] = card
+        for col in range(3):
+            self._offers_row1.grid_columnconfigure(col, weight=1 if col < len(row1_offers) else 0, uniform="offers_r1")
+        for col in range(max(1, len(row2_offers))):
+            self._offers_row2.grid_columnconfigure(col, weight=1, uniform="offers_r2")
 
-            top_row = ctk.CTkFrame(card, fg_color="transparent")
-            top_row.pack(fill="x", padx=12, pady=(10, 2))
-            lbl_name = ctk.CTkLabel(
-                top_row,
-                text=str(offer.get("label") or plan),
-                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
-                text_color=TEXT_PRIMARY,
-                anchor="w",
-            )
-            lbl_name.pack(side="left")
+        if row2_offers:
+            if not self._offers_row2.winfo_manager():
+                self._offers_row2.pack(fill="x", expand=True)
+        else:
+            self._offers_row2.pack_forget()
 
-            if badge:
-                lbl_b = ctk.CTkLabel(
-                    top_row,
-                    text=badge,
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=9, weight="bold"),
-                    text_color=CYAN if plan == "enterprise_annual" else TEXT_WHITE,
-                    fg_color=ACCENT if plan == "plus_monthly" else "#1E3A5F",
-                    corner_radius=6,
-                    padx=6,
-                    pady=2,
+        for row_parent, row_items in ((self._offers_row1, row1_offers), (self._offers_row2, row2_offers)):
+            for c, offer in enumerate(row_items):
+                plan = str(offer.get("plan") or "")
+                self._offer_data[plan] = offer
+                is_hl = bool(offer.get("highlighted"))
+                badge = str(offer.get("badge") or "")
+                is_sel = plan == self._selected_plan
+
+                card = ctk.CTkFrame(
+                    row_parent,
+                    fg_color=ACCENT_SUBTLE if is_sel else CARD_ALT,
+                    corner_radius=10,
+                    border_width=2 if is_sel else 1,
+                    border_color=ACCENT if is_sel else (BORDER_HOVER if is_hl else BORDER),
+                    cursor="hand2",
+                    width=10,
+                    height=136,
                 )
-                lbl_b.pack(side="right")
+                card.grid(row=0, column=c, sticky="nsew", padx=5, pady=5)
+                card.pack_propagate(False)
+                self._offer_cards[plan] = card
 
-            price_str = _format_price_fcfa(int(offer.get("price") or 0), str(offer.get("currency") or "FCFA"))
-            lbl_price = ctk.CTkLabel(
-                card,
-                text=price_str,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
-                text_color=ACCENT if is_sel else TEXT_PRIMARY,
-                anchor="w",
-            )
-            lbl_price.pack(fill="x", padx=12, pady=(2, 2))
+                lbl_b = None
+                if badge:
+                    # Badge sur une ligne dédiée au-dessus du titre : zéro chevauchement quel que soit le DPI Windows
+                    lbl_b = ctk.CTkLabel(
+                        card,
+                        text=badge,
+                        font=ctk.CTkFont(family=FONT_FAMILY, size=9, weight="bold"),
+                        text_color=CYAN if plan == "enterprise_annual" else TEXT_WHITE,
+                        fg_color=ACCENT if plan == "plus_monthly" else "#1E3A5F",
+                        corner_radius=6,
+                        padx=8,
+                        pady=2,
+                        height=18,
+                    )
+                    lbl_b.pack(anchor="w", padx=12, pady=(9, 2))
+                    self._offer_badge_labels[plan] = lbl_b
+                    title_pad_top = 0
+                else:
+                    title_pad_top = 12
 
-            dur = offer.get("duration_days")
-            dur_str = "Paiement unique (à vie)" if dur is None else ("30 jours" if int(dur) == 30 else ("1 an (365 jours)" if int(dur) == 365 else f"{int(dur)} jours"))
-            max_dev = int(offer.get("max_devices") or 2)
-            lbl_meta = ctk.CTkLabel(
-                card,
-                text=f"{dur_str}\nJusqu'à {max_dev} appareils",
-                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-                text_color=TEXT_SECONDARY,
-                anchor="w",
-                justify="left",
-            )
-            lbl_meta.pack(fill="x", padx=12, pady=(0, 8))
+                lbl_name = ctk.CTkLabel(
+                    card,
+                    text=str(offer.get("label") or plan),
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                    text_color=TEXT_PRIMARY,
+                    anchor="w",
+                )
+                lbl_name.pack(fill="x", padx=12, pady=(title_pad_top, 2))
+                self._offer_title_labels[plan] = lbl_name
 
-            def _bind_click(widget: Any, p: str = plan) -> None:
-                widget.bind("<Button-1>", lambda _e, pl=p: self._select_plan(pl))
+                price_str = _format_price_fcfa(int(offer.get("price") or 0), str(offer.get("currency") or "FCFA"))
+                lbl_price = ctk.CTkLabel(
+                    card,
+                    text=price_str,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+                    text_color=ACCENT if is_sel else TEXT_PRIMARY,
+                    anchor="w",
+                )
+                lbl_price.pack(fill="x", padx=12, pady=(2, 2))
 
-            _bind_click(card)
-            _bind_click(top_row)
-            _bind_click(lbl_name)
-            _bind_click(lbl_price)
-            _bind_click(lbl_meta)
+                dur = offer.get("duration_days")
+                dur_str = "Paiement unique (à vie)" if dur is None else ("30 jours" if int(dur) == 30 else ("1 an (365 jours)" if int(dur) == 365 else f"{int(dur)} jours"))
+                max_dev = int(offer.get("max_devices") or 2)
+                lbl_meta = ctk.CTkLabel(
+                    card,
+                    text=f"{dur_str}\nJusqu'à {max_dev} appareils",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                    text_color=TEXT_SECONDARY,
+                    anchor="w",
+                    justify="left",
+                )
+                lbl_meta.pack(fill="x", padx=12, pady=(0, 8))
+
+                def _bind_click(widget: Any, p: str = plan) -> None:
+                    widget.bind("<Button-1>", lambda _e, pl=p: self._select_plan(pl))
+
+                _bind_click(card)
+                _bind_click(lbl_name)
+                if lbl_b is not None:
+                    _bind_click(lbl_b)
+                _bind_click(lbl_price)
+                _bind_click(lbl_meta)
 
     def _select_plan(self, plan: str) -> None:
         self._selected_plan = plan
@@ -661,11 +691,15 @@ class LicenseDialog(ctk.CTkToplevel):
             )
             self.lbl_gauge_p2p.configure(text=f"Transferts P2P : {p2p_used} / {p2p_max} aujourd'hui")
             self.bar_gauge_p2p.set(min(1.0, p2p_used / max(1, p2p_max)))
-            self.bar_gauge_p2p.configure(progress_color=RED if p2p_used >= p2p_max else ACCENT)
+            self.bar_gauge_p2p.configure(
+                progress_color=BORDER if p2p_used == 0 else (RED if p2p_used >= p2p_max else ACCENT)
+            )
 
             self.lbl_gauge_vid.configure(text=f"Téléchargements vidéo : {vid_used} / {vid_max} aujourd'hui")
             self.bar_gauge_vid.set(min(1.0, vid_used / max(1, vid_max)))
-            self.bar_gauge_vid.configure(progress_color=RED if vid_used >= vid_max else CYAN)
+            self.bar_gauge_vid.configure(
+                progress_color=BORDER if vid_used == 0 else (RED if vid_used >= vid_max else CYAN)
+            )
 
             self.gauges_frame.pack(fill="x", padx=16, pady=(2, 6), before=self.lbl_status_id)
 

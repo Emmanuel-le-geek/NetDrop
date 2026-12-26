@@ -451,9 +451,22 @@ class LicenseManager:
             self._state = loaded
             dirty = False
 
-            if not self._state.get("device_id"):
+            stored_dev = str(self._state.get("device_id") or "").strip()
+            if not stored_dev:
                 self._state["device_id"] = self.device_id
                 dirty = True
+            elif stored_dev != self.device_id:
+                first_iso = str(self._state.get("first_launch_utc") or "").strip()
+                stored_hmac = str(self._state.get("trial_hmac") or "").strip()
+                if first_iso and stored_hmac and hmac.compare_digest(
+                    stored_hmac, _compute_trial_hmac(stored_dev, first_iso)
+                ):
+                    # Réassociation défensive sans modifier first_launch_utc (aucune prolongation d'essai)
+                    self._state["device_id"] = self.device_id
+                    self._state["trial_hmac"] = _compute_trial_hmac(self.device_id, first_iso)
+                    self._state.pop("token", None)
+                    self._state.pop("last_verified_utc", None)
+                    dirty = True
 
             if not self._state.get("first_launch_utc"):
                 self._state["first_launch_utc"] = now_iso

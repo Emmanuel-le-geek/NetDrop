@@ -520,12 +520,162 @@ def test_5_ui_smoke_no_ai_and_android_overflow() -> None:
     print("  OK")
 
 
+def test_6_app_state_path_isolation_and_restart() -> None:
+    print("[Test 6] Isolation state_path dans NetDropApp, redémarrage HMAC & réassociation défensive...")
+    import app
+
+    orig_cfg = app.get_config_path
+    orig_start = app.P2PEngine.start
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        app.get_config_path = lambda: tmp_dir / "config.json"  # type: ignore[assignment]
+        app.P2PEngine.start = lambda self: None  # type: ignore[method-assign]
+        try:
+            cfg = app.load_config()
+            cfg["device_id"] = "ND-PN76-CRBL"
+            cfg["start_minimized"] = False
+            app.save_config(cfg)
+
+            # 1) Premier lancement via NetDropApp -> license_state.json créé dans le même dossier que config.json
+            ui = app.NetDropApp(start_minimized_cli=True)
+            try:
+                expected_state = tmp_dir / "license_state.json"
+                assert ui.license_manager.state_path == expected_state
+                assert expected_state.is_file()
+                st1 = ui.license_manager.get_status()
+                assert st1["tier"] == "trial" and st1["trial_days_left"] == 7 and st1["trial_tampered"] is False
+                orig_first_launch = json.loads(expected_state.read_text(encoding="utf-8"))["first_launch_utc"]
+            finally:
+                ui.shutdown()
+
+            # 2) Redémarrage complet sur le même fichier d'état -> HMAC toujours valide
+            mgr_restart = lm.LicenseManager("ND-PN76-CRBL", "PC", state_path=expected_state)
+            st2 = mgr_restart.get_status()
+            assert st2["tier"] == "trial" and st2["trial_days_left"] == 7 and st2["trial_tampered"] is False
+
+            # 3) Fichier issu d'un autre device_id avec HMAC légitime -> réassociation sans modifier first_launch_utc
+            old_state = tmp_dir / "old_device_state.json"
+            old_first = "2026-12-20T00:00:00Z"
+            old_state.write_text(
+                json.dumps({
+                    "device_id": "ND-CEUH-CTCQ",
+                    "first_launch_utc": old_first,
+                    "trial_hmac": lm._compute_trial_hmac("ND-CEUH-CTCQ", old_first),
+                    "max_seen_utc": "2026-12-21T00:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            clock = _Clock(dt.datetime(2026, 12, 22, 0, 0, tzinfo=dt.timezone.utc))
+            mgr_rebind = lm.LicenseManager("ND-PN76-CRBL", "PC", state_path=old_state, now_fn=clock)
+            st_rb = mgr_rebind.get_status()
+            assert st_rb["tier"] == "trial" and st_rb["trial_tampered"] is False
+            rebound_json = json.loads(old_state.read_text(encoding="utf-8"))
+            assert rebound_json["device_id"] == "ND-PN76-CRBL"
+            assert rebound_json["first_launch_utc"] == old_first
+
+            # 4) Modification manuelle frauduleuse de first_launch_utc -> toujours rejetée
+            rebound_json["first_launch_utc"] = "2026-12-22T00:00:00Z"
+            old_state.write_text(json.dumps(rebound_json), encoding="utf-8")
+            mgr_bad = lm.LicenseManager("ND-PN76-CRBL", "PC", state_path=old_state, now_fn=clock)
+            st_bad = mgr_bad.get_status()
+            assert st_bad["tier"] == "free" and st_bad["trial_tampered"] is True
+        finally:
+            app.P2PEngine.start = orig_start  # type: ignore[method-assign]
+            app.get_config_path = orig_cfg  # type: ignore[assignment]
+
+    # Vérifier le même comportement de réassociation côté Android JS
+    js_rebind = r"""
+const assert = require("assert");
+const lic = require("./web-mobile/license.js");
+const mem = {};
+const storage = { getItem: k => mem[k] || null, setItem: (k, v) => { mem[k] = String(v); }, removeItem: k => { delete mem[k]; } };
+let nowMs = Date.parse("2026-12-20T00:00:00Z");
+const m1 = lic.createManager({ deviceId: "ND-OLD-1111", nowFn: () => nowMs, storage });
+const firstIso = JSON.parse(mem["netdrop_license_state_v1"]).first_launch_utc;
+nowMs += 2 * 86400 * 1000;
+const m2 = lic.createManager({ deviceId: "ND-NEW-2222", nowFn: () => nowMs, storage });
+const st = m2.getStatus();
+assert.strictEqual(st.tier, "trial");
+assert.strictEqual(st.trial_tampered, false);
+assert.strictEqual(JSON.parse(mem["netdrop_license_state_v1"]).first_launch_utc, firstIso);
+console.log("JS_REBIND_OK");
+"""
+    proc = subprocess.run(["node", "-e", js_rebind], cwd=str(ROOT), capture_output=True, text=True, check=True)
+    assert "JS_REBIND_OK" in proc.stdout
+    print("  OK")
+
+
+def test_7_license_dialog_layout_and_zero_gauges() -> None:
+    print("[Test 7] Mise en page 2 rangées (3+2), zéro chevauchement badges & jauges à 0 masquées...")
+    import customtkinter as ctk
+    from license_dialog import LicenseDialog
+    from ui_icons import BORDER
+
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            st_file = Path(tmp) / "free.json"
+            clock = _Clock(dt.datetime(2026, 6, 1, 9, 0, tzinfo=dt.timezone.utc))
+            mgr = lm.LicenseManager("ND-LAYOUT-01", "PC Layout", state_path=st_file, now_fn=clock)
+            # Avancer de 8 jours pour passer en mode Gratuit avec compteurs à 0 / 5 et 0 / 3
+            clock.advance(days=8)
+            st = mgr.get_status()
+            assert st["tier"] == "free" and st["daily_p2p_used"] == 0 and st["daily_video_used"] == 0
+
+            dlg = LicenseDialog(root, mgr)
+            try:
+                dlg.geometry("820x720")
+                dlg.update()
+                root.update_idletasks()
+                dlg.update()
+
+                # Vérifier les 2 rangées équilibrées (3 cartes en haut, 2 cartes en bas)
+                r1_cards = dlg._offers_row1.winfo_children()
+                r2_cards = dlg._offers_row2.winfo_children()
+                assert len(r1_cards) == 3, f"Rangée 1 attendue 3 cartes, reçu {len(r1_cards)}"
+                assert len(r2_cards) == 2, f"Rangée 2 attendue 2 cartes, reçu {len(r2_cards)}"
+
+                # Vérifier largeurs égales 50/50 sur la rangée 2 ET alignement strict gauche/droite sur la rangée 1
+                w0 = r2_cards[0].winfo_width()
+                w1 = r2_cards[1].winfo_width()
+                assert abs(w0 - w1) <= 4, f"Largeurs rangée 2 déséquilibrées : {w0} vs {w1}"
+                r1_left = r1_cards[0].winfo_rootx()
+                r2_left = r2_cards[0].winfo_rootx()
+                r1_right = r1_cards[-1].winfo_rootx() + r1_cards[-1].winfo_width()
+                r2_right = r2_cards[-1].winfo_rootx() + r2_cards[-1].winfo_width()
+                assert abs(r2_left - r1_left) <= 4, f"Bord gauche désaligné : r1={r1_left} vs r2={r2_left}"
+                assert abs(r2_right - r1_right) <= 4, f"Bord droit désaligné : r1={r1_right} vs r2={r2_right}"
+
+                # Vérifier absence totale de chevauchement entre badge et titre (ligne dédiée ou écart >= 16px)
+                for plan_id in ("plus_monthly", "enterprise_annual"):
+                    lbl_name = dlg._offer_title_labels[plan_id]
+                    lbl_badge = dlg._offer_badge_labels[plan_id]
+                    badge_bottom = lbl_badge.winfo_rooty() + lbl_badge.winfo_height()
+                    name_top = lbl_name.winfo_rooty()
+                    horiz_gap = lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width())
+                    assert (badge_bottom <= name_top) or (horiz_gap >= 16), (
+                        f"Chevauchement sur {plan_id} : badge_bottom={badge_bottom}, name_top={name_top}, horiz_gap={horiz_gap}"
+                    )
+
+                # Vérifier jauges à 0 -> progress_color identique au fond BORDER (aucun point bleu/cyan visible)
+                assert dlg.bar_gauge_p2p.cget("progress_color") == BORDER
+                assert dlg.bar_gauge_vid.cget("progress_color") == BORDER
+            finally:
+                dlg._on_close()
+    finally:
+        root.destroy()
+    print("  OK")
+
+
 def main() -> None:
     test_1_public_key_and_no_private_key()
     test_2_ed25519_python_and_android_js()
     test_3_trial_quotas_offline_lifetime_and_clock_rollback()
     test_4_mock_http_server_integration()
     test_5_ui_smoke_no_ai_and_android_overflow()
+    test_6_app_state_path_isolation_and_restart()
+    test_7_license_dialog_layout_and_zero_gauges()
     print("\nTOUS LES TESTS DE LICENCES NETDROP PRO ONT RÉUSSI ✓")
 
 

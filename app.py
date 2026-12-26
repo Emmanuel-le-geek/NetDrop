@@ -127,7 +127,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1546,6 +1546,7 @@ class NetDropApp(_BaseWindow):
         self.license_manager = LicenseManager(
             device_id=self.config_data["device_id"],
             device_name=str(self.config_data.get("device_name") or ""),
+            state_path=get_config_path().parent / "license_state.json",
         )
         self._checking_vpn = False
         self._configuring_firewall = False

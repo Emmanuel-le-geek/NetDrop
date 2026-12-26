@@ -339,8 +339,12 @@
     var lastCheckOffline = false;
     var state = {};
 
+    function computeTrialHmacFor(targetId, firstIso) {
+      return hmacSha256Hex(TRIAL_HMAC_SALT + targetId, firstIso, shaCtor);
+    }
+
     function computeTrialHmac(firstIso) {
-      return hmacSha256Hex(TRIAL_HMAC_SALT + deviceId, firstIso, shaCtor);
+      return computeTrialHmacFor(deviceId, firstIso);
     }
 
     function mirrorPreferences(rawJson) {
@@ -375,9 +379,21 @@
       var nowIso = new Date(nowMs).toISOString();
       var dirty = false;
 
-      if (!state.device_id) {
+      var storedDev = String(state.device_id || "").trim();
+      if (!storedDev) {
         state.device_id = deviceId;
         dirty = true;
+      } else if (storedDev !== deviceId) {
+        var firstIso = String(state.first_launch_utc || "").trim();
+        var storedHmac = String(state.trial_hmac || "").trim();
+        if (firstIso && storedHmac && storedHmac === computeTrialHmacFor(storedDev, firstIso)) {
+          // Réassociation défensive sans modifier first_launch_utc (aucune prolongation d'essai)
+          state.device_id = deviceId;
+          state.trial_hmac = computeTrialHmacFor(deviceId, firstIso);
+          delete state.token;
+          delete state.last_verified_utc;
+          dirty = true;
+        }
       }
       if (!state.first_launch_utc) {
         state.first_launch_utc = nowIso;

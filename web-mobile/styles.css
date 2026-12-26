@@ -1260,6 +1260,10 @@ html, body {
   gap: 8px;
   margin-top: 10px;
 }
+.license-gauges .progress-fill {
+  min-width: 0;
+  border: none;
+}
 .license-gauge-label {
   font-size: 11px;
   font-weight: 600;
@@ -1316,11 +1320,13 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .license-offer-name {
   font-size: 13px;
   font-weight: 700;
+  min-width: 0;
 }
 .license-offer-tag {
   font-size: 9.5px;

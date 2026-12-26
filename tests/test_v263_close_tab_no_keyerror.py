@@ -1,10 +1,10 @@
-"""Tests obligatoires NetDrop v2.7.0 — Correction KeyError: 'child_...' & titre Nouvel onglet :
+"""Tests obligatoires NetDrop v2.7.1 — Correction KeyError: 'child_...' & titre Nouvel onglet :
 1. Audit statique :
    - Patch BrowserForm.on_close / on_closing utilisant .pop() (plus aucun del BrowserView.instances[...])
    - Verrou de réentrance closing/disposed dans close_tab (UI + worker) et callbacks .NET/WebView2
    - Désabonnement (-=) des handlers WebView2/Frame avant Dispose()/Close()
    - Titre propre "Nouvel onglet" (aucun '—' ni '◇')
-   - APP_VERSION == "2.7.0"
+   - APP_VERSION == "2.7.1"
 2. Scénario A : créer un Nouvel onglet et le fermer IMMÉDIATEMENT (~30 ms, pendant init/chargement),
    puis ouvrir un autre onglet et vérifier que la file FIFO n'est pas bloquée (0 KeyError).
 3. Scénario B : créer un Nouvel onglet, laisser charger la page d'accueil (vérifier titre exact
@@ -61,9 +61,9 @@ def _visible_webview_children(host_hwnd: int) -> list[int]:
 
 
 def test_1_static_lifecycle_and_title_checks() -> None:
-    print("[Test 1] Audit statique v2.7.0 (patch on_close, closing/disposed, handlers -=, titre propre)...")
+    print("[Test 1] Audit statique v2.7.1 (patch on_close, closing/disposed, handlers -=, titre propre)...")
     bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
-    assert app.APP_VERSION == "2.7.0", app.APP_VERSION
+    assert app.APP_VERSION == "2.7.1", app.APP_VERSION
     assert "def _safe_wf_on_close(" in bv_src
     assert "def _safe_wf_on_closing(" in bv_src
     assert "wf.BrowserView.instances.pop(" in bv_src
@@ -93,7 +93,7 @@ def test_2_scenarios_a_b_c_live_close_tabs() -> None:
 
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
-    root.title("NetDrop v2.7.0 Close Tab Stress Test")
+    root.title("NetDrop v2.7.1 Close Tab Stress Test")
     root.geometry("1120x780+60+40")
     root.attributes("-topmost", True)
 
@@ -253,7 +253,7 @@ def test_2_scenarios_a_b_c_live_close_tabs() -> None:
 def main() -> None:
     test_1_static_lifecycle_and_title_checks()
     test_2_scenarios_a_b_c_live_close_tabs()
-    print("\nALL V2.7.0 CLOSE-TAB, NO-KEYERROR & TITLE TESTS PASSED!")
+    print("\nALL V2.7.1 CLOSE-TAB, NO-KEYERROR & TITLE TESTS PASSED!")
 
 
 if __name__ == "__main__":
