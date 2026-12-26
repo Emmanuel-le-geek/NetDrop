@@ -381,6 +381,26 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "https://tiles.openfreemap.org/styles/fiord" in map_js
     assert "OpenFreeMap © OpenMapTiles • Données © OpenStreetMap" in map_js
     assert 'className = "map-attribution"' in map_js
+    # Vérifications 3D natives, ruban cyan, voiture, flèche virage et simulation
+    for token in (
+        "fill-extrusion",
+        "nd-3d-buildings",
+        "render_height",
+        "hide_3d",
+        "maxPitch: 75",
+        "#22D3EE",
+        "#67E8F9",
+        "nd-car-marker",
+        "nd-turn-marker",
+        "pitchAlignment: \"map\"",
+        "findVectorSourceId",
+        "samplePointAtDistance",
+        "traffic_signals",
+    ):
+        assert token in map_js, f"Token 3D manquant dans map_nav.js : {token}"
+    assert 'id="btn-map-3d"' in html
+    assert 'id="btn-map-simulate"' in html
+    assert "map-horizon-fog" in html
 
     # 4 onglets dans la barre basse + cadenas
     nav_m = re.search(r'<nav class="tab-bar"[^>]*>([\s\S]*?)</nav>', html)
@@ -402,17 +422,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.8.2"
-    assert '#define AppVersion "2.8.2"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.0"
+    assert '#define AppVersion "2.9.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.8.2"' in gradle
+    assert '?: "2.9.0"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.8.2"
+    assert pkg["version"] == "2.9.0"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.8.2"
-    assert "v2.8.2" in html
-    assert 'APP_VERSION = "2.8.2"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (8 * 100) + 2 == 20802
+    assert ext_manifest["version"] == "2.9.0"
+    assert "v2.9.0" in html
+    assert 'APP_VERSION = "2.9.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 0 == 20900
     print("  OK")
 
 
@@ -741,6 +761,135 @@ setTimeout(() => {
     print("  OK -> 1 Hz continu, bearings OK, ETA stable, étape fluide, badge faible, rétention atomique")
 
 
+def test_8_indoor_demo_simulation() -> None:
+    print("[Test 8] Mode « Simuler » intérieur, 2D/3D, voiture, flèche virage & Overpass...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+// 1) findVectorSourceId dynamique
+assert.strictEqual(mapMod.findVectorSourceId({ sources: { openmaptiles: { type: "vector" } } }), "openmaptiles");
+assert.strictEqual(mapMod.findVectorSourceId({ sources: { custom: { type: "vector" } } }), "custom");
+assert.strictEqual(mapMod.findVectorSourceId({ sources: { r: { type: "raster" } } }), null);
+
+// 2) samplePointAtDistance
+const route = {
+  distance: 1052,
+  duration: 105,
+  coords: [[9.4600, 0.4100], [9.4600, 0.4150], [9.4645, 0.4150]],
+  steps: [
+    { distance: 552, duration: 55, name: "Boulevard des Bantu", maneuver: { type: "depart", location: [9.4600, 0.4100] } },
+    { distance: 500, duration: 50, name: "Voie Avorbam", maneuver: { type: "turn", modifier: "right", location: [9.4600, 0.4150] } },
+    { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4645, 0.4150] } }
+  ]
+};
+const geom = mapMod.prepareRouteGeometry(route);
+const p0 = mapMod.samplePointAtDistance(geom, 0);
+const pMid = mapMod.samplePointAtDistance(geom, geom.totalDist * 0.25);
+assert.ok(p0 && pMid && pMid.lat > p0.lat);
+assert.ok(p0.bearing < 5 || p0.bearing > 355);
+
+// 3) Simulation intérieure startSimulation -> avance, turnMarkerVisible, puis stopSimulation
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    title: "",
+    querySelector: () => null
+  };
+}
+const el = {
+  lockedView: makeEl(),
+  activeView: makeEl(),
+  canvas: makeEl(),
+  navBanner: makeEl(),
+  navInstruction: makeEl(),
+  navStepDist: makeEl(),
+  routePanel: makeEl(),
+  routeDuration: makeEl(),
+  routeDistance: makeEl(),
+  routeEta: makeEl(),
+  routeDestLabel: makeEl(),
+  routeAltHint: makeEl(),
+  btnStartNav: makeEl(),
+  btnToggle3d: makeEl(),
+  btnDrive: makeEl(),
+  btnVoice: makeEl(),
+  btnSimulate: makeEl(),
+  voiceIconOn: makeEl(),
+  voiceIconOff: makeEl(),
+  statusBanner: makeEl(),
+  gpsWeakBadge: makeEl()
+};
+
+const fakeFetch = async (url) => {
+  if (url.includes("overpass-api.de")) {
+    throw new Error("offline overpass must not block");
+  }
+  return {
+    ok: true,
+    json: async () => ({
+      code: "Ok",
+      routes: [{ distance: route.distance, duration: route.duration, geometry: { coordinates: route.coords }, legs: [{ steps: route.steps, summary: "Bantu" }] }]
+    })
+  };
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  fetchFn: fakeFetch,
+  onToast: () => {}
+});
+
+ctrl.chooseDestination({ name: "Avorbam", lat: 0.4150, lng: 9.4645 });
+setTimeout(() => {
+  assert.strictEqual(ctrl.getStateSnapshot().is3DMode, true);
+  ctrl.toggle3D(false);
+  assert.strictEqual(el.btnToggle3d.textContent, "2D");
+  ctrl.toggle3D(true);
+  assert.strictEqual(el.btnToggle3d.textContent, "3D");
+
+  ctrl.startSimulation();
+  assert.strictEqual(ctrl.isSimulationActive(), true);
+  assert.strictEqual(el.btnSimulate.textContent, "Arrêter simulation");
+  const dStart = ctrl.getStateSnapshot().remainingDist;
+
+  setTimeout(() => {
+    const s = ctrl.getStateSnapshot();
+    assert.strictEqual(s.simulationActive, true);
+    assert.ok(s.remainingDist < dStart, "La simulation doit faire décroître la distance: " + s.remainingDist + " vs " + dStart);
+    assert.strictEqual(s.turnMarkerVisible, true, "Flèche du prochain virage attendue");
+    ctrl.stopSimulation();
+    assert.strictEqual(ctrl.isSimulationActive(), false);
+    assert.strictEqual(el.btnSimulate.textContent, "Simuler");
+    ctrl.destroy();
+    console.log("PASS_DEMO_SIM");
+  }, 950);
+}, 50);
+"""
+    out = _run_node(script)
+    assert "PASS_DEMO_SIM" in out
+    print("  OK -> Bâtiments 3D, bascule 2D/3D, simulation intérieure, flèche virage & Overpass silencieux")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -749,7 +898,8 @@ def main() -> None:
     test_5_static_manifest_maplibre_no_ai_and_version()
     test_6_mobile_geometry_360_and_412()
     test_7_gps_road_simulation_bantu_to_avorbam()
-    print("\nALL V2.8.2 MAP NAVIGATION TESTS PASSED!")
+    test_8_indoor_demo_simulation()
+    print("\nALL V2.9.0 3D MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

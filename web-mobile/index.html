@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.8.2</span>
+        <span class="brand-version-badge" id="lbl-version">v2.9.0</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -292,8 +292,10 @@
           <div id="map-gps-weak-badge" class="map-gps-weak-badge hidden">Signal GPS faible</div>
 
           <div id="map-canvas" class="map-canvas" role="region" aria-label="Carte de navigation GPS"></div>
+          <div class="map-horizon-fog" aria-hidden="true"></div>
 
           <div class="map-fab-stack">
+            <button id="btn-map-3d" class="map-fab map-fab-3d is-active" type="button" title="Passer en vue 2D" aria-label="Basculer 2D / 3D">3D</button>
             <button id="btn-map-locate" class="map-fab" type="button" title="Ma position" aria-label="Ma position">
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
             </button>
@@ -324,6 +326,9 @@
                 <div class="map-stat-value" id="map-route-distance">-- km</div>
                 <div class="map-stat-label">Distance</div>
               </div>
+            </div>
+            <div class="map-route-actions">
+              <button id="btn-map-simulate" class="btn btn-secondary map-sim-btn" type="button">Simuler</button>
               <button id="btn-map-start-nav" class="btn btn-primary map-start-btn" type="button">Démarrer</button>
             </div>
           </div>
@@ -429,7 +434,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.8.2</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.0</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 

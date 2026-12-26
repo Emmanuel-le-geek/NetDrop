@@ -73,12 +73,12 @@ def test_fetch_latest_release_selects_setup_only() -> None:
 
 
 def test_version_comparison_anti_loop() -> None:
-    assert app.APP_VERSION == "2.8.2"
-    assert app.is_newer_version("v2.9.0", "2.8.2") is True
-    assert app.is_newer_version("v3.0.0", "2.8.2") is True
-    assert app.is_newer_version("v2.8.2", "2.8.2") is False
-    assert app.is_newer_version("2.8.2", "2.8.2") is False
-    assert app.is_newer_version("v2.7.2", "2.8.2") is False
+    assert app.APP_VERSION == "2.9.0"
+    assert app.is_newer_version("v2.10.0", "2.9.0") is True
+    assert app.is_newer_version("v3.0.0", "2.9.0") is True
+    assert app.is_newer_version("v2.9.0", "2.9.0") is False
+    assert app.is_newer_version("2.9.0", "2.9.0") is False
+    assert app.is_newer_version("v2.7.2", "2.9.0") is False
     assert app.parse_version("v1.2.1") == (1, 2, 1)
     assert app.parse_version("v1.3.0") > app.parse_version("v1.2.1")
     print("[PASS] Numeric tuple version comparison (anti-loop) verified")
@@ -159,8 +159,8 @@ def test_inapp_update_dialog_and_exit() -> None:
         ui = app.NetDropApp(start_minimized_cli=True)
         ui.config_data["auto_update"] = False
         release = {
-            "tag_name": "v2.9.0",
-            "version": "2.9.0",
+            "tag_name": "v2.10.0",
+            "version": "2.10.0",
             "html_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/tag/v2.9.0",
             "download_url": "https://github.com/Emmanuel-le-geek/NetDrop/releases/download/v2.9.0/NetDrop_Setup.exe",
             "asset_name": "NetDrop_Setup.exe",
