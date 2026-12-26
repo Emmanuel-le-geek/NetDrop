@@ -3105,14 +3105,14 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_open_extension.pack(side="left", padx=(6, 0))
 
-        # Barre secondaire : Cookies YouTube (anti-bot) & pop-ups IDM
+        # Barre secondaire : Cookies de session & pop-ups IDM
         dl_prefs_row = ctk.CTkFrame(url_card, fg_color="transparent")
         dl_prefs_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
         dl_prefs_row.grid_columnconfigure(3, weight=1)
 
         ctk.CTkLabel(
             dl_prefs_row,
-            text="Cookies YouTube :",
+            text="Cookies de session :",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=TEXT_SECONDARY,
         ).grid(row=0, column=0, padx=(0, 6))
@@ -3467,12 +3467,12 @@ class NetDropApp(_BaseWindow):
 
     def _dl_show_cookies_help(self) -> None:
         messagebox.showinfo(
-            "Aide — Cookies YouTube (cookies.txt)",
+            "Aide — Cookies de session (cookies.txt)",
             "Quand Chrome ou Edge est ouvert, Windows verrouille sa base de cookies.\n\n"
             "La méthode la plus fiable (sans fermer votre navigateur) :\n"
             "1. Installez l'extension « Get cookies.txt LOCALLY » dans Chrome/Edge.\n"
-            "2. Ouvrez youtube.com (connecté) et cliquez sur « Export » pour enregistrer cookies.txt.\n"
-            "3. Dans le menu « Cookies YouTube » de NetDrop, choisissez « Importer cookies.txt… ».",
+            "2. Ouvrez le site (YouTube, Facebook, Instagram, TikTok…) connecté et exportez cookies.txt.\n"
+            "3. Dans le menu « Cookies de session » de NetDrop, choisissez « Importer cookies.txt… ».",
         )
 
     def _dl_toggle_popups(self) -> None:
@@ -3563,6 +3563,7 @@ class NetDropApp(_BaseWindow):
         http_headers: Optional[dict[str, str]] = None,
         master_url: str = "",
         source: str = "",
+        page_url: str = "",
     ) -> DownloadInfoDialog:
         qualities = list((analysis or {}).get("qualities") or default_quality_options())
         default_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
@@ -3616,6 +3617,7 @@ class NetDropApp(_BaseWindow):
                 description=payload.get("description", ""),
                 http_headers=payload.get("http_headers") or eff_headers,
                 max_workers_override=constraints.get("max_workers"),
+                page_url=payload.get("page_url") or page_url,
             )
             self.license_manager.record_video_download()
             self._refresh_license_ui()
@@ -3655,6 +3657,7 @@ class NetDropApp(_BaseWindow):
             initial_mode=mode,
             initial_direct_info=direct_info,
             initial_http_headers=eff_headers,
+            initial_page_url=page_url,
             on_start=_on_start_payload,
             on_queue=_on_queue_payload,
             on_add_category=self._dl_add_category,
@@ -3673,6 +3676,7 @@ class NetDropApp(_BaseWindow):
                     http_headers=eff_headers or None,
                     title_hint=initial_title,
                     master_url=master_url,
+                    page_url=page_url,
                 )
                 self.event_queue.put({"type": "url_analysis_result", "result": res, "url": url})
 
@@ -5897,6 +5901,7 @@ class NetDropApp(_BaseWindow):
             source = str(event.get("source") or "browser_ext").strip().lower()
             http_headers = dict(event.get("http_headers") or {})
             master_url = str(event.get("master_url") or "").strip()
+            page_url = str(event.get("page_url") or "").strip()
             if not url:
                 return
             is_browser_source = source in ("browser_ext", "popup", "context_menu", "inapp_browser")
@@ -5909,6 +5914,7 @@ class NetDropApp(_BaseWindow):
                     http_headers=http_headers,
                     master_url=master_url,
                     source=source,
+                    page_url=page_url,
                 )
             else:
                 self._show_window()

@@ -256,6 +256,98 @@ def is_youtube_url(url: str) -> bool:
     return any(host in low for host in ("youtube.com", "youtu.be", "music.youtube.com", "m.youtube.com"))
 
 
+def is_facebook_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(host in low for host in ("facebook.com", "fb.watch", "fb.com", "fbcdn.net"))
+
+
+def is_instagram_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(host in low for host in ("instagram.com", "cdninstagram.com"))
+
+
+def is_fbcdn_direct_url(url: str) -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    if re.search(r"\.(?:jpe?g|png|webp|gif|svg|css|js)(?:[?#]|$)", url, re.IGNORECASE):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host.endswith("fbcdn.net"):
+            return False
+        p = parsed.path or ""
+        return bool(re.search(r"/o1/v/", p, re.IGNORECASE) or re.search(r"/v/t\d+", p, re.IGNORECASE) or re.search(r"\.(?:mp4|webm|mov)$", p, re.IGNORECASE))
+    except Exception:
+        return False
+
+
+def strip_partial_byte_params(url: str) -> str:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return str(url or "")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in qs if k.lower() not in ("bytestart", "byteend")]
+        if len(filtered) == len(qs):
+            return str(url)
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(filtered)))
+    except Exception:
+        return str(url)
+
+
+def is_facebook_login_or_age_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "log in to view",
+            "18+ content",
+            "login required",
+            "cannot parse data",
+            "age-restricted",
+            "must log in",
+            "registered users",
+            "sign in to view",
+            "--cookies-from-browser",
+            "no video formats found",
+        )
+    )
+
+
+def build_clean_video_filename(
+    title: str,
+    url: str = "",
+    page_url: str = "",
+    ext: str = "mp4",
+) -> str:
+    clean_ext = (ext or "mp4").lstrip(".").lower()
+    if clean_ext not in ("mp4", "webm", "mov", "mkv", "mp3", "m4a"):
+        clean_ext = "mp4"
+    raw_title = re.sub(r"^\(\d+\)\s*", "", str(title or "").strip()).strip()
+    stem = os.path.splitext(raw_title)[0].strip()
+    low_stem = stem.lower()
+    is_bare_platform = low_stem in ("", "facebook", "instagram", "reel", "watch", "video", "telechargement", "download", "meta")
+    if is_bare_platform or _is_generic_media_title(raw_title):
+        ref = page_url or url
+        m_fb = re.search(r"facebook\.com/(reel|videos|watch)/?(?:\?v=)?(\d+)", ref, re.IGNORECASE)
+        if m_fb:
+            kind = m_fb.group(1).lower()
+            vid = m_fb.group(2)
+            return sanitize_filename(f"Facebook_{kind}_{vid}.{clean_ext}")
+        m_ig = re.search(r"instagram\.com/(reel|p|tv)/([A-Za-z0-9_-]+)", ref, re.IGNORECASE)
+        if m_ig:
+            return sanitize_filename(f"Instagram_{m_ig.group(1).lower()}_{m_ig.group(2)}.{clean_ext}")
+        if is_facebook_url(ref):
+            return sanitize_filename(f"Facebook_video.{clean_ext}")
+        if is_instagram_url(ref):
+            return sanitize_filename(f"Instagram_video.{clean_ext}")
+        return sanitize_filename(f"video.{clean_ext}")
+    if not stem:
+        stem = "video"
+    return sanitize_filename(f"{stem}.{clean_ext}")
+
+
 def is_hls_url(url: str) -> bool:
     low = (url or "").strip().lower()
     if not low.startswith(("http://", "https://")):
@@ -999,29 +1091,54 @@ def is_cookie_db_locked_error(err: str) -> bool:
     )
 
 
-def format_ytdlp_error(err: str, cookies_mode: str = "none") -> str:
+def format_ytdlp_error(err: str, cookies_mode: str = "none", url: str = "") -> str:
     raw = str(err or "Erreur de téléchargement yt-dlp.").strip()
+    low = raw.lower()
     if cookies_mode in YOUTUBE_COOKIE_BROWSERS and is_cookie_db_locked_error(raw):
         browser_label = cookies_mode.capitalize()
         return (
             f"La base de cookies de {browser_label} est verrouillée (navigateur ouvert). "
             f"Fermez {browser_label} quelques secondes puis réessayez, "
-            "ou utilisez un fichier cookies.txt dans le menu « Cookies YouTube »."
-        )
-    if is_youtube_reload_error(raw):
-        return (
-            "YouTube a demandé le rechargement de la page malgré tous les clients de secours. "
-            "Cliquez sur « Mettre à jour yt-dlp » ou sélectionnez votre navigateur "
-            "(ou importez cookies.txt) dans le menu « Cookies YouTube »."
-        )
-    if is_youtube_bot_error(raw):
-        return (
-            "YouTube demande une vérification anti-bot malgré tous les clients de secours. "
-            "Cliquez sur « Mettre à jour yt-dlp » ou choisissez votre navigateur "
-            "(Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies YouTube »."
+            "ou utilisez un fichier cookies.txt dans le menu « Cookies de session »."
         )
     if is_drm_protected_error(raw):
         return "Cette vidéo est protégée par DRM et ne peut pas être téléchargée."
+
+    is_fb = is_facebook_url(url) or "[facebook" in low or "facebook.com" in low
+    is_ig = is_instagram_url(url) or "[instagram" in low or "instagram.com" in low
+    is_yt = is_youtube_url(url) or "[youtube" in low or ("youtube" in low and not is_fb and not is_ig)
+
+    if is_fb and (is_facebook_login_or_age_error(raw) or is_youtube_bot_error(raw)):
+        return (
+            "Cette vidéo Facebook nécessite une connexion (contenu restreint ou 18+). "
+            "Connectez-vous à Facebook dans le navigateur NetDrop ou sélectionnez le navigateur / "
+            "fichier cookies.txt ci-dessous."
+        )
+    if is_ig and (is_facebook_login_or_age_error(raw) or is_youtube_bot_error(raw)):
+        return (
+            "Cette vidéo Instagram nécessite une connexion (contenu privé ou restreint). "
+            "Connectez-vous à Instagram dans le navigateur NetDrop ou sélectionnez le navigateur / "
+            "fichier cookies.txt dans « Cookies de session »."
+        )
+    if is_yt or (not url and not is_fb and not is_ig):
+        if is_youtube_reload_error(raw):
+            return (
+                "YouTube a demandé le rechargement de la page malgré tous les clients de secours. "
+                "Cliquez sur « Mettre à jour yt-dlp » ou sélectionnez votre navigateur "
+                "(ou importez cookies.txt) dans le menu « Cookies de session »."
+            )
+        if is_youtube_bot_error(raw):
+            return (
+                "YouTube demande une vérification anti-bot malgré tous les clients de secours. "
+                "Cliquez sur « Mettre à jour yt-dlp » ou choisissez votre navigateur "
+                "(Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies de session »."
+            )
+    elif is_youtube_bot_error(raw) or is_facebook_login_or_age_error(raw):
+        return (
+            "Ce site demande une connexion ou des cookies de session valides. "
+            "Connectez-vous dans le navigateur NetDrop ou sélectionnez votre navigateur / "
+            "fichier cookies.txt dans le menu « Cookies de session »."
+        )
     return raw
 
 
@@ -2063,63 +2180,81 @@ def _filename_from_url_and_headers(url: str, headers: Any) -> str:
     return "telechargement.bin"
 
 
-def _probe_direct_url(url: str, timeout: int = 15) -> dict[str, Any]:
+def _probe_direct_url(
+    url: str,
+    timeout: int = 15,
+    headers: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """Sonde un lien HTTP direct (taille, nom de fichier, support des requêtes Range)."""
-    headers_req = {"User-Agent": USER_AGENT}
-    try:
-        req = urllib.request.Request(url, headers=headers_req, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            total = int(resp.headers.get("Content-Length") or 0)
-            accept_ranges = str(resp.headers.get("Accept-Ranges") or "").lower()
-            supports_range = "bytes" in accept_ranges
-            content_type = str(resp.headers.get("Content-Type") or "").lower()
-            filename = _filename_from_url_and_headers(resp.geturl() or url, resp.headers)
-            return {
-                "ok": True,
-                "url": resp.geturl() or url,
-                "filename": filename,
-                "total_bytes": total,
-                "supports_range": supports_range,
-                "content_type": content_type,
-            }
-    except Exception:
-        pass
+    candidates = [url]
+    stripped = strip_partial_byte_params(url)
+    if stripped != url:
+        candidates = [stripped, url]
+    base_hdrs = _build_request_headers(headers)
 
-    # Repli : GET Range: bytes=0-0 (utile si le serveur refuse HEAD)
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", resp.getcode())
-            content_range = str(resp.headers.get("Content-Range") or "")
-            total = 0
-            supports_range = False
-            if status == 206 and "/" in content_range:
-                supports_range = True
-                total_str = content_range.rsplit("/", 1)[-1].strip()
-                if total_str.isdigit():
-                    total = int(total_str)
-            else:
+    last_err = ""
+    for cand_url in candidates:
+        # 1) Tentative HEAD
+        try:
+            req = urllib.request.Request(cand_url, headers=base_hdrs, method="HEAD")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
-                supports_range = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
-            content_type = str(resp.headers.get("Content-Type") or "").lower()
-            filename = _filename_from_url_and_headers(resp.geturl() or url, resp.headers)
-            return {
-                "ok": True,
-                "url": resp.geturl() or url,
-                "filename": filename,
-                "total_bytes": total,
-                "supports_range": supports_range,
-                "content_type": content_type,
-            }
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+                accept_ranges = str(resp.headers.get("Accept-Ranges") or "").lower()
+                supports_range = "bytes" in accept_ranges
+                content_type = str(resp.headers.get("Content-Type") or "").lower()
+                filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
+                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url)) and not filename.lower().endswith(".mp4"):
+                    filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
+                if total > 0:
+                    return {
+                        "ok": True,
+                        "url": resp.geturl() or cand_url,
+                        "filename": filename,
+                        "total_bytes": total,
+                        "supports_range": supports_range,
+                        "content_type": content_type,
+                    }
+        except Exception as exc:
+            last_err = str(exc)
+
+        # 2) Repli : GET Range: bytes=0-0 (utile si le serveur refuse HEAD ou omet Content-Length)
+        try:
+            range_hdrs = dict(base_hdrs)
+            range_hdrs["Range"] = "bytes=0-0"
+            req = urllib.request.Request(cand_url, headers=range_hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                content_range = str(resp.headers.get("Content-Range") or "")
+                total = 0
+                supports_range = False
+                if status == 206 and "/" in content_range:
+                    supports_range = True
+                    total_str = content_range.rsplit("/", 1)[-1].strip()
+                    if total_str.isdigit():
+                        total = int(total_str)
+                else:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    supports_range = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+                content_type = str(resp.headers.get("Content-Type") or "").lower()
+                filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
+                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url)) and not filename.lower().endswith(".mp4"):
+                    filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
+                return {
+                    "ok": True,
+                    "url": resp.geturl() or cand_url,
+                    "filename": filename,
+                    "total_bytes": total,
+                    "supports_range": supports_range,
+                    "content_type": content_type,
+                }
+        except Exception as exc:
+            last_err = str(exc)
+    return {"ok": False, "error": last_err or "Serveur distant inaccessible."}
 
 
 def _is_likely_direct_binary(url: str) -> bool:
+    if is_fbcdn_direct_url(url):
+        return True
     parsed = urllib.parse.urlparse(url)
     ext = os.path.splitext(parsed.path)[1].lower()
     return ext in DIRECT_BINARY_EXTENSIONS
@@ -2368,6 +2503,7 @@ def analyze_url(
     http_headers: Optional[dict[str, Any]] = None,
     title_hint: str = "",
     master_url: str = "",
+    page_url: str = "",
 ) -> dict[str, Any]:
     """Analyse une URL vidéo (HLS .m3u8 natif, yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
@@ -2458,12 +2594,19 @@ def analyze_url(
                 "error": "",
             }
 
-    # Si extension binaire directe évidente, sonder directement en HTTP
+    # Si extension binaire directe évidente ou flux direct fbcdn.net, sonder directement en HTTP
     if _is_likely_direct_binary(clean_url):
-        probe = _probe_direct_url(clean_url)
+        probe = _probe_direct_url(clean_url, headers=http_headers)
         if probe.get("ok"):
-            fname = str(probe["filename"])
-            ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
+            raw_fname = str(probe["filename"])
+            ctype = str(probe.get("content_type") or "")
+            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
+            if is_video_direct:
+                ext = "mp4" if (is_fbcdn_direct_url(clean_url) or "mp4" in ctype or not os.path.splitext(raw_fname)[1]) else os.path.splitext(raw_fname)[1].lstrip(".").lower()
+                fname = build_clean_video_filename(title_hint or raw_fname, url=clean_url, page_url=page_url, ext=ext)
+            else:
+                fname = raw_fname
+                ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
             return {
                 "ok": True,
                 "mode": "direct",
@@ -2527,7 +2670,7 @@ def analyze_url(
 
         # Si yt-dlp renvoie 'generic' sur un fichier vidéo/binaire direct, préférer le téléchargeur HTTP multi-connexions
         if extractor == "generic" and len(formats) <= 1:
-            probe = _probe_direct_url(clean_url)
+            probe = _probe_direct_url(clean_url, headers=http_headers)
             ctype = str(probe.get("content_type") or "")
             if probe.get("ok") and not ctype.startswith("text/html"):
                 fname = str(probe["filename"])
@@ -2574,12 +2717,18 @@ def analyze_url(
         logger.debug("yt-dlp n'a pas pu analyser %s : %s", clean_url, exc)
 
     # Repli automatique : sondage HTTP direct
-    probe = _probe_direct_url(clean_url)
+    probe = _probe_direct_url(clean_url, headers=http_headers)
     if probe.get("ok"):
         ctype = str(probe.get("content_type") or "")
         if not ctype.startswith("text/html"):
-            fname = str(probe["filename"])
-            ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
+            raw_fname = str(probe["filename"])
+            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
+            if is_video_direct:
+                ext = "mp4"
+                fname = build_clean_video_filename(title_hint or raw_fname, url=clean_url, page_url=page_url, ext="mp4")
+            else:
+                fname = raw_fname
+                ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
             return {
                 "ok": True,
                 "mode": "direct",
@@ -2604,7 +2753,7 @@ def analyze_url(
     return {
         "ok": False,
         "url": clean_url,
-        "error": format_ytdlp_error(ytdlp_error, cookies_mode=eff_mode) if ytdlp_error else str(probe.get("error") or "Impossible d'analyser ce lien."),
+        "error": format_ytdlp_error(ytdlp_error, cookies_mode=eff_mode, url=clean_url) if ytdlp_error else str(probe.get("error") or "Impossible d'analyser ce lien."),
     }
 
 
@@ -2755,6 +2904,7 @@ class DownloadManager:
         download_id: Optional[str] = None,
         http_headers: Optional[dict[str, Any]] = None,
         max_workers_override: Optional[int] = None,
+        page_url: str = "",
     ) -> str:
         did = download_id or f"dl-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
@@ -2789,6 +2939,7 @@ class DownloadManager:
                 "rate_limit_bps": limiter.get_rate(),
                 "http_headers": clean_headers,
                 "max_workers_override": int(max_workers_override) if max_workers_override else None,
+                "page_url": str(page_url or "").strip(),
             }
 
         self._emit({
@@ -2825,6 +2976,7 @@ class DownloadManager:
                 limiter,
                 clean_headers,
                 int(max_workers_override) if max_workers_override else None,
+                str(page_url or "").strip(),
             ),
             name=f"NetDropDL-{did}",
             daemon=True,
@@ -2862,6 +3014,7 @@ class DownloadManager:
             download_id=download_id,
             http_headers=spec.get("http_headers"),
             max_workers_override=spec.get("max_workers_override"),
+            page_url=spec.get("page_url", ""),
         )
         return True
 
@@ -2914,6 +3067,7 @@ class DownloadManager:
         limiter: _SharedRateLimiter,
         http_headers: Optional[dict[str, str]] = None,
         max_workers_override: Optional[int] = None,
+        page_url: str = "",
     ) -> None:
         dest_path = Path(dest_dir).expanduser()
         run_started_at = time.monotonic()
@@ -2974,8 +3128,34 @@ class DownloadManager:
                     cancel_ev=cancel_ev,
                     pause_ev=pause_ev,
                     limiter=limiter,
+                    http_headers=clean_headers,
                     max_workers_override=max_workers_override,
                 )
+                # Garantie MP4 universel H.264 + AAC & bascule audio Facebook si flux vidéo seul
+                if saved.suffix.lower() in (".mp4", ".webm", ".mov") and saved.is_file():
+                    codec_info = probe_media_codecs(saved)
+                    if is_fbcdn_direct_url(url) and page_url and not codec_info.get("has_audio"):
+                        try:
+                            saved.unlink()
+                        except OSError:
+                            pass
+                        saved = self._download_with_ytdlp(
+                            download_id=download_id,
+                            url=page_url,
+                            quality=quality,
+                            dest_dir=dest_path,
+                            display_title=display_title,
+                            custom_filename=custom_filename,
+                            cookies_mode=cookies_mode,
+                            cookies_file=cookies_file,
+                            cancel_ev=cancel_ev,
+                            pause_ev=pause_ev,
+                            limiter=limiter,
+                            http_headers=clean_headers,
+                            max_workers_override=max_workers_override,
+                        )
+                    elif codec_info.get("ok") and not is_universal_mp4_codecs(codec_info):
+                        saved = ensure_universal_mp4(saved, cancel_ev=cancel_ev, delete_original=True)
             else:
                 try:
                     saved = self._download_with_ytdlp(
@@ -2997,7 +3177,7 @@ class DownloadManager:
                     raise
                 except Exception as exc:
                     # Si yt-dlp échoue sur un lien direct, tenter le fallback HTTP multi-connexions
-                    probe = _probe_direct_url(url)
+                    probe = _probe_direct_url(url, headers=clean_headers)
                     ctype = str(probe.get("content_type") or "")
                     if probe.get("ok") and not ctype.startswith("text/html"):
                         saved = self._download_direct_http(
@@ -3010,10 +3190,11 @@ class DownloadManager:
                             cancel_ev=cancel_ev,
                             pause_ev=pause_ev,
                             limiter=limiter,
+                            http_headers=clean_headers,
                             max_workers_override=max_workers_override,
                         )
                     else:
-                        raise RuntimeError(format_ytdlp_error(str(exc), cookies_mode=cookies_mode))
+                        raise RuntimeError(format_ytdlp_error(str(exc), cookies_mode=cookies_mode, url=url))
 
             final_size = saved.stat().st_size if saved.exists() else 0
             if final_size <= 0:
@@ -5169,10 +5350,12 @@ class DownloadManager:
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
         max_workers_override: Optional[int] = None,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
-        probe = dict(direct_info) if (direct_info and direct_info.get("ok")) else _probe_direct_url(url)
+        req_hdrs = _build_request_headers(http_headers)
+        probe = dict(direct_info) if (direct_info and direct_info.get("ok")) else _probe_direct_url(url, headers=http_headers)
         if not probe.get("ok"):
             raise RuntimeError(str(probe.get("error") or "Serveur distant inaccessible."))
 
@@ -5197,6 +5380,7 @@ class DownloadManager:
                 cancel_ev=cancel_ev,
                 pause_ev=pause_flag,
                 limiter=rate_lim,
+                http_headers=http_headers,
             )
 
         num_workers = min(MAX_CONNECTIONS, max(2, total_bytes // (1024 * 1024)))
@@ -5303,12 +5487,11 @@ class DownloadManager:
                 return
 
             req_start = start + existing
+            seg_hdrs = dict(req_hdrs)
+            seg_hdrs["Range"] = f"bytes={req_start}-{end}"
             req = urllib.request.Request(
                 eff_url,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Range": f"bytes={req_start}-{end}",
-                },
+                headers=seg_hdrs,
                 method="GET",
             )
             mode_open = "ab" if existing > 0 else "wb"
@@ -5392,12 +5575,13 @@ class DownloadManager:
         cancel_ev: threading.Event,
         pause_ev: Optional[threading.Event] = None,
         limiter: Optional[_SharedRateLimiter] = None,
+        http_headers: Optional[dict[str, Any]] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
         resume_dir.mkdir(parents=True, exist_ok=True)
         part_file = resume_dir / "single.part"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
+        req = urllib.request.Request(url, headers=_build_request_headers(http_headers), method="GET")
         downloaded = 0
         started_at = time.monotonic()
         last_emit = 0.0

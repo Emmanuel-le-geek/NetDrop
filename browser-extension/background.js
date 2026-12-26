@@ -17,6 +17,76 @@ const IGNORE_SEGMENT_RE =
 const MEDIA_CONTENT_TYPE_RE =
   /(?:mpegurl|vnd\.apple\.mpegurl|dash\+xml|video\/mp4|video\/webm)/i;
 
+const FBCDN_VIDEO_HOST_RE = /(?:^|\.)fbcdn\.net$/i;
+const FB_PAGE_HOST_RE = /(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$/i;
+const STATIC_ASSET_EXT_RE = /\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico)(?:[?#]|$)/i;
+
+function isFacebookPageUrl(url) {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.replace(/^www\./i, "");
+    return FB_PAGE_HOST_RE.test(host);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isFacebookCdnVideoUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (STATIC_ASSET_EXT_RE.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (!FBCDN_VIDEO_HOST_RE.test(parsed.hostname)) return false;
+    const p = parsed.pathname || "";
+    return /\/o1\/v\//i.test(p) || /\/v\/t\d+/i.test(p) || /\.(?:mp4|webm|mov)$/i.test(p);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function stripPartialByteParams(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return String(url || "");
+  try {
+    const parsed = new URL(url);
+    if (!parsed.searchParams.has("bytestart") && !parsed.searchParams.has("byteend")) {
+      return String(url);
+    }
+    parsed.searchParams.delete("bytestart");
+    parsed.searchParams.delete("byteend");
+    return parsed.toString();
+  } catch (_err) {
+    return String(url);
+  }
+}
+
+function isFacebookDashVideoOnly(url) {
+  if (!isFacebookCdnVideoUrl(url)) return false;
+  const low = String(url || "").toLowerCase();
+  try {
+    const parsed = new URL(url);
+    const efgRaw = parsed.searchParams.get("efg") || "";
+    let efgDecoded = efgRaw;
+    if (efgRaw) {
+      try {
+        efgDecoded = atob(efgRaw.replace(/-/g, "+").replace(/_/g, "/"));
+      } catch (_e) {
+        // fallback raw
+      }
+    }
+    const efgLow = String(efgDecoded || "").toLowerCase();
+    if (efgLow.includes("progressive")) return false;
+    if (efgLow.includes("dash_") || (efgLow.includes("_video") && !efgLow.includes("audio"))) {
+      return true;
+    }
+    if (parsed.searchParams.has("bytestart") || parsed.searchParams.has("byteend")) {
+      return true;
+    }
+  } catch (_err) {
+    // ignore
+  }
+  return low.includes("dash_");
+}
+
 // Map<tabId, Array<StreamEntry>>
 const tabMediaStreams = new Map();
 // Map<requestId, {referer, origin, userAgent, url, tabId}>
@@ -94,13 +164,13 @@ function detectStreamKind(url, contentType = "") {
   if (/\.mpd(?:[?#]|$)/i.test(lowUrl) || /dash\+xml/i.test(lowCt)) {
     return "dash";
   }
-  if (/\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(lowUrl) || /video\/(?:mp4|webm)/i.test(lowCt)) {
+  if (/\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(lowUrl) || /video\/(?:mp4|webm)/i.test(lowCt) || isFacebookCdnVideoUrl(url)) {
     return "direct";
   }
   return "";
 }
 
-function scoreMediaStream(url, kind, isMaster = false) {
+function scoreMediaStream(url, kind, isMaster = false, isDash = false) {
   const low = String(url || "").toLowerCase();
   if (kind === "hls" || /\.m3u8(?:[?#]|$)/i.test(low)) {
     if (isMaster || isMasterUrlByPattern(low)) return 110;
@@ -108,7 +178,11 @@ function scoreMediaStream(url, kind, isMaster = false) {
     return 90;
   }
   if (kind === "dash" || /\.mpd(?:[?#]|$)/i.test(low)) return 85;
-  if (kind === "direct") return 70;
+  if (kind === "direct") {
+    if (isDash) return 40;
+    if (isFacebookCdnVideoUrl(url)) return 78;
+    return 70;
+  }
   return 0;
 }
 
@@ -132,14 +206,15 @@ function getHlsPairForTab(tabId) {
 function isCandidateMediaUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
   if (IGNORE_SEGMENT_RE.test(url)) return false;
-  return MEDIA_STREAM_URL_RE.test(url);
+  return MEDIA_STREAM_URL_RE.test(url) || isFacebookCdnVideoUrl(url);
 }
 
-function buildHeadersDict(referer, origin, userAgent) {
+function buildHeadersDict(referer, origin, userAgent, cookie = "") {
   const out = {};
   if (referer) out.Referer = referer;
   if (origin) out.Origin = origin;
   if (userAgent) out["User-Agent"] = userAgent;
+  if (cookie) out.Cookie = cookie;
   return out;
 }
 
@@ -151,10 +226,16 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
   const effKind = kind || detectStreamKind(url, meta.contentType || "");
   if (!effKind) return;
 
+  const isDash = effKind === "direct" && isFacebookDashVideoOnly(url);
+  const storeUrl = (effKind === "direct" && isFacebookCdnVideoUrl(url))
+    ? stripPartialByteParams(url)
+    : url;
+
   const referer = String(meta.referer || "").trim();
   const origin = String(meta.origin || "").trim();
   const userAgent = String(meta.userAgent || "").trim();
-  const headers = buildHeadersDict(referer, origin, userAgent);
+  const cookie = String(meta.cookie || "").trim();
+  const headers = buildHeadersDict(referer, origin, userAgent, cookie);
 
   let list = tabMediaStreams.get(tabId);
   if (!list) {
@@ -163,23 +244,25 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
   }
 
   const now = Date.now();
-  const existingIdx = list.findIndex((item) => item.url === url);
-  const urlIsMaster = effKind === "hls" && isMasterUrlByPattern(url);
+  const existingIdx = list.findIndex((item) => item.url === storeUrl);
+  const urlIsMaster = effKind === "hls" && isMasterUrlByPattern(storeUrl);
   const prevIsMaster = existingIdx >= 0 ? Boolean(list[existingIdx].isMaster) : false;
   const isMaster = Boolean(meta.isMaster || urlIsMaster || prevIsMaster);
-  const score = scoreMediaStream(url, effKind, isMaster);
+  const score = scoreMediaStream(storeUrl, effKind, isMaster, isDash);
   if (score <= 0) return;
 
   if (existingIdx >= 0) {
     const prev = list[existingIdx];
     list[existingIdx] = {
-      url,
+      url: storeUrl,
       kind: effKind,
       isMaster,
+      isDash: Boolean(prev.isDash && isDash),
       score: Math.max(prev.score, score),
       referer: referer || prev.referer || "",
       origin: origin || prev.origin || "",
       userAgent: userAgent || prev.userAgent || "",
+      cookie: cookie || prev.cookie || "",
       headers: Object.keys(headers).length ? { ...prev.headers, ...headers } : prev.headers,
       timestamp: now,
     };
@@ -187,13 +270,15 @@ function recordMediaStream(tabId, url, kind, meta = {}) {
   }
 
   list.push({
-    url,
+    url: storeUrl,
     kind: effKind,
     isMaster,
+    isDash,
     score,
     referer,
     origin,
     userAgent,
+    cookie,
     headers,
     timestamp: now,
   });
@@ -224,6 +309,7 @@ function handleBeforeSendHeaders(details) {
   const referer = extractHeaderValue(details.requestHeaders, "referer");
   const origin = extractHeaderValue(details.requestHeaders, "origin");
   const userAgent = extractHeaderValue(details.requestHeaders, "user-agent");
+  const cookie = extractHeaderValue(details.requestHeaders, "cookie");
   const tabId = typeof details.tabId === "number" ? details.tabId : -1;
 
   if (details.requestId) {
@@ -231,6 +317,7 @@ function handleBeforeSendHeaders(details) {
       referer,
       origin,
       userAgent,
+      cookie,
       url: details.url,
       tabId,
     });
@@ -244,6 +331,7 @@ function handleBeforeSendHeaders(details) {
       referer: fallbackRef,
       origin,
       userAgent,
+      cookie,
     });
   }
 }
@@ -303,10 +391,12 @@ function handleWebRequestCompleted(details) {
       (saved && saved.referer) || details.initiator || details.documentUrl || "";
     const origin = (saved && saved.origin) || "";
     const userAgent = (saved && saved.userAgent) || "";
+    const cookie = (saved && saved.cookie) || "";
     recordMediaStream(tabId, details.url, kind, {
       referer,
       origin,
       userAgent,
+      cookie,
       contentType,
     });
     if (kind === "hls" && !isMasterUrlByPattern(details.url)) {
@@ -501,12 +591,46 @@ async function resolveEnqueueTarget(message, sender) {
   }
 
   const rawUrl = String(message.url || "").trim();
+  const isFacebook = isFacebookPageUrl(tabUrl) || isFacebookPageUrl(rawUrl);
   const isKnownPlatform = isKnownVideoPlatformUrl(tabUrl) || isKnownVideoPlatformUrl(rawUrl);
-  const bestStream = !isKnownPlatform ? getBestStreamForTab(tabId) : null;
+  const bestStream = (!isKnownPlatform || isFacebook) ? getBestStreamForTab(tabId) : null;
   const hlsPair = !isKnownPlatform ? getHlsPairForTab(tabId) : { master: null, media: null };
   const bestTitle = cleanPageTitle(tabTitle) || cleanPageTitle(message.title) || tabTitle || message.title || "";
 
-  if (bestStream && bestStream.url) {
+  if (isFacebook && bestStream && bestStream.url) {
+    const referer = bestStream.referer || message.referer || tabUrl || "";
+    const userAgent = bestStream.userAgent || "";
+    const headers = { ...(bestStream.headers || {}) };
+    if (referer && !headers.Referer) headers.Referer = referer;
+    if (userAgent && !headers["User-Agent"]) headers["User-Agent"] = userAgent;
+    if (bestStream.cookie && !headers.Cookie) headers.Cookie = bestStream.cookie;
+    // Flux progressif -> envoi direct (nettoyé de bytestart/byteend) + page_url en secours
+    if (!bestStream.isDash) {
+      return {
+        url: stripPartialByteParams(bestStream.url),
+        title: bestTitle,
+        meta: {
+          referer,
+          user_agent: userAgent,
+          page_url: tabUrl || rawUrl,
+          headers,
+        },
+      };
+    }
+    // Flux DASH vidéo-only -> bascule automatique sur yt-dlp (page_url) avec cookies de session
+    return {
+      url: tabUrl || rawUrl,
+      title: bestTitle,
+      meta: {
+        referer,
+        user_agent: userAgent,
+        page_url: tabUrl || rawUrl,
+        headers,
+      },
+    };
+  }
+
+  if (bestStream && bestStream.url && !isFacebook) {
     const primaryStream = hlsPair.master || bestStream;
     const referer = primaryStream.referer || bestStream.referer || message.referer || tabUrl || "";
     const userAgent = primaryStream.userAgent || bestStream.userAgent || "";

@@ -110,7 +110,7 @@ def icon_for_category(category: str) -> str:
 
 _GENERIC_TITLES = {
     "", "video", "telechargement", "index", "master", "playlist",
-    "embed", "player", "index-v1-a1", "chunklist",
+    "embed", "player", "index-v1-a1", "chunklist", "facebook", "instagram", "reel", "watch", "meta",
 }
 
 
@@ -123,14 +123,24 @@ def _is_generic_title(title: str) -> bool:
     return stem in _GENERIC_TITLES or bool(re.fullmatch(r"index[-_a-z0-9]*", stem))
 
 
-def _safe_filename_from_title(title: str, ext: str = "mp4") -> str:
+def _safe_filename_from_title(title: str, ext: str = "mp4", url: str = "", page_url: str = "") -> str:
     raw = re.sub(r"^\(\d+\)\s*", "", (title or "").strip()).strip()
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
-    if not cleaned:
-        cleaned = "telechargement"
+    clean_ext = (ext or "mp4").lstrip(".").lower()
+    if _is_generic_title(cleaned):
+        ref = page_url or url
+        m_fb = re.search(r"facebook\.com/(reel|videos|watch)/?(?:\?v=)?(\d+)", ref, re.IGNORECASE)
+        if m_fb:
+            cleaned = f"Facebook_{m_fb.group(1).lower()}_{m_fb.group(2)}"
+        elif "instagram.com" in ref.lower():
+            m_ig = re.search(r"instagram\.com/(reel|p|tv)/([A-Za-z0-9_-]+)", ref, re.IGNORECASE)
+            cleaned = f"Instagram_{m_ig.group(1).lower()}_{m_ig.group(2)}" if m_ig else "Instagram_video"
+        elif "facebook.com" in ref.lower() or "fb.watch" in ref.lower() or "fbcdn.net" in ref.lower():
+            cleaned = "Facebook_video"
+        elif not cleaned:
+            cleaned = "telechargement"
     if len(cleaned) > 120:
         cleaned = cleaned[:120].rstrip(" .")
-    clean_ext = (ext or "mp4").lstrip(".").lower()
     if cleaned.lower().endswith(f".{clean_ext}"):
         return cleaned
     return f"{cleaned}.{clean_ext}"
@@ -152,6 +162,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         initial_mode: str = "ytdlp",
         initial_direct_info: Optional[dict[str, Any]] = None,
         initial_http_headers: Optional[dict[str, str]] = None,
+        initial_page_url: str = "",
         on_start: Optional[Callable[[dict[str, Any]], None]] = None,
         on_queue: Optional[Callable[[dict[str, Any]], None]] = None,
         on_cancel: Optional[Callable[[], None]] = None,
@@ -174,6 +185,8 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         self._mode = initial_mode
         self._direct_info = dict(initial_direct_info) if initial_direct_info else None
         self._http_headers = dict(initial_http_headers or {})
+        self._page_url = str(initial_page_url or "").strip()
+        self._url = str(url or "").strip()
         self._title = initial_title or ""
         self._filesize = int(initial_filesize or 0)
         self._filesize_is_estimate = False
@@ -307,7 +320,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             row=3, column=0, sticky="w", padx=(0, 10), pady=6
         )
         target_dir = self._category_paths.get(initial_cat) or default_dir
-        init_name = _safe_filename_from_title(initial_title or "telechargement", first_ext)
+        init_name = _safe_filename_from_title(initial_title or "telechargement", first_ext, url=url, page_url=self._page_url)
         self.entry_save_as = ctk.CTkEntry(left, height=36, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY)
         self.entry_save_as.insert(0, str(Path(target_dir) / init_name))
         self.entry_save_as.bind("<KeyRelease>", lambda _e: setattr(self, "_user_edited_path", True))
@@ -539,7 +552,9 @@ class DownloadInfoDialog(ctk.CTkToplevel):
 
         if not self._user_edited_path:
             ext = self._qualities[0].get("ext", "mp4") if self._qualities else "mp4"
-            fname = str(res.get("direct_filename") or _safe_filename_from_title(self._title, ext))
+            fname = str(res.get("direct_filename") or _safe_filename_from_title(self._title, ext, url=self._url, page_url=self._page_url))
+            if self._mode == "direct" and (str(ext).lower() == "mp4" or "fbcdn.net" in self._url.lower()) and not fname.lower().endswith(".mp4"):
+                fname = f"{os.path.splitext(fname)[0] or 'video'}.mp4"
             cat = guess_category_for_file(fname, is_audio=bool(self._qualities and self._qualities[0].get("is_audio")))
             if cat in self._categories:
                 self.var_category.set(cat)
@@ -643,6 +658,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             "mode": self._mode,
             "direct_info": self._direct_info,
             "http_headers": dict(self._http_headers),
+            "page_url": self._page_url,
             "total_bytes": self._filesize,
         }
 

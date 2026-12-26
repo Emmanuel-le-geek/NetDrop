@@ -76,7 +76,7 @@ def test_youtube_cookies_and_bot_errors() -> None:
     bot_msg = "ERROR: [youtube] xyz: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"
     assert vd.is_youtube_bot_error(bot_msg) is True
     friendly_bot = vd.format_ytdlp_error(bot_msg, cookies_mode="none")
-    assert "Cookies YouTube" in friendly_bot and "cookies.txt" in friendly_bot
+    assert "Cookies de session" in friendly_bot and "cookies.txt" in friendly_bot
 
     lock_msg = "Could not copy Chrome cookie database. Permission denied."
     assert vd.is_cookie_db_locked_error(lock_msg) is True
@@ -111,7 +111,7 @@ def test_youtube_cookies_and_bot_errors() -> None:
     assert vd.is_youtube_reload_error(reload_msg) is True
     assert vd.is_youtube_retryable_error(reload_msg) is True
     friendly_reload = vd.format_ytdlp_error(reload_msg, cookies_mode="none")
-    assert "Mettre à jour yt-dlp" in friendly_reload and "Cookies YouTube" in friendly_reload
+    assert "Mettre à jour yt-dlp" in friendly_reload and "Cookies de session" in friendly_reload
 
     seen_profiles: list = []
 

@@ -171,6 +171,78 @@ MEDIA_CONTENT_TYPE_RE = re.compile(
 )
 
 MASTER_URL_RE = re.compile(r"/(?:master|playlist)\.m3u8", re.IGNORECASE)
+FBCDN_VIDEO_HOST_RE = re.compile(r"(?:^|\.)fbcdn\.net$", re.IGNORECASE)
+FB_PAGE_HOST_RE = re.compile(r"(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$", re.IGNORECASE)
+STATIC_ASSET_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico)(?:[?#]|$)", re.IGNORECASE)
+
+
+def is_facebook_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return bool(FB_PAGE_HOST_RE.search(host))
+    except Exception:
+        return False
+
+
+def is_fbcdn_video_url(url: str) -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    if STATIC_ASSET_EXT_RE.search(url):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if not FBCDN_VIDEO_HOST_RE.search(parsed.hostname or ""):
+            return False
+        p = parsed.path or ""
+        return bool(re.search(r"/o1/v/", p, re.IGNORECASE) or re.search(r"/v/t\d+", p, re.IGNORECASE) or re.search(r"\.(?:mp4|webm|mov)$", p, re.IGNORECASE))
+    except Exception:
+        return False
+
+
+def strip_partial_byte_params(url: str) -> str:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return str(url or "")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in qs if k.lower() not in ("bytestart", "byteend")]
+        if len(filtered) == len(qs):
+            return str(url)
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(filtered)))
+    except Exception:
+        return str(url)
+
+
+def is_fbcdn_dash_video_only(url: str) -> bool:
+    if not is_fbcdn_video_url(url):
+        return False
+    low = (url or "").lower()
+    try:
+        parsed = urllib.parse.urlparse(url)
+        params = urllib.parse.parse_qs(parsed.query)
+        efg_vals = params.get("efg") or []
+        efg_dec = ""
+        if efg_vals:
+            raw_efg = efg_vals[0]
+            try:
+                import base64
+                pad = "=" * (-len(raw_efg) % 4)
+                efg_dec = base64.urlsafe_b64decode(raw_efg + pad).decode("utf-8", errors="ignore").lower()
+            except Exception:
+                efg_dec = raw_efg.lower()
+        if "progressive" in efg_dec:
+            return False
+        if "dash_" in efg_dec or ("_video" in efg_dec and "audio" not in efg_dec):
+            return True
+        if "bytestart" in params or "byteend" in params:
+            return True
+    except Exception:
+        pass
+    return "dash_" in low
 
 
 def normalize_browser_input(raw: str) -> str:
@@ -299,12 +371,12 @@ def _detect_stream_kind(url: str, content_type: str = "") -> str:
         return "hls"
     if ".mpd" in low or "dash+xml" in ct:
         return "dash"
-    if re.search(r"\.(?:mp4|webm|mov)(?:[?#]|$)", low) or "video/mp4" in ct or "video/webm" in ct:
+    if re.search(r"\.(?:mp4|webm|mov)(?:[?#]|$)", low) or "video/mp4" in ct or "video/webm" in ct or is_fbcdn_video_url(url):
         return "direct"
     return ""
 
 
-def _score_stream(url: str, kind: str, is_master: bool = False) -> int:
+def _score_stream(url: str, kind: str, is_master: bool = False, is_dash: bool = False) -> int:
     low = (url or "").lower()
     if kind == "hls" or ".m3u8" in low:
         if is_master or MASTER_URL_RE.search(low):
@@ -315,6 +387,10 @@ def _score_stream(url: str, kind: str, is_master: bool = False) -> int:
     if kind == "dash" or ".mpd" in low:
         return 85
     if kind == "direct":
+        if is_dash:
+            return 40
+        if is_fbcdn_video_url(url):
+            return 78
         return 70
     return 0
 
@@ -355,33 +431,44 @@ class StreamTracker:
         referer: str = "",
         user_agent: str = "",
         is_master: bool = False,
+        cookie: str = "",
     ) -> Optional[dict[str, Any]]:
         clean_url = str(url or "").strip()
         if not clean_url or not re.match(r"^https?://", clean_url, re.IGNORECASE):
             return None
         if IGNORE_SEGMENT_RE.search(clean_url):
             return None
-        if not MEDIA_URL_RE.search(clean_url) and not MEDIA_CONTENT_TYPE_RE.search(content_type or ""):
+        if (
+            not MEDIA_URL_RE.search(clean_url)
+            and not is_fbcdn_video_url(clean_url)
+            and not MEDIA_CONTENT_TYPE_RE.search(content_type or "")
+        ):
             return None
         kind = _detect_stream_kind(clean_url, content_type)
         if not kind:
             return None
+        is_dash = kind == "direct" and is_fbcdn_dash_video_only(clean_url)
+        store_url = strip_partial_byte_params(clean_url) if (kind == "direct" and is_fbcdn_video_url(clean_url)) else clean_url
         with self._lock:
-            prev = self._entries.get(clean_url) or {}
-            eff_master = bool(is_master or prev.get("is_master") or (kind == "hls" and MASTER_URL_RE.search(clean_url)))
-            score = max(int(prev.get("score") or 0), _score_stream(clean_url, kind, eff_master))
+            prev = self._entries.get(store_url) or {}
+            eff_master = bool(is_master or prev.get("is_master") or (kind == "hls" and MASTER_URL_RE.search(store_url)))
+            eff_dash = bool(is_dash and prev.get("is_dash", True)) if prev else is_dash
+            score = max(int(prev.get("score") or 0), _score_stream(store_url, kind, eff_master, eff_dash))
             eff_ref = str(referer or prev.get("referer") or self.page_url or "").strip()
             eff_ua = str(user_agent or prev.get("user_agent") or "").strip()
+            eff_cookie = str(cookie or prev.get("cookie") or "").strip()
             entry = {
-                "url": clean_url,
+                "url": store_url,
                 "kind": kind,
                 "is_master": eff_master,
+                "is_dash": eff_dash,
                 "score": score,
                 "referer": eff_ref,
                 "user_agent": eff_ua,
+                "cookie": eff_cookie,
                 "timestamp": time.time(),
             }
-            self._entries[clean_url] = entry
+            self._entries[store_url] = entry
             if len(self._entries) > self._max_entries:
                 ordered = sorted(
                     self._entries.values(),
@@ -428,13 +515,49 @@ class StreamTracker:
             page_title = self.page_title
         eff_page = explicit_referer or page_url
         eff_title = _clean_page_title(explicit_title) or _clean_page_title(page_title)
+        is_fb = is_facebook_url(eff_page) or is_facebook_url(explicit_url)
         known_platform = is_known_video_platform(eff_page) or is_known_video_platform(explicit_url)
 
-        best = None if known_platform else self.get_best()
+        best = self.get_best() if (not known_platform or is_fb) else None
         master, media = (None, None) if known_platform else self.get_hls_pair()
 
         headers: dict[str, str] = {}
-        if best:
+        if is_fb and best:
+            ref = str(best.get("referer") or eff_page or "").strip()
+            ua = str(best.get("user_agent") or "").strip()
+            ck = str(best.get("cookie") or "").strip()
+            if ref:
+                headers["Referer"] = ref
+            if ua:
+                headers["User-Agent"] = ua
+            if ck:
+                headers["Cookie"] = ck
+            if not best.get("is_dash"):
+                return {
+                    "url": strip_partial_byte_params(best["url"]),
+                    "master_url": "",
+                    "media_url": "",
+                    "title": eff_title,
+                    "referer": ref,
+                    "user_agent": ua,
+                    "page_url": eff_page,
+                    "http_headers": headers,
+                    "source": "inapp_browser",
+                }
+            target_url = str(explicit_url or eff_page or "").strip()
+            return {
+                "url": target_url,
+                "master_url": "",
+                "media_url": "",
+                "title": eff_title,
+                "referer": ref,
+                "user_agent": ua,
+                "page_url": eff_page,
+                "http_headers": headers,
+                "source": "inapp_browser",
+            }
+
+        if best and not is_fb:
             primary = master or best
             ref = str(primary.get("referer") or best.get("referer") or eff_page or "").strip()
             ua = str(primary.get("user_agent") or best.get("user_agent") or "").strip()
@@ -1699,9 +1822,10 @@ def run_browser_worker(argv: list[str]) -> int:
                         args.Response = resp
                         _bump_blocked(tab, req_uri)
                         return
-                    if MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower():
+                    if MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri):
                         ref = ""
                         ua = ""
+                        ck = ""
                         try:
                             for h in args.Request.Headers.GetEnumerator():
                                 lk = str(h.Key).lower()
@@ -1709,10 +1833,16 @@ def run_browser_worker(argv: list[str]) -> int:
                                     ref = str(h.Value)
                                 elif lk == "user-agent":
                                     ua = str(h.Value)
+                                elif lk == "cookie":
+                                    ck = str(h.Value)
                         except Exception:
                             pass
-                        if ref or ua:
-                            tab["req_meta"][req_uri] = (ref, ua)
+                        if ref or ua or ck:
+                            tab["req_meta"][req_uri] = (ref, ua, ck)
+                        if is_fbcdn_video_url(req_uri):
+                            rec = tab["tracker"].record(req_uri, referer=ref, user_agent=ua, cookie=ck)
+                            if rec:
+                                _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": rec})
                 except Exception:
                     logger.error("Callback _patched_web_resource_request erreur :\n%s", traceback.format_exc())
                     return
@@ -1905,10 +2035,38 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             logger.error("Callback _on_frame_created erreur :\n%s", traceback.format_exc())
 
+                    def _on_resp_received(_s: Any, r_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            req_uri = str(r_args.Request.Uri or "")
+                            if not req_uri or IGNORE_SEGMENT_RE.search(req_uri):
+                                return
+                            ct = ""
+                            try:
+                                if r_args.Response is not None and r_args.Response.Headers.Contains("Content-Type"):
+                                    ct = str(r_args.Response.Headers.GetHeader("Content-Type") or "")
+                            except Exception:
+                                ct = ""
+                            if not (MEDIA_CONTENT_TYPE_RE.search(ct) or is_fbcdn_video_url(req_uri)):
+                                return
+                            meta = tab["req_meta"].get(req_uri) or ("", "", "")
+                            ref = meta[0] if len(meta) > 0 else ""
+                            ua = meta[1] if len(meta) > 1 else ""
+                            ck = meta[2] if len(meta) > 2 else ""
+                            rec = tab["tracker"].record(req_uri, content_type=ct, referer=ref, user_agent=ua, cookie=ck)
+                            if rec:
+                                _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": rec})
+                        except Exception:
+                            logger.error("Callback _on_resp_received erreur :\n%s", traceback.format_exc())
+
                     cwv.NavigationStarting += _on_nav_start
                     tab["handlers"].append((cwv, "NavigationStarting", _on_nav_start))
                     cwv.NavigationCompleted += _on_nav_done
                     tab["handlers"].append((cwv, "NavigationCompleted", _on_nav_done))
+                    if hasattr(cwv, "WebResourceResponseReceived"):
+                        cwv.WebResourceResponseReceived += _on_resp_received
+                        tab["handlers"].append((cwv, "WebResourceResponseReceived", _on_resp_received))
                     if hasattr(cwv, "WebMessageReceived"):
                         cwv.WebMessageReceived += _on_web_message
                         tab["handlers"].append((cwv, "WebMessageReceived", _on_web_message))
@@ -2693,6 +2851,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._pulse_job: Optional[str] = None
         self._pulse_phase = False
         self._suggest_win: Optional[ctk.CTkToplevel] = None
+        self._outside_click_bind_id: Optional[str] = None
         self._active_dl_count = 0
         self._ubol_loaded = False
         self._ubol_id = ""
@@ -2763,12 +2922,19 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         )
         self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6))
         self.entry_url.bind("<Return>", lambda _e: self._submit_url_entry())
+        self.entry_url.bind("<Escape>", self._on_url_escape)
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
         self.entry_url.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
         if hasattr(self.entry_url, "_entry"):
             self.entry_url._entry.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
             self.entry_url._entry.bind("<Return>", lambda _e: self._submit_url_entry())
+            self.entry_url._entry.bind("<Escape>", self._on_url_escape)
+            self.entry_url._entry.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions), add="+")
+        try:
+            self._outside_click_bind_id = self.winfo_toplevel().bind("<Button-1>", self._on_global_click, add="+")
+        except Exception:
+            self._outside_click_bind_id = None
 
         self.btn_star = ctk.CTkButton(
             nav, text="", image=get_icon("star", 15, TEXT_SECONDARY),
@@ -3157,8 +3323,32 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._render_bookmarks_bar()
         self._sync_toolbar_to_active_tab()
 
+    def _on_url_escape(self, _event: Any = None) -> str:
+        self._hide_suggestions()
+        return "break"
+
+    def _on_global_click(self, event: Any) -> None:
+        if self._suggest_win is None or not self._suggest_win.winfo_exists():
+            return
+        widget = getattr(event, "widget", None)
+        if widget is None:
+            self._hide_suggestions()
+            return
+        cur = widget
+        allowed = {self.entry_url, self._suggest_win}
+        if hasattr(self.entry_url, "_entry"):
+            allowed.add(self.entry_url._entry)
+        while cur is not None:
+            if cur in allowed:
+                return
+            cur = getattr(cur, "master", None)
+        self._hide_suggestions()
+
     def _on_url_keyrelease(self, event: Any) -> None:
-        if event.keysym in ("Return", "Escape", "Tab", "Up", "Down"):
+        if event.keysym == "Escape":
+            self._hide_suggestions()
+            return
+        if event.keysym in ("Return", "Tab", "Up", "Down"):
             return
         q = self.entry_url.get().strip()
         if len(q) < 2:
@@ -3449,6 +3639,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self._on_host_configure(None)
             self._send_all({"cmd": "set_visible", "visible": self._visible})
         elif ev == "tab_created":
+            self._hide_suggestions()
             self._release_new_tab_guard()
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
@@ -3472,11 +3663,14 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                 self.data_store.add_history(url, title or url)
             self._render_tab_strip()
             if tid == self._active_tab_id:
+                self._hide_suggestions()
                 self._sync_toolbar_to_active_tab()
         elif ev == "loading_changed" and tab:
             loading = bool(msg.get("loading"))
             tab["loading"] = loading
             if tid == self._active_tab_id:
+                if not loading:
+                    self._hide_suggestions()
                 self.btn_reload_stop.configure(image=get_icon("x" if loading else "refresh", 14, TEXT_PRIMARY), text="")
                 self._start_progress_anim() if loading else self._stop_progress_anim()
         elif ev == "ad_blocked" and tab:
@@ -3574,6 +3768,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         t = self._tabs.get(tab_id)
         if t is None or t.get("closing"):
             return
+        self._hide_suggestions()
         self._active_tab_id = tab_id
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
@@ -3621,6 +3816,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self.new_tab(last.get("url") or "", private=bool(last.get("private")))
 
     def navigate(self, raw_url: str) -> None:
+        self._hide_suggestions()
         target = normalize_browser_input(raw_url)
         t = self._tabs.get(self._active_tab_id)
         if t:
@@ -3633,6 +3829,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self._send_active({"cmd": "navigate", "url": target})
 
     def go_home(self) -> None:
+        self._hide_suggestions()
         t = self._tabs.get(self._active_tab_id)
         if t:
             t["url"] = ""
@@ -3654,6 +3851,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                 self.switch_tab(self._active_tab_id)
                 self._on_host_configure(None)
         else:
+            self._hide_suggestions()
             self._send_all({"cmd": "set_visible", "visible": False})
 
     def _on_host_configure(self, _event: Any) -> None:
@@ -3763,6 +3961,12 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
                     pass
                 setattr(self, jattr, None)
         self._hide_suggestions()
+        if self._outside_click_bind_id:
+            try:
+                self.winfo_toplevel().unbind("<Button-1>", self._outside_click_bind_id)
+            except Exception:
+                pass
+            self._outside_click_bind_id = None
         for attr in ("_proc", "_priv_proc"):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
