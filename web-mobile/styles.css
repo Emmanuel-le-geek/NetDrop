@@ -1742,6 +1742,33 @@ body.map-tab-active .toast {
   justify-content: center;
   filter: drop-shadow(0 5px 12px rgba(0, 0, 0, 0.58));
   pointer-events: none;
+  transition: width 0.16s ease, height 0.16s ease;
+}
+
+.nd-car-marker .nd-car-3d {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nd-car-marker .nd-car-dot {
+  display: none;
+}
+
+.nd-car-marker.is-compact {
+  width: 24px;
+  height: 24px;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
+}
+
+.nd-car-marker.is-compact .nd-car-3d {
+  display: none;
+}
+
+.nd-car-marker.is-compact .nd-car-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .nd-turn-marker {

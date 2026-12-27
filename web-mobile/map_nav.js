@@ -115,6 +115,61 @@
     return normalizeAngle360(a + diff * t);
   }
 
+  function computeRelativeCarAngle(routeHeading, cameraBearing) {
+    return ((Number(routeHeading || 0) - Number(cameraBearing || 0) + 540) % 360) - 180;
+  }
+
+  function computeSimSpeedMps(geom, distMeters, steps) {
+    var straightTarget = 14.7; // ~53 km/h
+    if (!geom || !isFinite(geom.totalDist) || geom.totalDist <= 0) return straightTarget;
+    var curDist = Math.max(0, Number(distMeters || 0));
+    var remToEnd = Math.max(0, geom.totalDist - curDist);
+
+    // Décélération progressive 40 -> 0 km/h sur les 80 derniers mètres avant l'arrivée
+    var arrivalTarget = straightTarget;
+    if (remToEnd <= 0.5) {
+      return 0;
+    }
+    if (remToEnd <= 80) {
+      var frac = Math.max(0, Math.min(1, (remToEnd - 10) / 70));
+      arrivalTarget = 1.2 + frac * (11.1 - 1.2); // 11.1 m/s = ~40 km/h
+    }
+
+    // Ralentissement à ~27 km/h à l'approche d'un rond-point ou virage serré (< 60 m)
+    var turnTarget = straightTarget;
+    var stepAlong = Array.isArray(geom.stepAlongDist) ? geom.stepAlongDist : [];
+    var stepList = Array.isArray(steps) ? steps : [];
+    for (var s = 0; s < stepList.length; s++) {
+      var st = stepList[s];
+      var sa = stepAlong[s];
+      if (!isFinite(sa)) continue;
+      var ahead = sa - curDist;
+      if (ahead < -15 || ahead > 60) continue;
+      var man = (st && st.maneuver) || {};
+      var typ = String(man.type || "").toLowerCase();
+      var mod = String(man.modifier || "").toLowerCase();
+      if (
+        typ === "roundabout" || typ === "rotary" ||
+        mod === "left" || mod === "right" ||
+        mod === "sharp left" || mod === "sharp right" || mod === "uturn"
+      ) {
+        turnTarget = 7.5; // ~27 km/h
+        break;
+      }
+    }
+
+    if (turnTarget === straightTarget) {
+      var pNow = samplePointAtDistance(geom, curDist);
+      var pAhead = samplePointAtDistance(geom, Math.min(geom.totalDist, curDist + 40));
+      if (pNow && pAhead) {
+        var delta = Math.abs(computeRelativeCarAngle(pAhead.bearing, pNow.bearing));
+        if (delta >= 35) turnTarget = 7.5;
+      }
+    }
+
+    return Math.min(straightTarget, turnTarget, arrivalTarget);
+  }
+
   function haversineMeters(lat1, lng1, lat2, lng2) {
     var dLat = toRad(lat2 - lat1);
     var dLng = toRad(lng2 - lng1);
@@ -419,6 +474,7 @@
   function formatDurationFr(seconds) {
     var s = Number(seconds);
     if (!isFinite(s) || s < 0) return "—";
+    if (s <= 0) return "0 min";
     var totalMin = Math.max(1, Math.round(s / 60));
     if (totalMin < 60) return totalMin + " min";
     var h = Math.floor(totalMin / 60);
@@ -788,11 +844,12 @@
       });
   }
 
-  // Marqueur voiture blanche vue de 3/4 arrière (ombrage 3D léger, feux LED rouges)
+  // Marqueur hybride : voiture 3/4 arrière (navigation/zoom >= 14.5) + point GPS compact (aperçu 2D)
   function createCarMarkerEl() {
     var wrap = document.createElement("div");
     wrap.className = "nd-car-marker";
     wrap.innerHTML =
+      '<div class="nd-car-3d">' +
       '<svg width="52" height="60" viewBox="0 0 52 60" fill="none">' +
       '<defs>' +
       '<linearGradient id="ndCarBody" x1="26" y1="7" x2="26" y2="51" gradientUnits="userSpaceOnUse">' +
@@ -829,7 +886,14 @@
       '<rect x="22.8" y="47.2" width="6.4" height="2.4" rx="0.8" fill="#475569"/>' +
       '<rect x="14.2" y="7.8" width="6.4" height="2.2" rx="1.1" fill="#E0F2FE" opacity="0.9"/>' +
       '<rect x="31.4" y="7.8" width="6.4" height="2.2" rx="1.1" fill="#E0F2FE" opacity="0.9"/>' +
-      '</svg>';
+      '</svg>' +
+      '</div>' +
+      '<div class="nd-car-dot">' +
+      '<svg width="22" height="22" viewBox="0 0 24 24" fill="none">' +
+      '<circle cx="12" cy="12" r="10" fill="#0284C7" stroke="#FFFFFF" stroke-width="2.2"/>' +
+      '<path d="M12 5L16.5 16.5L12 13.8L7.5 16.5L12 5Z" fill="#FFFFFF"/>' +
+      '</svg>' +
+      '</div>';
     return wrap;
   }
 
@@ -937,6 +1001,11 @@
     var prevValidFix = null;
     var currentHeading = 0;
     var smoothedBearing = 0;
+    var cameraBearing = 0;
+    var vehicleHeading = 0;
+    var lastCarRelAngle = 0;
+    var carCompactMode = true;
+    var actual3dActive = false;
     var lastReliableHeading = null;
     var watchHandle = null;
     var watchType = "";
@@ -960,10 +1029,14 @@
     var traversedCoords = [];
     var remainingCoords = [];
     var navigationActive = false;
+    var arrived = false;
     var driveMode = false;
     var simulationActive = false;
     var simTimer = null;
     var simDistMeters = 0;
+    var simCurrentSpeedMps = 14.7;
+    var preSimPos = null;
+    var simStartPos = null;
     var voiceEnabled = true;
     var currentStepIndex = 0;
     var minStepDistSeen = Infinity;
@@ -1023,20 +1096,48 @@
       }
     }
 
-    function sync3dUi() {
+    function syncCarMarkerVisual() {
+      var zoom = (map && typeof map.getZoom === "function")
+        ? map.getZoom()
+        : (navigationActive ? 17 : 13.5);
+      var pitch = (map && typeof map.getPitch === "function")
+        ? map.getPitch()
+        : ((navigationActive && is3DMode) ? 60 : 0);
+      var isCompact = (zoom < 14.5) || (!navigationActive && pitch < 10);
+      carCompactMode = isCompact;
+      if (userMarker && typeof userMarker.getElement === "function") {
+        var mEl = userMarker.getElement();
+        if (mEl && mEl.classList) mEl.classList.toggle("is-compact", isCompact);
+      }
+    }
+
+    function sync3dUi(explicitActive3d) {
+      var actual3d = (typeof explicitActive3d === "boolean")
+        ? explicitActive3d
+        : (map && typeof map.getPitch === "function" ? map.getPitch() > 10 : (navigationActive && is3DMode));
+      actual3dActive = actual3d;
       var parent = el.canvas && el.canvas.parentNode;
       if (parent && parent.classList) {
-        parent.classList.toggle("is-3d-mode", is3DMode);
+        parent.classList.toggle("is-3d-mode", actual3d);
       }
       if (el.btnToggle3d) {
-        el.btnToggle3d.textContent = is3DMode ? "3D" : "2D";
-        el.btnToggle3d.classList.toggle("is-active", is3DMode);
-        el.btnToggle3d.title = is3DMode ? "Passer en vue 2D" : "Passer en vue 3D";
+        el.btnToggle3d.textContent = actual3d ? "3D" : "2D";
+        el.btnToggle3d.classList.toggle("is-active", actual3d);
+        el.btnToggle3d.title = actual3d ? "Passer en vue 2D" : "Passer en vue 3D";
       }
       if (map && mapReady && map.getLayer(LAYER_3D_BUILDINGS)) {
         try {
-          map.setLayoutProperty(LAYER_3D_BUILDINGS, "visibility", is3DMode ? "visible" : "none");
+          map.setLayoutProperty(LAYER_3D_BUILDINGS, "visibility", actual3d ? "visible" : "none");
         } catch (_e) {}
+      }
+      syncCarMarkerVisual();
+    }
+
+    function sync3dUiFromMap() {
+      if (map && typeof map.getPitch === "function") {
+        sync3dUi(map.getPitch() > 10);
+      } else {
+        sync3dUi();
       }
     }
 
@@ -1146,7 +1247,7 @@
           }
         }
 
-        // Étendre la visibilité des quartiers OSM aux zooms de conduite (13–18)
+        // Étendre la visibilité des quartiers OSM aux zooms de conduite (13–19)
         var placeConfigs = [
           { id: "place_suburb", minz: 11, color: "#F1F5F9" },
           { id: "place_town", minz: 10, color: "#F1F5F9" },
@@ -1158,13 +1259,16 @@
           if (map.getLayer(pcfg.id)) {
             try {
               if (typeof map.setLayerZoomRange === "function") {
-                map.setLayerZoomRange(pcfg.id, pcfg.minz, 19.5);
+                map.setLayerZoomRange(pcfg.id, pcfg.minz, 19);
               }
               map.setPaintProperty(pcfg.id, "text-color", pcfg.color);
               map.setPaintProperty(pcfg.id, "text-halo-color", "#0B0F17");
-              map.setPaintProperty(pcfg.id, "text-halo-width", 1.6);
+              map.setPaintProperty(pcfg.id, "text-halo-width", 1.7);
               map.setPaintProperty(pcfg.id, "text-opacity", 0.94);
               map.setLayoutProperty(pcfg.id, "text-size", ["interpolate", ["linear"], ["zoom"], 12, 11, 16, 13.5]);
+              map.setLayoutProperty(pcfg.id, "text-pitch-alignment", "viewport");
+              map.setLayoutProperty(pcfg.id, "text-rotation-alignment", "viewport");
+              map.setLayoutProperty(pcfg.id, "symbol-sort-key", 5);
             } catch (_e) {}
           }
         }
@@ -1261,16 +1365,20 @@
               layout: {
                 "text-field": ["get", "name"],
                 "text-font": ["Noto Sans Regular"],
-                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 16, 13],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 15, 13, 17, 13.5],
                 "text-transform": "uppercase",
                 "text-letter-spacing": 0.05,
+                "text-padding": 6,
+                "symbol-sort-key": ["coalesce", ["get", "priority"], 2],
+                "text-pitch-alignment": "viewport",
+                "text-rotation-alignment": "viewport",
                 "text-allow-overlap": false,
                 "text-optional": true
               },
               paint: {
                 "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#BAE6FD", "#F8FAFC"],
                 "text-halo-color": "#0B0F17",
-                "text-halo-width": 1.7,
+                "text-halo-width": 1.8,
                 "text-halo-blur": 0.6
               }
             });
@@ -1556,11 +1664,11 @@
           container: el.canvas,
           style: OPENFREEMAP_STYLE_URL,
           center: [startLng, startLat],
-          zoom: currentPos ? 16 : 14.5,
+          zoom: currentPos ? 14.5 : 13.5,
           minZoom: 1,
           maxZoom: 19,
           maxPitch: 75,
-          pitch: is3DMode ? 45 : 0,
+          pitch: 0,
           attributionControl: false
         });
       } catch (_e) {
@@ -1585,9 +1693,17 @@
         mapReady = true;
         styleLoadedOnce = true;
         ensureOverlayLayers();
-        sync3dUi();
+        sync3dUiFromMap();
         syncAccuracyCircle();
         syncRouteSources();
+      });
+
+      map.on("pitch", sync3dUiFromMap);
+      map.on("pitchend", sync3dUiFromMap);
+      map.on("zoom", syncCarMarkerVisual);
+      map.on("moveend", function () {
+        sync3dUiFromMap();
+        syncCarMarkerVisual();
       });
 
       map.on("click", LAYER_ROUTES_ALT, function (ev) {
@@ -1630,6 +1746,7 @@
         userMarker.setLngLat(lngLat);
         userMarker.setRotation(bearingDeg);
       }
+      syncCarMarkerVisual();
       syncAccuracyCircle(lat, lng, currentPos ? currentPos.accuracy : 20);
     }
 
@@ -1737,30 +1854,40 @@
             onRouteSnap = true;
             visualLat = projPreview.projLat;
             visualLng = projPreview.projLng;
+            var lookAheadPt = samplePointAtDistance(activeRouteGeom, Math.min(activeRouteGeom.totalDist, projPreview.alongDist + 10));
+            if (lookAheadPt && isFinite(lookAheadPt.bearing)) {
+              segTangent = lerpAngleDeg(projPreview.segBearing, lookAheadPt.bearing, 0.35);
+            }
           }
         }
       }
-      var targetBearing = (onRouteSnap && segTangent !== null)
-        ? lerpAngleDeg(smoothedBearing, segTangent, simulationActive ? 0.72 : 0.6)
+      var targetVehicleBearing = (onRouteSnap && segTangent !== null)
+        ? lerpAngleDeg(smoothedBearing, segTangent, simulationActive ? 0.85 : 0.72)
         : (reliableHeading !== null
-          ? lerpAngleDeg(smoothedBearing, reliableHeading, simulationActive ? 0.55 : 0.35)
-          : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.35) : smoothedBearing));
+          ? lerpAngleDeg(smoothedBearing, reliableHeading, simulationActive ? 0.65 : 0.45)
+          : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.4) : smoothedBearing));
+      vehicleHeading = targetVehicleBearing;
+      cameraBearing = lerpAngleDeg(cameraBearing, targetVehicleBearing, simulationActive ? 0.30 : 0.28);
+      var refCamBearing = (map && typeof map.getBearing === "function") ? map.getBearing() : cameraBearing;
+      lastCarRelAngle = computeRelativeCarAngle(vehicleHeading, refCamBearing);
 
       if (map && root.maplibregl) {
-        animateMarkerTo(visualLat, visualLng, targetBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
+        animateMarkerTo(visualLat, visualLng, targetVehicleBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
         if (driveMode) {
           map.easeTo({
             center: [visualLng, visualLat],
             zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
             pitch: is3DMode ? 60 : 0,
-            bearing: targetBearing,
+            bearing: cameraBearing,
             padding: getDriveCameraPadding(),
             duration: simulationActive ? SIM_TICK_MS : 750
           });
         }
+        syncCarMarkerVisual();
       } else {
         renderedPos = { lat: visualLat, lng: visualLng };
-        smoothedBearing = targetBearing;
+        smoothedBearing = targetVehicleBearing;
+        syncCarMarkerVisual();
       }
 
       if (navigationActive && routes.length > 0) {
@@ -1971,8 +2098,12 @@
       map.fitBounds(bounds, {
         padding: { top: 82, right: 56, bottom: 185, left: 40 },
         maxZoom: 16.5,
+        pitch: 0,
+        bearing: 0,
         duration: 500
       });
+      sync3dUi(false);
+      syncCarMarkerVisual();
     }
 
     function renderRoutes(fitBounds) {
@@ -1988,6 +2119,9 @@
         return { dist: active.distance, dur: active.duration };
       }
       var remDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
+      if (arrived || remDist <= 15) {
+        return { dist: 0, dur: 0 };
+      }
       var ratio = remDist / Math.max(1, activeRouteGeom.totalDist);
       var remDur = Number(active.duration || 0) * ratio;
       return { dist: remDist, dur: remDur };
@@ -2021,7 +2155,8 @@
         }
       }
       if (el.btnStartNav) {
-        el.btnStartNav.textContent = navigationActive ? "Arrêter" : "Démarrer";
+        var btnLabel = arrived ? "Terminer" : (navigationActive ? "Arrêter" : "Démarrer");
+        el.btnStartNav.textContent = btnLabel;
         el.btnStartNav.classList.toggle("is-stop", navigationActive);
       }
       syncSimButton();
@@ -2148,6 +2283,7 @@
         }
       }
 
+      var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
       var upcoming = steps[upcomingIdx];
       var uAlong = activeRouteGeom.stepAlongDist[upcomingIdx];
@@ -2155,6 +2291,11 @@
       var distAlongToStep = isFinite(uAlong)
         ? Math.max(0, uAlong - progressAlongDist)
         : (uLoc ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) : 0);
+
+      // Unifier exactement la distance bandeau/panneau sur le dernier segment jusqu'à l'épingle
+      if (upcoming.maneuver && upcoming.maneuver.type === "arrive") {
+        distAlongToStep = remTotalDist;
+      }
 
       var checkStepDist = (proj.perpDist > OFF_ROUTE_DIST_METERS && uLoc)
         ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0])
@@ -2171,9 +2312,18 @@
         }
       }
 
-      if (upcoming.maneuver && upcoming.maneuver.type === "arrive" && (distAlongToStep <= 35 || (uLoc && haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) <= 35))) {
+      if (remTotalDist <= 15 || (upcoming.maneuver && upcoming.maneuver.type === "arrive" && distAlongToStep <= 15)) {
+        arrived = true;
+        progressAlongDist = activeRouteGeom.totalDist;
+        lastRemDist = 0;
+        lastRemDur = 0;
+        if (simTimer) {
+          clearInterval(simTimer);
+          simTimer = null;
+        }
         hideTurnMarker();
-        updateNavBanner("Vous êtes arrivé à destination", 0, upcoming);
+        updateSpeedBadge(0);
+        updateNavBanner("Vous êtes arrivé à destination", 0, { maneuver: { type: "arrive" } });
         if (lastSpokenKey !== "arrived") {
           lastSpokenKey = "arrived";
           speakFr("Vous êtes arrivé à destination");
@@ -2210,8 +2360,9 @@
     }
 
     function toggle3D(forceVal) {
-      is3DMode = typeof forceVal === "boolean" ? forceVal : !is3DMode;
-      sync3dUi();
+      var curActive = (map && typeof map.getPitch === "function") ? map.getPitch() > 10 : actual3dActive;
+      is3DMode = typeof forceVal === "boolean" ? forceVal : !curActive;
+      sync3dUi(is3DMode);
       if (map) {
         try {
           var targetCenter = currentPos ? [currentPos.lng, currentPos.lat] : undefined;
@@ -2231,6 +2382,33 @@
       }
     }
 
+    function restoreMarkerAfterSim() {
+      var restorePt = preSimPos || simStartPos;
+      if (!restorePt) return;
+      cancelMarkerInterp();
+      var rLat = Number(restorePt.lat);
+      var rLng = Number(restorePt.lng);
+      var rBrg = isFinite(Number(restorePt.bearing)) ? Number(restorePt.bearing) : (isFinite(Number(restorePt.heading)) ? Number(restorePt.heading) : 0);
+      if (!isFinite(rLat) || !isFinite(rLng)) return;
+      currentPos = {
+        lat: rLat,
+        lng: rLng,
+        accuracy: isFinite(Number(restorePt.accuracy)) ? Number(restorePt.accuracy) : 10,
+        speed: 0,
+        heading: rBrg
+      };
+      renderedPos = { lat: rLat, lng: rLng };
+      smoothedBearing = rBrg;
+      vehicleHeading = rBrg;
+      cameraBearing = rBrg;
+      lastCarRelAngle = 0;
+      if (map && root.maplibregl) {
+        applyRenderedMarker(rLat, rLng, rBrg);
+      }
+      preSimPos = null;
+      simStartPos = null;
+    }
+
     function startNavigation() {
       var active = routes[activeRouteIndex];
       if (!active || !destination) return;
@@ -2240,10 +2418,11 @@
         return;
       }
       navigationActive = true;
+      arrived = false;
       setActiveRouteIndex(activeRouteIndex);
       driveMode = true;
       updateDriveButton();
-      sync3dUi();
+      sync3dUi(is3DMode);
       setKeepScreenAwake(true, wakeLockRef);
       if (!simulationActive) startWatch();
       if (currentPos && map) {
@@ -2251,7 +2430,7 @@
           center: [currentPos.lng, currentPos.lat],
           zoom: is3DMode ? 17 : 16.5,
           pitch: is3DMode ? 60 : 0,
-          bearing: smoothedBearing,
+          bearing: cameraBearing,
           padding: getDriveCameraPadding(),
           duration: 600
         });
@@ -2276,10 +2455,11 @@
         clearInterval(simTimer);
         simTimer = null;
       }
-      var wasSim = simulationActive;
+      var wasSim = simulationActive || Boolean(preSimPos || simStartPos);
       simulationActive = false;
       syncSimButton();
-      if (wasSim && resumeRealGps) {
+      if (resumeRealGps && wasSim) {
+        restoreMarkerAfterSim();
         startWatch();
         onToast("Simulation arrêtée — retour au GPS");
       }
@@ -2300,10 +2480,14 @@
       if (!activeRouteGeom || activeRouteGeom.totalDist <= 0) return;
 
       stopWatch();
+      preSimPos = currentPos ? Object.assign({}, currentPos) : null;
+      simStartPos = samplePointAtDistance(activeRouteGeom, 0);
+      arrived = false;
       simulationActive = true;
       simDistMeters = 0;
+      simCurrentSpeedMps = 14.7;
       is3DMode = true;
-      sync3dUi();
+      sync3dUi(true);
       syncSimButton();
       startNavigation();
       updateWeakGpsBadge(5);
@@ -2312,11 +2496,13 @@
       if (firstPt) {
         prevValidFix = { lat: firstPt.lat, lng: firstPt.lng, accuracy: 5 };
         smoothedBearing = firstPt.bearing;
+        vehicleHeading = firstPt.bearing;
+        cameraBearing = firstPt.bearing;
         updateUserPosition({
           latitude: firstPt.lat,
           longitude: firstPt.lng,
           accuracy: 5,
-          speed: SIM_STEP_METERS * (1000 / SIM_TICK_MS),
+          speed: simCurrentSpeedMps,
           heading: firstPt.bearing
         });
       }
@@ -2327,9 +2513,13 @@
           stopSimulation(false);
           return;
         }
-        simDistMeters += SIM_STEP_METERS;
+        var targetMps = computeSimSpeedMps(activeRouteGeom, simDistMeters, active.steps);
+        simCurrentSpeedMps += (targetMps - simCurrentSpeedMps) * 0.35;
+        simDistMeters += Math.max(0.4, simCurrentSpeedMps * (SIM_TICK_MS / 1000));
         if (simDistMeters >= activeRouteGeom.totalDist) {
           simDistMeters = activeRouteGeom.totalDist;
+          arrived = true;
+          progressAlongDist = activeRouteGeom.totalDist;
           var endPt = samplePointAtDistance(activeRouteGeom, simDistMeters);
           if (endPt) {
             updateUserPosition({
@@ -2340,10 +2530,14 @@
               heading: endPt.bearing
             });
           }
-          stopSimulation(false);
+          if (simTimer) {
+            clearInterval(simTimer);
+            simTimer = null;
+          }
           hideTurnMarker();
           updateSpeedBadge(0);
           updateNavBanner("Vous êtes arrivé à destination", 0, { maneuver: { type: "arrive" } });
+          updateRoutePanel();
           return;
         }
         var pt = samplePointAtDistance(activeRouteGeom, simDistMeters);
@@ -2352,7 +2546,7 @@
             latitude: pt.lat,
             longitude: pt.lng,
             accuracy: 5,
-            speed: SIM_STEP_METERS * (1000 / SIM_TICK_MS),
+            speed: simCurrentSpeedMps,
             heading: pt.bearing
           });
         }
@@ -2360,9 +2554,10 @@
     }
 
     function stopNavigation() {
-      var wasSim = simulationActive;
+      var wasSim = simulationActive || Boolean(preSimPos || simStartPos);
       stopSimulation(false);
       navigationActive = false;
+      arrived = false;
       driveMode = false;
       updateDriveButton();
       updateSpeedBadge(0);
@@ -2373,11 +2568,20 @@
       rerouteAbortCtrl = null;
       rerouting = false;
       hideTurnMarker();
+      if (wasSim) {
+        restoreMarkerAfterSim();
+      }
       if (map) {
         try {
-          map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 400 });
+          if (routes[activeRouteIndex]) {
+            fitPrimaryRouteBounds();
+          } else {
+            map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 400 });
+          }
         } catch (_e) {}
       }
+      sync3dUi(false);
+      syncCarMarkerVisual();
       if (etaRefreshTimer) {
         clearInterval(etaRefreshTimer);
         etaRefreshTimer = null;
@@ -2652,8 +2856,14 @@
         return {
           fixCount: fixCount,
           navigationActive: navigationActive,
+          arrived: arrived,
           simulationActive: simulationActive,
           is3DMode: is3DMode,
+          actual3dActive: actual3dActive,
+          carCompactMode: carCompactMode,
+          carRelAngle: lastCarRelAngle,
+          startBtnText: el.btnStartNav ? el.btnStartNav.textContent : "",
+          currentPos: currentPos ? { lat: currentPos.lat, lng: currentPos.lng } : null,
           has3dBuildings: has3dBuildings,
           turnMarkerVisible: Boolean(turnMarker),
           trafficLightsCount: trafficLightsCount,
@@ -2696,6 +2906,8 @@
     REROUTE_COOLDOWN_MS: REROUTE_COOLDOWN_MS,
     bearingDegrees: bearingDegrees,
     lerpAngleDeg: lerpAngleDeg,
+    computeRelativeCarAngle: computeRelativeCarAngle,
+    computeSimSpeedMps: computeSimSpeedMps,
     findVectorSourceId: findVectorSourceId,
     computeReliableHeading: computeReliableHeading,
     haversineMeters: haversineMeters,

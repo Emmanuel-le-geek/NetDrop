@@ -251,10 +251,36 @@ assert.strictEqual(mapMod.formatDistanceFr(6420), "6,4 km");
 assert.strictEqual(mapMod.formatDistanceFr(125400), "125 km");
 
 // Formatage durée
+assert.strictEqual(mapMod.formatDurationFr(0), "0 min");
 assert.strictEqual(mapMod.formatDurationFr(40), "1 min");
 assert.strictEqual(mapMod.formatDurationFr(840), "14 min");
 assert.strictEqual(mapMod.formatDurationFr(4320), "1 h 12");
 assert.strictEqual(mapMod.formatDurationFr(7200), "2 h");
+
+// Angle relatif véhicule / caméra
+assert.strictEqual(mapMod.computeRelativeCarAngle(90, 0), 90);
+assert.strictEqual(mapMod.computeRelativeCarAngle(10, 350), 20);
+assert.strictEqual(mapMod.computeRelativeCarAngle(350, 10), -20);
+
+// Vitesse de simulation réaliste (53 km/h ligne droite, ~27 km/h virage/rond-point, 40->0 sur 80 m)
+const speedRoute = {
+  distance: 500,
+  duration: 40,
+  coords: [[9.4500, 0.4200], [9.4500, 0.4227], [9.4518, 0.4227]], // ~300 m Nord, virage 90° Est, ~200 m Est
+  steps: [
+    { distance: 300, duration: 22, name: "Boulevard Georges Rawiri", maneuver: { type: "depart", location: [9.4500, 0.4200] } },
+    { distance: 200, duration: 18, name: "Cité des ailes", maneuver: { type: "roundabout", exit: 1, location: [9.4500, 0.4227] } },
+    { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4518, 0.4227] } }
+  ]
+};
+const speedGeom = mapMod.prepareRouteGeometry(speedRoute);
+const vStraight = mapMod.computeSimSpeedMps(speedGeom, 80, speedRoute.steps);
+const vTurn = mapMod.computeSimSpeedMps(speedGeom, 270, speedRoute.steps); // 30 m avant rond-point
+const vArr40 = mapMod.computeSimSpeedMps(speedGeom, speedGeom.totalDist - 50, speedRoute.steps);
+const vArr10 = mapMod.computeSimSpeedMps(speedGeom, speedGeom.totalDist - 12, speedRoute.steps);
+assert.ok(vStraight >= 14.0 && vStraight <= 15.5, "Ligne droite ~53 km/h attendue, reçu " + (vStraight * 3.6));
+assert.ok(vTurn >= 6.8 && vTurn <= 8.4, "Virage/rond-point ~27 km/h attendu, reçu " + (vTurn * 3.6));
+assert.ok(vArr40 < vStraight && vArr10 < vArr40 && vArr10 >= 1.0, "Décélération arrivée invalide: " + vArr40 + " -> " + vArr10);
 
 // ETA (utilise l'heure locale de l'horloge système)
 const base = new Date(2026, 11, 26, 20, 18, 0).getTime();
@@ -389,7 +415,7 @@ const mapMod = require("./web-mobile/map_nav.js");
 
 
 def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
-    print("[Test 5] Manifest Android, MapLibre + Libreville GeoJSON (zéro CARTO), v2.9.1, zéro IA / zéro emoji...")
+    print("[Test 5] Manifest Android, MapLibre + Libreville GeoJSON (zéro CARTO), v2.9.2, zéro IA / zéro emoji...")
     # Permissions GPS dans AndroidManifest.xml
     manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert "android.permission.ACCESS_FINE_LOCATION" in manifest
@@ -436,6 +462,10 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "nd-turn-pill" not in map_js, "L'ancienne pilule noire nd-turn-pill ne doit plus exister"
     assert "setLayerZoomRange" in map_js, "Extension maxzoom place_* manquante"
     assert "nd-libreville-places" in map_js
+    assert "symbol-sort-key" in map_js
+    assert "computeRelativeCarAngle" in map_js
+    assert "computeSimSpeedMps" in map_js
+    assert "nd-car-dot" in map_js
     assert "nd-poi-labels" in map_js
     assert "cleanStreetNameFr" in map_js
     assert "getManeuverIconSvg" in map_js
@@ -483,24 +513,24 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.9.1 partout + versionCode 20901 + plugin GPS natif 1 Hz
+    # Version 2.9.2 partout + versionCode 20902 + plugin GPS natif 1 Hz
     gps_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
     assert "LocationManager.GPS_PROVIDER" in gps_java and "gpsPosition" in gps_java
     main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.1"
-    assert '#define AppVersion "2.9.1"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.2"
+    assert '#define AppVersion "2.9.2"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.1"' in gradle
+    assert '?: "2.9.2"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.1"
+    assert pkg["version"] == "2.9.2"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.1"
-    assert "v2.9.1" in html
-    assert 'APP_VERSION = "2.9.1"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 1 == 20901
+    assert ext_manifest["version"] == "2.9.2"
+    assert "v2.9.2" in html
+    assert 'APP_VERSION = "2.9.2"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 2 == 20902
     print("  OK")
 
 
@@ -958,24 +988,34 @@ const ctrl = mapMod.createMapController({
 
 ctrl.chooseDestination({ name: "Awendjé", lat: 0.4150, lng: 9.4645 });
 setTimeout(() => {
+  // Avant simulation : aperçu 2D compact, bouton 3D non actif en bleu
+  assert.strictEqual(ctrl.getStateSnapshot().carCompactMode, true, "Marqueur compact attendu en aperçu 2D");
+  assert.strictEqual(ctrl.getStateSnapshot().actual3dActive, false, "Bouton 3D inactif attendu quand pitch == 0");
+
   assert.strictEqual(ctrl.getStateSnapshot().is3DMode, true);
   ctrl.toggle3D(false);
   assert.strictEqual(el.btnToggle3d.textContent, "2D");
   ctrl.toggle3D(true);
   assert.strictEqual(el.btnToggle3d.textContent, "3D");
 
-  // Avant simulation : deux boutons visibles, badges cachés
+  // Deux boutons visibles, badges cachés avant simulation
   assert.strictEqual(el.simBadge.classList.contains("hidden"), true);
   assert.strictEqual(el.btnSimulate.classList.contains("hidden"), false);
 
+  // Enregistrer la position de départ pour vérifier le retour après arrêt/fin de simulation
+  ctrl.ingestPosition({ latitude: 0.4100, longitude: 9.4600, accuracy: 6, speed: 0, heading: 0 });
+
   ctrl.startSimulation();
   assert.strictEqual(ctrl.isSimulationActive(), true);
+  assert.strictEqual(ctrl.getStateSnapshot().actual3dActive, true, "Vue 3D active attendue en simulation");
+  assert.strictEqual(ctrl.getStateSnapshot().carCompactMode, false, "Voiture 3D attendue en simulation");
   assert.strictEqual(el.simBadge.classList.contains("hidden"), false, "Badge Simulation attendu");
   assert.strictEqual(el.btnSimulate.classList.contains("hidden"), true, "Bouton Simuler doit être masqué pendant la simulation");
   assert.strictEqual(el.routeActions.classList.contains("is-single-action"), true);
   assert.strictEqual(el.btnStartNav.textContent, "Arrêter");
   assert.strictEqual(el.speedBadge.classList.contains("hidden"), false, "Badge vitesse attendu");
-  assert.strictEqual(el.speedVal.textContent, "54", "Vitesse simulée 54 km/h attendue");
+  const simKmh = Number(el.speedVal.textContent);
+  assert.ok(simKmh >= 48 && simKmh <= 56, "Vitesse simulée initiale ~53 km/h attendue, reçu " + simKmh);
 
   // Banner : distance unique en haut, instruction concise SANS "Dans X m," et SANS "Ser"
   assert.strictEqual(el.navInstruction.textContent, "Tournez à droite");
@@ -990,10 +1030,31 @@ setTimeout(() => {
     assert.strictEqual(s.simulationActive, true);
     assert.ok(s.remainingDist < dStart, "La simulation doit faire décroître la distance: " + s.remainingDist + " vs " + dStart);
     assert.strictEqual(s.turnMarkerVisible, true, "Flèche du prochain virage attendue");
-    // Arrêt propre via stopNavigation (bouton unique Arrêter)
+
+    // Conduire à travers le virage à 90° jusqu'aux derniers mètres (<= 15 m)
+    ctrl.ingestPosition({ latitude: 0.4135, longitude: 9.4600, accuracy: 5, speed: 12, heading: 0 });
+    ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4615, accuracy: 5, speed: 7.5, heading: 90 });
+    // Vérifier que le véhicule a pivoté avec le ruban cyan vers l'Est (~90°)
+    assert.ok(ctrl.getStateSnapshot().smoothedBearing > 45, "La voiture doit pivoter dans le virage à 90°");
+
+    // Tester l'état d'arrivée : DISTANCE == 0 m, DURÉE == 0 min, bouton == "Terminer", zéro écart bandeau/panneau
+    ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.46442, accuracy: 5, speed: 1, heading: 90 });
+    const sArr = ctrl.getStateSnapshot();
+    assert.strictEqual(sArr.arrived, true, "État arrived attendu à <= 15 m");
+    assert.strictEqual(el.routeDistance.textContent, "0 m");
+    assert.strictEqual(el.routeDuration.textContent, "0 min");
+    assert.strictEqual(el.btnStartNav.textContent, "Terminer");
+
+    // Arrêt propre via stopNavigation (bouton Terminer) -> retour voiture au point de départ (pas l'épingle rouge)
     ctrl.stopNavigation();
-    assert.strictEqual(ctrl.isSimulationActive(), false);
-    assert.strictEqual(ctrl.isNavigationActive(), false);
+    const sAfter = ctrl.getStateSnapshot();
+    assert.strictEqual(sAfter.simulationActive, false);
+    assert.strictEqual(sAfter.navigationActive, false);
+    assert.strictEqual(sAfter.arrived, false);
+    assert.strictEqual(sAfter.actual3dActive, false, "Bouton 3D doit repasser neutre après arrêt");
+    assert.strictEqual(sAfter.carCompactMode, true, "Marqueur compact attendu après retour aperçu 2D");
+    assert.ok(sAfter.currentPos && Math.abs(sAfter.currentPos.lat - 0.4100) < 0.0005 && Math.abs(sAfter.currentPos.lng - 9.4600) < 0.0005,
+      "La voiture doit revenir au point de départ et non rester sur l'épingle rouge: " + JSON.stringify(sAfter.currentPos));
     assert.strictEqual(el.simBadge.classList.contains("hidden"), true);
     assert.strictEqual(el.speedBadge.classList.contains("hidden"), true);
     assert.strictEqual(el.btnSimulate.classList.contains("hidden"), false);
@@ -1018,7 +1079,7 @@ def main() -> None:
     test_6_mobile_geometry_360_and_412()
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
-    print("\nALL V2.9.1 3D MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.9.2 3D MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":
