@@ -1740,6 +1740,7 @@ body.map-tab-active .toast {
   display: flex;
   align-items: center;
   justify-content: center;
+  transform-origin: 50% 50%;
   filter: drop-shadow(0 5px 12px rgba(0, 0, 0, 0.58));
   pointer-events: none;
   transition: width 0.16s ease, height 0.16s ease;
@@ -1749,6 +1750,7 @@ body.map-tab-active .toast {
   display: flex;
   align-items: center;
   justify-content: center;
+  transform-origin: 50% 50%;
 }
 
 .nd-car-marker .nd-car-dot {

@@ -1,4 +1,4 @@
-"""Tests obligatoires NetDrop v2.9.2 — Onglet privé natif WebView2 dans dist\\NetDrop.exe.
+"""Tests obligatoires NetDrop v2.9.3 — Onglet privé natif WebView2 dans dist\\NetDrop.exe.
 
 Vérifie :
 1. Audit statique (aucun _priv_proc, CoreWebView2ControllerOptions IsInPrivateModeEnabled=True,
@@ -104,7 +104,7 @@ def test_2_compiled_exe_worker_inprivate_and_isolation() -> None:
     log_offset = log_path.stat().st_size if log_path.is_file() else 0
 
     root = tk.Tk()
-    root.title("NetDrop v2.9.2 EXE Worker Host")
+    root.title("NetDrop v2.9.3 EXE Worker Host")
     root.geometry("1040x700+80+40")
     host = tk.Frame(root, bg="#0B0F17")
     host.pack(fill="both", expand=True)
@@ -339,7 +339,7 @@ def main() -> None:
     test_1_static_inprivate_and_pyinstaller()
     test_2_compiled_exe_worker_inprivate_and_isolation()
     test_3_compiled_exe_gui_smoke()
-    print("\nALL V2.9.2 COMPILED EXE PRIVATE TAB TESTS PASSED!")
+    print("\nALL V2.9.3 COMPILED EXE PRIVATE TAB TESTS PASSED!")
 
 
 if __name__ == "__main__":

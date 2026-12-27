@@ -328,11 +328,52 @@
       stepAlongDist.push(searchCursor);
     }
 
+    var stepPassAlong = [];
+    for (var ps = 0; ps < steps.length; ps++) {
+      var pMan = (steps[ps] && steps[ps].maneuver) || {};
+      var pType = String(pMan.type || "").toLowerCase();
+      var startAlong = stepAlongDist[ps];
+      if (pType === "arrive") {
+        stepPassAlong.push(totalDist);
+      } else if (pType === "roundabout" || pType === "rotary") {
+        var nextSt = steps[ps + 1];
+        var nextType = nextSt && nextSt.maneuver ? String(nextSt.maneuver.type || "").toLowerCase() : "";
+        if (nextType === "exit roundabout" || nextType === "exit rotary") {
+          stepPassAlong.push(Math.min(totalDist, stepAlongDist[ps + 1] + 15));
+        } else {
+          var stepDistNum = Number((steps[ps] && steps[ps].distance) || 0);
+          var scanEnd = Math.min(totalDist, startAlong + Math.min(110, Math.max(30, stepDistNum - 5)));
+          var lastCurveAlong = startAlong;
+          var prevSegBrg = null;
+          for (var k = 1; k < coords.length; k++) {
+            var segA = cumDist[k - 1];
+            var segB = cumDist[k];
+            if (segB < startAlong) continue;
+            if (segA > scanEnd) break;
+            var ca = normalizePoint(coords[k - 1]);
+            var cb = normalizePoint(coords[k]);
+            if (!ca || !cb) continue;
+            var brg = bearingDegrees(ca.lat, ca.lng, cb.lat, cb.lng);
+            if (prevSegBrg !== null) {
+              var bDiff = Math.abs(((brg - prevSegBrg + 540) % 360) - 180);
+              if (bDiff >= 15) lastCurveAlong = segA;
+            }
+            prevSegBrg = brg;
+          }
+          var minRbSpan = Math.min(35, Math.max(15, stepDistNum * 0.4));
+          stepPassAlong.push(Math.min(totalDist, Math.max(startAlong + minRbSpan, lastCurveAlong + 15)));
+        }
+      } else {
+        stepPassAlong.push(Math.min(totalDist, startAlong + 8));
+      }
+    }
+
     return {
       coords: coords,
       cumDist: cumDist,
       totalDist: totalDist,
-      stepAlongDist: stepAlongDist
+      stepAlongDist: stepAlongDist,
+      stepPassAlong: stepPassAlong
     };
   }
 
@@ -519,10 +560,10 @@
     return s;
   }
 
-  function cleanStreetNameFr(rawName) {
+  function cleanStreetNameFr(rawName, preferredRoadName) {
     var raw = String(rawName || "").replace(/\s+/g, " ").trim();
     if (!raw) return "";
-    var rawParts = raw.split(/\s+[-–—]\s+/);
+    var rawParts = raw.split(/\s*(?:\s[-–—]\s|[;/|])\s*/);
     var cleanedParts = [];
     var seen = Object.create(null);
     for (var i = 0; i < rawParts.length; i++) {
@@ -535,8 +576,19 @@
     }
     if (cleanedParts.length === 0) return "";
     var chosen = cleanedParts[0];
-    if (cleanedParts.length > 1 && chosen.length <= 4 && cleanedParts[1].length > chosen.length) {
-      chosen = cleanedParts[1];
+    if (cleanedParts.length > 1) {
+      var pref = preferredRoadName ? cleanSingleStreetPart(preferredRoadName) : "";
+      if (pref) {
+        var prefLow = pref.toLowerCase();
+        for (var p = 0; p < cleanedParts.length; p++) {
+          if (cleanedParts[p].toLowerCase() === prefLow) {
+            chosen = cleanedParts[p];
+            break;
+          }
+        }
+      } else if (chosen.length <= 4 && cleanedParts[1].length > chosen.length) {
+        chosen = cleanedParts[1];
+      }
     }
     if (chosen.length > 42) {
       chosen = chosen.slice(0, 40).trim() + "…";
@@ -544,12 +596,12 @@
     return chosen;
   }
 
-  function formatManeuverFr(step) {
+  function formatManeuverFr(step, currentRoadContext) {
     if (!step || typeof step !== "object") return "Continuez sur l'itinéraire";
     var man = step.maneuver || {};
     var type = String(man.type || "").toLowerCase();
     var mod = String(man.modifier || "").toLowerCase();
-    var street = cleanStreetNameFr(step.name);
+    var street = cleanStreetNameFr(step.name, currentRoadContext);
     var onStreet = street ? " sur " + street : "";
 
     if (type === "arrive") return "Vous êtes arrivé à destination";
@@ -558,11 +610,13 @@
     }
     if (type === "roundabout" || type === "rotary") {
       var exit = Number(man.exit || 0);
-      var exitTxt = exit > 0 ? " et prenez la " + exit + (exit === 1 ? "re" : "e") + " sortie" : "";
-      return "Prenez le rond-point" + exitTxt + onStreet;
+      var exitTxt = exit > 0
+        ? "prenez la " + exit + (exit === 1 ? "re" : "e") + " sortie"
+        : "prenez la sortie";
+      return "Au rond-point, " + exitTxt + onStreet;
     }
     if (type === "exit roundabout" || type === "exit rotary") {
-      return "Sortez du rond-point" + onStreet;
+      return "Au rond-point, prenez la sortie" + onStreet;
     }
     if (type === "fork") {
       return "Restez " + formatModifierFr(mod) + onStreet;
@@ -1006,6 +1060,8 @@
     var lastCarRelAngle = 0;
     var carCompactMode = true;
     var actual3dActive = false;
+    var lastCameraAction = null;
+    var lastMainRoadName = "";
     var lastReliableHeading = null;
     var watchHandle = null;
     var watchType = "";
@@ -1335,6 +1391,7 @@
                 "text-field": ["coalesce", ["get", "name:fr"], ["get", "name"]],
                 "text-font": ["Noto Sans Regular"],
                 "text-size": 10.5,
+                "symbol-sort-key": 10,
                 "text-allow-overlap": false,
                 "text-optional": true
               },
@@ -1369,17 +1426,18 @@
                 "text-transform": "uppercase",
                 "text-letter-spacing": 0.05,
                 "text-padding": 6,
-                "symbol-sort-key": ["coalesce", ["get", "priority"], 2],
+                "symbol-sort-key": ["coalesce", ["get", "priority"], 1],
                 "text-pitch-alignment": "viewport",
                 "text-rotation-alignment": "viewport",
                 "text-allow-overlap": false,
                 "text-optional": true
               },
               paint: {
-                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#BAE6FD", "#F8FAFC"],
+                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#CBD5E1", "#E2E8F0"],
+                "text-opacity": 0.9,
                 "text-halo-color": "#0B0F17",
-                "text-halo-width": 1.8,
-                "text-halo-blur": 0.6
+                "text-halo-width": 2.0,
+                "text-halo-blur": 0.5
               }
             });
           } catch (_e) {}
@@ -1799,6 +1857,7 @@
       traversedCoords = [];
       remainingCoords = routes[idx] ? routes[idx].coords.slice() : [];
       currentStepIndex = 0;
+      lastMainRoadName = "";
       minStepDistSeen = Infinity;
       consecutiveOffRoute = 0;
       consecutiveStepGrow = 0;
@@ -1846,28 +1905,34 @@
       var visualLng = lng;
       var segTangent = null;
       var onRouteSnap = false;
+      var isSharpCurve = false;
       if (navigationActive && activeRouteGeom && activeRouteGeom.coords.length >= 2) {
         var projPreview = projectOntoPolyline(lat, lng, activeRouteGeom, progressAlongDist);
         if (projPreview && isFinite(projPreview.segBearing)) {
           segTangent = projPreview.segBearing;
+          var rawTurnDelta = Math.abs(computeRelativeCarAngle(projPreview.segBearing, smoothedBearing));
+          isSharpCurve = rawTurnDelta > 35;
           if (projPreview.perpDist <= OFF_ROUTE_DIST_METERS) {
             onRouteSnap = true;
             visualLat = projPreview.projLat;
             visualLng = projPreview.projLng;
-            var lookAheadPt = samplePointAtDistance(activeRouteGeom, Math.min(activeRouteGeom.totalDist, projPreview.alongDist + 10));
+            var lookDist = isSharpCurve ? 5 : 10;
+            var lookAheadPt = samplePointAtDistance(activeRouteGeom, Math.min(activeRouteGeom.totalDist, projPreview.alongDist + lookDist));
             if (lookAheadPt && isFinite(lookAheadPt.bearing)) {
-              segTangent = lerpAngleDeg(projPreview.segBearing, lookAheadPt.bearing, 0.35);
+              segTangent = lerpAngleDeg(projPreview.segBearing, lookAheadPt.bearing, isSharpCurve ? 0.25 : 0.35);
             }
           }
         }
       }
+      var vehAlpha = isSharpCurve ? 0.95 : (simulationActive ? 0.85 : 0.72);
+      var camAlpha = isSharpCurve ? 0.52 : (simulationActive ? 0.30 : 0.28);
       var targetVehicleBearing = (onRouteSnap && segTangent !== null)
-        ? lerpAngleDeg(smoothedBearing, segTangent, simulationActive ? 0.85 : 0.72)
+        ? lerpAngleDeg(smoothedBearing, segTangent, vehAlpha)
         : (reliableHeading !== null
           ? lerpAngleDeg(smoothedBearing, reliableHeading, simulationActive ? 0.65 : 0.45)
           : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.4) : smoothedBearing));
       vehicleHeading = targetVehicleBearing;
-      cameraBearing = lerpAngleDeg(cameraBearing, targetVehicleBearing, simulationActive ? 0.30 : 0.28);
+      cameraBearing = lerpAngleDeg(cameraBearing, targetVehicleBearing, camAlpha);
       var refCamBearing = (map && typeof map.getBearing === "function") ? map.getBearing() : cameraBearing;
       lastCarRelAngle = computeRelativeCarAngle(vehicleHeading, refCamBearing);
 
@@ -2088,12 +2153,28 @@
     }
 
     function fitPrimaryRouteBounds() {
-      if (!map || !root.maplibregl) return;
       var primary = routes[activeRouteIndex];
       if (!primary || !Array.isArray(primary.coords) || primary.coords.length < 2) return;
+      lastCameraAction = {
+        mode: "fitBounds",
+        pitch: 0,
+        includesVehicle: Boolean(currentPos),
+        center: currentPos ? [currentPos.lng, currentPos.lat] : null
+      };
+      if (!map || !root.maplibregl) {
+        sync3dUi(false);
+        syncCarMarkerVisual();
+        return;
+      }
+      if (typeof map.stop === "function") {
+        try { map.stop(); } catch (_e) {}
+      }
       var bounds = new root.maplibregl.LngLatBounds(primary.coords[0], primary.coords[0]);
       for (var i = 1; i < primary.coords.length; i++) {
         bounds.extend(primary.coords[i]);
+      }
+      if (currentPos && isFinite(currentPos.lat) && isFinite(currentPos.lng)) {
+        bounds.extend([currentPos.lng, currentPos.lat]);
       }
       map.fitBounds(bounds, {
         padding: { top: 82, right: 56, bottom: 185, left: 40 },
@@ -2102,6 +2183,38 @@
         bearing: 0,
         duration: 500
       });
+      sync3dUi(false);
+      syncCarMarkerVisual();
+    }
+
+    function recenterCameraAfterStop() {
+      if (map && typeof map.stop === "function") {
+        try { map.stop(); } catch (_e) {}
+      }
+      if (routes[activeRouteIndex] && Array.isArray(routes[activeRouteIndex].coords) && routes[activeRouteIndex].coords.length >= 2) {
+        fitPrimaryRouteBounds();
+        return;
+      }
+      if (currentPos && isFinite(currentPos.lat) && isFinite(currentPos.lng)) {
+        lastCameraAction = {
+          mode: "center",
+          pitch: 0,
+          includesVehicle: true,
+          center: [currentPos.lng, currentPos.lat]
+        };
+        if (map) {
+          try {
+            map.easeTo({
+              center: [currentPos.lng, currentPos.lat],
+              zoom: 14.5,
+              pitch: 0,
+              bearing: 0,
+              padding: { top: 0, bottom: 0, left: 0, right: 0 },
+              duration: 450
+            });
+          } catch (_e) {}
+        }
+      }
       sync3dUi(false);
       syncCarMarkerVisual();
     }
@@ -2266,14 +2379,12 @@
         var nextIdx = currentStepIndex + 1;
         var stepAlong = activeRouteGeom.stepAlongDist[nextIdx];
         var nextMan = steps[nextIdx].maneuver;
-        var dNextHaversine = (nextMan && Array.isArray(nextMan.location))
-          ? haversineMeters(currentPos.lat, currentPos.lng, nextMan.location[1], nextMan.location[0])
-          : Infinity;
-        var passedOnLine = isFinite(stepAlong) && progressAlongDist >= stepAlong - 35;
-        if (passedOnLine || dNextHaversine <= 32) {
-          if (nextIdx === steps.length - 1 && steps[nextIdx].maneuver && steps[nextIdx].maneuver.type === "arrive") {
-            break;
-          }
+        var nextType = String((nextMan && nextMan.type) || "").toLowerCase();
+        if (nextType === "arrive") break;
+        var passAlong = (activeRouteGeom.stepPassAlong && isFinite(activeRouteGeom.stepPassAlong[nextIdx]))
+          ? activeRouteGeom.stepPassAlong[nextIdx]
+          : (stepAlong + 8);
+        if (progressAlongDist >= passAlong) {
           currentStepIndex = nextIdx;
           minStepDistSeen = Infinity;
           consecutiveStepGrow = 0;
@@ -2282,6 +2393,7 @@
           break;
         }
       }
+      lastMainRoadName = cleanStreetNameFr(steps[currentStepIndex] && steps[currentStepIndex].name, lastMainRoadName) || lastMainRoadName;
 
       var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
@@ -2333,7 +2445,7 @@
       }
 
       syncTurnMarker(upcoming, distAlongToStep);
-      var conciseAction = formatManeuverFr(upcoming);
+      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName);
       var spokenInstruction = buildStepInstructionFr(upcoming, distAlongToStep);
       updateNavBanner(conciseAction, distAlongToStep, upcoming);
 
@@ -2460,6 +2572,7 @@
       syncSimButton();
       if (resumeRealGps && wasSim) {
         restoreMarkerAfterSim();
+        recenterCameraAfterStop();
         startWatch();
         onToast("Simulation arrêtée — retour au GPS");
       }
@@ -2571,17 +2684,7 @@
       if (wasSim) {
         restoreMarkerAfterSim();
       }
-      if (map) {
-        try {
-          if (routes[activeRouteIndex]) {
-            fitPrimaryRouteBounds();
-          } else {
-            map.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 400 });
-          }
-        } catch (_e) {}
-      }
-      sync3dUi(false);
-      syncCarMarkerVisual();
+      recenterCameraAfterStop();
       if (etaRefreshTimer) {
         clearInterval(etaRefreshTimer);
         etaRefreshTimer = null;
@@ -2862,6 +2965,7 @@
           actual3dActive: actual3dActive,
           carCompactMode: carCompactMode,
           carRelAngle: lastCarRelAngle,
+          lastCameraAction: lastCameraAction,
           startBtnText: el.btnStartNav ? el.btnStartNav.textContent : "",
           currentPos: currentPos ? { lat: currentPos.lat, lng: currentPos.lng } : null,
           has3dBuildings: has3dBuildings,

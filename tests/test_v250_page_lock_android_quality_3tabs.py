@@ -97,7 +97,7 @@ def test_1_pc_page_lock_static_and_controls() -> None:
     assert 'addEventListener("dragstart"' in ab_src
     assert "ev.button === 1" in ab_src
     assert "root.draggable = false" in bv_src
-    assert app.APP_VERSION == "2.9.2"
+    assert app.APP_VERSION == "2.9.3"
     print("  OK -> Verrouillage Windows + macOS (easy_drag=False, designMode=off, Bounds, dragstart) vérifié")
 
 
@@ -334,7 +334,7 @@ def test_3_android_quality_sheet_parsers_and_3_tabs() -> None:
     assert 'id="btn-open-add-device"' in html
     assert 'id="received-list"' in html and 'id="transfers-list"' in html
     assert 'id="quality-sheet"' in html and "Analyse des qualités…" in html
-    assert "v2.9.2" in html and 'APP_VERSION = "2.9.2"' in js
+    assert "v2.9.3" in html and 'APP_VERSION = "2.9.3"' in js
     assert "openQualitySheet(" in js
 
     # Test Node.js de parseMasterM3u8Manifest(...)

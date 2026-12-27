@@ -95,6 +95,21 @@
       "type": "Feature",
       "properties": { "name": "PK8", "kind": "landmark", "priority": 2 },
       "geometry": { "type": "Point", "coordinates": [9.49424, 0.41115] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Okala", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.40942, 0.48691] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Cité de la Démocratie", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.45593, 0.43337] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Aéroport", "kind": "landmark", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.41131, 0.46202] }
     }
   ]
 }

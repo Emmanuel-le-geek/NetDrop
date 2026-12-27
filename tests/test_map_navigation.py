@@ -241,6 +241,10 @@ assert.strictEqual(
   "Boulevard Hassan II"
 );
 assert.strictEqual(
+  mapMod.cleanStreetNameFr("Boulevard des Bantu - Boulevard Hassan II", "Boulevard Hassan II"),
+  "Boulevard Hassan II"
+);
+assert.strictEqual(
   mapMod.cleanStreetNameFr("Ser - Boulevard des Bantu"),
   "Boulevard des Bantu"
 );
@@ -282,6 +286,11 @@ assert.ok(vStraight >= 14.0 && vStraight <= 15.5, "Ligne droite ~53 km/h attendu
 assert.ok(vTurn >= 6.8 && vTurn <= 8.4, "Virage/rond-point ~27 km/h attendu, reçu " + (vTurn * 3.6));
 assert.ok(vArr40 < vStraight && vArr10 < vArr40 && vArr10 >= 1.0, "Décélération arrivée invalide: " + vArr40 + " -> " + vArr10);
 
+// Vérifier que le franchissement d'un rond-point attend la sortie (+15 m après la courbe)
+assert.ok(Array.isArray(speedGeom.stepPassAlong), "stepPassAlong manquant");
+assert.ok(speedGeom.stepPassAlong[1] >= speedGeom.stepAlongDist[1] + 25,
+  "Le rond-point ne doit pas avancer dès son entrée : " + speedGeom.stepPassAlong[1] + " vs " + speedGeom.stepAlongDist[1]);
+
 // ETA (utilise l'heure locale de l'horloge système)
 const base = new Date(2026, 11, 26, 20, 18, 0).getTime();
 assert.strictEqual(mapMod.formatEtaClock(base, 840), "20:32");
@@ -294,7 +303,10 @@ const turnSer = { name: "Ser", maneuver: { type: "turn", modifier: "right" } };
 assert.strictEqual(mapMod.formatManeuverFr(turnSer), "Tournez à droite");
 assert.strictEqual(mapMod.buildStepInstructionFr(turnSer, 120), "Dans 120 m, tournez à droite");
 const roundabout = { name: "RN1", maneuver: { type: "roundabout", exit: 2 } };
-assert.strictEqual(mapMod.formatManeuverFr(roundabout), "Prenez le rond-point et prenez la 2e sortie sur RN1");
+assert.strictEqual(mapMod.formatManeuverFr(roundabout), "Au rond-point, prenez la 2e sortie sur RN1");
+assert.ok(!mapMod.formatManeuverFr(roundabout).includes("Prenez le rond-point et prenez"));
+const roundaboutSimple = { name: "", maneuver: { type: "roundabout" } };
+assert.strictEqual(mapMod.formatManeuverFr(roundaboutSimple), "Au rond-point, prenez la sortie");
 const arrive = { name: "", maneuver: { type: "arrive" } };
 assert.strictEqual(mapMod.formatManeuverFr(arrive), "Vous êtes arrivé à destination");
 
@@ -415,20 +427,20 @@ const mapMod = require("./web-mobile/map_nav.js");
 
 
 def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
-    print("[Test 5] Manifest Android, MapLibre + Libreville GeoJSON (zéro CARTO), v2.9.2, zéro IA / zéro emoji...")
+    print("[Test 5] Manifest Android, MapLibre + Libreville GeoJSON (zéro CARTO), v2.9.3, zéro IA / zéro emoji...")
     # Permissions GPS dans AndroidManifest.xml
     manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert "android.permission.ACCESS_FINE_LOCATION" in manifest
     assert "android.permission.ACCESS_COARSE_LOCATION" in manifest
     assert 'android.hardware.location.gps' in manifest and 'android:required="false"' in manifest
 
-    # GeoJSON local vérifié des 19 quartiers/carrefours de Libreville
+    # GeoJSON local vérifié des 22 quartiers/carrefours de Libreville
     lbv_path = ROOT / "web-mobile" / "libreville_places.json"
     assert lbv_path.is_file(), "libreville_places.json manquant"
     lbv = json.loads(lbv_path.read_text(encoding="utf-8"))
     assert lbv["type"] == "FeatureCollection"
     feats = lbv["features"]
-    assert len(feats) == 19, f"19 lieux attendus, trouvé {len(feats)}"
+    assert len(feats) == 22, f"22 lieux attendus, trouvé {len(feats)}"
     names = set()
     for f in feats:
         assert f["type"] == "Feature"
@@ -437,7 +449,7 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
         assert 0.34 <= lat <= 0.56 and 9.35 <= lng <= 9.55, f"Coordonnées hors Libreville: {f}"
         assert f["properties"]["kind"] in ("suburb", "landmark")
         names.add(f["properties"]["name"])
-    for expected in ("Alibandeng", "Gué-Gué", "Batterie IV", "Awendjé", "Avorbam", "Angondjé", "PK5", "PK8", "Carrefour IAI"):
+    for expected in ("Alibandeng", "Gué-Gué", "Batterie IV", "Awendjé", "Avorbam", "Angondjé", "Okala", "Aéroport", "Cité de la Démocratie", "PK5", "PK8", "Carrefour IAI"):
         assert expected in names, f"Quartier manquant: {expected}"
 
     # MapLibre GL JS embarqué localement (zéro CDN) + zéro CARTO dans web-mobile/
@@ -513,24 +525,24 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.9.2 partout + versionCode 20902 + plugin GPS natif 1 Hz
+    # Version 2.9.3 partout + versionCode 20903 + plugin GPS natif 1 Hz
     gps_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
     assert "LocationManager.GPS_PROVIDER" in gps_java and "gpsPosition" in gps_java
     main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.2"
-    assert '#define AppVersion "2.9.2"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.3"
+    assert '#define AppVersion "2.9.3"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.2"' in gradle
+    assert '?: "2.9.3"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.2"
+    assert pkg["version"] == "2.9.3"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.2"
-    assert "v2.9.2" in html
-    assert 'APP_VERSION = "2.9.2"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 2 == 20902
+    assert ext_manifest["version"] == "2.9.3"
+    assert "v2.9.3" in html
+    assert 'APP_VERSION = "2.9.3"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 3 == 20903
     print("  OK")
 
 
@@ -838,16 +850,23 @@ setTimeout(() => {
     if (s.currentStepIndex === 0) {
       assert.ok(s.stepDist <= prevStepDistOnLeg1 + 1, "Compteur étape a remonté: " + s.stepDist + " > " + prevStepDistOnLeg1);
       prevStepDistOnLeg1 = s.stepDist;
-    } else {
-      sawStepAdvance = true;
     }
     prevDist = s.remainingDist;
     prevDur = s.remainingDur;
   }
-  assert.strictEqual(sawStepAdvance, true, "Avancement d'étape rond-point non déclenché !");
   // Vérifier stabilité ETA (ne dérive pas de +1 min après 1 min de conduite)
   const etaAfterMin = ctrl.getStateSnapshot().eta;
   assert.strictEqual(etaAfterMin, etaStart, "ETA a dérivé: " + etaStart + " -> " + etaAfterMin);
+  // À l'entrée du rond-point (lat=0.4150, lng=9.4600), ne doit PAS encore sauter à l'étape suivante !
+  assert.strictEqual(ctrl.getStateSnapshot().currentStepIndex, 0, "Le rond-point ne doit pas sauter dès son entrée !");
+
+  // Sortir du rond-point vers l'Est (~10 m -> ~60 m après la sortie sur Voie Avorbam)
+  for (let e = 1; e <= 6; e++) {
+    nowMs += 1000;
+    ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4600 + e * 0.00009, accuracy: 6, speed: 8, heading: 90 });
+    if (ctrl.getStateSnapshot().currentStepIndex >= 1) sawStepAdvance = true;
+  }
+  assert.strictEqual(sawStepAdvance, true, "Avancement d'étape rond-point non déclenché après la sortie !");
 
   // Injecter un point aberrant (accuracy = 85 m, très loin) -> badge GPS faible visible & ZÉRO recalcul
   const reroutesBeforeNoise = ctrl.getStateSnapshot().rerouteCount;
@@ -1053,6 +1072,8 @@ setTimeout(() => {
     assert.strictEqual(sAfter.arrived, false);
     assert.strictEqual(sAfter.actual3dActive, false, "Bouton 3D doit repasser neutre après arrêt");
     assert.strictEqual(sAfter.carCompactMode, true, "Marqueur compact attendu après retour aperçu 2D");
+    assert.ok(sAfter.lastCameraAction && sAfter.lastCameraAction.pitch === 0 && sAfter.lastCameraAction.includesVehicle === true,
+      "Recentrage caméra obligatoire attendu après arrêt/fin de simulation : " + JSON.stringify(sAfter.lastCameraAction));
     assert.ok(sAfter.currentPos && Math.abs(sAfter.currentPos.lat - 0.4100) < 0.0005 && Math.abs(sAfter.currentPos.lng - 9.4600) < 0.0005,
       "La voiture doit revenir au point de départ et non rester sur l'épingle rouge: " + JSON.stringify(sAfter.currentPos));
     assert.strictEqual(el.simBadge.classList.contains("hidden"), true);
@@ -1079,7 +1100,7 @@ def main() -> None:
     test_6_mobile_geometry_360_and_412()
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
-    print("\nALL V2.9.2 3D MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.9.3 3D MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":
