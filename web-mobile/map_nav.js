@@ -153,35 +153,49 @@
       arrivalTarget = 1.2 + frac * (11.1 - 1.2); // 11.1 m/s = ~40 km/h
     }
 
-    // Ralentissement à ~27 km/h à l'approche d'un rond-point ou virage serré (< 60 m)
+    // Ralentissement continu à ~27 km/h à l'approche et pendant TOUT le rond-point / virage serré
     var turnTarget = straightTarget;
     var stepAlong = Array.isArray(geom.stepAlongDist) ? geom.stepAlongDist : [];
+    var stepPass = Array.isArray(geom.stepPassAlong) ? geom.stepPassAlong : [];
     var stepList = Array.isArray(steps) ? steps : [];
     for (var s = 0; s < stepList.length; s++) {
       var st = stepList[s];
       var sa = stepAlong[s];
       if (!isFinite(sa)) continue;
-      var ahead = sa - curDist;
-      if (ahead < -15 || ahead > 60) continue;
       var man = (st && st.maneuver) || {};
       var typ = String(man.type || "").toLowerCase();
       var mod = String(man.modifier || "").toLowerCase();
-      if (
-        typ === "roundabout" || typ === "rotary" ||
+      var pass = isFinite(stepPass[s]) ? stepPass[s] : (sa + 45);
+      if (typ === "roundabout" || typ === "rotary" || typ === "exit roundabout" || typ === "exit rotary") {
+        if (curDist >= sa - 60 && curDist <= pass + 10) {
+          turnTarget = 7.5; // ~27 km/h continu sur approche + anneau + sortie
+          break;
+        }
+      } else if (
         mod === "left" || mod === "right" ||
         mod === "sharp left" || mod === "sharp right" || mod === "uturn"
       ) {
-        turnTarget = 7.5; // ~27 km/h
-        break;
+        if (curDist >= sa - 60 && curDist <= sa + 18) {
+          turnTarget = 7.5; // ~27 km/h
+          break;
+        }
       }
     }
 
     if (turnTarget === straightTarget) {
       var pNow = samplePointAtDistance(geom, curDist);
-      var pAhead = samplePointAtDistance(geom, Math.min(geom.totalDist, curDist + 40));
-      if (pNow && pAhead) {
-        var delta = Math.abs(computeRelativeCarAngle(pAhead.bearing, pNow.bearing));
-        if (delta >= 35) turnTarget = 7.5;
+      if (pNow) {
+        var lookDists = [15, 30, 40];
+        for (var ld = 0; ld < lookDists.length; ld++) {
+          var pAhead = samplePointAtDistance(geom, Math.min(geom.totalDist, curDist + lookDists[ld]));
+          if (pAhead) {
+            var delta = Math.abs(computeRelativeCarAngle(pAhead.bearing, pNow.bearing));
+            if (delta >= 28) {
+              turnTarget = 7.5;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -624,7 +638,7 @@
 
     if (type === "arrive") {
       if (distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 15) {
-        return "Destination droit devant";
+        return "Continuez vers votre destination";
       }
       return "Vous êtes arrivé à destination";
     }
@@ -2311,7 +2325,7 @@
           }
         }
 
-        // POI utiles (stations, pharmacies, hôpitaux, écoles)
+        // POI utiles (stations, pharmacies, hôpitaux, écoles) — allégés sous z15.5 pour laisser respirer les quartiers
         if (vecSourceId && !map.getLayer(LAYER_POI_LABELS)) {
           try {
             map.addLayer({
@@ -2319,7 +2333,7 @@
               type: "symbol",
               source: vecSourceId,
               "source-layer": "poi",
-              minzoom: 14.5,
+              minzoom: 15.5,
               maxzoom: 18.5,
               filter: ["in", ["get", "class"], ["literal", ["fuel", "pharmacy", "hospital", "clinic", "school", "college", "university"]]],
               layout: {
@@ -2337,52 +2351,6 @@
               }
             });
           } catch (_e) {}
-        }
-
-        // Couche locale vérifiée des quartiers et carrefours de Libreville
-        if (!map.getSource(SRC_LIBREVILLE_PLACES)) {
-          map.addSource(SRC_LIBREVILLE_PLACES, {
-            type: "geojson",
-            data: librevillePlacesCache || emptyFeatureCollection()
-          });
-        }
-        if (!map.getLayer(LAYER_LIBREVILLE_PLACES)) {
-          try {
-            map.addLayer({
-              id: LAYER_LIBREVILLE_PLACES,
-              type: "symbol",
-              source: SRC_LIBREVILLE_PLACES,
-              minzoom: 11.5,
-              maxzoom: 18.5,
-              layout: {
-                "text-field": ["get", "name"],
-                "text-font": ["Noto Sans Regular"],
-                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 15, 13, 17, 13.5],
-                "text-transform": "uppercase",
-                "text-letter-spacing": 0.05,
-                "text-padding": 6,
-                "symbol-sort-key": ["coalesce", ["get", "priority"], 1],
-                "text-pitch-alignment": "viewport",
-                "text-rotation-alignment": "viewport",
-                "text-allow-overlap": false,
-                "text-optional": true
-              },
-              paint: {
-                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#CBD5E1", "#E2E8F0"],
-                "text-opacity": 0.9,
-                "text-halo-color": "#0B0F17",
-                "text-halo-width": 2.0,
-                "text-halo-blur": 0.5
-              }
-            });
-          } catch (_e) {}
-        }
-        if (!librevillePlacesCache && fetchFn) {
-          loadLibrevillePlaces(fetchFn).then(function (fc) {
-            if (!fc || !map || !mapReady) return;
-            var lpSrc = map.getSource(SRC_LIBREVILLE_PLACES);
-            if (lpSrc) lpSrc.setData(fc);
-          });
         }
 
         if (!map.getSource(SRC_TRAFFIC_TILES)) {
@@ -2547,6 +2515,53 @@
               "circle-stroke-width": 1.6,
               "circle-stroke-color": "#0F172A"
             }
+          });
+        }
+
+        // Couche locale vérifiée des quartiers de Libreville (au sommet des symboles pour rester visible en 3D)
+        if (!map.getSource(SRC_LIBREVILLE_PLACES)) {
+          map.addSource(SRC_LIBREVILLE_PLACES, {
+            type: "geojson",
+            data: librevillePlacesCache || emptyFeatureCollection()
+          });
+        }
+        if (!map.getLayer(LAYER_LIBREVILLE_PLACES)) {
+          try {
+            map.addLayer({
+              id: LAYER_LIBREVILLE_PLACES,
+              type: "symbol",
+              source: SRC_LIBREVILLE_PLACES,
+              minzoom: 11.5,
+              maxzoom: 18.5,
+              layout: {
+                "text-field": ["get", "name"],
+                "text-font": ["Noto Sans Regular"],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 15, 13, 17, 13.5],
+                "text-transform": "uppercase",
+                "text-letter-spacing": 0.05,
+                "text-padding": 2,
+                "symbol-sort-key": ["coalesce", ["get", "priority"], 0],
+                "text-pitch-alignment": "viewport",
+                "text-rotation-alignment": "viewport",
+                "text-allow-overlap": true,
+                "text-ignore-placement": false,
+                "text-optional": false
+              },
+              paint: {
+                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#CBD5E1", "#E2E8F0"],
+                "text-opacity": 0.92,
+                "text-halo-color": "#0B0F17",
+                "text-halo-width": 2.0,
+                "text-halo-blur": 0.5
+              }
+            });
+          } catch (_e) {}
+        }
+        if (!librevillePlacesCache && fetchFn) {
+          loadLibrevillePlaces(fetchFn).then(function (fc) {
+            if (!fc || !map || !mapReady) return;
+            var lpSrc = map.getSource(SRC_LIBREVILLE_PLACES);
+            if (lpSrc) lpSrc.setData(fc);
           });
         }
       } catch (_e) {}
@@ -3192,10 +3207,22 @@
     function fitPrimaryRouteBounds() {
       var primary = routes[activeRouteIndex];
       if (!primary || !Array.isArray(primary.coords) || primary.coords.length < 2) return;
+      var pad = { top: 104, right: 54, bottom: 205, left: 46 };
+      var maxDistForAlt = Math.max(Number(primary.distance || 0) * 1.8, Number(primary.distance || 0) + 1500);
+      var includedAltCount = 0;
+      for (var ra = 0; ra < routes.length; ra++) {
+        if (ra === activeRouteIndex) continue;
+        var altRt = routes[ra];
+        if (!altRt || !Array.isArray(altRt.coords) || altRt.coords.length < 2) continue;
+        if (Number(altRt.distance || 0) <= maxDistForAlt) includedAltCount += 1;
+      }
       lastCameraAction = {
         mode: "fitBounds",
         pitch: 0,
+        maxZoom: 15.5,
+        padding: pad,
         includesVehicle: Boolean(currentPos),
+        includesAlts: includedAltCount > 0,
         center: currentPos ? [currentPos.lng, currentPos.lat] : null
       };
       if (!map || !root.maplibregl) {
@@ -3210,12 +3237,21 @@
       for (var i = 1; i < primary.coords.length; i++) {
         bounds.extend(primary.coords[i]);
       }
+      for (var rIdx = 0; rIdx < routes.length; rIdx++) {
+        if (rIdx === activeRouteIndex) continue;
+        var alt = routes[rIdx];
+        if (!alt || !Array.isArray(alt.coords) || alt.coords.length < 2) continue;
+        if (Number(alt.distance || 0) > maxDistForAlt) continue;
+        for (var j = 0; j < alt.coords.length; j++) {
+          bounds.extend(alt.coords[j]);
+        }
+      }
       if (currentPos && isFinite(currentPos.lat) && isFinite(currentPos.lng)) {
         bounds.extend([currentPos.lng, currentPos.lat]);
       }
       map.fitBounds(bounds, {
-        padding: { top: 82, right: 56, bottom: 185, left: 40 },
-        maxZoom: 16.5,
+        padding: pad,
+        maxZoom: 15.5,
         pitch: 0,
         bearing: 0,
         duration: 500
@@ -3326,12 +3362,20 @@
     }
 
     function updateNavBanner(actionText, distMeters, stepObj) {
-      var safeText = String(actionText || "");
+      var safeText = String(actionText || "").trim();
       if (arrived && !safeText) safeText = "Vous êtes arrivé !";
-      lastStepDist = distMeters != null ? Number(distMeters) : null;
-      lastBannerAction = safeText;
+      // Mise à jour atomique : ne jamais vider le bandeau pendant une transition d'étape
+      if (navigationActive && !arrived && !safeText && lastBannerAction) {
+        safeText = lastBannerAction;
+      }
       var man = (stepObj && stepObj.maneuver) || {};
-      var iconSvg = getManeuverIconSvg(man.type, man.modifier);
+      var iconSvg = (man && man.type) ? getManeuverIconSvg(man.type, man.modifier) : (lastBannerIconSvg || getManeuverIconSvg("turn", "straight"));
+      var displayDist = distMeters;
+      if (navigationActive && !arrived && (displayDist == null || !isFinite(Number(displayDist)) || Number(displayDist) <= 0)) {
+        if (lastRemDist > 0) displayDist = lastRemDist;
+      }
+      lastStepDist = displayDist != null ? Number(displayDist) : null;
+      lastBannerAction = safeText;
       lastBannerIconSvg = iconSvg;
       if (!el.navBanner) return;
       if (!navigationActive) {
@@ -3341,13 +3385,31 @@
       }
       el.navBanner.classList.toggle("is-arrived", Boolean(arrived));
       if (el.navStepDist) {
-        var showDist = !arrived && distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 0;
-        el.navStepDist.textContent = showDist ? formatDistanceFr(distMeters) : "";
+        var showDist = !arrived && displayDist != null && isFinite(Number(displayDist)) && Number(displayDist) > 0;
+        el.navStepDist.textContent = showDist ? formatDistanceFr(Math.max(10, Number(displayDist))) : "";
         el.navStepDist.classList.toggle("hidden", !showDist);
       }
-      if (el.navInstruction) el.navInstruction.textContent = safeText;
-      if (el.navBannerIcon) el.navBannerIcon.innerHTML = iconSvg;
+      if (el.navInstruction && safeText) el.navInstruction.textContent = safeText;
+      if (el.navBannerIcon && iconSvg) el.navBannerIcon.innerHTML = iconSvg;
       el.navBanner.classList.remove("hidden");
+    }
+
+    function skipMicroInitialSteps() {
+      var active = routes[activeRouteIndex];
+      if (!active || !Array.isArray(active.steps) || active.steps.length < 3 || !activeRouteGeom) return;
+      var steps = active.steps;
+      while (currentStepIndex + 2 < steps.length) {
+        var nextIdx = currentStepIndex + 1;
+        var nextMan = (steps[nextIdx] && steps[nextIdx].maneuver) || {};
+        if (String(nextMan.type || "").toLowerCase() === "arrive") break;
+        var alongNext = activeRouteGeom.stepAlongDist[nextIdx];
+        var prevStepDist = Number((steps[currentStepIndex] && steps[currentStepIndex].distance) || 0);
+        if ((isFinite(alongNext) && alongNext <= 15) || prevStepDist <= 15) {
+          currentStepIndex = nextIdx;
+        } else {
+          break;
+        }
+      }
     }
 
     function triggerReroute() {
@@ -3477,15 +3539,33 @@
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
       var upcoming = steps[upcomingIdx];
       var uAlong = activeRouteGeom.stepAlongDist[upcomingIdx];
+      var uPassAlong = (activeRouteGeom.stepPassAlong && isFinite(activeRouteGeom.stepPassAlong[upcomingIdx]))
+        ? activeRouteGeom.stepPassAlong[upcomingIdx]
+        : (isFinite(uAlong) ? uAlong + 8 : remTotalDist);
       var uLoc = upcoming.maneuver && upcoming.maneuver.location;
       var distAlongToStep = isFinite(uAlong)
         ? Math.max(0, uAlong - progressAlongDist)
         : (uLoc ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) : 0);
 
       // Unifier exactement la distance bandeau/panneau sur le dernier segment jusqu'à l'épingle
-      var isUpcomingArrive = Boolean(upcoming.maneuver && upcoming.maneuver.type === "arrive");
+      var uType = String((upcoming.maneuver && upcoming.maneuver.type) || "").toLowerCase();
+      var isUpcomingArrive = uType === "arrive";
+      var isUpcomingRoundabout = uType === "roundabout" || uType === "rotary";
       if (isUpcomingArrive) {
         distAlongToStep = remTotalDist;
+      }
+
+      // Dans un rond-point engagé, conserver une distance continue monotone sans jamais remonter ni afficher 0/vide
+      var displayStepDist = distAlongToStep;
+      if (isUpcomingRoundabout && isFinite(uAlong) && progressAlongDist >= uAlong && progressAlongDist < uPassAlong) {
+        var remRbExit = Math.max(10, Math.round(uPassAlong - progressAlongDist));
+        displayStepDist = (lastStepDist != null && isFinite(lastStepDist) && lastStepDist > 0)
+          ? Math.min(lastStepDist, remRbExit)
+          : remRbExit;
+      } else if (!isUpcomingArrive && displayStepDist <= 0 && remTotalDist > 15) {
+        displayStepDist = (lastStepDist != null && isFinite(lastStepDist) && lastStepDist > 0)
+          ? Math.min(lastStepDist, Math.round(remTotalDist))
+          : Math.max(10, Math.round(remTotalDist));
       }
 
       var checkStepDist = (proj.perpDist > OFF_ROUTE_DIST_METERS && uLoc)
@@ -3523,13 +3603,18 @@
         return;
       }
 
-      syncTurnMarker(upcoming, distAlongToStep);
-      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName, distAlongToStep);
-      var spokenInstruction = buildStepInstructionFr(upcoming, distAlongToStep);
-      var bannerStepObj = (isUpcomingArrive && distAlongToStep > 15)
+      // Masquer le marqueur rond-point dès qu'il est dépassé par le véhicule
+      if (isUpcomingRoundabout && isFinite(uAlong) && progressAlongDist > uAlong + 8) {
+        hideTurnMarker();
+      } else {
+        syncTurnMarker(upcoming, displayStepDist);
+      }
+      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName, displayStepDist);
+      var spokenInstruction = buildStepInstructionFr(upcoming, displayStepDist);
+      var bannerStepObj = (isUpcomingArrive && displayStepDist > 15)
         ? { maneuver: { type: "turn", modifier: "straight" } }
         : upcoming;
-      updateNavBanner(conciseAction, distAlongToStep, bannerStepObj);
+      updateNavBanner(conciseAction, displayStepDist, bannerStepObj);
 
       if (distAlongToStep <= 55 && lastSpokenKey !== upcomingIdx + "_50") {
         lastSpokenKey = upcomingIdx + "_50";
@@ -3614,6 +3699,7 @@
       navigationActive = true;
       arrived = false;
       setActiveRouteIndex(activeRouteIndex);
+      skipMicroInitialSteps();
       driveMode = true;
       updateDriveButton();
       sync3dUi(is3DMode);
@@ -3631,9 +3717,16 @@
         });
       }
       syncRouteSources();
-      var firstStep = active.steps && active.steps[1] ? active.steps[1] : (active.steps && active.steps[0]);
-      var firstDist = firstStep ? Number(firstStep.distance || 0) : null;
+      var stepsList = Array.isArray(active.steps) ? active.steps : [];
+      var introIdx = Math.min(currentStepIndex + 1, Math.max(0, stepsList.length - 1));
+      var firstStep = stepsList.length > 0 ? stepsList[introIdx] : null;
+      var remTotalInit = activeRouteGeom ? Math.max(0, activeRouteGeom.totalDist - progressAlongDist) : Number(active.distance || 0);
       var isFirstArrive = Boolean(firstStep && firstStep.maneuver && firstStep.maneuver.type === "arrive");
+      var firstDist = isFirstArrive
+        ? remTotalInit
+        : (activeRouteGeom && isFinite(activeRouteGeom.stepAlongDist[introIdx])
+          ? Math.max(0, activeRouteGeom.stepAlongDist[introIdx] - progressAlongDist)
+          : (stepsList[currentStepIndex] ? Number(stepsList[currentStepIndex].distance || 0) : remTotalInit));
       var introAction = firstStep ? formatManeuverFr(firstStep, "", firstDist) : "Guidage démarré";
       var introSpoken = firstStep ? buildStepInstructionFr(firstStep, firstDist || 0) : "Guidage démarré";
       var introBannerStep = (isFirstArrive && firstDist !== null && firstDist > 15)
@@ -4121,6 +4214,13 @@
     syncSimButton();
     bindEvents();
     applyLicenseState();
+    if (!librevillePlacesCache && fetchFn) {
+      loadLibrevillePlaces(fetchFn).then(function (fc) {
+        if (!fc || !map || !mapReady) return;
+        var lpSrc = map.getSource(SRC_LIBREVILLE_PLACES);
+        if (lpSrc) lpSrc.setData(fc);
+      });
+    }
 
     return {
       onTabActivated: onTabActivated,

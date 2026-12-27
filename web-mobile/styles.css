@@ -2087,20 +2087,26 @@ body.map-nav-fullscreen .toast {
 }
 
 .map-fab.is-active {
-  background: rgba(15, 23, 42, 0.86);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #38BDF8;
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(103, 232, 249, 0.38);
+  color: #67E8F9;
 }
 
 .map-fab-3d.is-active {
-  background: rgba(15, 23, 42, 0.88);
-  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(103, 232, 249, 0.38);
+  color: #67E8F9;
+}
+
+#btn-map-voice.is-active {
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(103, 232, 249, 0.38);
   color: #67E8F9;
 }
 
 .map-fab-traffic.is-active {
-  background: rgba(15, 23, 42, 0.86);
-  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(16, 185, 129, 0.42);
   color: #6EE7B7;
 }
 

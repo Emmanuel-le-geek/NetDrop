@@ -548,17 +548,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.5"
-    assert '#define AppVersion "2.9.5"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.6"
+    assert '#define AppVersion "2.9.6"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.5"' in gradle
+    assert '?: "2.9.6"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.5"
+    assert pkg["version"] == "2.9.6"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.5"
-    assert "v2.9.5" in html
-    assert 'APP_VERSION = "2.9.5"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 5 == 20905
+    assert ext_manifest["version"] == "2.9.6"
+    assert "v2.9.6" in html
+    assert 'APP_VERSION = "2.9.6"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 6 == 20906
     print("  OK")
 
 
@@ -1148,7 +1148,7 @@ setTimeout(() => {
     const s190 = ctrl.getStateSnapshot();
     assert.strictEqual(s190.arrived, false, "Ne doit pas être arrivé à ~190 m");
     assert.ok(!el.navInstruction.textContent.includes("Vous êtes arrivé"), "Message d'arrivée prématuré à ~190 m : " + el.navInstruction.textContent);
-    assert.strictEqual(el.navInstruction.textContent, "Destination droit devant");
+    assert.strictEqual(el.navInstruction.textContent, "Continuez vers votre destination");
 
     // Tester l'état d'arrivée : DISTANCE == 0 m, DURÉE == 0 min, bouton == "Terminer", bandeau "Vous êtes arrivé !" + drapeau
     ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.46442, accuracy: 5, speed: 1, heading: 90 });
@@ -1431,6 +1431,165 @@ const ctrl = mapMod.createMapController({
     print("  OK -> TomTom hybride, fallback timeout OSRM, incidents, vote 150 m, vitesse anonyme & isolation Simulation")
 
 
+def test_10_short_route_roundabout_polish() -> None:
+    print("[Test 10] Trajet court ~1,3 km + micro-étape 10 m + rond-point continu + fitBounds alts + quartiers...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach(c => set.add(c)),
+    remove: (...cs) => cs.forEach(c => set.delete(c)),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+// Trajet court ~1,28 km : micro-départ (10 m) -> ~950 m Nord -> rond-point en arc (~75 m) -> ~250 m Est jusqu'à l'arrivée
+const primaryCoords = [
+  [9.46000, 0.41000],
+  [9.46000, 0.41009], // +10 m (micro-étape départ)
+  [9.46000, 0.41865], // +950 m -> entrée rond-point (along ~960 m)
+  [9.46012, 0.41882], // arc rond-point
+  [9.46032, 0.41890], // arc rond-point
+  [9.46055, 0.41885], // sortie rond-point (along ~1035 m)
+  [9.46280, 0.41885]  // arrivée (+250 m, total ~1285 m)
+];
+const altCoords = [
+  [9.46000, 0.41000],
+  [9.46180, 0.41400],
+  [9.46280, 0.41885]
+];
+const steps = [
+  { distance: 10, duration: 1, name: "Départ", maneuver: { type: "depart", location: [9.46000, 0.41000] } },
+  { distance: 950, duration: 68, name: "Boulevard Nord", maneuver: { type: "new name", modifier: "straight", location: [9.46000, 0.41009] } },
+  { distance: 75, duration: 10, name: "Rond-point Avorbam", maneuver: { type: "roundabout", exit: 1, location: [9.46000, 0.41865] } },
+  { distance: 250, duration: 22, name: "Voie Avorbam", maneuver: { type: "exit roundabout", location: [9.46055, 0.41885] } },
+  { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.46280, 0.41885] } }
+];
+
+// (b) Vérifier vitesse continue 25–30 km/h pendant TOUT le rond-point (zéro pic 53 km/h)
+const geom = mapMod.prepareRouteGeometry({ distance: 1285, duration: 101, coords: primaryCoords, steps });
+const rbStart = geom.stepAlongDist[2];
+const rbEnd = geom.stepPassAlong[2];
+for (let d = rbStart - 45; d <= rbEnd + 5; d += 5) {
+  const kmh = mapMod.computeSimSpeedMps(geom, d, steps) * 3.6;
+  assert.ok(kmh >= 24.5 && kmh <= 30.5, "Vitesse hors plage rond-point à " + d.toFixed(1) + "m : " + kmh.toFixed(1) + " km/h");
+}
+
+const el = {
+  lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+  navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+  altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+  routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+  routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+  btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+  btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+  btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+  voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+  voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+};
+
+const fakeFetch = async (url) => {
+  if (url.includes("/api/traffic/")) {
+    return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+  }
+  if (url.includes("router.project-osrm.org")) {
+    return {
+      ok: true,
+      json: async () => ({
+        code: "Ok",
+        routes: [
+          { distance: 1285, duration: 101, geometry: { coordinates: primaryCoords }, legs: [{ steps, summary: "Boulevard Nord" }] },
+          { distance: 1450, duration: 125, geometry: { coordinates: altCoords }, legs: [{ steps: [], summary: "Alternative" }] }
+        ]
+      })
+    };
+  }
+  return { ok: true, json: async () => ({}) };
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  fetchFn: fakeFetch,
+  onToast: () => {}
+});
+
+(async () => {
+  ctrl.ingestPosition({ latitude: 0.41000, longitude: 9.46000, accuracy: 6, speed: 0, heading: 0 });
+  ctrl.chooseDestination({ name: "Avorbam", lat: 0.41885, lng: 9.46280 });
+  await new Promise(r => setTimeout(r, 80));
+
+  // (a) Aucun flash 10 m au démarrage de la simulation -> affiche directement le rond-point (~950 m)
+  ctrl.startSimulation();
+  const sInit = ctrl.getStateSnapshot();
+  assert.ok(sInit.stepDist >= 800, "Flash micro-étape détecté au démarrage : " + sInit.stepDist + " m");
+  assert.ok(el.navInstruction.textContent.includes("rond-point"), "Instruction rond-point attendue dès le départ : " + el.navInstruction.textContent);
+  assert.ok(el.navStepDist.textContent.length > 0, "Distance bandeau vide au départ !");
+
+  // Approcher puis engager le rond-point -> bandeau jamais vide et marqueur masqué dès dépassement
+  ctrl.ingestPosition({ latitude: 0.41350, longitude: 9.46000, accuracy: 5, speed: 14.0, heading: 0 });
+  ctrl.ingestPosition({ latitude: 0.41700, longitude: 9.46000, accuracy: 5, speed: 10.0, heading: 0 });
+  ctrl.ingestPosition({ latitude: 0.41878, longitude: 9.46008, accuracy: 5, speed: 7.5, heading: 25 });
+  assert.ok(el.navInstruction.textContent.trim().length > 0, "Bandeau vide à l'entrée du rond-point !");
+  assert.ok(el.navStepDist.textContent.trim().length > 0 && !el.navStepDist.classList.contains("hidden"), "Distance masquée dans le rond-point !");
+  assert.strictEqual(ctrl.getStateSnapshot().turnMarkerVisible, false, "Le marqueur rond-point doit être masqué dès dépassement !");
+
+  // (c) Sortir du rond-point et tester distance affichée entre 100 m et 20 m
+  ctrl.ingestPosition({ latitude: 0.41885, longitude: 9.46070, accuracy: 5, speed: 8.0, heading: 90 });
+  ctrl.ingestPosition({ latitude: 0.41885, longitude: 9.46210, accuracy: 5, speed: 7.0, heading: 90 }); // ~78 m restants
+  assert.strictEqual(el.navInstruction.textContent, "Continuez vers votre destination");
+  assert.ok(!el.navStepDist.classList.contains("hidden") && el.navStepDist.textContent.includes("m"), "Distance absente à ~78 m : " + el.navStepDist.textContent);
+
+  ctrl.ingestPosition({ latitude: 0.41885, longitude: 9.46258, accuracy: 5, speed: 4.0, heading: 90 }); // ~24 m restants
+  assert.strictEqual(ctrl.getStateSnapshot().arrived, false);
+  assert.ok(!el.navStepDist.classList.contains("hidden") && el.navStepDist.textContent.includes("m"), "Distance absente à ~24 m !");
+
+  // Arrivée <= 15 m -> "Vous êtes arrivé !" + drapeau + 0 min / 0 m
+  ctrl.ingestPosition({ latitude: 0.41885, longitude: 9.46273, accuracy: 5, speed: 0, heading: 90 });
+  assert.strictEqual(ctrl.getStateSnapshot().arrived, true);
+  assert.strictEqual(el.navInstruction.textContent, "Vous êtes arrivé !");
+  assert.ok(el.navBannerIcon.innerHTML.includes("M5 21V4"));
+  assert.strictEqual(el.routeDistance.textContent, "0 m");
+  assert.strictEqual(el.routeDuration.textContent, "0 min");
+
+  // (d) Après Terminer : fitBounds complet avec maxZoom 15.5 et routes alternatives incluses
+  ctrl.stopNavigation();
+  const cam = ctrl.getStateSnapshot().lastCameraAction;
+  assert.ok(cam && cam.mode === "fitBounds", "fitBounds attendu après Terminer");
+  assert.strictEqual(cam.maxZoom, 15.5, "maxZoom 15.5 attendu pour trajets courts");
+  assert.strictEqual(cam.includesAlts, true, "Les routes alternatives proches doivent être incluses dans fitBounds");
+
+  ctrl.destroy();
+  console.log("PASS_SHORT_ROUTE_ROUNDABOUT_POLISH");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_SHORT_ROUTE_ROUNDABOUT_POLISH" in out
+    print("  OK -> Zéro flash 10 m, vitesse rond-point stable, distance continue, fitBounds 15.5 + alts")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -1441,7 +1600,8 @@ def main() -> None:
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
     test_9_realtime_traffic_and_community()
-    print("\nALL V2.9.5 3D MAP + MINIMALIST FULLSCREEN TESTS PASSED!")
+    test_10_short_route_roundabout_polish()
+    print("\nALL V2.9.6 3D MAP + FULLSCREEN POLISH TESTS PASSED!")
 
 
 if __name__ == "__main__":
