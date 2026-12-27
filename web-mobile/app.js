@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.3";
+  var APP_VERSION = "2.9.4";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2640,6 +2640,22 @@
   var btnLicenseWhatsapp = document.getElementById("btn-license-whatsapp");
   var btnLicenseSingpay = document.getElementById("btn-license-singpay");
   var btnLicenseLemon = document.getElementById("btn-license-lemon");
+  var chkShareTrafficSpeed = document.getElementById("chk-share-traffic-speed");
+  if (chkShareTrafficSpeed) {
+    try {
+      var savedShareSpeed = localStorage.getItem("netdrop_share_traffic_speed");
+      if (savedShareSpeed === "0") chkShareTrafficSpeed.checked = false;
+      else chkShareTrafficSpeed.checked = true;
+    } catch (_e) {
+      chkShareTrafficSpeed.checked = true;
+    }
+    chkShareTrafficSpeed.addEventListener("change", function () {
+      try {
+        localStorage.setItem("netdrop_share_traffic_speed", chkShareTrafficSpeed.checked ? "1" : "0");
+      } catch (_e) {}
+      showToast(chkShareTrafficSpeed.checked ? "Partage de vitesse anonyme activé" : "Partage de vitesse anonyme désactivé");
+    });
+  }
 
   function refreshLicenseUi() {
     if (!licenseManager) return;
@@ -2945,6 +2961,19 @@
             speedVal: document.getElementById("map-speed-val"),
             btnLocate: document.getElementById("btn-map-locate"),
             btnToggle3d: document.getElementById("btn-map-3d"),
+            btnTraffic: document.getElementById("btn-map-traffic"),
+            btnReport: document.getElementById("btn-map-report"),
+            reportSheet: document.getElementById("map-report-sheet"),
+            btnReportClose: document.getElementById("btn-map-report-close"),
+            trafficBadge: document.getElementById("map-traffic-badge"),
+            altRouteBanner: document.getElementById("map-alt-route-banner"),
+            altRouteText: document.getElementById("map-alt-route-text"),
+            btnAltSwitch: document.getElementById("btn-map-alt-switch"),
+            btnAltDismiss: document.getElementById("btn-map-alt-dismiss"),
+            voteCard: document.getElementById("map-vote-card"),
+            voteText: document.getElementById("map-vote-text"),
+            btnVoteYes: document.getElementById("btn-map-vote-yes"),
+            btnVoteNo: document.getElementById("btn-map-vote-no"),
             btnVoice: document.getElementById("btn-map-voice"),
             btnSimulate: document.getElementById("btn-map-simulate"),
             simBadge: document.getElementById("map-sim-badge"),
@@ -2960,6 +2989,9 @@
             btnStartNav: document.getElementById("btn-map-start-nav")
           },
           getLicenseStatus: function () { return licenseManager.getStatus(); },
+          getAuthToken: function () { return licenseManager && licenseManager.getAuthToken ? licenseManager.getAuthToken() : ""; },
+          getDeviceId: function () { return config.deviceId || ""; },
+          isAnonymousSpeedEnabled: function () { return !chkShareTrafficSpeed || Boolean(chkShareTrafficSpeed.checked); },
           onToast: showToast
         });
       }

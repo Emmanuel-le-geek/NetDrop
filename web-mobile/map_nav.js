@@ -29,10 +29,25 @@
   var NOMINATIM_API = "https://nominatim.openstreetmap.org/search";
   var OSRM_API = "https://router.project-osrm.org/route/v1/driving/";
   var OVERPASS_API = "https://overpass-api.de/api/interpreter";
+  var TRAFFIC_SERVER_URL = "https://netdrop-signaling.onrender.com";
+  var TRAFFIC_ROUTE_TIMEOUT_MS = 8000;
+  var LIVE_ETA_REFRESH_MS = 60000;
+  var SPEED_SAMPLE_INTERVAL_MS = 18000;
+  var INCIDENT_VOTE_RADIUS_M = 150;
+  var INCIDENT_VOTE_DURATION_MS = 8000;
+  var ALT_ROUTE_MIN_SAVINGS_S = 180;
+  var TRAFFIC_LEVEL_COLORS = {
+    dense: "#F59E0B",
+    blocked: "#EF4444",
+    closed: "#B91C1C"
+  };
 
   var SRC_ROUTES_ALT = "nd-routes-alt";
   var SRC_ROUTES_TRAVERSED = "nd-routes-traversed";
   var SRC_ROUTES_PRIMARY = "nd-routes-primary";
+  var SRC_ROUTE_TRAFFIC_SEGMENTS = "nd-route-traffic-segments";
+  var SRC_TRAFFIC_TILES = "nd-traffic-tiles";
+  var SRC_SLOW_CELLS = "nd-traffic-slow-cells";
   var SRC_GPS_ACCURACY = "nd-gps-accuracy";
   var SRC_TRAFFIC_LIGHTS = "nd-traffic-lights";
   var SRC_LIBREVILLE_PLACES = "nd-libreville-places";
@@ -40,12 +55,15 @@
   var LAYER_POI_LABELS = "nd-poi-labels";
   var LAYER_LIBREVILLE_PLACES = "nd-libreville-places-layer";
   var LIBREVILLE_PLACES_URL = "libreville_places.json";
+  var LAYER_TRAFFIC_TILES = "nd-traffic-tiles-layer";
+  var LAYER_SLOW_CELLS = "nd-traffic-slow-cells-layer";
   var LAYER_ROUTES_ALT_CASING = "nd-routes-alt-casing";
   var LAYER_ROUTES_ALT = "nd-routes-alt-layer";
   var LAYER_ROUTES_TRAVERSED = "nd-routes-traversed-layer";
   var LAYER_ROUTES_PRIMARY_GLOW = "nd-routes-primary-glow";
   var LAYER_ROUTES_PRIMARY = "nd-routes-primary-layer";
   var LAYER_ROUTES_PRIMARY_CORE = "nd-routes-primary-core";
+  var LAYER_ROUTE_TRAFFIC_SEGMENTS = "nd-route-traffic-segments-layer";
   var LAYER_GPS_ACCURACY_FILL = "nd-gps-accuracy-fill";
   var LAYER_GPS_ACCURACY_LINE = "nd-gps-accuracy-line";
   var LAYER_TRAFFIC_LIGHTS = "nd-traffic-lights-layer";
@@ -898,6 +916,476 @@
       });
   }
 
+  function buildTrafficHeaders(token, deviceId) {
+    var hdrs = { Accept: "application/json" };
+    var cleanTok = String(token || "").trim();
+    var cleanDev = String(deviceId || "").trim();
+    if (cleanTok) hdrs.Authorization = "Bearer " + cleanTok;
+    if (cleanDev) hdrs["X-Device-Id"] = cleanDev;
+    return hdrs;
+  }
+
+  function getIncidentLabelFr(type) {
+    var t = String(type || "").toLowerCase();
+    if (t === "accident") return "Accident";
+    if (t === "jam") return "Bouchon";
+    if (t === "closure" || t === "roadworks") return "Travaux / Barré";
+    if (t === "police") return "Contrôle";
+    if (t === "hazard") return "Danger";
+    return "Alerte";
+  }
+
+  function getIncidentIconSvg(type) {
+    var t = String(type || "").toLowerCase();
+    var open = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">';
+    if (t === "accident") {
+      return open + '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+    }
+    if (t === "closure" || t === "roadworks") {
+      return open + '<rect x="3" y="10" width="18" height="6" rx="1"/><path d="M7 10V6"/><path d="M17 10V6"/><line x1="8" y1="10" x2="6" y2="16"/><line x1="14" y1="10" x2="12" y2="16"/></svg>';
+    }
+    if (t === "police") {
+      return open + '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="11" r="2.2"/></svg>';
+    }
+    return open + '<path d="M5 17h14v-5l-2-5H7l-2 5v5z"/><circle cx="7.5" cy="17.5" r="1.4"/><circle cx="16.5" cy="17.5" r="1.4"/></svg>';
+  }
+
+  function formatTrafficBadgeInfo(route) {
+    if (!route || route.provider !== "tomtom" || route.trafficDelay == null || !isFinite(Number(route.trafficDelay))) {
+      return null;
+    }
+    var delayS = Math.max(0, Number(route.trafficDelay));
+    if (delayS >= 120) {
+      var mins = Math.max(2, Math.round(delayS / 60));
+      return {
+        text: "+" + mins + " min trafic",
+        tone: delayS >= 600 ? "heavy" : "moderate"
+      };
+    }
+    return { text: "Fluide", tone: "free" };
+  }
+
+  function normalizeTomTomProxyRoute(routeObj, idx) {
+    if (!routeObj || typeof routeObj !== "object") return null;
+    var coords = (routeObj.geometry && Array.isArray(routeObj.geometry.coordinates))
+      ? routeObj.geometry.coordinates
+      : (Array.isArray(routeObj.coords) ? routeObj.coords : []);
+    if (!Array.isArray(coords) || coords.length < 2) return null;
+
+    var rawSegs = Array.isArray(routeObj.traffic_segments) ? routeObj.traffic_segments : [];
+    var trafficSegments = rawSegs.map(function (seg) {
+      if (!seg || typeof seg !== "object") return null;
+      var level = String(seg.level || "dense").toLowerCase();
+      if (level !== "dense" && level !== "blocked" && level !== "closed") return null;
+      var sCoords = (seg.geometry && Array.isArray(seg.geometry.coordinates))
+        ? seg.geometry.coordinates
+        : coords.slice(Number(seg.start_index || 0), Number(seg.end_index || 0) + 1);
+      if (!Array.isArray(sCoords) || sCoords.length < 2) return null;
+      return {
+        start_index: Number(seg.start_index || 0),
+        end_index: Number(seg.end_index || 0),
+        level: level,
+        color: TRAFFIC_LEVEL_COLORS[level] || String(seg.color || "#F59E0B"),
+        delay_s: Number(seg.delay_s || 0),
+        magnitude: Number(seg.magnitude || 0),
+        coords: sCoords
+      };
+    }).filter(Boolean);
+
+    var rawIns = Array.isArray(routeObj.instructions) ? routeObj.instructions : [];
+    var steps = rawIns.map(function (ins, sIdx) {
+      if (!ins || typeof ins !== "object") return null;
+      var manRaw = String(ins.maneuver || "").toUpperCase();
+      var type = "turn";
+      var modifier = "straight";
+      if (sIdx === 0 || manRaw.indexOf("DEPART") !== -1) type = "depart";
+      else if (manRaw.indexOf("ARRIVE") !== -1) type = "arrive";
+      else if (manRaw.indexOf("ROUNDABOUT") !== -1) type = "roundabout";
+      else if (manRaw.indexOf("UTURN") !== -1) modifier = "uturn";
+      else if (manRaw.indexOf("SLIGHT_LEFT") !== -1) modifier = "slight left";
+      else if (manRaw.indexOf("SLIGHT_RIGHT") !== -1) modifier = "slight right";
+      else if (manRaw.indexOf("SHARP_LEFT") !== -1) modifier = "sharp left";
+      else if (manRaw.indexOf("SHARP_RIGHT") !== -1) modifier = "sharp right";
+      else if (manRaw.indexOf("LEFT") !== -1) modifier = "left";
+      else if (manRaw.indexOf("RIGHT") !== -1) modifier = "right";
+      return {
+        distance: Number(ins.distance_m || 0),
+        duration: Number(ins.travel_time_s || 0),
+        name: String(ins.street || ""),
+        rawMessage: String(ins.message || ""),
+        maneuver: {
+          type: type,
+          modifier: modifier,
+          location: Array.isArray(ins.point) && ins.point.length >= 2 ? ins.point : undefined
+        }
+      };
+    }).filter(Boolean);
+
+    var durS = Number(routeObj.duration_s || 0);
+    var delayS = Number(routeObj.traffic_delay_s || 0);
+    var freeS = routeObj.free_flow_duration_s != null ? Number(routeObj.free_flow_duration_s) : Math.max(0, durS - delayS);
+
+    return {
+      id: idx,
+      distance: Number(routeObj.distance_m || 0),
+      duration: durS,
+      freeFlowDuration: freeS,
+      trafficDelay: delayS,
+      trafficSegments: trafficSegments,
+      coords: coords,
+      steps: steps,
+      summary: String(routeObj.summary || ""),
+      provider: "tomtom"
+    };
+  }
+
+  function fetchWithTimeout(fetchFn, url, reqOpts, timeoutMs) {
+    var ms = Math.max(500, Number(timeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS));
+    var hasAbort = typeof AbortController === "function";
+    var ctrl = hasAbort ? new AbortController() : null;
+    var extSignal = reqOpts && reqOpts.signal;
+    var timedOut = false;
+    var timer = null;
+    var onExtAbort = null;
+    var finalOpts = Object.assign({}, reqOpts || {});
+    if (ctrl) finalOpts.signal = ctrl.signal;
+    if (extSignal && ctrl) {
+      if (extSignal.aborted) {
+        try { ctrl.abort(); } catch (_e) {}
+      } else {
+        onExtAbort = function () { try { ctrl.abort(); } catch (_e) {} };
+        extSignal.addEventListener("abort", onExtAbort, { once: true });
+      }
+    }
+    var timeoutPromise = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        timedOut = true;
+        if (ctrl) {
+          try { ctrl.abort(); } catch (_e) {}
+        }
+        var err = new Error("Délai dépassé");
+        err.name = "TimeoutError";
+        reject(err);
+      }, ms);
+    });
+    var reqPromise = Promise.resolve().then(function () {
+      return fetchFn(url, finalOpts);
+    });
+    return Promise.race([reqPromise, timeoutPromise]).then(
+      function (resp) {
+        if (timer) clearTimeout(timer);
+        if (extSignal && onExtAbort) extSignal.removeEventListener("abort", onExtAbort);
+        return resp;
+      },
+      function (err) {
+        if (timer) clearTimeout(timer);
+        if (extSignal && onExtAbort) extSignal.removeEventListener("abort", onExtAbort);
+        if (timedOut) {
+          var tErr = new Error("Délai dépassé");
+          tErr.name = "TimeoutError";
+          throw tErr;
+        }
+        throw err;
+      }
+    );
+  }
+
+  function fetchTrafficProxyRoutes(origin, dest, options) {
+    var o = normalizePoint(origin);
+    var d = normalizePoint(dest);
+    if (!o || !d) return Promise.reject(new Error("Coordonnées d'itinéraire invalides."));
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
+    var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    var timeoutMs = Number(opts.trafficTimeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS);
+    var headers = buildTrafficHeaders(opts.authToken, opts.deviceId);
+    headers["Content-Type"] = "application/json";
+    var body = {
+      origin: [o.lat, o.lng],
+      destination: [d.lat, d.lng],
+      alternatives: true
+    };
+    if (opts.bearing !== null && opts.bearing !== undefined && isFinite(Number(opts.bearing))) {
+      body.heading = Math.round(normalizeAngle360(opts.bearing));
+    }
+    return fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/route",
+      { method: "POST", headers: headers, body: JSON.stringify(body), signal: opts.signal },
+      timeoutMs
+    ).then(function (resp) {
+      if (!resp || !resp.ok) throw new Error("Proxy trafic indisponible");
+      return resp.json();
+    }).then(function (data) {
+      if (!data || data.available === false) {
+        return { available: false, reason: (data && data.reason) || "traffic_not_configured", routes: [] };
+      }
+      var list = Array.isArray(data.routes)
+        ? data.routes.map(normalizeTomTomProxyRoute).filter(Boolean)
+        : [];
+      if (list.length === 0) {
+        return { available: false, reason: "empty_routes", routes: [] };
+      }
+      list.sort(function (a, b) { return a.duration - b.duration; });
+      return { available: true, reason: null, routes: list, origin: o, dest: d, cached: Boolean(data.cached) };
+    });
+  }
+
+  function fetchHybridRoutes(origin, dest, options) {
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
+
+    return fetchTrafficProxyRoutes(origin, dest, opts).then(function (tomtomRes) {
+      if (tomtomRes && tomtomRes.available && tomtomRes.routes.length > 0) {
+        var needsSteps = !Array.isArray(tomtomRes.routes[0].steps) || tomtomRes.routes[0].steps.length === 0;
+        if (needsSteps && opts.enrichStepsWithOsrm !== false) {
+          var enrichCtrl = typeof AbortController === "function" ? new AbortController() : null;
+          var enrichTimer = enrichCtrl ? setTimeout(function () { try { enrichCtrl.abort(); } catch (_e) {} }, 3500) : null;
+          return fetchOsrmRoutes(origin, dest, {
+            fetchFn: fetchFn,
+            bearing: opts.bearing,
+            signal: enrichCtrl ? enrichCtrl.signal : undefined
+          }).then(function (osrmRes) {
+            if (enrichTimer) clearTimeout(enrichTimer);
+            var osrmPrimary = osrmRes && osrmRes.routes && osrmRes.routes[0];
+            var ttPrimary = tomtomRes.routes[0];
+            if (osrmPrimary && Array.isArray(osrmPrimary.steps) && osrmPrimary.steps.length > 0) {
+              var ratio = Math.abs(osrmPrimary.distance - ttPrimary.distance) / Math.max(1, ttPrimary.distance);
+              if (ratio <= 0.30) {
+                ttPrimary.steps = osrmPrimary.steps;
+                if (!ttPrimary.summary && osrmPrimary.summary) ttPrimary.summary = osrmPrimary.summary;
+              }
+            }
+            return {
+              routes: tomtomRes.routes,
+              origin: tomtomRes.origin,
+              dest: tomtomRes.dest,
+              provider: "tomtom",
+              fallbackReason: null
+            };
+          }).catch(function () {
+            if (enrichTimer) clearTimeout(enrichTimer);
+            return {
+              routes: tomtomRes.routes,
+              origin: tomtomRes.origin,
+              dest: tomtomRes.dest,
+              provider: "tomtom",
+              fallbackReason: null
+            };
+          });
+        }
+        return {
+          routes: tomtomRes.routes,
+          origin: tomtomRes.origin,
+          dest: tomtomRes.dest,
+          provider: "tomtom",
+          fallbackReason: null
+        };
+      }
+      var reason = (tomtomRes && tomtomRes.reason) || "unavailable";
+      return fetchOsrmRoutes(origin, dest, opts).then(function (osrmRes) {
+        osrmRes.routes.forEach(function (r) {
+          r.provider = "osrm";
+          r.trafficDelay = null;
+          r.freeFlowDuration = r.duration;
+          r.trafficSegments = [];
+        });
+        return {
+          routes: osrmRes.routes,
+          origin: osrmRes.origin,
+          dest: osrmRes.dest,
+          provider: "osrm",
+          fallbackReason: reason
+        };
+      });
+    }).catch(function (err) {
+      if (opts.signal && opts.signal.aborted) throw err;
+      var reason = (err && err.name === "TimeoutError") ? "timeout" : "error";
+      return fetchOsrmRoutes(origin, dest, opts).then(function (osrmRes) {
+        osrmRes.routes.forEach(function (r) {
+          r.provider = "osrm";
+          r.trafficDelay = null;
+          r.freeFlowDuration = r.duration;
+          r.trafficSegments = [];
+        });
+        return {
+          routes: osrmRes.routes,
+          origin: osrmRes.origin,
+          dest: osrmRes.dest,
+          provider: "osrm",
+          fallbackReason: reason
+        };
+      });
+    });
+  }
+
+  function evaluateFasterAlternative(routeList, activeIdx, incidentList, progressDist, activeGeom) {
+    if (!Array.isArray(routeList) || routeList.length < 2) return null;
+    var active = routeList[activeIdx];
+    if (!active || !isFinite(Number(active.duration))) return null;
+    var remRatio = 1;
+    if (activeGeom && activeGeom.totalDist > 0 && isFinite(Number(progressDist)) && Number(progressDist) > 0) {
+      remRatio = Math.max(0.05, (activeGeom.totalDist - Number(progressDist)) / activeGeom.totalDist);
+    }
+    var bestIdx = -1;
+    var bestSavedS = 0;
+    for (var i = 0; i < routeList.length; i++) {
+      if (i === activeIdx) continue;
+      var cand = routeList[i];
+      if (!cand || !Array.isArray(cand.coords) || cand.coords.length < 2) continue;
+      var saved = (Number(active.duration) - Number(cand.duration)) * remRatio;
+      if (saved > bestSavedS) {
+        bestSavedS = saved;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1 || bestSavedS < ALT_ROUTE_MIN_SAVINGS_S) return null;
+
+    var hasAccidentAhead = false;
+    var hasMajorIncident = false;
+    var remCoords = active.coords;
+    if (Array.isArray(incidentList) && incidentList.length > 0 && Array.isArray(remCoords) && remCoords.length >= 2) {
+      for (var k = 0; k < incidentList.length; k++) {
+        var inc = incidentList[k];
+        if (!inc) continue;
+        var lat = inc.lat != null ? Number(inc.lat) : (Array.isArray(inc.coordinates) ? Number(inc.coordinates[1]) : NaN);
+        var lng = inc.lng != null ? Number(inc.lng) : (Array.isArray(inc.coordinates) ? Number(inc.coordinates[0]) : NaN);
+        if (!isFinite(lat) || !isFinite(lng)) continue;
+        var typ = String(inc.type || "").toLowerCase();
+        if (typ !== "accident" && typ !== "closure" && typ !== "jam" && typ !== "roadworks") continue;
+        if (distanceToPolylineMeters(lat, lng, remCoords) <= 120) {
+          hasMajorIncident = true;
+          if (typ === "accident" || typ === "closure") hasAccidentAhead = true;
+        }
+      }
+    }
+
+    var savedMinutes = Math.max(3, Math.round(bestSavedS / 60));
+    var prefix = hasAccidentAhead
+      ? "Accident devant"
+      : (hasMajorIncident || Number(active.trafficDelay || 0) >= 120 ? "Fort trafic devant" : "Itinéraire plus rapide");
+    return {
+      routeIndex: bestIdx,
+      savedSeconds: Math.round(bestSavedS),
+      savedMinutes: savedMinutes,
+      hasAccidentAhead: hasAccidentAhead,
+      message: prefix + " • Route bis -" + savedMinutes + " min"
+    };
+  }
+
+  function fetchTrafficIncidentsAndCommunity(bbox, options) {
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn || !bbox) return Promise.resolve({ incidents: [], reports: [], slowCells: [] });
+    var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    var headers = buildTrafficHeaders(opts.authToken, opts.deviceId);
+    var bboxStr = Array.isArray(bbox) ? bbox.map(function (v) { return Number(v).toFixed(4); }).join(",") : String(bbox);
+
+    var pInc = fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/incidents?bbox=" + encodeURIComponent(bboxStr),
+      { headers: headers },
+      7000
+    ).then(function (r) {
+      if (!r || !r.ok) return [];
+      return r.json().then(function (d) { return (d && Array.isArray(d.incidents)) ? d.incidents : []; });
+    }).catch(function () { return []; });
+
+    var pCom = fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/community?bbox=" + encodeURIComponent(bboxStr),
+      { headers: headers },
+      7000
+    ).then(function (r) {
+      if (!r || !r.ok) return { reports: [], slowCells: [] };
+      return r.json().then(function (d) {
+        return {
+          reports: (d && Array.isArray(d.reports)) ? d.reports : [],
+          slowCells: (d && Array.isArray(d.slow_cells)) ? d.slow_cells : []
+        };
+      });
+    }).catch(function () { return { reports: [], slowCells: [] }; });
+
+    return Promise.all([pInc, pCom]).then(function (pair) {
+      return {
+        incidents: pair[0] || [],
+        reports: (pair[1] && pair[1].reports) || [],
+        slowCells: (pair[1] && pair[1].slowCells) || []
+      };
+    });
+  }
+
+  function postCommunityReport(reportData, options) {
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
+    var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    var headers = buildTrafficHeaders(opts.authToken, opts.deviceId);
+    headers["Content-Type"] = "application/json";
+    return fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/reports",
+      { method: "POST", headers: headers, body: JSON.stringify(reportData) },
+      8000
+    ).then(function (resp) {
+      if (!resp || !resp.ok) throw new Error("Impossible d'envoyer le signalement.");
+      return resp.json();
+    });
+  }
+
+  function postReportVote(reportId, vote, options) {
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
+    var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    var headers = buildTrafficHeaders(opts.authToken, opts.deviceId);
+    headers["Content-Type"] = "application/json";
+    return fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/reports/" + encodeURIComponent(String(reportId)) + "/vote",
+      { method: "POST", headers: headers, body: JSON.stringify({ vote: vote }) },
+      6000
+    ).then(function (resp) {
+      if (!resp || !resp.ok) throw new Error("Vote impossible.");
+      return resp.json();
+    });
+  }
+
+  function postAnonymousSpeedSample(sample, options) {
+    var opts = options || {};
+    var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn || !sample) return Promise.resolve({ ok: false });
+    var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    // STRICTEMENT anonyme : aucun Authorization, aucun X-Device-Id, aucun identifiant utilisateur
+    var payload = {
+      lat: Number(sample.lat),
+      lng: Number(sample.lng),
+      heading: isFinite(Number(sample.heading)) ? Math.round(normalizeAngle360(sample.heading)) : 0,
+      speed_kmh: Math.max(0, Math.min(250, Math.round(Number(sample.speed_kmh) * 10) / 10))
+    };
+    return fetchWithTimeout(
+      fetchFn,
+      baseUrl + "/api/traffic/speed",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+      5000
+    ).then(function (resp) {
+      return resp && resp.ok ? resp.json() : { ok: false };
+    }).catch(function () {
+      return { ok: false };
+    });
+  }
+
+  function createIncidentMarkerEl(item) {
+    var wrap = document.createElement("div");
+    var typ = String((item && item.type) || "jam").toLowerCase();
+    wrap.className = "nd-incident-marker is-" + typ;
+    wrap.title = getIncidentLabelFr(typ) + (item && item.description ? " — " + item.description : (item && item.note ? " — " + item.note : ""));
+    wrap.innerHTML = getIncidentIconSvg(typ);
+    return wrap;
+  }
+
   // Marqueur hybride : voiture 3/4 arrière (navigation/zoom >= 14.5) + point GPS compact (aperçu 2D)
   function createCarMarkerEl() {
     var wrap = document.createElement("div");
@@ -1035,6 +1523,16 @@
       ? cfg.getLicenseStatus
       : function () { return { is_pro: false, tier: "free" }; };
     var onToast = typeof cfg.onToast === "function" ? cfg.onToast : function () {};
+    var getAuthToken = typeof cfg.getAuthToken === "function" ? cfg.getAuthToken : function () { return ""; };
+    var getDeviceId = typeof cfg.getDeviceId === "function" ? cfg.getDeviceId : function () { return ""; };
+    var isAnonymousSpeedEnabled = typeof cfg.isAnonymousSpeedEnabled === "function"
+      ? cfg.isAnonymousSpeedEnabled
+      : function () { return true; };
+    var trafficServerUrl = String(cfg.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
+    var trafficTimeoutMs = Number(cfg.trafficTimeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS);
+    var liveRefreshMs = Number(cfg.liveRefreshMs || LIVE_ETA_REFRESH_MS);
+    var speedIntervalMs = Number(cfg.speedIntervalMs || SPEED_SAMPLE_INTERVAL_MS);
+    var enableBackgroundTrafficRefresh = cfg.enableBackgroundTrafficRefresh !== false;
     var fetchFn = cfg.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
     var nowFn = typeof cfg.nowFn === "function" ? cfg.nowFn : function () { return Date.now(); };
     var synth = cfg.speechSynthesis || (root && root.speechSynthesis) || null;
@@ -1115,6 +1613,27 @@
     var currentSpeedKmh = 0;
     var fixCount = 0;
 
+    // État trafic temps réel & signalements communautaires
+    var trafficLayerVisible = true;
+    var trafficProvider = "osrm";
+    var trafficDelaySec = null;
+    var trafficBadgeInfo = null;
+    var tomtomIncidents = [];
+    var communityReports = [];
+    var slowCells = [];
+    var incidentMarkers = [];
+    var altRouteSuggestion = null;
+    var dismissedAltKey = "";
+    var liveTrafficTimer = null;
+    var speedTimer = null;
+    var moveTrafficDebounce = null;
+    var votePromptReport = null;
+    var voteHideTimer = null;
+    var promptedReportIds = Object.create(null);
+    var anonymousSpeedSentCount = 0;
+    var reportSheetOpen = false;
+    var bgTrafficInFlight = false;
+
     function showStatus(msg, isError) {
       if (!el.statusBanner) return;
       if (!msg) {
@@ -1150,6 +1669,386 @@
         var fab = parent.querySelector(".map-fab-stack");
         if (fab && fab.classList) fab.classList.toggle("has-route-panel", hasPanel);
       }
+      if (el.btnReport && el.btnReport.classList) {
+        el.btnReport.classList.toggle("has-route-panel", hasPanel);
+        el.btnReport.classList.toggle("has-speed-badge", hasPanel && navigationActive);
+        el.btnReport.classList.toggle("is-disabled-sim", simulationActive);
+      }
+      if (el.voteCard && el.voteCard.classList) {
+        el.voteCard.classList.toggle("has-route-panel", hasPanel);
+      }
+      if (el.altRouteBanner && el.altRouteBanner.classList) {
+        el.altRouteBanner.classList.toggle("has-nav-banner", navigationActive);
+      }
+    }
+
+    function syncTrafficButton() {
+      if (!el.btnTraffic) return;
+      el.btnTraffic.classList.toggle("is-active", trafficLayerVisible);
+      el.btnTraffic.title = trafficLayerVisible ? "Masquer la couche trafic" : "Afficher la couche trafic";
+    }
+
+    function syncTrafficLayerVisibility() {
+      syncTrafficButton();
+      if (!map || !mapReady) return;
+      var vis = trafficLayerVisible ? "visible" : "none";
+      if (map.getLayer(LAYER_TRAFFIC_TILES)) {
+        try { map.setLayoutProperty(LAYER_TRAFFIC_TILES, "visibility", vis); } catch (_e) {}
+      }
+      if (map.getLayer(LAYER_SLOW_CELLS)) {
+        try { map.setLayoutProperty(LAYER_SLOW_CELLS, "visibility", vis); } catch (_e) {}
+      }
+    }
+
+    function clearIncidentMarkers() {
+      for (var i = 0; i < incidentMarkers.length; i++) {
+        try { incidentMarkers[i].remove(); } catch (_e) {}
+      }
+      incidentMarkers = [];
+    }
+
+    function syncIncidentMarkers() {
+      if (!map || !mapReady || !root.maplibregl) return;
+      clearIncidentMarkers();
+      var combined = [];
+      for (var i = 0; i < communityReports.length; i++) {
+        var r = communityReports[i];
+        if (!r || !isFinite(Number(r.lat)) || !isFinite(Number(r.lng))) continue;
+        combined.push({ id: "c-" + r.id, lat: Number(r.lat), lng: Number(r.lng), type: r.type, note: r.note, source: "community" });
+      }
+      for (var j = 0; j < tomtomIncidents.length; j++) {
+        var inc = tomtomIncidents[j];
+        if (!inc || !Array.isArray(inc.coordinates) || inc.coordinates.length < 2) continue;
+        combined.push({ id: "t-" + inc.id, lng: Number(inc.coordinates[0]), lat: Number(inc.coordinates[1]), type: inc.type, description: inc.description, source: "tomtom" });
+      }
+      var capCount = Math.min(30, combined.length);
+      for (var k = 0; k < capCount; k++) {
+        var item = combined[k];
+        var mEl = createIncidentMarkerEl(item);
+        (function (it) {
+          mEl.addEventListener("click", function () {
+            var label = getIncidentLabelFr(it.type);
+            var detail = it.note || it.description || (it.source === "community" ? "Signalement utilisateur" : "Info trafic");
+            onToast(label + " • " + detail);
+          });
+        })(item);
+        var mk = new root.maplibregl.Marker({ element: mEl, anchor: "center" })
+          .setLngLat([item.lng, item.lat])
+          .addTo(map);
+        incidentMarkers.push(mk);
+      }
+    }
+
+    function syncSlowCellsSource() {
+      if (!map || !mapReady) return;
+      var src = map.getSource(SRC_SLOW_CELLS);
+      if (!src) return;
+      var feats = (slowCells || []).map(function (c) {
+        if (!c || !isFinite(Number(c.lat)) || !isFinite(Number(c.lng))) return null;
+        return {
+          type: "Feature",
+          properties: { level: String(c.level || "dense"), avg_speed_kmh: Number(c.avg_speed_kmh || 0) },
+          geometry: { type: "Point", coordinates: [Number(c.lng), Number(c.lat)] }
+        };
+      }).filter(Boolean);
+      src.setData({ type: "FeatureCollection", features: feats });
+    }
+
+    function renderAltRouteBanner() {
+      if (!el.altRouteBanner) return;
+      if (!altRouteSuggestion) {
+        el.altRouteBanner.classList.add("hidden");
+        return;
+      }
+      if (el.altRouteText) el.altRouteText.textContent = altRouteSuggestion.message;
+      el.altRouteBanner.classList.toggle("has-nav-banner", navigationActive);
+      el.altRouteBanner.classList.remove("hidden");
+    }
+
+    function evaluateAndShowAltBanner() {
+      var allIncidents = communityReports.concat(tomtomIncidents);
+      var suggestion = evaluateFasterAlternative(routes, activeRouteIndex, allIncidents, progressAlongDist, activeRouteGeom);
+      if (suggestion) {
+        var key = suggestion.routeIndex + ":" + suggestion.savedMinutes;
+        if (dismissedAltKey === key) {
+          altRouteSuggestion = null;
+        } else {
+          altRouteSuggestion = suggestion;
+        }
+      } else {
+        altRouteSuggestion = null;
+      }
+      renderAltRouteBanner();
+    }
+
+    function getCurrentMapBbox() {
+      if (map && typeof map.getBounds === "function") {
+        try {
+          var b = map.getBounds();
+          return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+        } catch (_e) {}
+      }
+      var ref = currentPos || DEFAULT_CENTER;
+      return [ref.lng - 0.1, ref.lat - 0.1, ref.lng + 0.1, ref.lat + 0.1];
+    }
+
+    function refreshTrafficOverlays(bboxOverride) {
+      var bbox = bboxOverride || getCurrentMapBbox();
+      return fetchTrafficIncidentsAndCommunity(bbox, {
+        fetchFn: fetchFn,
+        trafficServerUrl: trafficServerUrl,
+        authToken: getAuthToken(),
+        deviceId: getDeviceId()
+      }).then(function (data) {
+        tomtomIncidents = data.incidents || [];
+        communityReports = data.reports || [];
+        slowCells = data.slowCells || [];
+        syncSlowCellsSource();
+        syncIncidentMarkers();
+        if (routes.length > 0) evaluateAndShowAltBanner();
+        return data;
+      }).catch(function () {
+        return { incidents: [], reports: [], slowCells: [] };
+      });
+    }
+
+    function toggleTrafficLayer(forceVal) {
+      trafficLayerVisible = typeof forceVal === "boolean" ? forceVal : !trafficLayerVisible;
+      syncTrafficLayerVisibility();
+      if (trafficLayerVisible) {
+        refreshTrafficOverlays();
+        onToast("Couche trafic affichée");
+      } else {
+        onToast("Couche trafic masquée");
+      }
+    }
+
+    function hideVotePrompt() {
+      if (voteHideTimer) {
+        clearTimeout(voteHideTimer);
+        voteHideTimer = null;
+      }
+      votePromptReport = null;
+      if (el.voteCard) el.voteCard.classList.add("hidden");
+    }
+
+    function showVotePrompt(report) {
+      if (!report || simulationActive) return;
+      votePromptReport = report;
+      promptedReportIds[String(report.id)] = true;
+      var label = getIncidentLabelFr(report.type);
+      if (el.voteText) el.voteText.textContent = label + " à proximité • Toujours là ?";
+      if (el.voteCard) {
+        el.voteCard.classList.toggle("has-route-panel", Boolean(routes[activeRouteIndex] && destination));
+        el.voteCard.classList.remove("hidden");
+      }
+      if (voteHideTimer) clearTimeout(voteHideTimer);
+      voteHideTimer = setTimeout(hideVotePrompt, INCIDENT_VOTE_DURATION_MS);
+    }
+
+    function checkNearbyCommunityReports() {
+      if (simulationActive || !currentPos || votePromptReport || !communityReports.length) return;
+      for (var i = 0; i < communityReports.length; i++) {
+        var rep = communityReports[i];
+        if (!rep || rep.id == null) continue;
+        if (promptedReportIds[String(rep.id)]) continue;
+        var lat = Number(rep.lat);
+        var lng = Number(rep.lng);
+        if (!isFinite(lat) || !isFinite(lng)) continue;
+        var d = haversineMeters(currentPos.lat, currentPos.lng, lat, lng);
+        if (d <= INCIDENT_VOTE_RADIUS_M) {
+          showVotePrompt(rep);
+          break;
+        }
+      }
+    }
+
+    function setReportSheetOpen(open) {
+      if (open && simulationActive) {
+        onToast("Signalement désactivé en mode Simulation.");
+        return;
+      }
+      reportSheetOpen = Boolean(open);
+      if (el.reportSheet) el.reportSheet.classList.toggle("hidden", !reportSheetOpen);
+    }
+
+    function submitReport(reportType) {
+      if (simulationActive) {
+        onToast("Signalement désactivé en mode Simulation.");
+        return Promise.resolve({ ok: false, reason: "simulation_active" });
+      }
+      var rType = String(reportType || "").trim().toLowerCase();
+      var pos = currentPos || DEFAULT_CENTER;
+      setReportSheetOpen(false);
+      return postCommunityReport(
+        {
+          type: rType,
+          lat: pos.lat,
+          lng: pos.lng,
+          heading: lastReliableHeading !== null ? lastReliableHeading : undefined,
+          severity: rType === "accident" || rType === "closure" ? 3 : 2
+        },
+        {
+          fetchFn: fetchFn,
+          trafficServerUrl: trafficServerUrl,
+          authToken: getAuthToken(),
+          deviceId: getDeviceId()
+        }
+      ).then(function (res) {
+        if (res && res.report) {
+          communityReports.unshift(res.report);
+          promptedReportIds[String(res.report.id)] = true;
+          syncIncidentMarkers();
+        }
+        onToast(getIncidentLabelFr(rType) + " signalé merci !");
+        return res;
+      }).catch(function () {
+        onToast("Impossible d'envoyer le signalement pour le moment.");
+        return { ok: false };
+      });
+    }
+
+    function voteReport(reportId, vote) {
+      if (simulationActive) return Promise.resolve({ ok: false, reason: "simulation_active" });
+      hideVotePrompt();
+      return postReportVote(reportId, vote, {
+        fetchFn: fetchFn,
+        trafficServerUrl: trafficServerUrl,
+        authToken: getAuthToken(),
+        deviceId: getDeviceId()
+      }).then(function (res) {
+        if (res && res.deleted) {
+          communityReports = communityReports.filter(function (r) { return String(r.id) !== String(reportId); });
+          syncIncidentMarkers();
+          onToast("Alerte retirée merci !");
+        } else {
+          onToast(vote === "confirm" ? "Alerte confirmée merci !" : "Merci pour votre retour");
+        }
+        return res;
+      }).catch(function () {
+        onToast("Vote indisponible pour le moment.");
+        return { ok: false };
+      });
+    }
+
+    function switchToSuggestedAltRoute() {
+      if (!altRouteSuggestion) return false;
+      var idx = Number(altRouteSuggestion.routeIndex);
+      if (!isFinite(idx) || idx < 0 || idx >= routes.length) return false;
+      var savedMin = altRouteSuggestion.savedMinutes;
+      altRouteSuggestion = null;
+      dismissedAltKey = "";
+      renderAltRouteBanner();
+      selectRoute(idx);
+      onToast("Route bis sélectionnée (-" + savedMin + " min)");
+      return true;
+    }
+
+    function maybeSendAnonymousSpeed() {
+      if (!navigationActive || simulationActive) return Promise.resolve({ ok: false });
+      var doc = root && root.document;
+      if (doc && doc.visibilityState === "hidden") return Promise.resolve({ ok: false });
+      if (!isAnonymousSpeedEnabled()) return Promise.resolve({ ok: false });
+      if (!currentPos) return Promise.resolve({ ok: false });
+      if (isFinite(Number(currentPos.accuracy)) && Number(currentPos.accuracy) > MAX_RELIABLE_ACCURACY_M) {
+        return Promise.resolve({ ok: false });
+      }
+      var speedKmhVal = Math.max(0, Number(currentPos.speed || 0) * 3.6);
+      return postAnonymousSpeedSample(
+        {
+          lat: currentPos.lat,
+          lng: currentPos.lng,
+          heading: lastReliableHeading !== null ? lastReliableHeading : 0,
+          speed_kmh: speedKmhVal
+        },
+        { fetchFn: fetchFn, trafficServerUrl: trafficServerUrl }
+      ).then(function (res) {
+        if (res && res.ok) anonymousSpeedSentCount += 1;
+        return res;
+      });
+    }
+
+    function stopLiveTrafficTimers() {
+      if (liveTrafficTimer) {
+        clearInterval(liveTrafficTimer);
+        liveTrafficTimer = null;
+      }
+      if (speedTimer) {
+        clearInterval(speedTimer);
+        speedTimer = null;
+      }
+    }
+
+    function refreshLiveEtaAndTraffic() {
+      if (!navigationActive || simulationActive || !destination || !currentPos) return Promise.resolve(false);
+      var myDest = destination;
+      var bearingOpt = lastReliableHeading !== null ? lastReliableHeading : undefined;
+      refreshTrafficOverlays();
+      return fetchHybridRoutes(currentPos, myDest, {
+        fetchFn: fetchFn,
+        bearing: bearingOpt,
+        trafficServerUrl: trafficServerUrl,
+        trafficTimeoutMs: trafficTimeoutMs,
+        authToken: getAuthToken(),
+        deviceId: getDeviceId()
+      }).then(function (res) {
+        if (!navigationActive || simulationActive || destination !== myDest) return false;
+        if (!res || !Array.isArray(res.routes) || res.routes.length === 0) return false;
+        // Remplacement atomique sans supprimer le tracé affiché
+        var prevActive = routes[activeRouteIndex];
+        var nextRoutes = res.routes;
+        var nextPrimary = nextRoutes[0];
+        if (prevActive && res.provider === "tomtom") {
+          if (nextPrimary.steps.length === 0 && Array.isArray(prevActive.steps) && prevActive.steps.length > 0) {
+            nextPrimary.steps = prevActive.steps;
+          }
+        }
+        routes = nextRoutes;
+        trafficProvider = res.provider || "osrm";
+        trafficDelaySec = nextPrimary.trafficDelay != null ? nextPrimary.trafficDelay : null;
+        if (prevActive && nextPrimary.coords.length >= 2) {
+          activeRouteGeom = prepareRouteGeometry(nextPrimary);
+          var snap = projectOntoPolyline(currentPos.lat, currentPos.lng, activeRouteGeom, 0);
+          progressAlongDist = snap.alongDist;
+          var split = splitPolylineAtProgress(activeRouteGeom.coords, snap.segIdx, snap.projLng, snap.projLat);
+          traversedCoords = split.traversed;
+          remainingCoords = split.remaining;
+        }
+        syncRouteSources();
+        updateRoutePanel();
+        evaluateAndShowAltBanner();
+        return true;
+      }).catch(function () {
+        return false;
+      });
+    }
+
+    function scheduleBackgroundTrafficUpgrade(originPt, destObj, bearingOpt) {
+      if (!enableBackgroundTrafficRefresh || bgTrafficInFlight || !destObj) return;
+      bgTrafficInFlight = true;
+      fetchTrafficProxyRoutes(originPt, destObj, {
+        fetchFn: fetchFn,
+        bearing: bearingOpt,
+        trafficServerUrl: trafficServerUrl,
+        trafficTimeoutMs: 25000,
+        authToken: getAuthToken(),
+        deviceId: getDeviceId()
+      }).then(function (ttRes) {
+        bgTrafficInFlight = false;
+        if (!ttRes || !ttRes.available || ttRes.routes.length === 0) return;
+        if (!destination || destination.lat !== destObj.lat || destination.lng !== destObj.lng) return;
+        var prevPrimary = routes[activeRouteIndex];
+        if (prevPrimary && ttRes.routes[0].steps.length === 0 && Array.isArray(prevPrimary.steps) && prevPrimary.steps.length > 0) {
+          ttRes.routes[0].steps = prevPrimary.steps;
+        }
+        routes = ttRes.routes;
+        trafficProvider = "tomtom";
+        setActiveRouteIndex(0);
+        renderRoutes(false);
+        evaluateAndShowAltBanner();
+      }).catch(function () {
+        bgTrafficInFlight = false;
+      });
     }
 
     function syncCarMarkerVisual() {
@@ -1450,6 +2349,48 @@
           });
         }
 
+        if (!map.getSource(SRC_TRAFFIC_TILES)) {
+          map.addSource(SRC_TRAFFIC_TILES, {
+            type: "raster",
+            tiles: [trafficServerUrl + "/api/traffic/tile/{z}/{x}/{y}.png"],
+            tileSize: 256
+          });
+        }
+        if (!map.getLayer(LAYER_TRAFFIC_TILES)) {
+          try {
+            map.addLayer(
+              {
+                id: LAYER_TRAFFIC_TILES,
+                type: "raster",
+                source: SRC_TRAFFIC_TILES,
+                minzoom: 9,
+                maxzoom: 19,
+                layout: { visibility: trafficLayerVisible ? "visible" : "none" },
+                paint: { "raster-opacity": 0.78 }
+              },
+              firstSymbolId
+            );
+          } catch (_e) {}
+        }
+
+        if (!map.getSource(SRC_SLOW_CELLS)) {
+          map.addSource(SRC_SLOW_CELLS, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_SLOW_CELLS)) {
+          map.addLayer({
+            id: LAYER_SLOW_CELLS,
+            type: "circle",
+            source: SRC_SLOW_CELLS,
+            layout: { visibility: trafficLayerVisible ? "visible" : "none" },
+            paint: {
+              "circle-radius": ["interpolate", ["linear"], ["zoom"], 11, 7, 16, 15],
+              "circle-color": ["case", ["==", ["get", "level"], "blocked"], "#EF4444", "#F59E0B"],
+              "circle-opacity": 0.42,
+              "circle-blur": 0.35
+            }
+          });
+        }
+
         if (!map.getSource(SRC_GPS_ACCURACY)) {
           map.addSource(SRC_GPS_ACCURACY, { type: "geojson", data: emptyFeatureCollection() });
         }
@@ -1534,6 +2475,23 @@
             source: SRC_ROUTES_PRIMARY,
             layout: { "line-cap": "round", "line-join": "round" },
             paint: { "line-color": "#67E8F9", "line-width": 2.2, "line-opacity": 0.9 }
+          });
+        }
+
+        if (!map.getSource(SRC_ROUTE_TRAFFIC_SEGMENTS)) {
+          map.addSource(SRC_ROUTE_TRAFFIC_SEGMENTS, { type: "geojson", data: emptyFeatureCollection() });
+        }
+        if (!map.getLayer(LAYER_ROUTE_TRAFFIC_SEGMENTS)) {
+          map.addLayer({
+            id: LAYER_ROUTE_TRAFFIC_SEGMENTS,
+            type: "line",
+            source: SRC_ROUTE_TRAFFIC_SEGMENTS,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": ["get", "color"],
+              "line-width": 7.5,
+              "line-opacity": 0.96
+            }
           });
         }
 
@@ -1634,6 +2592,34 @@
       if (travSrc) travSrc.setData({ type: "FeatureCollection", features: travFeatures });
       var primSrc = map.getSource(SRC_ROUTES_PRIMARY);
       if (primSrc) primSrc.setData({ type: "FeatureCollection", features: primFeatures });
+
+      var segSrc = map.getSource(SRC_ROUTE_TRAFFIC_SEGMENTS);
+      if (segSrc) {
+        var segFeatures = [];
+        var activeRt = routes[activeRouteIndex];
+        var segs = (activeRt && Array.isArray(activeRt.trafficSegments)) ? activeRt.trafficSegments : [];
+        var curSegIdx = (navigationActive && lastProj && isFinite(lastProj.segIdx)) ? Number(lastProj.segIdx) : -1;
+        for (var s = 0; s < segs.length; s++) {
+          var sg = segs[s];
+          if (!sg || !Array.isArray(sg.coords) || sg.coords.length < 2) continue;
+          var drawCoords = sg.coords;
+          if (curSegIdx >= 0 && sg.end_index <= curSegIdx) continue;
+          if (curSegIdx >= 0 && sg.start_index < curSegIdx && Array.isArray(activeRt.coords)) {
+            var sliced = activeRt.coords.slice(curSegIdx + 1, Math.min(activeRt.coords.length, sg.end_index + 1));
+            drawCoords = [[lastProj.projLng, lastProj.projLat]].concat(sliced);
+          }
+          if (drawCoords.length < 2) continue;
+          segFeatures.push({
+            type: "Feature",
+            properties: {
+              level: sg.level,
+              color: sg.color || TRAFFIC_LEVEL_COLORS[sg.level] || "#F59E0B"
+            },
+            geometry: { type: "LineString", coordinates: drawCoords }
+          });
+        }
+        segSrc.setData({ type: "FeatureCollection", features: segFeatures });
+      }
     }
 
     function syncDestMarker() {
@@ -1752,8 +2738,12 @@
         styleLoadedOnce = true;
         ensureOverlayLayers();
         sync3dUiFromMap();
+        syncTrafficLayerVisibility();
+        syncSlowCellsSource();
+        syncIncidentMarkers();
         syncAccuracyCircle();
         syncRouteSources();
+        refreshTrafficOverlays();
       });
 
       map.on("pitch", sync3dUiFromMap);
@@ -1762,6 +2752,10 @@
       map.on("moveend", function () {
         sync3dUiFromMap();
         syncCarMarkerVisual();
+        if (moveTrafficDebounce) clearTimeout(moveTrafficDebounce);
+        moveTrafficDebounce = setTimeout(function () {
+          if (trafficLayerVisible || navigationActive) refreshTrafficOverlays();
+        }, 900);
       });
 
       map.on("click", LAYER_ROUTES_ALT, function (ev) {
@@ -1851,7 +2845,11 @@
 
     function setActiveRouteIndex(idx) {
       activeRouteIndex = idx;
-      activeRouteGeom = routes[idx] ? prepareRouteGeometry(routes[idx]) : null;
+      var activeRt = routes[idx] || null;
+      activeRouteGeom = activeRt ? prepareRouteGeometry(activeRt) : null;
+      trafficProvider = (activeRt && activeRt.provider) || trafficProvider || "osrm";
+      trafficDelaySec = (activeRt && activeRt.trafficDelay != null) ? Number(activeRt.trafficDelay) : null;
+      trafficBadgeInfo = formatTrafficBadgeInfo(activeRt);
       progressAlongDist = 0;
       lastProj = null;
       traversedCoords = [];
@@ -1957,6 +2955,9 @@
 
       if (navigationActive && routes.length > 0) {
         updateNavigationProgress();
+      }
+      if (!simulationActive) {
+        checkNearbyCommunityReports();
       }
     }
 
@@ -2256,6 +3257,17 @@
       if (el.routeDistance) el.routeDistance.textContent = formatDistanceFr(metrics.dist);
       if (el.routeEta) el.routeEta.textContent = lastEtaStr;
       if (el.routeDestLabel) el.routeDestLabel.textContent = destination.name;
+      trafficBadgeInfo = formatTrafficBadgeInfo(active);
+      trafficDelaySec = (active.trafficDelay != null) ? Number(active.trafficDelay) : null;
+      if (el.trafficBadge) {
+        if (trafficBadgeInfo) {
+          el.trafficBadge.textContent = trafficBadgeInfo.text;
+          el.trafficBadge.className = "map-traffic-badge is-" + trafficBadgeInfo.tone;
+        } else {
+          el.trafficBadge.textContent = "";
+          el.trafficBadge.className = "map-traffic-badge hidden";
+        }
+      }
       if (el.routeAltHint) {
         var hasRealAlt = !navigationActive && routes.length > 1 && routes.some(function (r, idx) {
           return idx !== activeRouteIndex && Array.isArray(r.coords) && r.coords.length >= 2;
@@ -2316,10 +3328,14 @@
 
       var myCtrl = rerouteAbortCtrl;
       var bearingOpt = lastReliableHeading !== null ? lastReliableHeading : undefined;
-      fetchOsrmRoutes(currentPos, destination, {
+      fetchHybridRoutes(currentPos, destination, {
         fetchFn: fetchFn,
         bearing: bearingOpt,
-        signal: myCtrl ? myCtrl.signal : undefined
+        signal: myCtrl ? myCtrl.signal : undefined,
+        trafficServerUrl: trafficServerUrl,
+        trafficTimeoutMs: trafficTimeoutMs,
+        authToken: getAuthToken(),
+        deviceId: getDeviceId()
       })
         .then(function (res) {
           if (myCtrl && rerouteAbortCtrl !== myCtrl) return;
@@ -2330,10 +3346,12 @@
           rerouting = false;
           rerouteAbortCtrl = null;
           routes = res.routes;
+          trafficProvider = res.provider || "osrm";
           setActiveRouteIndex(0);
           showStatus("", false);
           renderRoutes(false);
           updateNavigationProgress();
+          evaluateAndShowAltBanner();
         })
         .catch(function (err) {
           if (myCtrl && rerouteAbortCtrl !== myCtrl) return;
@@ -2560,6 +3578,15 @@
       etaRefreshTimer = setInterval(function () {
         if (navigationActive) updateRoutePanel();
       }, 30000);
+      stopLiveTrafficTimers();
+      if (!simulationActive) {
+        liveTrafficTimer = setInterval(function () {
+          if (navigationActive && !simulationActive) refreshLiveEtaAndTraffic();
+        }, liveRefreshMs);
+        speedTimer = setInterval(function () {
+          if (navigationActive && !simulationActive) maybeSendAnonymousSpeed();
+        }, speedIntervalMs);
+      }
     }
 
     function stopSimulation(resumeRealGps) {
@@ -2593,6 +3620,9 @@
       if (!activeRouteGeom || activeRouteGeom.totalDist <= 0) return;
 
       stopWatch();
+      stopLiveTrafficTimers();
+      setReportSheetOpen(false);
+      hideVotePrompt();
       preSimPos = currentPos ? Object.assign({}, currentPos) : null;
       simStartPos = samplePointAtDistance(activeRouteGeom, 0);
       arrived = false;
@@ -2689,6 +3719,9 @@
         clearInterval(etaRefreshTimer);
         etaRefreshTimer = null;
       }
+      stopLiveTrafficTimers();
+      hideVotePrompt();
+      setReportSheetOpen(false);
       if (synth) {
         try { synth.cancel(); } catch (_e) {}
       }
@@ -2757,12 +3790,30 @@
           onToast("Position GPS indisponible : départ estimé depuis Libreville.");
         }
         var bearingOpt = lastReliableHeading !== null ? lastReliableHeading : undefined;
-        return fetchOsrmRoutes(startPt, destination, { fetchFn: fetchFn, bearing: bearingOpt });
+        return fetchHybridRoutes(startPt, destination, {
+          fetchFn: fetchFn,
+          bearing: bearingOpt,
+          trafficServerUrl: trafficServerUrl,
+          trafficTimeoutMs: trafficTimeoutMs,
+          authToken: getAuthToken(),
+          deviceId: getDeviceId()
+        }).then(function (res) {
+          res._startPt = startPt;
+          res._bearingOpt = bearingOpt;
+          return res;
+        });
       }).then(function (res) {
         routes = res.routes;
+        trafficProvider = res.provider || "osrm";
+        dismissedAltKey = "";
         setActiveRouteIndex(0);
         showStatus("", false);
         renderRoutes(true);
+        evaluateAndShowAltBanner();
+        refreshTrafficOverlays();
+        if (res.provider === "osrm" && res.fallbackReason === "timeout") {
+          scheduleBackgroundTrafficUpgrade(res._startPt, destination, res._bearingOpt);
+        }
       }).catch(function (err) {
         showStatus((err && err.message) || "Impossible de calculer l'itinéraire (vérifiez la connexion).", true);
       });
@@ -2777,6 +3828,12 @@
       remainingCoords = [];
       activeRouteIndex = 0;
       trafficLightsCount = 0;
+      trafficProvider = "osrm";
+      trafficDelaySec = null;
+      trafficBadgeInfo = null;
+      altRouteSuggestion = null;
+      dismissedAltKey = "";
+      renderAltRouteBanner();
       hideTurnMarker();
       if (map && mapReady) {
         var tlSrc = map.getSource(SRC_TRAFFIC_LIGHTS);
@@ -2854,6 +3911,52 @@
           toggle3D();
         });
       }
+      if (el.btnTraffic) {
+        el.btnTraffic.addEventListener("click", function () {
+          toggleTrafficLayer();
+        });
+      }
+      if (el.btnReport) {
+        el.btnReport.addEventListener("click", function () {
+          setReportSheetOpen(!reportSheetOpen);
+        });
+      }
+      if (el.btnReportClose) {
+        el.btnReportClose.addEventListener("click", function () {
+          setReportSheetOpen(false);
+        });
+      }
+      if (el.reportSheet && typeof el.reportSheet.querySelectorAll === "function") {
+        Array.prototype.forEach.call(el.reportSheet.querySelectorAll("[data-report-type]"), function (btn) {
+          btn.addEventListener("click", function () {
+            submitReport(btn.getAttribute("data-report-type"));
+          });
+        });
+      }
+      if (el.btnAltSwitch) {
+        el.btnAltSwitch.addEventListener("click", function () {
+          switchToSuggestedAltRoute();
+        });
+      }
+      if (el.btnAltDismiss) {
+        el.btnAltDismiss.addEventListener("click", function () {
+          if (altRouteSuggestion) {
+            dismissedAltKey = altRouteSuggestion.routeIndex + ":" + altRouteSuggestion.savedMinutes;
+          }
+          altRouteSuggestion = null;
+          renderAltRouteBanner();
+        });
+      }
+      if (el.btnVoteYes) {
+        el.btnVoteYes.addEventListener("click", function () {
+          if (votePromptReport) voteReport(votePromptReport.id, "confirm");
+        });
+      }
+      if (el.btnVoteNo) {
+        el.btnVoteNo.addEventListener("click", function () {
+          if (votePromptReport) voteReport(votePromptReport.id, "deny");
+        });
+      }
       if (el.btnDrive) {
         el.btnDrive.addEventListener("click", function () {
           driveMode = !driveMode;
@@ -2917,8 +4020,12 @@
     function destroy() {
       stopNavigation();
       stopWatch();
+      stopLiveTrafficTimers();
       cancelMarkerInterp();
       if (searchTimer) clearTimeout(searchTimer);
+      if (moveTrafficDebounce) clearTimeout(moveTrafficDebounce);
+      hideVotePrompt();
+      clearIncidentMarkers();
       hideTurnMarker();
       if (userMarker) {
         try { userMarker.remove(); } catch (_e) {}
@@ -2937,6 +4044,7 @@
     updateVoiceButton();
     updateDriveButton();
     sync3dUi();
+    syncTrafficButton();
     syncSimButton();
     bindEvents();
     applyLicenseState();
@@ -2947,6 +4055,13 @@
       isNavigationActive: function () { return navigationActive; },
       isSimulationActive: function () { return simulationActive; },
       toggle3D: toggle3D,
+      toggleTrafficLayer: toggleTrafficLayer,
+      submitReport: submitReport,
+      voteReport: voteReport,
+      refreshTrafficOverlays: refreshTrafficOverlays,
+      refreshLiveEtaAndTraffic: refreshLiveEtaAndTraffic,
+      switchToSuggestedAltRoute: switchToSuggestedAltRoute,
+      triggerAnonymousSpeedNow: maybeSendAnonymousSpeed,
       locateUser: locateUser,
       ingestPosition: updateUserPosition,
       chooseDestination: chooseDestination,
@@ -2956,6 +4071,7 @@
       stopSimulation: function () { stopSimulation(true); },
       clearDestination: clearDestination,
       getStateSnapshot: function () {
+        var activeRt = routes[activeRouteIndex];
         return {
           fixCount: fixCount,
           navigationActive: navigationActive,
@@ -2971,6 +4087,17 @@
           has3dBuildings: has3dBuildings,
           turnMarkerVisible: Boolean(turnMarker),
           trafficLightsCount: trafficLightsCount,
+          trafficLayerVisible: trafficLayerVisible,
+          trafficProvider: trafficProvider,
+          trafficDelaySec: trafficDelaySec,
+          trafficBadgeText: trafficBadgeInfo ? trafficBadgeInfo.text : "",
+          trafficSegmentsCount: (activeRt && Array.isArray(activeRt.trafficSegments)) ? activeRt.trafficSegments.length : 0,
+          incidentsCount: tomtomIncidents.length,
+          communityReportsCount: communityReports.length,
+          slowCellsCount: slowCells.length,
+          altRouteSuggestion: altRouteSuggestion ? Object.assign({}, altRouteSuggestion) : null,
+          votePromptReportId: votePromptReport ? votePromptReport.id : null,
+          anonymousSpeedSentCount: anonymousSpeedSentCount,
           routeCount: routes.length,
           hasActiveRoute: Boolean(routes[activeRouteIndex] && routes[activeRouteIndex].coords.length >= 2),
           progressAlongDist: progressAlongDist,
@@ -3029,6 +4156,26 @@
     buildStepInstructionFr: buildStepInstructionFr,
     searchDestinations: searchDestinations,
     fetchOsrmRoutes: fetchOsrmRoutes,
+    TRAFFIC_SERVER_URL: TRAFFIC_SERVER_URL,
+    TRAFFIC_ROUTE_TIMEOUT_MS: TRAFFIC_ROUTE_TIMEOUT_MS,
+    LIVE_ETA_REFRESH_MS: LIVE_ETA_REFRESH_MS,
+    SPEED_SAMPLE_INTERVAL_MS: SPEED_SAMPLE_INTERVAL_MS,
+    INCIDENT_VOTE_RADIUS_M: INCIDENT_VOTE_RADIUS_M,
+    ALT_ROUTE_MIN_SAVINGS_S: ALT_ROUTE_MIN_SAVINGS_S,
+    LAYER_TRAFFIC_TILES: LAYER_TRAFFIC_TILES,
+    LAYER_ROUTE_TRAFFIC_SEGMENTS: LAYER_ROUTE_TRAFFIC_SEGMENTS,
+    buildTrafficHeaders: buildTrafficHeaders,
+    getIncidentLabelFr: getIncidentLabelFr,
+    getIncidentIconSvg: getIncidentIconSvg,
+    formatTrafficBadgeInfo: formatTrafficBadgeInfo,
+    normalizeTomTomProxyRoute: normalizeTomTomProxyRoute,
+    fetchTrafficProxyRoutes: fetchTrafficProxyRoutes,
+    fetchHybridRoutes: fetchHybridRoutes,
+    evaluateFasterAlternative: evaluateFasterAlternative,
+    fetchTrafficIncidentsAndCommunity: fetchTrafficIncidentsAndCommunity,
+    postCommunityReport: postCommunityReport,
+    postReportVote: postReportVote,
+    postAnonymousSpeedSample: postAnonymousSpeedSample,
     createMapController: createMapController
   };
 

@@ -1997,12 +1997,12 @@ body.map-tab-active .toast {
   z-index: 16;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   transition: bottom 0.18s ease;
 }
 
 .map-fab-stack.has-route-panel {
-  bottom: 192px;
+  bottom: 186px;
 }
 
 .map-fab-3d {
@@ -2017,9 +2017,15 @@ body.map-tab-active .toast {
   color: #FFFFFF;
 }
 
+.map-fab-traffic.is-active {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.65);
+  color: #6EE7B7;
+}
+
 .map-fab {
-  width: 42px;
-  height: 42px;
+  width: 40px;
+  height: 40px;
   border-radius: 12px;
   border: 1px solid #243047;
   background: rgba(18, 24, 38, 0.94);
@@ -2093,6 +2099,289 @@ body.map-tab-active .toast {
   font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.map-traffic-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.map-traffic-badge.is-free {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  color: #6EE7B7;
+}
+
+.map-traffic-badge.is-moderate {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: #FCD34D;
+}
+
+.map-traffic-badge.is-heavy {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.65);
+  color: #FCA5A5;
+}
+
+.btn-xs {
+  padding: 5px 10px;
+  font-size: 11px;
+  min-height: 28px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+.map-alt-route-banner {
+  position: absolute;
+  top: 64px;
+  left: 10px;
+  right: 10px;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(18, 24, 38, 0.96);
+  border: 1px solid rgba(245, 158, 11, 0.72);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  color: #FDE68A;
+  box-sizing: border-box;
+}
+
+.map-alt-route-banner.has-nav-banner {
+  top: 142px;
+}
+
+.map-alt-route-text {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  min-width: 0;
+  flex: 1;
+}
+
+.map-alt-route-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.map-alt-dismiss {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid #334155;
+  background: #1E293B;
+  color: #CBD5E1;
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.map-report-fab {
+  position: absolute;
+  left: 10px;
+  bottom: 34px;
+  z-index: 16;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  background: rgba(18, 24, 38, 0.95);
+  color: #FDE68A;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
+  transition: bottom 0.18s ease, left 0.18s ease;
+}
+
+.map-report-fab.has-route-panel {
+  bottom: 184px;
+}
+
+.map-report-fab.has-route-panel.has-speed-badge {
+  left: 72px;
+  bottom: 184px;
+}
+
+.map-report-fab.is-disabled-sim {
+  opacity: 0.72;
+  border-color: #475569;
+  color: #94A3B8;
+}
+
+.map-vote-card {
+  position: absolute;
+  left: 10px;
+  right: 60px;
+  bottom: 82px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(18, 24, 38, 0.97);
+  border: 1px solid rgba(59, 130, 246, 0.6);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+  box-sizing: border-box;
+}
+
+.map-vote-card.has-route-panel {
+  bottom: 234px;
+}
+
+.map-vote-text {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #F1F5F9;
+  min-width: 0;
+  flex: 1;
+}
+
+.map-vote-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.map-report-sheet {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 26;
+  background: rgba(18, 24, 38, 0.98);
+  border: 1px solid #334155;
+  border-radius: 18px;
+  padding: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-sizing: border-box;
+}
+
+.map-report-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.map-report-sheet-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: #F1F5F9;
+}
+
+.map-report-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid #334155;
+  background: #0F172A;
+  color: #E2E8F0;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.map-report-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.map-report-choice {
+  min-height: 62px;
+  border-radius: 14px;
+  border: 1px solid #243047;
+  background: #0F172A;
+  color: #F1F5F9;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 8px 6px;
+}
+
+.map-report-choice.is-jam {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #FCD34D;
+}
+
+.map-report-choice.is-accident {
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #FCA5A5;
+}
+
+.map-report-choice.is-closure {
+  border-color: rgba(249, 115, 22, 0.6);
+  color: #FDBA74;
+}
+
+.map-report-choice.is-police {
+  border-color: rgba(59, 130, 246, 0.6);
+  color: #93C5FD;
+}
+
+.nd-incident-marker {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: #0F172A;
+  border: 2px solid #F59E0B;
+  color: #FCD34D;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.nd-incident-marker.is-accident {
+  border-color: #EF4444;
+  color: #FCA5A5;
+}
+
+.nd-incident-marker.is-closure,
+.nd-incident-marker.is-roadworks,
+.nd-incident-marker.is-hazard {
+  border-color: #F97316;
+  color: #FDBA74;
+}
+
+.nd-incident-marker.is-police {
+  border-color: #3B82F6;
+  color: #93C5FD;
 }
 
 .map-route-alt-hint {

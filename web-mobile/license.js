@@ -918,7 +918,8 @@
       activate: activate,
       check: check,
       deactivate: deactivate,
-      buildWhatsappPurchaseUrl: buildWhatsappPurchaseUrl
+      buildWhatsappPurchaseUrl: buildWhatsappPurchaseUrl,
+      getAuthToken: function () { return String(state.token || "").trim(); }
     };
   }
 

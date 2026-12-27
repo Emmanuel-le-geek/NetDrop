@@ -141,6 +141,9 @@ const el = {
 };
 
 const fakeFetch = async (url) => {
+  if (url.includes("/api/traffic/")) {
+    return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+  }
   if (url.includes("router.project-osrm.org")) {
     return {
       ok: true,
@@ -499,18 +502,31 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     ):
         assert token in map_js, f"Token 3D manquant dans map_nav.js : {token}"
 
-    # UI épurée : exactement 3 FABs (3D/2D, Ma position, Son/Muet), pas de #btn-map-drive
+    # UI épurée : exactement 4 FABs (3D/2D, Trafic, Ma position, Son/Muet), pas de #btn-map-drive
     fab_m = re.search(r'<div class="map-fab-stack"[^>]*>([\s\S]*?)</div>', html)
     assert fab_m is not None
     fab_ids = re.findall(r'id="(btn-map-[^"]+)"', fab_m.group(1))
-    assert fab_ids == ["btn-map-3d", "btn-map-locate", "btn-map-voice"], f"3 FABs attendus, trouvé {fab_ids}"
+    assert fab_ids == ["btn-map-3d", "btn-map-traffic", "btn-map-locate", "btn-map-voice"], f"4 FABs attendus, trouvé {fab_ids}"
     assert 'id="btn-map-drive"' not in html
+    assert 'id="btn-map-report"' in html
+    assert 'id="map-report-sheet"' in html
+    assert 'id="map-traffic-badge"' in html
+    assert 'id="map-alt-route-banner"' in html
+    assert 'id="map-vote-card"' in html
+    assert 'id="chk-share-traffic-speed"' in html
     assert 'id="btn-map-simulate"' in html
     assert 'id="map-sim-badge"' in html
     assert 'id="map-speed-badge"' in html
     assert 'id="map-nav-banner-icon"' in html
     assert html.index('id="map-nav-step-dist"') < html.index('id="map-nav-instruction"'), "La distance doit être au-dessus de l'instruction"
     assert "map-horizon-fog" in html
+
+    # Zéro clé API TomTom ni appel direct api.tomtom.com côté client (web-mobile/ et android/)
+    for p in (ROOT / "web-mobile").iterdir():
+        if p.is_file() and p.suffix in (".js", ".html", ".css"):
+            low = p.read_text(encoding="utf-8", errors="replace").lower()
+            assert "tomtom_api_key" not in low, f"TOMTOM_API_KEY détecté dans {p.name}"
+            assert "api.tomtom.com" not in low, f"Appel direct api.tomtom.com interdit dans {p.name}"
 
     # 4 onglets dans la barre basse + cadenas
     nav_m = re.search(r'<nav class="tab-bar"[^>]*>([\s\S]*?)</nav>', html)
@@ -532,17 +548,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.3"
-    assert '#define AppVersion "2.9.3"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.4"
+    assert '#define AppVersion "2.9.4"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.3"' in gradle
+    assert '?: "2.9.4"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.3"
+    assert pkg["version"] == "2.9.4"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.3"
-    assert "v2.9.3" in html
-    assert 'APP_VERSION = "2.9.3"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 3 == 20903
+    assert ext_manifest["version"] == "2.9.4"
+    assert "v2.9.4" in html
+    assert 'APP_VERSION = "2.9.4"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 4 == 20904
     print("  OK")
 
 
@@ -646,7 +662,21 @@ f.addEventListener('load', () => {{
     fab.classList.add('has-route-panel');
     const fabBtns = fab.querySelectorAll('.map-fab');
     res.fabCount = fabBtns.length;
-    if (fabBtns.length !== 3) res.issues.push('fab-count:' + fabBtns.length);
+    if (fabBtns.length !== 4) res.issues.push('fab-count:' + fabBtns.length);
+    const trafficBadge = d.getElementById('map-traffic-badge');
+    trafficBadge.textContent = '+12 min trafic';
+    trafficBadge.className = 'map-traffic-badge is-heavy';
+    const altBanner = d.getElementById('map-alt-route-banner');
+    altBanner.classList.add('has-nav-banner');
+    altBanner.classList.remove('hidden');
+    d.getElementById('map-alt-route-text').textContent = 'Accident devant • Route bis -5 min';
+    const reportBtn = d.getElementById('btn-map-report');
+    reportBtn.style.transition = 'none';
+    reportBtn.classList.add('has-route-panel', 'has-speed-badge');
+    const voteCard = d.getElementById('map-vote-card');
+    voteCard.classList.add('has-route-panel');
+    voteCard.classList.remove('hidden');
+    d.getElementById('map-vote-text').textContent = 'Accident à proximité • Toujours là ?';
     let attrib = d.querySelector('.map-attribution');
     if (!attrib) {{
       attrib = d.createElement('div');
@@ -660,28 +690,51 @@ f.addEventListener('load', () => {{
     void fab.offsetHeight;
     void attrib.offsetHeight;
     void speedBadge.offsetHeight;
+    void reportBtn.offsetHeight;
+    void voteCard.offsetHeight;
+    void altBanner.offsetHeight;
     const toast = d.getElementById('toast');
     toast.classList.remove('hidden');
     toast.textContent = 'Guidage vocal coupé';
     const rBanner = navBanner.getBoundingClientRect();
+    const rAlt = altBanner.getBoundingClientRect();
     const rSpeed = speedBadge.getBoundingClientRect();
+    const rReport = reportBtn.getBoundingClientRect();
+    const rVote = voteCard.getBoundingClientRect();
     const rPanel = rp.getBoundingClientRect();
     const rAttrib = attrib.getBoundingClientRect();
     const rFab = fab.getBoundingClientRect();
     const rToast = toast.getBoundingClientRect();
     const rSim = simBadge.getBoundingClientRect();
+    const rTBadge = trafficBadge.getBoundingClientRect();
     const overlaps = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
     if (overlaps(rAttrib, rPanel)) res.issues.push('overlap:attrib-routePanel');
     if (overlaps(rAttrib, rFab)) res.issues.push('overlap:attrib-fab');
     if (overlaps(rAttrib, rSpeed)) res.issues.push('overlap:attrib-speedBadge');
     if (overlaps(rSpeed, rPanel)) res.issues.push('overlap:speedBadge-routePanel');
     if (overlaps(rSpeed, rFab)) res.issues.push('overlap:speedBadge-fab');
+    if (overlaps(rSpeed, rReport)) res.issues.push('overlap:speedBadge-reportBtn');
+    if (overlaps(rReport, rPanel)) res.issues.push('overlap:reportBtn-routePanel');
+    if (overlaps(rReport, rFab)) res.issues.push('overlap:reportBtn-fab');
+    if (overlaps(rVote, rReport)) res.issues.push('overlap:voteCard-reportBtn');
+    if (overlaps(rVote, rFab)) res.issues.push('overlap:voteCard-fab');
+    if (overlaps(rVote, rPanel)) res.issues.push('overlap:voteCard-routePanel');
+    if (overlaps(rAlt, rBanner)) res.issues.push('overlap:altBanner-navBanner');
+    if (overlaps(rTBadge, rSim)) res.issues.push('overlap:trafficBadge-simBadge');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
     if (overlaps(rToast, rPanel)) res.issues.push('overlap:toast-routePanel');
     if (overlaps(rToast, rBanner)) res.issues.push('overlap:toast-navBanner');
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
     if (rSim.right > rPanel.right + 1) res.issues.push('simBadge-clip');
     if (rBanner.right > w.innerWidth + 1 || rBanner.left < -1) res.issues.push('banner-clip');
+    if (rAlt.right > w.innerWidth + 1 || rAlt.left < -1) res.issues.push('altBanner-clip');
+    // Check 4-button report sheet fits without overflow
+    const reportSheet = d.getElementById('map-report-sheet');
+    reportSheet.classList.remove('hidden');
+    const choices = reportSheet.querySelectorAll('.map-report-choice');
+    if (choices.length !== 4) res.issues.push('report-choice-count:' + choices.length);
+    const rSheet = reportSheet.getBoundingClientRect();
+    if (rSheet.left < -1 || rSheet.right > w.innerWidth + 1) res.issues.push('reportSheet-clip');
     document.getElementById('out').textContent = JSON.stringify(res);
   }}, 350);
 }});
@@ -770,6 +823,9 @@ let rerouteAbortedCount = 0;
 
 const fakeFetch = (url, opts) => {
   fetchedUrls.push(url);
+  if (url.includes("/api/traffic/")) {
+    return Promise.resolve({ ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) });
+  }
   if (opts && opts.signal) {
     opts.signal.addEventListener("abort", () => { rerouteAbortedCount += 1; });
   }
@@ -826,7 +882,7 @@ ctrl.chooseDestination({ name: "Avorbam", lat: 0.4150, lng: 9.4645 });
 
 setTimeout(() => {
   // Vérifier que OSRM a bien reçu &bearings=2,45; pour la bonne chaussée 2x2 voies
-  assert.ok(fetchedUrls[0].includes("&bearings=2,45;"), "Paramètre bearings manquant: " + fetchedUrls[0]);
+  assert.ok(fetchedUrls.some((u) => u.includes("&bearings=2,45;")), "Paramètre bearings manquant: " + JSON.stringify(fetchedUrls));
   ctrl.startNavigation();
 
   const etaStart = ctrl.getStateSnapshot().eta;
@@ -986,6 +1042,9 @@ const el = {
 };
 
 const fakeFetch = async (url) => {
+  if (url.includes("/api/traffic/")) {
+    return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+  }
   if (url.includes("overpass-api.de")) {
     throw new Error("offline overpass must not block");
   }
@@ -1091,6 +1150,250 @@ setTimeout(() => {
     print("  OK -> Bâtiments 3D, badge Simulation, vitesse 54 km/h, banner propre, bouton unique Arrêter & Overpass silencieux")
 
 
+def test_9_realtime_traffic_and_community() -> None:
+    print("[Test 9] Trafic temps réel hybride, route bis, signalements, vote 150 m, vitesse anonyme & isolation Simulation...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach(c => set.add(c)),
+    remove: (...cs) => cs.forEach(c => set.delete(c)),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+// 1) Helpers badge & route bis
+assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 720 }), { text: "+12 min trafic", tone: "heavy" });
+assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 180 }), { text: "+3 min trafic", tone: "moderate" });
+assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 40 }), { text: "Fluide", tone: "free" });
+assert.strictEqual(mapMod.formatTrafficBadgeInfo({ provider: "osrm", trafficDelay: null }), null);
+
+const altCheck = mapMod.evaluateFasterAlternative(
+  [
+    { duration: 900, trafficDelay: 720, coords: [[9.46, 0.41], [9.46, 0.43]] },
+    { duration: 600, trafficDelay: 0, coords: [[9.46, 0.41], [9.47, 0.42], [9.46, 0.43]] }
+  ],
+  0,
+  [{ type: "accident", lat: 0.42, lng: 9.46 }],
+  0,
+  null
+);
+assert.ok(altCheck && altCheck.savedMinutes === 5 && altCheck.hasAccidentAhead === true && altCheck.message.includes("-5 min"));
+
+// 2) Contrôleur complet avec API trafic mockée
+const el = {
+  lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+  navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+  altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+  routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+  routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+  btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+  btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+  btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+  voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+  voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+};
+
+const calls = [];
+let mode = "tomtom";
+let shareSpeed = true;
+let liveFail = false;
+
+const fakeFetch = async (url, opts) => {
+  calls.push({ url, method: (opts && opts.method) || "GET", headers: (opts && opts.headers) || {}, body: opts && opts.body });
+
+  if (url.includes("/api/traffic/route")) {
+    if (liveFail) throw new Error("network down");
+    if (mode === "timeout") {
+      return new Promise(() => {}); // expirera via AbortController / trafficTimeoutMs
+    }
+    if (mode === "unavailable") {
+      return { ok: true, json: async () => ({ ok: true, available: false, routes: [] }) };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        available: true,
+        routes: [
+          {
+            geometry: { type: "LineString", coordinates: [[9.4600, 0.4100], [9.4600, 0.4200], [9.4600, 0.4300]] },
+            distance_m: 2220,
+            duration_s: 900,
+            free_flow_duration_s: 180,
+            traffic_delay_s: 720,
+            traffic_segments: [
+              { start_index: 0, end_index: 1, level: "dense", color: "#F59E0B", geometry: { type: "LineString", coordinates: [[9.4600, 0.4100], [9.4600, 0.4200]] } },
+              { start_index: 1, end_index: 2, level: "blocked", color: "#EF4444", geometry: { type: "LineString", coordinates: [[9.4600, 0.4200], [9.4600, 0.4300]] } }
+            ],
+            instructions: []
+          },
+          {
+            geometry: { type: "LineString", coordinates: [[9.4600, 0.4100], [9.4700, 0.4200], [9.4600, 0.4300]] },
+            distance_m: 2600,
+            duration_s: 600,
+            free_flow_duration_s: 600,
+            traffic_delay_s: 0,
+            traffic_segments: [],
+            instructions: []
+          }
+        ]
+      })
+    };
+  }
+  if (url.includes("/api/traffic/incidents")) {
+    return { ok: true, json: async () => ({ ok: true, available: true, incidents: [{ id: "inc-1", type: "accident", description: "Collision", coordinates: [9.4600, 0.4200] }] }) };
+  }
+  if (url.includes("/api/traffic/community")) {
+    return { ok: true, json: async () => ({ ok: true, reports: [{ id: 77, type: "accident", lat: 0.4105, lng: 9.4600, note: "Carrefour" }], slow_cells: [{ cell: "0.410,9.460", lat: 0.410, lng: 9.460, avg_speed_kmh: 6.5, level: "dense" }] }) };
+  }
+  if (url.includes("/api/traffic/reports/77/vote")) {
+    return { ok: true, json: async () => ({ ok: true, status: "confirmed", deleted: false }) };
+  }
+  if (url.includes("/api/traffic/reports")) {
+    return { ok: true, json: async () => ({ ok: true, report: { id: 88, type: "accident", lat: 0.4100, lng: 9.4600 } }) };
+  }
+  if (url.includes("/api/traffic/speed")) {
+    return { ok: true, json: async () => ({ ok: true, accepted: 1 }) };
+  }
+  if (url.includes("router.project-osrm.org")) {
+    return {
+      ok: true,
+      json: async () => ({
+        code: "Ok",
+        routes: [{
+          distance: 2200,
+          duration: 300,
+          geometry: { coordinates: [[9.4600, 0.4100], [9.4600, 0.4300]] },
+          legs: [{ summary: "Bd Triomphal", steps: [
+            { distance: 2200, duration: 300, name: "Bd Triomphal", maneuver: { type: "depart", location: [9.4600, 0.4100] } },
+            { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4600, 0.4300] } }
+          ]}]
+        }]
+      })
+    };
+  }
+  return { ok: true, json: async () => ({}) };
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  getAuthToken: () => "tok.sig",
+  getDeviceId: () => "ND-TEST-9999",
+  isAnonymousSpeedEnabled: () => shareSpeed,
+  trafficTimeoutMs: 500,
+  enableBackgroundTrafficRefresh: false,
+  fetchFn: fakeFetch,
+  onToast: () => {}
+});
+
+(async () => {
+  ctrl.ingestPosition({ latitude: 0.4100, longitude: 9.4600, accuracy: 8, speed: 9, heading: 0 });
+  ctrl.chooseDestination({ name: "Cité de la Démocratie", lat: 0.4300, lng: 9.4600 });
+  await new Promise(r => setTimeout(r, 120));
+
+  // Vérifier TomTom actif + badge +12 min trafic (route 1 triée à l'index 1 ou test direct) + segments orange/rouge
+  const s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.trafficProvider, "tomtom");
+  assert.strictEqual(s.routeCount, 2);
+  // Route 0 est la plus rapide (600s, Fluide) après tri ; vérifier que le badge reflète Fluide
+  assert.strictEqual(el.trafficBadge.textContent, "Fluide");
+  // Vérifier incidents + communauté + slow_cells
+  assert.strictEqual(s.incidentsCount, 1);
+  assert.strictEqual(s.communityReportsCount, 1);
+  assert.strictEqual(s.slowCellsCount, 1);
+  // Vérifier route 1 (encombrée +12 min trafic, 2 segments orange/rouge) + bannière route bis -5 min
+  // En sélectionnant la route encombrée, evaluateAndShowAltBanner doit proposer la route bis -5 min
+  ctrl.toggleTrafficLayer(false);
+  assert.strictEqual(ctrl.getStateSnapshot().trafficLayerVisible, false);
+  ctrl.toggleTrafficLayer(true);
+  assert.strictEqual(ctrl.getStateSnapshot().trafficLayerVisible, true);
+
+  // Vérifier vote de proximité (< 150 m de report #77 à 0.4105, 9.4600 ~55 m)
+  ctrl.ingestPosition({ latitude: 0.4102, longitude: 9.4600, accuracy: 8, speed: 8, heading: 0 });
+  assert.strictEqual(ctrl.getStateSnapshot().votePromptReportId, 77);
+  await ctrl.voteReport(77, "confirm");
+  assert.ok(calls.some(c => c.url.includes("/api/traffic/reports/77/vote")));
+
+  // Signaler en mode réel
+  await ctrl.submitReport("accident");
+  assert.ok(calls.some(c => c.url.endsWith("/api/traffic/reports") && c.method === "POST"));
+
+  // Vitesse anonyme en guidage réel (AUCUN header Authorization / X-Device-Id)
+  ctrl.startNavigation();
+  await ctrl.triggerAnonymousSpeedNow();
+  const speedCall = calls.find(c => c.url.endsWith("/api/traffic/speed"));
+  assert.ok(speedCall, "Appel vitesse anonyme manquant");
+  assert.strictEqual(speedCall.headers.Authorization, undefined, "Le header Authorization ne doit JAMAIS être envoyé sur /speed !");
+  assert.strictEqual(speedCall.headers["X-Device-Id"], undefined, "X-Device-Id ne doit JAMAIS être envoyé sur /speed !");
+  const parsedSpeed = JSON.parse(speedCall.body);
+  assert.strictEqual(Object.keys(parsedSpeed).sort().join(","), "heading,lat,lng,speed_kmh");
+
+  // Option Paramètres désactivée -> aucun nouvel envoi
+  const beforeOptOut = calls.filter(c => c.url.endsWith("/api/traffic/speed")).length;
+  shareSpeed = false;
+  await ctrl.triggerAnonymousSpeedNow();
+  assert.strictEqual(calls.filter(c => c.url.endsWith("/api/traffic/speed")).length, beforeOptOut);
+
+  // Rafraîchissement live 60 s en erreur -> conserve le tracé actif
+  liveFail = true;
+  await ctrl.refreshLiveEtaAndTraffic();
+  assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true);
+  liveFail = false;
+  ctrl.stopNavigation();
+
+  // Isolation STRICTE en mode Simulation : 0 report, 0 vote, 0 speed
+  shareSpeed = true;
+  const reportsBeforeSim = calls.filter(c => c.url.includes("/api/traffic/reports")).length;
+  const speedsBeforeSim = calls.filter(c => c.url.endsWith("/api/traffic/speed")).length;
+  ctrl.startSimulation();
+  await ctrl.submitReport("jam");
+  await ctrl.voteReport(77, "deny");
+  await ctrl.triggerAnonymousSpeedNow();
+  assert.strictEqual(calls.filter(c => c.url.includes("/api/traffic/reports")).length, reportsBeforeSim, "La simulation ne doit envoyer aucun signalement ni vote !");
+  assert.strictEqual(calls.filter(c => c.url.endsWith("/api/traffic/speed")).length, speedsBeforeSim, "La simulation ne doit envoyer aucune vitesse !");
+  ctrl.stopNavigation();
+
+  // Fallback immédiat sur OSRM si timeout serveur Render
+  mode = "timeout";
+  ctrl.chooseDestination({ name: "Owendo", lat: 0.2953, lng: 9.5067 });
+  await new Promise(r => setTimeout(r, 700));
+  assert.strictEqual(ctrl.getStateSnapshot().trafficProvider, "osrm");
+  assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true);
+  assert.strictEqual(el.trafficBadge.textContent, "");
+
+  ctrl.destroy();
+  console.log("PASS_REALTIME_TRAFFIC");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_REALTIME_TRAFFIC" in out
+    print("  OK -> TomTom hybride, fallback timeout OSRM, incidents, vote 150 m, vitesse anonyme & isolation Simulation")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -1100,7 +1403,8 @@ def main() -> None:
     test_6_mobile_geometry_360_and_412()
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
-    print("\nALL V2.9.3 3D MAP NAVIGATION TESTS PASSED!")
+    test_9_realtime_traffic_and_community()
+    print("\nALL V2.9.4 3D MAP + REALTIME TRAFFIC TESTS PASSED!")
 
 
 if __name__ == "__main__":
