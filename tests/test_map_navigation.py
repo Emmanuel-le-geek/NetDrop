@@ -210,7 +210,7 @@ setTimeout(() => {
 
 
 def test_3_geo_helpers_and_french_formatting() -> None:
-    print("[Test 3] Helpers GPS, hors-route et formatage français...")
+    print("[Test 3] Helpers GPS, hors-route, nettoyage rues et formatage français...")
     script = r"""
 const assert = require("assert");
 const mapMod = require("./web-mobile/map_nav.js");
@@ -230,6 +230,21 @@ assert.strictEqual(mapMod.computeReliableHeading({ lat: 0.41, lng: 9.46, speed: 
 const movedBrg = mapMod.computeReliableHeading({ lat: 0.4102, lng: 9.46, speed: 0, heading: -1 }, { lat: 0.41, lng: 9.46 });
 assert.ok(movedBrg !== null && (movedBrg < 5 || movedBrg > 355), "Cap Nord attendu, reçu " + movedBrg);
 
+// Nettoyage noms de rues OSM
+assert.strictEqual(mapMod.cleanStreetNameFr("Ser"), "");
+assert.strictEqual(mapMod.cleanStreetNameFr("A"), "");
+assert.strictEqual(mapMod.cleanStreetNameFr("Av."), "");
+assert.strictEqual(mapMod.cleanStreetNameFr("RN1"), "RN1");
+assert.strictEqual(mapMod.cleanStreetNameFr("PK5"), "PK5");
+assert.strictEqual(
+  mapMod.cleanStreetNameFr("Boulevard Hassan II - Boulevard des Bantu"),
+  "Boulevard Hassan II"
+);
+assert.strictEqual(
+  mapMod.cleanStreetNameFr("Ser - Boulevard des Bantu"),
+  "Boulevard des Bantu"
+);
+
 // Formatage distance
 assert.strictEqual(mapMod.formatDistanceFr(252), "250 m");
 assert.strictEqual(mapMod.formatDistanceFr(6420), "6,4 km");
@@ -245,14 +260,33 @@ assert.strictEqual(mapMod.formatDurationFr(7200), "2 h");
 const base = new Date(2026, 11, 26, 20, 18, 0).getTime();
 assert.strictEqual(mapMod.formatEtaClock(base, 840), "20:32");
 
-// Manœuvres FR
+// Manœuvres FR (zéro "Ser")
 const turnRight = { name: "Avenue Bouet", maneuver: { type: "turn", modifier: "right" } };
 assert.strictEqual(mapMod.formatManeuverFr(turnRight), "Tournez à droite sur Avenue Bouet");
 assert.strictEqual(mapMod.buildStepInstructionFr(turnRight, 250), "Dans 250 m, tournez à droite sur Avenue Bouet");
+const turnSer = { name: "Ser", maneuver: { type: "turn", modifier: "right" } };
+assert.strictEqual(mapMod.formatManeuverFr(turnSer), "Tournez à droite");
+assert.strictEqual(mapMod.buildStepInstructionFr(turnSer, 120), "Dans 120 m, tournez à droite");
 const roundabout = { name: "RN1", maneuver: { type: "roundabout", exit: 2 } };
 assert.strictEqual(mapMod.formatManeuverFr(roundabout), "Prenez le rond-point et prenez la 2e sortie sur RN1");
 const arrive = { name: "", maneuver: { type: "arrive" } };
 assert.strictEqual(mapMod.formatManeuverFr(arrive), "Vous êtes arrivé à destination");
+
+// Icônes dynamiques SVG distinctes par manœuvre
+const iconStraight = mapMod.getManeuverIconSvg("turn", "straight");
+const iconLeft = mapMod.getManeuverIconSvg("turn", "left");
+const iconRight = mapMod.getManeuverIconSvg("turn", "right");
+const iconSlightLeft = mapMod.getManeuverIconSvg("turn", "slight left");
+const iconSlightRight = mapMod.getManeuverIconSvg("turn", "slight right");
+const iconRoundabout = mapMod.getManeuverIconSvg("roundabout", "right");
+const iconUturn = mapMod.getManeuverIconSvg("turn", "uturn");
+const iconRamp = mapMod.getManeuverIconSvg("on ramp", "right");
+const iconArrive = mapMod.getManeuverIconSvg("arrive", "");
+const allIcons = [iconStraight, iconLeft, iconRight, iconSlightLeft, iconSlightRight, iconRoundabout, iconUturn, iconRamp, iconArrive];
+for (const svg of allIcons) {
+  assert.ok(svg.startsWith("<svg") && svg.endsWith("</svg>"), "SVG invalide: " + svg);
+}
+assert.strictEqual(new Set(allIcons).size, allIcons.length, "Toutes les icônes de manœuvre doivent être distinctes");
 
 // Distance à une polyligne GeoJSON [lng, lat]
 const line = [[9.4600, 0.4162], [9.4800, 0.4162]];
@@ -355,12 +389,30 @@ const mapMod = require("./web-mobile/map_nav.js");
 
 
 def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
-    print("[Test 5] Manifest Android, MapLibre + OpenFreeMap (zéro CARTO), v2.8.1, zéro IA / zéro emoji...")
+    print("[Test 5] Manifest Android, MapLibre + Libreville GeoJSON (zéro CARTO), v2.9.1, zéro IA / zéro emoji...")
     # Permissions GPS dans AndroidManifest.xml
     manifest = (ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
     assert "android.permission.ACCESS_FINE_LOCATION" in manifest
     assert "android.permission.ACCESS_COARSE_LOCATION" in manifest
     assert 'android.hardware.location.gps' in manifest and 'android:required="false"' in manifest
+
+    # GeoJSON local vérifié des 19 quartiers/carrefours de Libreville
+    lbv_path = ROOT / "web-mobile" / "libreville_places.json"
+    assert lbv_path.is_file(), "libreville_places.json manquant"
+    lbv = json.loads(lbv_path.read_text(encoding="utf-8"))
+    assert lbv["type"] == "FeatureCollection"
+    feats = lbv["features"]
+    assert len(feats) == 19, f"19 lieux attendus, trouvé {len(feats)}"
+    names = set()
+    for f in feats:
+        assert f["type"] == "Feature"
+        assert f["geometry"]["type"] == "Point"
+        lng, lat = f["geometry"]["coordinates"]
+        assert 0.34 <= lat <= 0.56 and 9.35 <= lng <= 9.55, f"Coordonnées hors Libreville: {f}"
+        assert f["properties"]["kind"] in ("suburb", "landmark")
+        names.add(f["properties"]["name"])
+    for expected in ("Alibandeng", "Gué-Gué", "Batterie IV", "Awendjé", "Avorbam", "Angondjé", "PK5", "PK8", "Carrefour IAI"):
+        assert expected in names, f"Quartier manquant: {expected}"
 
     # MapLibre GL JS embarqué localement (zéro CDN) + zéro CARTO dans web-mobile/
     assert (ROOT / "web-mobile" / "vendor" / "maplibre" / "maplibre-gl.js").stat().st_size > 500000
@@ -381,6 +433,12 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "https://tiles.openfreemap.org/styles/fiord" in map_js
     assert "OpenFreeMap © OpenMapTiles • Données © OpenStreetMap" in map_js
     assert 'className = "map-attribution"' in map_js
+    assert "nd-turn-pill" not in map_js, "L'ancienne pilule noire nd-turn-pill ne doit plus exister"
+    assert "setLayerZoomRange" in map_js, "Extension maxzoom place_* manquante"
+    assert "nd-libreville-places" in map_js
+    assert "nd-poi-labels" in map_js
+    assert "cleanStreetNameFr" in map_js
+    assert "getManeuverIconSvg" in map_js
     # Vérifications 3D natives, ruban cyan, voiture, flèche virage et simulation
     for token in (
         "fill-extrusion",
@@ -398,8 +456,18 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
         "traffic_signals",
     ):
         assert token in map_js, f"Token 3D manquant dans map_nav.js : {token}"
-    assert 'id="btn-map-3d"' in html
+
+    # UI épurée : exactement 3 FABs (3D/2D, Ma position, Son/Muet), pas de #btn-map-drive
+    fab_m = re.search(r'<div class="map-fab-stack"[^>]*>([\s\S]*?)</div>', html)
+    assert fab_m is not None
+    fab_ids = re.findall(r'id="(btn-map-[^"]+)"', fab_m.group(1))
+    assert fab_ids == ["btn-map-3d", "btn-map-locate", "btn-map-voice"], f"3 FABs attendus, trouvé {fab_ids}"
+    assert 'id="btn-map-drive"' not in html
     assert 'id="btn-map-simulate"' in html
+    assert 'id="map-sim-badge"' in html
+    assert 'id="map-speed-badge"' in html
+    assert 'id="map-nav-banner-icon"' in html
+    assert html.index('id="map-nav-step-dist"') < html.index('id="map-nav-instruction"'), "La distance doit être au-dessus de l'instruction"
     assert "map-horizon-fog" in html
 
     # 4 onglets dans la barre basse + cadenas
@@ -415,24 +483,24 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.8.2 partout + versionCode 20802 + plugin GPS natif 1 Hz
+    # Version 2.9.1 partout + versionCode 20901 + plugin GPS natif 1 Hz
     gps_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
     assert "LocationManager.GPS_PROVIDER" in gps_java and "gpsPosition" in gps_java
     main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.0"
-    assert '#define AppVersion "2.9.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.1"
+    assert '#define AppVersion "2.9.1"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.0"' in gradle
+    assert '?: "2.9.1"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.0"
+    assert pkg["version"] == "2.9.1"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.0"
-    assert "v2.9.0" in html
-    assert 'APP_VERSION = "2.9.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 0 == 20900
+    assert ext_manifest["version"] == "2.9.1"
+    assert "v2.9.1" in html
+    assert 'APP_VERSION = "2.9.1"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 1 == 20901
     print("  OK")
 
 
@@ -511,17 +579,32 @@ f.addEventListener('load', () => {{
       const cw = d.documentElement.clientWidth;
       if (sw > cw + 1) res.issues.push('overflow:' + s.id + (s.mode || '') + ':' + sw + '>' + cw);
     }}
-    // Check attribution, route panel, FAB stack, and toast zero-overlap on #tab-map
+    // Check active simulation layout on #tab-map (banner, speed badge, attribution, 3 FABs, single Arrêter + Simulation badge, toast)
     d.body.classList.add('map-tab-active');
+    const navBanner = d.getElementById('map-nav-banner');
+    navBanner.classList.remove('hidden');
+    d.getElementById('map-nav-step-dist').textContent = '2,4 km';
+    d.getElementById('map-nav-instruction').textContent = 'Continuez sur Boulevard Hassan II';
+    const simBadge = d.getElementById('map-sim-badge');
+    simBadge.classList.remove('hidden');
+    const speedBadge = d.getElementById('map-speed-badge');
+    speedBadge.classList.remove('hidden');
+    d.getElementById('map-speed-val').textContent = '54';
     const rp = d.getElementById('map-route-panel');
     rp.classList.remove('hidden');
-    d.getElementById('map-route-dest').textContent = 'Avorbam';
+    d.getElementById('map-route-dest').textContent = 'Awendjé';
     d.getElementById('map-route-duration').textContent = '14 min';
     d.getElementById('map-route-eta').textContent = '22:45';
     d.getElementById('map-route-distance').textContent = '6,4 km';
+    d.getElementById('btn-map-simulate').classList.add('hidden');
+    d.getElementById('map-route-actions').classList.add('is-single-action');
+    d.getElementById('btn-map-start-nav').textContent = 'Arrêter';
     const fab = d.querySelector('.map-fab-stack');
     fab.style.transition = 'none';
     fab.classList.add('has-route-panel');
+    const fabBtns = fab.querySelectorAll('.map-fab');
+    res.fabCount = fabBtns.length;
+    if (fabBtns.length !== 3) res.issues.push('fab-count:' + fabBtns.length);
     let attrib = d.querySelector('.map-attribution');
     if (!attrib) {{
       attrib = d.createElement('div');
@@ -534,19 +617,29 @@ f.addEventListener('load', () => {{
     }}
     void fab.offsetHeight;
     void attrib.offsetHeight;
+    void speedBadge.offsetHeight;
     const toast = d.getElementById('toast');
     toast.classList.remove('hidden');
     toast.textContent = 'Guidage vocal coupé';
+    const rBanner = navBanner.getBoundingClientRect();
+    const rSpeed = speedBadge.getBoundingClientRect();
     const rPanel = rp.getBoundingClientRect();
     const rAttrib = attrib.getBoundingClientRect();
     const rFab = fab.getBoundingClientRect();
     const rToast = toast.getBoundingClientRect();
+    const rSim = simBadge.getBoundingClientRect();
     const overlaps = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
     if (overlaps(rAttrib, rPanel)) res.issues.push('overlap:attrib-routePanel');
     if (overlaps(rAttrib, rFab)) res.issues.push('overlap:attrib-fab');
+    if (overlaps(rAttrib, rSpeed)) res.issues.push('overlap:attrib-speedBadge');
+    if (overlaps(rSpeed, rPanel)) res.issues.push('overlap:speedBadge-routePanel');
+    if (overlaps(rSpeed, rFab)) res.issues.push('overlap:speedBadge-fab');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
     if (overlaps(rToast, rPanel)) res.issues.push('overlap:toast-routePanel');
+    if (overlaps(rToast, rBanner)) res.issues.push('overlap:toast-navBanner');
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
+    if (rSim.right > rPanel.right + 1) res.issues.push('simBadge-clip');
+    if (rBanner.right > w.innerWidth + 1 || rBanner.left < -1) res.issues.push('banner-clip');
     document.getElementById('out').textContent = JSON.stringify(res);
   }}, 350);
 }});
@@ -762,7 +855,7 @@ setTimeout(() => {
 
 
 def test_8_indoor_demo_simulation() -> None:
-    print("[Test 8] Mode « Simuler » intérieur, 2D/3D, voiture, flèche virage & Overpass...")
+    print("[Test 8] Mode « Simuler » intérieur (Hassan II -> Bantu -> Awendjé), badge Simulation, vitesse & icône...")
     script = r"""
 const assert = require("assert");
 const mapMod = require("./web-mobile/map_nav.js");
@@ -778,8 +871,8 @@ const route = {
   duration: 105,
   coords: [[9.4600, 0.4100], [9.4600, 0.4150], [9.4645, 0.4150]],
   steps: [
-    { distance: 552, duration: 55, name: "Boulevard des Bantu", maneuver: { type: "depart", location: [9.4600, 0.4100] } },
-    { distance: 500, duration: 50, name: "Voie Avorbam", maneuver: { type: "turn", modifier: "right", location: [9.4600, 0.4150] } },
+    { distance: 552, duration: 55, name: "Boulevard Hassan II - Boulevard des Bantu", maneuver: { type: "depart", location: [9.4600, 0.4100] } },
+    { distance: 500, duration: 50, name: "Ser", maneuver: { type: "turn", modifier: "right", location: [9.4600, 0.4150] } },
     { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.4645, 0.4150] } }
   ]
 };
@@ -789,7 +882,7 @@ const pMid = mapMod.samplePointAtDistance(geom, geom.totalDist * 0.25);
 assert.ok(p0 && pMid && pMid.lat > p0.lat);
 assert.ok(p0.bearing < 5 || p0.bearing > 355);
 
-// 3) Simulation intérieure startSimulation -> avance, turnMarkerVisible, puis stopSimulation
+// 3) Simulation intérieure startSimulation -> avance, banner sans "Dans X m,", zéro "Ser", badge Simulation + vitesse + bouton unique Arrêter
 function makeClassList() {
   const set = new Set();
   return {
@@ -820,9 +913,11 @@ const el = {
   activeView: makeEl(),
   canvas: makeEl(),
   navBanner: makeEl(),
+  navBannerIcon: makeEl(),
   navInstruction: makeEl(),
   navStepDist: makeEl(),
   routePanel: makeEl(),
+  routeActions: makeEl(),
   routeDuration: makeEl(),
   routeDistance: makeEl(),
   routeEta: makeEl(),
@@ -830,9 +925,11 @@ const el = {
   routeAltHint: makeEl(),
   btnStartNav: makeEl(),
   btnToggle3d: makeEl(),
-  btnDrive: makeEl(),
   btnVoice: makeEl(),
   btnSimulate: makeEl(),
+  simBadge: makeEl(),
+  speedBadge: makeEl(),
+  speedVal: makeEl(),
   voiceIconOn: makeEl(),
   voiceIconOff: makeEl(),
   statusBanner: makeEl(),
@@ -847,7 +944,7 @@ const fakeFetch = async (url) => {
     ok: true,
     json: async () => ({
       code: "Ok",
-      routes: [{ distance: route.distance, duration: route.duration, geometry: { coordinates: route.coords }, legs: [{ steps: route.steps, summary: "Bantu" }] }]
+      routes: [{ distance: route.distance, duration: route.duration, geometry: { coordinates: route.coords }, legs: [{ steps: route.steps, summary: "Boulevard Hassan II" }] }]
     })
   };
 };
@@ -859,7 +956,7 @@ const ctrl = mapMod.createMapController({
   onToast: () => {}
 });
 
-ctrl.chooseDestination({ name: "Avorbam", lat: 0.4150, lng: 9.4645 });
+ctrl.chooseDestination({ name: "Awendjé", lat: 0.4150, lng: 9.4645 });
 setTimeout(() => {
   assert.strictEqual(ctrl.getStateSnapshot().is3DMode, true);
   ctrl.toggle3D(false);
@@ -867,9 +964,25 @@ setTimeout(() => {
   ctrl.toggle3D(true);
   assert.strictEqual(el.btnToggle3d.textContent, "3D");
 
+  // Avant simulation : deux boutons visibles, badges cachés
+  assert.strictEqual(el.simBadge.classList.contains("hidden"), true);
+  assert.strictEqual(el.btnSimulate.classList.contains("hidden"), false);
+
   ctrl.startSimulation();
   assert.strictEqual(ctrl.isSimulationActive(), true);
-  assert.strictEqual(el.btnSimulate.textContent, "Arrêter simulation");
+  assert.strictEqual(el.simBadge.classList.contains("hidden"), false, "Badge Simulation attendu");
+  assert.strictEqual(el.btnSimulate.classList.contains("hidden"), true, "Bouton Simuler doit être masqué pendant la simulation");
+  assert.strictEqual(el.routeActions.classList.contains("is-single-action"), true);
+  assert.strictEqual(el.btnStartNav.textContent, "Arrêter");
+  assert.strictEqual(el.speedBadge.classList.contains("hidden"), false, "Badge vitesse attendu");
+  assert.strictEqual(el.speedVal.textContent, "54", "Vitesse simulée 54 km/h attendue");
+
+  // Banner : distance unique en haut, instruction concise SANS "Dans X m," et SANS "Ser"
+  assert.strictEqual(el.navInstruction.textContent, "Tournez à droite");
+  assert.ok(!el.navInstruction.textContent.includes("Dans "), "Distance dupliquée dans l'instruction!");
+  assert.ok(!el.navInstruction.textContent.includes("Ser"), "Nom parasite Ser non filtré!");
+  assert.ok(el.navBannerIcon.innerHTML.includes("<svg"), "Icône dynamique SVG manquante!");
+
   const dStart = ctrl.getStateSnapshot().remainingDist;
 
   setTimeout(() => {
@@ -877,9 +990,15 @@ setTimeout(() => {
     assert.strictEqual(s.simulationActive, true);
     assert.ok(s.remainingDist < dStart, "La simulation doit faire décroître la distance: " + s.remainingDist + " vs " + dStart);
     assert.strictEqual(s.turnMarkerVisible, true, "Flèche du prochain virage attendue");
-    ctrl.stopSimulation();
+    // Arrêt propre via stopNavigation (bouton unique Arrêter)
+    ctrl.stopNavigation();
     assert.strictEqual(ctrl.isSimulationActive(), false);
-    assert.strictEqual(el.btnSimulate.textContent, "Simuler");
+    assert.strictEqual(ctrl.isNavigationActive(), false);
+    assert.strictEqual(el.simBadge.classList.contains("hidden"), true);
+    assert.strictEqual(el.speedBadge.classList.contains("hidden"), true);
+    assert.strictEqual(el.btnSimulate.classList.contains("hidden"), false);
+    assert.strictEqual(el.routeActions.classList.contains("is-single-action"), false);
+    assert.strictEqual(el.btnStartNav.textContent, "Démarrer");
     ctrl.destroy();
     console.log("PASS_DEMO_SIM");
   }, 950);
@@ -887,7 +1006,7 @@ setTimeout(() => {
 """
     out = _run_node(script)
     assert "PASS_DEMO_SIM" in out
-    print("  OK -> Bâtiments 3D, bascule 2D/3D, simulation intérieure, flèche virage & Overpass silencieux")
+    print("  OK -> Bâtiments 3D, badge Simulation, vitesse 54 km/h, banner propre, bouton unique Arrêter & Overpass silencieux")
 
 
 def main() -> None:
@@ -899,7 +1018,7 @@ def main() -> None:
     test_6_mobile_geometry_360_and_412()
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
-    print("\nALL V2.9.0 3D MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.9.1 3D MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -35,7 +35,11 @@
   var SRC_ROUTES_PRIMARY = "nd-routes-primary";
   var SRC_GPS_ACCURACY = "nd-gps-accuracy";
   var SRC_TRAFFIC_LIGHTS = "nd-traffic-lights";
+  var SRC_LIBREVILLE_PLACES = "nd-libreville-places";
   var LAYER_3D_BUILDINGS = "nd-3d-buildings";
+  var LAYER_POI_LABELS = "nd-poi-labels";
+  var LAYER_LIBREVILLE_PLACES = "nd-libreville-places-layer";
+  var LIBREVILLE_PLACES_URL = "libreville_places.json";
   var LAYER_ROUTES_ALT_CASING = "nd-routes-alt-casing";
   var LAYER_ROUTES_ALT = "nd-routes-alt-layer";
   var LAYER_ROUTES_TRAVERSED = "nd-routes-traversed-layer";
@@ -58,6 +62,27 @@
   var EARTH_RADIUS_M = 6371000;
 
   var trafficLightCache = Object.create(null);
+  var librevillePlacesCache = null;
+
+  function loadLibrevillePlaces(fetchFn) {
+    if (librevillePlacesCache) return Promise.resolve(librevillePlacesCache);
+    if (!fetchFn) return Promise.resolve(null);
+    return fetchFn(LIBREVILLE_PLACES_URL, { headers: { Accept: "application/json" } })
+      .then(function (resp) {
+        if (!resp || !resp.ok) return null;
+        return resp.json();
+      })
+      .then(function (data) {
+        if (data && data.type === "FeatureCollection" && Array.isArray(data.features)) {
+          librevillePlacesCache = data;
+          return data;
+        }
+        return null;
+      })
+      .catch(function () {
+        return null;
+      });
+  }
 
   function toRad(deg) {
     return (Number(deg) * Math.PI) / 180;
@@ -424,12 +449,51 @@
     return "tout droit";
   }
 
+  var VALID_SHORT_ROAD_RE = /^(RN|N|D|A)\d+[A-Z]?$/i;
+  var VALID_PK_RE = /^PK\d+$/i;
+  var JUNK_STREET_STUBS = { ser: true, av: true, bd: true, st: true, rd: true, rte: true, rue: true, vo: true, ch: true };
+
+  function cleanSingleStreetPart(part) {
+    var s = String(part || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    if (VALID_SHORT_ROAD_RE.test(s) || VALID_PK_RE.test(s)) return s;
+    var lettersOnly = s.replace(/[^A-Za-zÀ-ÖØ-öø-ÿ]/g, "");
+    if (s.length <= 3 || lettersOnly.length <= 3) return "";
+    if (JUNK_STREET_STUBS[s.toLowerCase().replace(/\.$/, "")]) return "";
+    return s;
+  }
+
+  function cleanStreetNameFr(rawName) {
+    var raw = String(rawName || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "";
+    var rawParts = raw.split(/\s+[-–—]\s+/);
+    var cleanedParts = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < rawParts.length; i++) {
+      var part = cleanSingleStreetPart(rawParts[i]);
+      if (!part) continue;
+      var key = part.toLowerCase();
+      if (seen[key]) continue;
+      seen[key] = true;
+      cleanedParts.push(part);
+    }
+    if (cleanedParts.length === 0) return "";
+    var chosen = cleanedParts[0];
+    if (cleanedParts.length > 1 && chosen.length <= 4 && cleanedParts[1].length > chosen.length) {
+      chosen = cleanedParts[1];
+    }
+    if (chosen.length > 42) {
+      chosen = chosen.slice(0, 40).trim() + "…";
+    }
+    return chosen;
+  }
+
   function formatManeuverFr(step) {
     if (!step || typeof step !== "object") return "Continuez sur l'itinéraire";
     var man = step.maneuver || {};
     var type = String(man.type || "").toLowerCase();
     var mod = String(man.modifier || "").toLowerCase();
-    var street = String(step.name || "").trim();
+    var street = cleanStreetNameFr(step.name);
     var onStreet = street ? " sur " + street : "";
 
     if (type === "arrive") return "Vous êtes arrivé à destination";
@@ -459,6 +523,41 @@
       return "Tournez " + formatModifierFr(mod) + onStreet;
     }
     return street ? "Continuez sur " + street : "Continuez tout droit";
+  }
+
+  function getManeuverIconSvg(type, modifier) {
+    var t = String(type || "").toLowerCase();
+    var mod = String(modifier || "").toLowerCase();
+    var open = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">';
+    var inner = "";
+    if (t === "arrive") {
+      inner = '<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>';
+    } else if (t === "roundabout" || t === "rotary" || t === "exit roundabout" || t === "exit rotary") {
+      inner = '<circle cx="11" cy="13" r="4"/><path d="M11 21v-4"/><path d="M11 9V5l4 3-4 2"/><path d="M15 11l4-4"/><polyline points="15 7 19 7 19 11"/>';
+    } else if (t === "on ramp" || t === "off ramp" || t === "fork" || t === "merge") {
+      if (mod.indexOf("left") !== -1) {
+        inner = '<path d="M15 20V11L7 5"/><polyline points="12 5 7 5 7 10"/><path d="M15 11V4" opacity="0.45"/>';
+      } else {
+        inner = '<path d="M9 20V11l8-6"/><polyline points="12 5 17 5 17 10"/><path d="M9 11V4" opacity="0.45"/>';
+      }
+    } else if (mod === "uturn") {
+      inner = '<path d="M16 20V9a4 4 0 0 0-8 0v9"/><polyline points="4 14 8 18 12 14"/>';
+    } else if (mod === "sharp left") {
+      inner = '<path d="M16 20v-7L7 19"/><polyline points="7 13 7 19 13 19"/>';
+    } else if (mod === "sharp right") {
+      inner = '<path d="M8 20v-7l9 6"/><polyline points="17 13 17 19 11 19"/>';
+    } else if (mod === "left") {
+      inner = '<path d="M16 20v-8a2 2 0 0 0-2-2H6"/><polyline points="10 6 6 10 10 14"/>';
+    } else if (mod === "right") {
+      inner = '<path d="M8 20v-8a2 2 0 0 1 2-2h8"/><polyline points="14 6 18 10 14 14"/>';
+    } else if (mod === "slight left") {
+      inner = '<path d="M15 20v-5.5a4 4 0 0 0-1.2-2.8L7 5"/><polyline points="12 5 7 5 7 10"/>';
+    } else if (mod === "slight right") {
+      inner = '<path d="M9 20v-5.5a4 4 0 0 1 1.2-2.8L17 5"/><polyline points="12 5 17 5 17 10"/>';
+    } else {
+      inner = '<path d="M12 20V5"/><polyline points="7 10 12 5 17 10"/>';
+    }
+    return open + inner + "</svg>";
   }
 
   function buildStepInstructionFr(step, distMeters) {
@@ -689,23 +788,47 @@
       });
   }
 
-  // Marqueur léger voiture blanche vue de 3/4 arrière (fluide 60 FPS sur smartphones modestes)
+  // Marqueur voiture blanche vue de 3/4 arrière (ombrage 3D léger, feux LED rouges)
   function createCarMarkerEl() {
     var wrap = document.createElement("div");
     wrap.className = "nd-car-marker";
     wrap.innerHTML =
-      '<svg width="46" height="54" viewBox="0 0 46 54" fill="none">' +
-      '<ellipse cx="23" cy="30" rx="17" ry="20" fill="rgba(34,211,238,0.20)"/>' +
-      '<ellipse cx="23" cy="31" rx="12" ry="16" fill="rgba(2,6,23,0.52)"/>' +
-      '<rect x="11" y="7" width="24" height="39" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>' +
-      '<path d="M14 14C14 11 17 9.5 23 9.5C29 9.5 32 11 32 14L30.5 21H15.5L14 14Z" fill="#0F172A"/>' +
-      '<rect x="14.5" y="21.5" width="17" height="12" rx="4" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.8"/>' +
-      '<path d="M15 33.5H31L32.2 40.5C32.2 42 30.8 43 29 43H17C15.2 43 13.8 42 13.8 40.5L15 33.5Z" fill="#1E293B"/>' +
-      '<rect x="12.5" y="42.5" width="7.2" height="3.2" rx="1.4" fill="#EF4444"/>' +
-      '<rect x="26.3" y="42.5" width="7.2" height="3.2" rx="1.4" fill="#EF4444"/>' +
-      '<rect x="13" y="7.5" width="5.5" height="2.2" rx="1" fill="#E0F2FE"/>' +
-      '<rect x="27.5" y="7.5" width="5.5" height="2.2" rx="1" fill="#E0F2FE"/>' +
-      '<rect x="19" y="43.2" width="8" height="2.2" rx="0.8" fill="#E2E8F0"/>' +
+      '<svg width="52" height="60" viewBox="0 0 52 60" fill="none">' +
+      '<defs>' +
+      '<linearGradient id="ndCarBody" x1="26" y1="7" x2="26" y2="51" gradientUnits="userSpaceOnUse">' +
+      '<stop offset="0%" stop-color="#FFFFFF"/>' +
+      '<stop offset="68%" stop-color="#E2E8F0"/>' +
+      '<stop offset="100%" stop-color="#CBD5E1"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="ndCarRoof" x1="26" y1="18" x2="26" y2="34" gradientUnits="userSpaceOnUse">' +
+      '<stop offset="0%" stop-color="#FFFFFF"/>' +
+      '<stop offset="100%" stop-color="#F1F5F9"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="ndGlass" x1="26" y1="10" x2="26" y2="45" gradientUnits="userSpaceOnUse">' +
+      '<stop offset="0%" stop-color="#334155"/>' +
+      '<stop offset="100%" stop-color="#0F172A"/>' +
+      '</linearGradient>' +
+      '</defs>' +
+      '<ellipse cx="26" cy="34" rx="20" ry="22" fill="rgba(34,211,238,0.22)"/>' +
+      '<ellipse cx="26" cy="35" rx="14.5" ry="18.5" fill="rgba(2,6,23,0.62)"/>' +
+      '<rect x="9" y="16" width="3.5" height="9" rx="1.6" fill="#0F172A"/>' +
+      '<rect x="39.5" y="16" width="3.5" height="9" rx="1.6" fill="#0F172A"/>' +
+      '<rect x="9" y="34" width="3.8" height="10" rx="1.8" fill="#0F172A"/>' +
+      '<rect x="39.2" y="34" width="3.8" height="10" rx="1.8" fill="#0F172A"/>' +
+      '<path d="M12.5 14C12.5 9.2 16.5 6.8 26 6.8C35.5 6.8 39.5 9.2 39.5 14L40.4 45.2C40.4 49 37.6 51.6 33.4 51.6H18.6C14.4 51.6 11.6 49 11.6 45.2L12.5 14Z" fill="url(#ndCarBody)" stroke="#94A3B8" stroke-width="1"/>' +
+      '<rect x="8.8" y="18.5" width="4.2" height="2.6" rx="1.2" fill="#E2E8F0" stroke="#94A3B8" stroke-width="0.6"/>' +
+      '<rect x="39" y="18.5" width="4.2" height="2.6" rx="1.2" fill="#E2E8F0" stroke="#94A3B8" stroke-width="0.6"/>' +
+      '<path d="M15.4 14.2C15.8 11.3 19.2 10 26 10C32.8 10 36.2 11.3 36.6 14.2L34.6 19.8H17.4L15.4 14.2Z" fill="url(#ndGlass)"/>' +
+      '<rect x="16.5" y="20.4" width="19" height="14.2" rx="4.5" fill="url(#ndCarRoof)" stroke="#CBD5E1" stroke-width="0.8"/>' +
+      '<path d="M16.2 35.6H35.8L37.4 43.2C37.4 44.5 36.1 45.5 34.4 45.5H17.6C15.9 45.5 14.6 44.5 14.6 43.2L16.2 35.6Z" fill="url(#ndGlass)"/>' +
+      '<path d="M19 36.8H26.5L24.5 41.2H17.8L19 36.8Z" fill="rgba(148,163,184,0.22)"/>' +
+      '<path d="M13.4 46.2H22.2V49.4H15.2C14 49.4 13.4 48.8 13.4 47.6V46.2Z" fill="#DC2626"/>' +
+      '<path d="M29.8 46.2H38.6V47.6C38.6 48.8 38 49.4 36.8 49.4H29.8V46.2Z" fill="#DC2626"/>' +
+      '<rect x="14.6" y="47" width="6.2" height="1.4" rx="0.7" fill="#FCA5A5"/>' +
+      '<rect x="31.2" y="47" width="6.2" height="1.4" rx="0.7" fill="#FCA5A5"/>' +
+      '<rect x="22.8" y="47.2" width="6.4" height="2.4" rx="0.8" fill="#475569"/>' +
+      '<rect x="14.2" y="7.8" width="6.4" height="2.2" rx="1.1" fill="#E0F2FE" opacity="0.9"/>' +
+      '<rect x="31.4" y="7.8" width="6.4" height="2.2" rx="1.1" fill="#E0F2FE" opacity="0.9"/>' +
       '</svg>';
     return wrap;
   }
@@ -713,14 +836,20 @@
   function getTurnArrowPath(modifier, type) {
     var mod = String(modifier || "").toLowerCase();
     var t = String(type || "").toLowerCase();
-    if (t === "roundabout" || t === "rotary") {
-      return '<path d="M12 18v-3a4 4 0 1 1 4-4h-1" /><polyline points="17 8 15 11 18 13"/>';
+    if (t === "roundabout" || t === "rotary" || t === "exit roundabout" || t === "exit rotary") {
+      return '<circle cx="11" cy="13" r="3.5"/><path d="M11 20v-3.5"/><path d="M14 11l4-4"/><polyline points="14.5 7 18 7 18 10.5"/>';
     }
-    if (mod === "left" || mod === "sharp left" || mod === "slight left") {
-      return '<path d="M15 19V11a2 2 0 0 0-2-2H7"/><polyline points="10 6 7 9 10 12"/>';
+    if (mod === "slight left") {
+      return '<path d="M15 19v-5L8 7"/><polyline points="13 7 8 7 8 12"/>';
     }
-    if (mod === "right" || mod === "sharp right" || mod === "slight right") {
-      return '<path d="M9 19V11a2 2 0 0 1 2-2h6"/><polyline points="14 6 17 9 14 12"/>';
+    if (mod === "slight right") {
+      return '<path d="M9 19v-5l7-7"/><polyline points="11 7 16 7 16 12"/>';
+    }
+    if (mod === "left" || mod === "sharp left") {
+      return '<path d="M15 19v-7a2 2 0 0 0-2-2H7"/><polyline points="10 6 7 9.5 10 13"/>';
+    }
+    if (mod === "right" || mod === "sharp right") {
+      return '<path d="M9 19v-7a2 2 0 0 1 2-2h6"/><polyline points="14 6 17 9.5 14 13"/>';
     }
     if (mod === "uturn") {
       return '<path d="M16 19V9a4 4 0 0 0-8 0v8"/><polyline points="5 14 8 17 11 14"/>';
@@ -732,7 +861,6 @@
     var wrap = document.createElement("div");
     wrap.className = "nd-turn-marker";
     wrap.innerHTML =
-      '<div class="nd-turn-pill"></div>' +
       '<div class="nd-turn-badge">' +
       '<svg class="nd-turn-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' +
       getTurnArrowPath("straight", "turn") +
@@ -740,10 +868,8 @@
     return wrap;
   }
 
-  function updateTurnMarkerEl(el, modifier, type, distText) {
+  function updateTurnMarkerEl(el, modifier, type) {
     if (!el) return;
-    var pill = el.querySelector && el.querySelector(".nd-turn-pill");
-    if (pill) pill.textContent = distText || "";
     var svg = el.querySelector && el.querySelector(".nd-turn-svg");
     if (svg) svg.innerHTML = getTurnArrowPath(modifier, type);
   }
@@ -855,6 +981,9 @@
     var lastRemDur = 0;
     var lastEtaStr = "--:--";
     var lastStepDist = null;
+    var lastBannerAction = "";
+    var lastBannerIconSvg = "";
+    var currentSpeedKmh = 0;
     var fixCount = 0;
 
     function showStatus(msg, isError) {
@@ -873,6 +1002,14 @@
       if (!el.gpsWeakBadge) return;
       var weak = !simulationActive && isFinite(Number(acc)) && Number(acc) > WEAK_GPS_ACCURACY_M;
       el.gpsWeakBadge.classList.toggle("hidden", !weak);
+    }
+
+    function updateSpeedBadge(speedMps) {
+      var mps = Number(speedMps);
+      var kmh = (isFinite(mps) && mps >= 0) ? Math.round(mps * 3.6) : 0;
+      currentSpeedKmh = kmh;
+      if (el.speedVal) el.speedVal.textContent = String(kmh);
+      if (el.speedBadge) el.speedBadge.classList.toggle("hidden", !navigationActive);
     }
 
     function syncFloatingOffsets(routeVisible) {
@@ -904,9 +1041,17 @@
     }
 
     function syncSimButton() {
-      if (!el.btnSimulate) return;
-      el.btnSimulate.textContent = simulationActive ? "Arrêter simulation" : "Simuler";
-      el.btnSimulate.classList.toggle("is-simulating", simulationActive);
+      if (el.simBadge) {
+        el.simBadge.classList.toggle("hidden", !simulationActive);
+      }
+      if (el.btnSimulate) {
+        el.btnSimulate.classList.toggle("hidden", navigationActive);
+        el.btnSimulate.textContent = "Simuler";
+        el.btnSimulate.classList.remove("is-simulating");
+      }
+      if (el.routeActions) {
+        el.routeActions.classList.toggle("is-single-action", navigationActive);
+      }
     }
 
     function speakFr(text) {
@@ -978,10 +1123,50 @@
             map.setLight({
               anchor: "viewport",
               color: "#DBEAFE",
-              intensity: 0.45,
+              intensity: 0.55,
               position: [1.5, 210, 35]
             });
           } catch (_e) {}
+        }
+
+        // Contraste renforcé des grands axes routiers (OpenFreeMap fiord)
+        var roadPaints = [
+          { id: "highway_major_casing", prop: "line-color", val: "#1E2638" },
+          { id: "highway_major_inner", prop: "line-color", val: "#4C5A75" },
+          { id: "highway_motorway_inner", prop: "line-color", val: "#556685" },
+          { id: "highway_minor", prop: "line-color", val: "#333D52" },
+          { id: "highway_name_other", prop: "text-color", val: "#CBD5E1" },
+          { id: "highway_name_other", prop: "text-halo-color", val: "#0B0F17" },
+          { id: "highway_name_other", prop: "text-halo-width", val: 1.6 }
+        ];
+        for (var rp = 0; rp < roadPaints.length; rp++) {
+          var rule = roadPaints[rp];
+          if (map.getLayer(rule.id)) {
+            try { map.setPaintProperty(rule.id, rule.prop, rule.val); } catch (_e) {}
+          }
+        }
+
+        // Étendre la visibilité des quartiers OSM aux zooms de conduite (13–18)
+        var placeConfigs = [
+          { id: "place_suburb", minz: 11, color: "#F1F5F9" },
+          { id: "place_town", minz: 10, color: "#F1F5F9" },
+          { id: "place_other", minz: 12, color: "#E2E8F0" },
+          { id: "place_village", minz: 11, color: "#E2E8F0" }
+        ];
+        for (var pc = 0; pc < placeConfigs.length; pc++) {
+          var pcfg = placeConfigs[pc];
+          if (map.getLayer(pcfg.id)) {
+            try {
+              if (typeof map.setLayerZoomRange === "function") {
+                map.setLayerZoomRange(pcfg.id, pcfg.minz, 19.5);
+              }
+              map.setPaintProperty(pcfg.id, "text-color", pcfg.color);
+              map.setPaintProperty(pcfg.id, "text-halo-color", "#0B0F17");
+              map.setPaintProperty(pcfg.id, "text-halo-width", 1.6);
+              map.setPaintProperty(pcfg.id, "text-opacity", 0.94);
+              map.setLayoutProperty(pcfg.id, "text-size", ["interpolate", ["linear"], ["zoom"], 12, 11, 16, 13.5]);
+            } catch (_e) {}
+          }
         }
 
         // Bâtiments 3D extrudés (palette bleu-gris sombre éclairée)
@@ -1001,9 +1186,9 @@
                     "interpolate",
                     ["linear"],
                     ["coalesce", ["get", "render_height"], 6],
-                    0, "#2B364E",
-                    18, "#3B4A68",
-                    45, "#475569"
+                    0, "#2E3B56",
+                    18, "#435578",
+                    45, "#5B6F94"
                   ],
                   "fill-extrusion-height": [
                     "interpolate",
@@ -1019,7 +1204,7 @@
                     14.5, 0,
                     15.2, ["coalesce", ["get", "render_min_height"], 0]
                   ],
-                  "fill-extrusion-opacity": 0.9,
+                  "fill-extrusion-opacity": 0.92,
                   "fill-extrusion-vertical-gradient": true
                 }
               },
@@ -1029,6 +1214,74 @@
           } catch (_e) {
             has3dBuildings = false;
           }
+        }
+
+        // POI utiles (stations, pharmacies, hôpitaux, écoles)
+        if (vecSourceId && !map.getLayer(LAYER_POI_LABELS)) {
+          try {
+            map.addLayer({
+              id: LAYER_POI_LABELS,
+              type: "symbol",
+              source: vecSourceId,
+              "source-layer": "poi",
+              minzoom: 14.5,
+              maxzoom: 18.5,
+              filter: ["in", ["get", "class"], ["literal", ["fuel", "pharmacy", "hospital", "clinic", "school", "college", "university"]]],
+              layout: {
+                "text-field": ["coalesce", ["get", "name:fr"], ["get", "name"]],
+                "text-font": ["Noto Sans Regular"],
+                "text-size": 10.5,
+                "text-allow-overlap": false,
+                "text-optional": true
+              },
+              paint: {
+                "text-color": "#CBD5E1",
+                "text-halo-color": "#0B0F17",
+                "text-halo-width": 1.4
+              }
+            });
+          } catch (_e) {}
+        }
+
+        // Couche locale vérifiée des quartiers et carrefours de Libreville
+        if (!map.getSource(SRC_LIBREVILLE_PLACES)) {
+          map.addSource(SRC_LIBREVILLE_PLACES, {
+            type: "geojson",
+            data: librevillePlacesCache || emptyFeatureCollection()
+          });
+        }
+        if (!map.getLayer(LAYER_LIBREVILLE_PLACES)) {
+          try {
+            map.addLayer({
+              id: LAYER_LIBREVILLE_PLACES,
+              type: "symbol",
+              source: SRC_LIBREVILLE_PLACES,
+              minzoom: 11.5,
+              maxzoom: 18.5,
+              layout: {
+                "text-field": ["get", "name"],
+                "text-font": ["Noto Sans Regular"],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 16, 13],
+                "text-transform": "uppercase",
+                "text-letter-spacing": 0.05,
+                "text-allow-overlap": false,
+                "text-optional": true
+              },
+              paint: {
+                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#BAE6FD", "#F8FAFC"],
+                "text-halo-color": "#0B0F17",
+                "text-halo-width": 1.7,
+                "text-halo-blur": 0.6
+              }
+            });
+          } catch (_e) {}
+        }
+        if (!librevillePlacesCache && fetchFn) {
+          loadLibrevillePlaces(fetchFn).then(function (fc) {
+            if (!fc || !map || !mapReady) return;
+            var lpSrc = map.getSource(SRC_LIBREVILLE_PLACES);
+            if (lpSrc) lpSrc.setData(fc);
+          });
         }
 
         if (!map.getSource(SRC_GPS_ACCURACY)) {
@@ -1265,9 +1518,9 @@
         if (!turnMarkerEl) {
           turnMarkerEl = createTurnMarkerEl();
         }
-        updateTurnMarkerEl(turnMarkerEl, mod, type, distTxt);
+        updateTurnMarkerEl(turnMarkerEl, mod, type);
         if (!turnMarker) {
-          turnMarker = new root.maplibregl.Marker({ element: turnMarkerEl, anchor: "bottom" })
+          turnMarker = new root.maplibregl.Marker({ element: turnMarkerEl, anchor: "center" })
             .setLngLat([lng, lat])
             .addTo(map);
         } else {
@@ -1275,7 +1528,7 @@
         }
       } else {
         // Fallback état logique pour les tests unitaires sans DOM MapLibre
-        turnMarker = { virtual: true, lat: lat, lng: lng, distText: distTxt };
+        turnMarker = { virtual: true, lat: lat, lng: lng, modifier: mod, type: type };
       }
     }
 
@@ -1470,23 +1723,34 @@
       }
 
       currentPos = fix;
+      updateSpeedBadge(fix.speed);
 
+      var visualLat = lat;
+      var visualLng = lng;
       var segTangent = null;
+      var onRouteSnap = false;
       if (navigationActive && activeRouteGeom && activeRouteGeom.coords.length >= 2) {
         var projPreview = projectOntoPolyline(lat, lng, activeRouteGeom, progressAlongDist);
         if (projPreview && isFinite(projPreview.segBearing)) {
           segTangent = projPreview.segBearing;
+          if (projPreview.perpDist <= OFF_ROUTE_DIST_METERS) {
+            onRouteSnap = true;
+            visualLat = projPreview.projLat;
+            visualLng = projPreview.projLng;
+          }
         }
       }
-      var targetBearing = reliableHeading !== null
-        ? lerpAngleDeg(smoothedBearing, reliableHeading, simulationActive ? 0.55 : 0.35)
-        : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.3) : smoothedBearing);
+      var targetBearing = (onRouteSnap && segTangent !== null)
+        ? lerpAngleDeg(smoothedBearing, segTangent, simulationActive ? 0.72 : 0.6)
+        : (reliableHeading !== null
+          ? lerpAngleDeg(smoothedBearing, reliableHeading, simulationActive ? 0.55 : 0.35)
+          : (segTangent !== null ? lerpAngleDeg(smoothedBearing, segTangent, 0.35) : smoothedBearing));
 
       if (map && root.maplibregl) {
-        animateMarkerTo(lat, lng, targetBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
+        animateMarkerTo(visualLat, visualLng, targetBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
         if (driveMode) {
           map.easeTo({
-            center: [lng, lat],
+            center: [visualLng, visualLat],
             zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
             pitch: is3DMode ? 60 : 0,
             bearing: targetBearing,
@@ -1495,7 +1759,7 @@
           });
         }
       } else {
-        renderedPos = { lat: lat, lng: lng };
+        renderedPos = { lat: visualLat, lng: visualLng };
         smoothedBearing = targetBearing;
       }
 
@@ -1765,15 +2029,24 @@
       syncFloatingOffsets(true);
     }
 
-    function updateNavBanner(text, distMeters) {
+    function updateNavBanner(actionText, distMeters, stepObj) {
       lastStepDist = distMeters != null ? Number(distMeters) : null;
+      lastBannerAction = String(actionText || "");
+      var man = (stepObj && stepObj.maneuver) || {};
+      var iconSvg = getManeuverIconSvg(man.type, man.modifier);
+      lastBannerIconSvg = iconSvg;
       if (!el.navBanner) return;
       if (!navigationActive) {
         el.navBanner.classList.add("hidden");
         return;
       }
-      if (el.navInstruction) el.navInstruction.textContent = text;
-      if (el.navStepDist) el.navStepDist.textContent = distMeters != null ? formatDistanceFr(distMeters) : "";
+      if (el.navStepDist) {
+        var showDist = distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 0;
+        el.navStepDist.textContent = showDist ? formatDistanceFr(distMeters) : "";
+        el.navStepDist.classList.toggle("hidden", !showDist);
+      }
+      if (el.navInstruction) el.navInstruction.textContent = actionText;
+      if (el.navBannerIcon) el.navBannerIcon.innerHTML = iconSvg;
       el.navBanner.classList.remove("hidden");
     }
 
@@ -1848,7 +2121,7 @@
       var steps = Array.isArray(active.steps) ? active.steps : [];
       if (steps.length === 0) {
         hideTurnMarker();
-        updateNavBanner("Suivez l'itinéraire tracé sur la carte", null);
+        updateNavBanner("Suivez l'itinéraire tracé sur la carte", null, null);
         updateRoutePanel();
         if (isReliableFix && !simulationActive && consecutiveOffRoute >= 2) triggerReroute();
         return;
@@ -1900,7 +2173,7 @@
 
       if (upcoming.maneuver && upcoming.maneuver.type === "arrive" && (distAlongToStep <= 35 || (uLoc && haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) <= 35))) {
         hideTurnMarker();
-        updateNavBanner("Vous êtes arrivé à destination", 0);
+        updateNavBanner("Vous êtes arrivé à destination", 0, upcoming);
         if (lastSpokenKey !== "arrived") {
           lastSpokenKey = "arrived";
           speakFr("Vous êtes arrivé à destination");
@@ -1910,15 +2183,16 @@
       }
 
       syncTurnMarker(upcoming, distAlongToStep);
-      var instruction = buildStepInstructionFr(upcoming, distAlongToStep);
-      updateNavBanner(instruction, distAlongToStep);
+      var conciseAction = formatManeuverFr(upcoming);
+      var spokenInstruction = buildStepInstructionFr(upcoming, distAlongToStep);
+      updateNavBanner(conciseAction, distAlongToStep, upcoming);
 
       if (distAlongToStep <= 55 && lastSpokenKey !== upcomingIdx + "_50") {
         lastSpokenKey = upcomingIdx + "_50";
-        speakFr(formatManeuverFr(upcoming));
+        speakFr(conciseAction);
       } else if (distAlongToStep <= 260 && distAlongToStep > 100 && lastSpokenKey !== upcomingIdx + "_250") {
         lastSpokenKey = upcomingIdx + "_250";
-        speakFr(instruction);
+        speakFr(spokenInstruction);
       }
 
       updateRoutePanel();
@@ -1984,10 +2258,12 @@
       }
       syncRouteSources();
       var firstStep = active.steps && active.steps[1] ? active.steps[1] : (active.steps && active.steps[0]);
-      var intro = firstStep ? buildStepInstructionFr(firstStep, firstStep.distance || 0) : "Guidage démarré";
+      var introAction = firstStep ? formatManeuverFr(firstStep) : "Guidage démarré";
+      var introSpoken = firstStep ? buildStepInstructionFr(firstStep, firstStep.distance || 0) : "Guidage démarré";
       syncTurnMarker(firstStep, firstStep ? firstStep.distance : 0);
-      updateNavBanner(intro, firstStep ? firstStep.distance : null);
-      speakFr("Guidage démarré. " + intro);
+      updateNavBanner(introAction, firstStep ? firstStep.distance : null, firstStep);
+      updateSpeedBadge(currentPos ? currentPos.speed : 0);
+      speakFr("Guidage démarré. " + introSpoken);
       updateRoutePanel();
       if (etaRefreshTimer) clearInterval(etaRefreshTimer);
       etaRefreshTimer = setInterval(function () {
@@ -2066,7 +2342,8 @@
           }
           stopSimulation(false);
           hideTurnMarker();
-          updateNavBanner("Vous êtes arrivé à destination", 0);
+          updateSpeedBadge(0);
+          updateNavBanner("Vous êtes arrivé à destination", 0, { maneuver: { type: "arrive" } });
           return;
         }
         var pt = samplePointAtDistance(activeRouteGeom, simDistMeters);
@@ -2083,10 +2360,12 @@
     }
 
     function stopNavigation() {
+      var wasSim = simulationActive;
       stopSimulation(false);
       navigationActive = false;
       driveMode = false;
       updateDriveButton();
+      updateSpeedBadge(0);
       setKeepScreenAwake(false, wakeLockRef);
       if (rerouteAbortCtrl && typeof rerouteAbortCtrl.abort === "function") {
         try { rerouteAbortCtrl.abort(); } catch (_e) {}
@@ -2109,8 +2388,9 @@
       traversedCoords = [];
       remainingCoords = routes[activeRouteIndex] ? routes[activeRouteIndex].coords.slice() : [];
       syncRouteSources();
-      updateNavBanner("", null);
+      updateNavBanner("", null, null);
       updateRoutePanel();
+      if (wasSim) startWatch();
       applyLicenseState();
     }
 
@@ -2244,7 +2524,22 @@
       }
       if (el.btnLocate) {
         el.btnLocate.addEventListener("click", function () {
-          locateUser(true);
+          if (navigationActive) {
+            driveMode = true;
+            setKeepScreenAwake(true, wakeLockRef);
+            if (currentPos && map) {
+              map.easeTo({
+                center: [currentPos.lng, currentPos.lat],
+                zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
+                pitch: is3DMode ? 60 : 0,
+                bearing: smoothedBearing,
+                padding: getDriveCameraPadding(),
+                duration: 500
+              });
+            }
+          } else {
+            locateUser(true);
+          }
         });
       }
       if (el.btnToggle3d) {
@@ -2370,6 +2665,9 @@
           eta: lastEtaStr,
           currentStepIndex: currentStepIndex,
           stepDist: lastStepDist,
+          bannerAction: lastBannerAction,
+          bannerIconSvg: lastBannerIconSvg,
+          currentSpeedKmh: currentSpeedKmh,
           traversedPoints: traversedCoords.length,
           remainingPoints: remainingCoords.length,
           smoothedBearing: smoothedBearing,
@@ -2390,6 +2688,8 @@
     OPENFREEMAP_STYLE_URL: OPENFREEMAP_STYLE_URL,
     OPENFREEMAP_ATTRIBUTION: OPENFREEMAP_ATTRIBUTION,
     LAYER_3D_BUILDINGS: LAYER_3D_BUILDINGS,
+    LAYER_LIBREVILLE_PLACES: LAYER_LIBREVILLE_PLACES,
+    LIBREVILLE_PLACES_URL: LIBREVILLE_PLACES_URL,
     OFF_ROUTE_DIST_METERS: OFF_ROUTE_DIST_METERS,
     STEP_GROW_THRESHOLD_METERS: STEP_GROW_THRESHOLD_METERS,
     REROUTE_THRESHOLD_METERS: REROUTE_THRESHOLD_METERS,
@@ -2407,6 +2707,8 @@
     formatDistanceFr: formatDistanceFr,
     formatDurationFr: formatDurationFr,
     formatEtaClock: formatEtaClock,
+    cleanStreetNameFr: cleanStreetNameFr,
+    getManeuverIconSvg: getManeuverIconSvg,
     formatManeuverFr: formatManeuverFr,
     buildStepInstructionFr: buildStepInstructionFr,
     searchDestinations: searchDestinations,

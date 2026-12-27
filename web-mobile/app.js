@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.0";
+  var APP_VERSION = "2.9.1";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2936,15 +2936,19 @@
             btnSearchClear: document.getElementById("btn-map-search-clear"),
             searchResults: document.getElementById("map-search-results"),
             navBanner: document.getElementById("map-nav-banner"),
+            navBannerIcon: document.getElementById("map-nav-banner-icon"),
             navInstruction: document.getElementById("map-nav-instruction"),
             navStepDist: document.getElementById("map-nav-step-dist"),
             statusBanner: document.getElementById("map-status-banner"),
             gpsWeakBadge: document.getElementById("map-gps-weak-badge"),
+            speedBadge: document.getElementById("map-speed-badge"),
+            speedVal: document.getElementById("map-speed-val"),
             btnLocate: document.getElementById("btn-map-locate"),
             btnToggle3d: document.getElementById("btn-map-3d"),
-            btnDrive: document.getElementById("btn-map-drive"),
             btnVoice: document.getElementById("btn-map-voice"),
             btnSimulate: document.getElementById("btn-map-simulate"),
+            simBadge: document.getElementById("map-sim-badge"),
+            routeActions: document.getElementById("map-route-actions"),
             voiceIconOn: document.getElementById("icon-map-voice-on"),
             voiceIconOff: document.getElementById("icon-map-voice-off"),
             routePanel: document.getElementById("map-route-panel"),

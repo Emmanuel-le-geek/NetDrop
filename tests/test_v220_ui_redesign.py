@@ -67,7 +67,7 @@ def test_1_palette_and_vector_icons() -> None:
 
 def test_2_pc_sidebar_footer_and_screenshots() -> None:
     print("[Test 2] PC Sidebar 220px, 7 onglets, pied d'action & captures d'écran...")
-    assert app.APP_VERSION == "2.9.0"
+    assert app.APP_VERSION == "2.9.1"
 
     with tempfile.TemporaryDirectory() as tmp:
         sample_file = Path(tmp) / "Presentation_NetDrop_v2.2.pdf"
@@ -156,7 +156,7 @@ def test_3_mobile_css_svg_and_responsive() -> None:
     css = (ROOT / "web-mobile" / "styles.css").read_text(encoding="utf-8")
     js = (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
 
-    assert "v2.9.0" in html and 'APP_VERSION = "2.9.0"' in js
+    assert "v2.9.1" in html and 'APP_VERSION = "2.9.1"' in js
     for tok in ("#0B0F17", "#121826", "#1E293B", "#3B82F6", "#10B981", "#EF4444", "#F1F5F9", "#94A3B8"):
         assert tok.lower() in css.lower(), f"Couleur manquante dans styles.css: {tok}"
     assert "backdrop-filter: blur(12px)" in css

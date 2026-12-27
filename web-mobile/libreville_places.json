@@ -1,0 +1,100 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Alibandeng", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.42752, 0.45590] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Gué-Gué", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.43471, 0.43527] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Batterie IV", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.42879, 0.41923] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Sablière", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.39161, 0.48608] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Charbonnages", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.44624, 0.43617] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Louis", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.43283, 0.41060] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Nombakélé", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.44784, 0.38708] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Mont-Bouët", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.44932, 0.40174] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Lalala", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.47207, 0.36895] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Akébé", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.45829, 0.39583] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Nzeng-Ayong", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.48222, 0.42712] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Awendjé", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.47347, 0.38968] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Avorbam", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.39036, 0.50914] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Angondjé", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.41439, 0.52882] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Rond-Point de la Démocratie", "kind": "landmark", "priority": 2 },
+      "geometry": { "type": "Point", "coordinates": [9.45533, 0.42492] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Échangeur de l'Aéroport", "kind": "landmark", "priority": 2 },
+      "geometry": { "type": "Point", "coordinates": [9.41834, 0.44171] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Carrefour IAI", "kind": "landmark", "priority": 2 },
+      "geometry": { "type": "Point", "coordinates": [9.47649, 0.37096] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "PK5", "kind": "landmark", "priority": 2 },
+      "geometry": { "type": "Point", "coordinates": [9.46772, 0.40656] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "PK8", "kind": "landmark", "priority": 2 },
+      "geometry": { "type": "Point", "coordinates": [9.49424, 0.41115] }
+    }
+  ]
+}
