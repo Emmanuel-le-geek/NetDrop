@@ -437,13 +437,13 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "android.permission.ACCESS_COARSE_LOCATION" in manifest
     assert 'android.hardware.location.gps' in manifest and 'android:required="false"' in manifest
 
-    # GeoJSON local vérifié des 22 quartiers/carrefours de Libreville
+    # GeoJSON local vérifié des 23 quartiers/carrefours de Libreville
     lbv_path = ROOT / "web-mobile" / "libreville_places.json"
     assert lbv_path.is_file(), "libreville_places.json manquant"
     lbv = json.loads(lbv_path.read_text(encoding="utf-8"))
     assert lbv["type"] == "FeatureCollection"
     feats = lbv["features"]
-    assert len(feats) == 22, f"22 lieux attendus, trouvé {len(feats)}"
+    assert len(feats) == 23, f"23 lieux attendus, trouvé {len(feats)}"
     names = set()
     for f in feats:
         assert f["type"] == "Feature"
@@ -452,7 +452,7 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
         assert 0.34 <= lat <= 0.56 and 9.35 <= lng <= 9.55, f"Coordonnées hors Libreville: {f}"
         assert f["properties"]["kind"] in ("suburb", "landmark")
         names.add(f["properties"]["name"])
-    for expected in ("Alibandeng", "Gué-Gué", "Batterie IV", "Awendjé", "Avorbam", "Angondjé", "Okala", "Aéroport", "Cité de la Démocratie", "PK5", "PK8", "Carrefour IAI"):
+    for expected in ("Alibandeng", "Gué-Gué", "Batterie IV", "Awendjé", "Avorbam", "Angondjé", "Okala", "Okala Aéroport", "Aéroport", "Cité de la Démocratie", "PK5", "PK8", "Carrefour IAI"):
         assert expected in names, f"Quartier manquant: {expected}"
 
     # MapLibre GL JS embarqué localement (zéro CDN) + zéro CARTO dans web-mobile/
@@ -548,17 +548,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.6"
-    assert '#define AppVersion "2.9.6"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.7"
+    assert '#define AppVersion "2.9.7"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.6"' in gradle
+    assert '?: "2.9.7"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.6"
+    assert pkg["version"] == "2.9.7"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.6"
-    assert "v2.9.6" in html
-    assert 'APP_VERSION = "2.9.6"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 6 == 20906
+    assert ext_manifest["version"] == "2.9.7"
+    assert "v2.9.7" in html
+    assert 'APP_VERSION = "2.9.7"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 7 == 20907
     print("  OK")
 
 
@@ -723,6 +723,11 @@ f.addEventListener('load', () => {{
     const rFab = fab.getBoundingClientRect();
     const rSim = simBadge.getBoundingClientRect();
     const rTBadge = trafficBadge.getBoundingClientRect();
+    const locPill = d.getElementById('map-location-pill');
+    locPill.textContent = 'Okala Aéroport • Boulevard Georges Rawiri';
+    locPill.classList.remove('hidden');
+    void locPill.offsetHeight;
+    const rLocationPill = locPill.getBoundingClientRect();
     res.compactPanelHeight = Math.round(rPanel.height);
     res.clearMapRatio = Number(((rPanel.top - rBanner.bottom) / 800).toFixed(3));
     if (rPanel.height > 82) res.issues.push('panel-too-tall:' + Math.round(rPanel.height));
@@ -747,6 +752,9 @@ f.addEventListener('load', () => {{
     if (overlaps(rSim, rStop)) res.issues.push('overlap:simBadge-stopBtn');
     if (overlaps(rEta, rStop)) res.issues.push('overlap:eta-stopBtn');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
+    if (overlaps(rBanner, rLocationPill) || overlaps(rPanel, rLocationPill) || overlaps(rFab, rLocationPill)) res.issues.push('overlap:locationPill');
+    const gmapsRectFs = d.getElementById('btn-map-gmaps').getBoundingClientRect();
+    if (gmapsRectFs.height > 1) res.issues.push('fs-gmaps-visible:' + gmapsRectFs.height);
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
     if (rBanner.right > w.innerWidth + 1 || rBanner.left < -1) res.issues.push('banner-clip');
     if (rAlt.right > w.innerWidth + 1 || rAlt.left < -1) res.issues.push('altBanner-clip');
@@ -1590,6 +1598,170 @@ const ctrl = mapMod.createMapController({
     print("  OK -> Zéro flash 10 m, vitesse rond-point stable, distance continue, fitBounds 15.5 + alts")
 
 
+def test_11_avorbam_to_awendje_corridor_and_gabon_search() -> None:
+    print("[Test 11] Recherche Gabon ('Awen' -> Awendjé #1), quartiers 3D, Bd Georges Rawiri exact & sortie rond-point...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach(c => set.add(c)),
+    remove: (...cs) => cs.forEach(c => set.delete(c)),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+(async () => {
+  // (a) Recherche "Awen" : Photon renvoie Papouasie/Turquie/Argentine -> filtrés, Awendjé Libreville Gabon #1 !
+  const awenRes = await mapMod.searchDestinations("Awen", {
+    lat: 0.4162,
+    lng: 9.4673,
+    fetchFn: async (url) => {
+      if (url.includes("photon.komoot.io")) {
+        assert.ok(url.includes("bbox=8.5,-4,14.6,2.4"), "bbox Gabon attendu sur Photon: " + url);
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              { geometry: { coordinates: [147.0, -6.5] }, properties: { name: "Aweng", state: "Morobe", country: "Papouasie-Nouvelle-Guinée" } },
+              { geometry: { coordinates: [32.8, 39.9] }, properties: { name: "Awen", country: "Turquie" } },
+              { geometry: { coordinates: [-58.4, -34.6] }, properties: { name: "Awen", country: "Argentine" } }
+            ]
+          })
+        };
+      }
+      if (url.includes("nominatim.openstreetmap.org")) {
+        assert.ok(url.includes("countrycodes=ga"), "countrycodes=ga attendu sur Nominatim: " + url);
+        return { ok: true, json: async () => [] };
+      }
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+  assert.ok(awenRes.length >= 1, "Awendjé attendu pour 'Awen'");
+  assert.strictEqual(awenRes[0].name, "Awendjé");
+  assert.ok(awenRes[0].subtitle.includes("Gabon"));
+
+  // Recherche explicite hors Gabon ("Paris, France") -> ne filtre pas
+  const parisRes = await mapMod.searchDestinations("Paris, France", {
+    fetchFn: async (url) => {
+      assert.ok(!url.includes("countrycodes=ga"));
+      assert.ok(!url.includes("bbox=8.5"));
+      return {
+        ok: true,
+        json: async () => ({
+          features: [{ geometry: { coordinates: [2.3522, 48.8566] }, properties: { name: "Paris", country: "France" } }]
+        })
+      };
+    }
+  });
+  assert.strictEqual(parisRes[0].name, "Paris");
+
+  // (b) Quartiers les plus proches Avorbam puis Okala Aéroport
+  assert.strictEqual(mapMod.findNearestLibrevillePlace(0.5091, 9.3904).name, "Avorbam");
+  assert.strictEqual(mapMod.findNearestLibrevillePlace(0.47065, 9.40310).name, "Okala Aéroport");
+
+  // (c) Nom de boulevard exact : Pharmacie d'Okala Aéroport -> TotalEnergies Okala = Boulevard Georges Rawiri (PAS Hassan II prématuré !)
+  const curRawiri = { name: "Boulevard Georges Rawiri", maneuver: { type: "depart" } };
+  const nextHassan = { name: "Boulevard Hassan II", maneuver: { type: "new name", modifier: "straight" } };
+  assert.strictEqual(
+    mapMod.resolveBannerStepAction(curRawiri, nextHassan, 2200, "Boulevard Georges Rawiri"),
+    "Continuez tout droit sur Boulevard Georges Rawiri"
+  );
+  assert.strictEqual(
+    mapMod.resolveBannerStepAction(curRawiri, nextHassan, 80, "Boulevard Georges Rawiri"),
+    "Continuez tout droit sur Boulevard Hassan II"
+  );
+
+  // (d) Sortie rapide de rond-point : ligne droite après arc avec courbe mineure 80 m plus loin
+  const rbCoords = [
+    [9.40300, 0.47500],
+    [9.40300, 0.47200], // entrée rond-point (~332 m)
+    [9.40308, 0.47182], // arc
+    [9.40322, 0.47175], // sortie réelle (~365 m)
+    [9.40322, 0.47065], // Pharmacie d'Okala Aéroport (~487 m)
+    [9.40322, 0.46826], // TotalEnergies Okala (~750 m)
+    [9.40322, 0.45000]  // changement vers Bd Hassan II (~2770 m)
+  ];
+  const rbSteps = [
+    { distance: 332, duration: 25, name: "Voie Avorbam", maneuver: { type: "depart", location: [9.40300, 0.47500] } },
+    { distance: 35, duration: 5, name: "Boulevard Georges Rawiri", maneuver: { type: "roundabout", exit: 3, location: [9.40300, 0.47200] } },
+    { distance: 2400, duration: 180, name: "Boulevard Hassan II", maneuver: { type: "new name", modifier: "straight", location: [9.40322, 0.45000] } },
+    { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40322, 0.45000] } }
+  ];
+  const el = {
+    lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+    navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+    locationPill: makeEl(), btnOpenGmaps: makeEl(),
+    altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+    routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+    routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+    btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+    btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+    btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+    voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+    voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+  };
+  const ctrl = mapMod.createMapController({
+    el,
+    getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+    fetchFn: async (url) => {
+      if (url.includes("/api/traffic/")) return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+      if (url.includes("router.project-osrm.org")) {
+        return { ok: true, json: async () => ({ code: "Ok", routes: [{ distance: 2770, duration: 210, geometry: { coordinates: rbCoords }, legs: [{ steps: rbSteps, summary: "Boulevard Georges Rawiri" }] }] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+    onToast: () => {}
+  });
+  ctrl.ingestPosition({ latitude: 0.47500, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180 });
+  ctrl.chooseDestination({ name: "Awendjé", lat: 0.45000, lng: 9.40322 });
+  await new Promise(r => setTimeout(r, 80));
+  ctrl.startNavigation();
+
+  // Passer le rond-point (~30 m après entrée, sur la ligne droite sortante) -> bascule rapide vers step 1 !
+  ctrl.ingestPosition({ latitude: 0.47200, longitude: 9.40300, accuracy: 5, speed: 8, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47145, longitude: 9.40322, accuracy: 5, speed: 9, heading: 180 }); // ~33 m après sortie
+  assert.ok(ctrl.getStateSnapshot().currentStepIndex >= 1, "Bascule sortie rond-point trop lente !");
+
+  // Devant Pharmacie d'Okala Aéroport (0.47065) puis TotalEnergies Okala (0.46826) -> Boulevard Georges Rawiri !
+  ctrl.ingestPosition({ latitude: 0.47065, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180 });
+  assert.strictEqual(el.navInstruction.textContent, "Continuez tout droit sur Boulevard Georges Rawiri");
+  assert.strictEqual(ctrl.getStateSnapshot().currentNeighborhood, "Okala Aéroport");
+  assert.ok(el.locationPill.textContent.includes("Okala Aéroport") && el.locationPill.textContent.includes("Boulevard Georges Rawiri"));
+
+  ctrl.ingestPosition({ latitude: 0.46826, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180 });
+  assert.strictEqual(el.navInstruction.textContent, "Continuez tout droit sur Boulevard Georges Rawiri");
+
+  ctrl.destroy();
+  console.log("PASS_AVORBAM_AWENDJE");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_AVORBAM_AWENDJE" in out
+    print("  OK -> 'Awen' -> Awendjé #1, Okala Aéroport, Bd Georges Rawiri exact & sortie rond-point rapide")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -1601,7 +1773,8 @@ def main() -> None:
     test_8_indoor_demo_simulation()
     test_9_realtime_traffic_and_community()
     test_10_short_route_roundabout_polish()
-    print("\nALL V2.9.6 3D MAP + FULLSCREEN POLISH TESTS PASSED!")
+    test_11_avorbam_to_awendje_corridor_and_gabon_search()
+    print("\nALL V2.9.7 3D MAP + GABON SEARCH + CORRIDOR TESTS PASSED!")
 
 
 if __name__ == "__main__":

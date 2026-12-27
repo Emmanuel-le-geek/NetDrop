@@ -103,6 +103,11 @@
     },
     {
       "type": "Feature",
+      "properties": { "name": "Okala Aéroport", "kind": "suburb", "priority": 1 },
+      "geometry": { "type": "Point", "coordinates": [9.40310, 0.47065] }
+    },
+    {
+      "type": "Feature",
       "properties": { "name": "Cité de la Démocratie", "kind": "suburb", "priority": 1 },
       "geometry": { "type": "Point", "coordinates": [9.45593, 0.43337] }
     },

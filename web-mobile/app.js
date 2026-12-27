@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.6";
+  var APP_VERSION = "2.9.7";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2955,6 +2955,8 @@
             navBannerIcon: document.getElementById("map-nav-banner-icon"),
             navInstruction: document.getElementById("map-nav-instruction"),
             navStepDist: document.getElementById("map-nav-step-dist"),
+            locationPill: document.getElementById("map-location-pill"),
+            btnOpenGmaps: document.getElementById("btn-map-gmaps"),
             statusBanner: document.getElementById("map-status-banner"),
             gpsWeakBadge: document.getElementById("map-gps-weak-badge"),
             speedBadge: document.getElementById("map-speed-badge"),

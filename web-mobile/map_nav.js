@@ -82,6 +82,114 @@
   var trafficLightCache = Object.create(null);
   var librevillePlacesCache = null;
 
+  var GABON_BBOX = { minLng: 8.5, minLat: -4.0, maxLng: 14.6, maxLat: 2.4 };
+  var DEFAULT_LIBREVILLE_PLACES = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { name: "Avorbam", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.39036, 0.50914] } },
+      { type: "Feature", properties: { name: "Angondjé", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.41439, 0.52882] } },
+      { type: "Feature", properties: { name: "Sablière", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.39161, 0.48608] } },
+      { type: "Feature", properties: { name: "Okala", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.40942, 0.48691] } },
+      { type: "Feature", properties: { name: "Okala Aéroport", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.40310, 0.47065] } },
+      { type: "Feature", properties: { name: "Aéroport", kind: "landmark", priority: 1 }, geometry: { type: "Point", coordinates: [9.41131, 0.46202] } },
+      { type: "Feature", properties: { name: "Alibandeng", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.42752, 0.45590] } },
+      { type: "Feature", properties: { name: "Charbonnages", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.44624, 0.43617] } },
+      { type: "Feature", properties: { name: "Gué-Gué", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.43471, 0.43527] } },
+      { type: "Feature", properties: { name: "Cité de la Démocratie", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.45593, 0.43337] } },
+      { type: "Feature", properties: { name: "Batterie IV", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.42879, 0.41923] } },
+      { type: "Feature", properties: { name: "Louis", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.43283, 0.41060] } },
+      { type: "Feature", properties: { name: "Mont-Bouët", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.44932, 0.40174] } },
+      { type: "Feature", properties: { name: "Awendjé", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.47347, 0.38968] } }
+    ]
+  };
+  var FOREIGN_COUNTRY_RE = /\b(france|paris|lyon|marseille|cameroun|cameroon|douala|yaounde|congo|brazzaville|kinshasa|senegal|dakar|cote d'ivoire|abidjan|maroc|casablanca|rabat|belgique|bruxelles|suisse|geneve|canada|montreal|usa|etats-unis|new york|espagne|madrid|italie|rome|allemagne|berlin|turquie|turkey|istanbul|argentine|argentina|papouasie|chine|dubai|togo|benin|nigeria|ghana|londres|london)\b/i;
+
+  function stripAccentsLower(str) {
+    var s = String(str || "").toLowerCase();
+    if (typeof s.normalize === "function") {
+      s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    }
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  function isPointInGabon(lat, lng) {
+    var la = Number(lat);
+    var ln = Number(lng);
+    return isFinite(la) && isFinite(ln) &&
+      la >= GABON_BBOX.minLat && la <= GABON_BBOX.maxLat &&
+      ln >= GABON_BBOX.minLng && ln <= GABON_BBOX.maxLng;
+  }
+
+  function isGabonResult(item) {
+    if (!item) return false;
+    var sub = stripAccentsLower(item.subtitle || "");
+    if (sub.indexOf("gabon") !== -1) return true;
+    return isPointInGabon(item.lat, item.lng);
+  }
+
+  function queryMentionsForeignCountry(q) {
+    return FOREIGN_COUNTRY_RE.test(stripAccentsLower(q));
+  }
+
+  function getActiveLibrevillePlaces(placesOverride) {
+    if (placesOverride && Array.isArray(placesOverride.features)) return placesOverride.features;
+    if (librevillePlacesCache && Array.isArray(librevillePlacesCache.features)) return librevillePlacesCache.features;
+    return DEFAULT_LIBREVILLE_PLACES.features;
+  }
+
+  function findNearestLibrevillePlace(lat, lng, placesOverride, maxDistMeters) {
+    var la = Number(lat);
+    var ln = Number(lng);
+    if (!isFinite(la) || !isFinite(ln)) return null;
+    var maxD = maxDistMeters != null ? Number(maxDistMeters) : 2500;
+    var feats = getActiveLibrevillePlaces(placesOverride);
+    var best = null;
+    for (var i = 0; i < feats.length; i++) {
+      var f = feats[i];
+      if (!f || !f.geometry || !Array.isArray(f.geometry.coordinates)) continue;
+      var props = f.properties || {};
+      var flng = Number(f.geometry.coordinates[0]);
+      var flat = Number(f.geometry.coordinates[1]);
+      var d = haversineMeters(la, ln, flat, flng);
+      if (d > maxD) continue;
+      if (!best || d < best.distMeters) {
+        best = { name: String(props.name || ""), kind: String(props.kind || "suburb"), distMeters: d };
+      }
+    }
+    return best;
+  }
+
+  function searchLocalLibrevillePlaces(q, limit) {
+    var qn = stripAccentsLower(q);
+    if (qn.length < 2) return [];
+    var feats = getActiveLibrevillePlaces(null);
+    var matches = [];
+    for (var i = 0; i < feats.length; i++) {
+      var f = feats[i];
+      if (!f || !f.geometry || !Array.isArray(f.geometry.coordinates)) continue;
+      var name = String((f.properties && f.properties.name) || "").trim();
+      if (!name) continue;
+      var nn = stripAccentsLower(name);
+      var idx = nn.indexOf(qn);
+      if (idx === -1) continue;
+      matches.push({
+        name: name,
+        subtitle: "Libreville, Gabon",
+        lat: Number(f.geometry.coordinates[1]),
+        lng: Number(f.geometry.coordinates[0]),
+        source: "local",
+        _score: idx === 0 ? 0 : 1
+      });
+    }
+    matches.sort(function (a, b) {
+      if (a._score !== b._score) return a._score - b._score;
+      return a.name.localeCompare(b.name);
+    });
+    return matches.slice(0, limit || 6).map(function (m) {
+      return { name: m.name, subtitle: m.subtitle, lat: m.lat, lng: m.lng, source: m.source };
+    });
+  }
+
   function loadLibrevillePlaces(fetchFn) {
     if (librevillePlacesCache) return Promise.resolve(librevillePlacesCache);
     if (!fetchFn) return Promise.resolve(null);
@@ -361,22 +469,29 @@
     }
 
     var stepPassAlong = [];
+    var stepExitInfo = [];
     for (var ps = 0; ps < steps.length; ps++) {
       var pMan = (steps[ps] && steps[ps].maneuver) || {};
       var pType = String(pMan.type || "").toLowerCase();
       var startAlong = stepAlongDist[ps];
       if (pType === "arrive") {
         stepPassAlong.push(totalDist);
+        stepExitInfo.push(null);
       } else if (pType === "roundabout" || pType === "rotary") {
         var nextSt = steps[ps + 1];
         var nextType = nextSt && nextSt.maneuver ? String(nextSt.maneuver.type || "").toLowerCase() : "";
         if (nextType === "exit roundabout" || nextType === "exit rotary") {
-          stepPassAlong.push(Math.min(totalDist, stepAlongDist[ps + 1] + 15));
+          var exitAlong = Math.min(totalDist, stepAlongDist[ps + 1]);
+          var exitPt = samplePointAtDistance({ coords: coords, cumDist: cumDist, totalDist: totalDist }, Math.min(totalDist, exitAlong + 15));
+          stepPassAlong.push(Math.min(totalDist, exitAlong + 6));
+          stepExitInfo.push({ inflectionAlong: exitAlong, exitBearing: exitPt ? exitPt.bearing : 0 });
         } else {
           var stepDistNum = Number((steps[ps] && steps[ps].distance) || 0);
-          var scanEnd = Math.min(totalDist, startAlong + Math.min(110, Math.max(30, stepDistNum - 5)));
-          var lastCurveAlong = startAlong;
+          var scanEnd = Math.min(totalDist, startAlong + Math.min(80, Math.max(30, stepDistNum - 5)));
+          var inflectionAlong = startAlong;
+          var straightRunStart = null;
           var prevSegBrg = null;
+          var exitBearing = 0;
           for (var k = 1; k < coords.length; k++) {
             var segA = cumDist[k - 1];
             var segB = cumDist[k];
@@ -388,15 +503,29 @@
             var brg = bearingDegrees(ca.lat, ca.lng, cb.lat, cb.lng);
             if (prevSegBrg !== null) {
               var bDiff = Math.abs(((brg - prevSegBrg + 540) % 360) - 180);
-              if (bDiff >= 15) lastCurveAlong = segA;
+              if (bDiff >= 15) {
+                inflectionAlong = segA;
+                exitBearing = brg;
+                straightRunStart = null;
+              } else if (segA >= startAlong + 15 && bDiff < 12) {
+                if (straightRunStart === null) straightRunStart = segA;
+                if (segB - straightRunStart >= 18) {
+                  exitBearing = brg;
+                  break;
+                }
+              }
+            } else {
+              exitBearing = brg;
             }
             prevSegBrg = brg;
           }
-          var minRbSpan = Math.min(35, Math.max(15, stepDistNum * 0.4));
-          stepPassAlong.push(Math.min(totalDist, Math.max(startAlong + minRbSpan, lastCurveAlong + 15)));
+          var minRbSpan = Math.min(28, Math.max(18, stepDistNum * 0.35));
+          stepPassAlong.push(Math.min(totalDist, Math.max(startAlong + minRbSpan, inflectionAlong + 10)));
+          stepExitInfo.push({ inflectionAlong: inflectionAlong, exitBearing: exitBearing });
         }
       } else {
         stepPassAlong.push(Math.min(totalDist, startAlong + 8));
+        stepExitInfo.push(null);
       }
     }
 
@@ -405,7 +534,8 @@
       cumDist: cumDist,
       totalDist: totalDist,
       stepAlongDist: stepAlongDist,
-      stepPassAlong: stepPassAlong
+      stepPassAlong: stepPassAlong,
+      stepExitInfo: stepExitInfo
     };
   }
 
@@ -672,6 +802,22 @@
     return street ? "Continuez sur " + street : "Continuez tout droit";
   }
 
+  function resolveBannerStepAction(currentStep, upcomingStep, distAlongToStep, lastMainRoadName) {
+    var currentRoad = cleanStreetNameFr(currentStep && currentStep.name, lastMainRoadName);
+    var man = (upcomingStep && upcomingStep.maneuver) || {};
+    var uType = String(man.type || "").toLowerCase();
+    var uMod = String(man.modifier || "").toLowerCase();
+    var isStraightCont =
+      uType === "new name" ||
+      uType === "continue" ||
+      ((uType === "turn" || uType === "end of road") && (!uMod || uMod === "straight"));
+    // Tant que la voiture roule sur la voie courante (> 120 m avant un changement de nom), afficher le nom réel sous la voiture
+    if (isStraightCont && isFinite(Number(distAlongToStep)) && Number(distAlongToStep) > 120 && currentRoad) {
+      return "Continuez tout droit sur " + currentRoad;
+    }
+    return formatManeuverFr(upcomingStep, currentRoad || lastMainRoadName, distAlongToStep);
+  }
+
   function getManeuverIconSvg(type, modifier) {
     var t = String(type || "").toLowerCase();
     var mod = String(modifier || "").toLowerCase();
@@ -771,25 +917,46 @@
     var limit = Math.max(1, Math.min(10, Number(opts.limit || 6)));
     var lat = isFinite(Number(opts.lat)) ? Number(opts.lat) : DEFAULT_CENTER.lat;
     var lng = isFinite(Number(opts.lng)) ? Number(opts.lng) : DEFAULT_CENTER.lng;
+    var allowForeignOnly = queryMentionsForeignCountry(q);
+    var qNorm = stripAccentsLower(q);
 
+    var photonBbox = allowForeignOnly ? "" : "&bbox=" + GABON_BBOX.minLng + "," + GABON_BBOX.minLat + "," + GABON_BBOX.maxLng + "," + GABON_BBOX.maxLat;
     var photonUrl =
       PHOTON_API +
       "?q=" + encodeURIComponent(q) +
       "&lang=fr&limit=" + limit +
       "&lat=" + lat.toFixed(4) +
-      "&lon=" + lng.toFixed(4);
+      "&lon=" + lng.toFixed(4) +
+      photonBbox;
 
-    function tryNominatim() {
-      var viewbox = [
-        (lng - 1.5).toFixed(3),
-        (lat + 1.5).toFixed(3),
-        (lng + 1.5).toFixed(3),
-        (lat - 1.5).toFixed(3)
-      ].join(",");
+    function mergeWithLocal(remoteList) {
+      var list = Array.isArray(remoteList) ? remoteList.slice() : [];
+      if (allowForeignOnly) return list.slice(0, limit);
+      var localMatches = searchLocalLibrevillePlaces(q, limit);
+      var remoteHasPrefix = list.some(function (it) {
+        return stripAccentsLower(it.name || "").indexOf(qNorm) === 0;
+      });
+      if (list.length === 0) {
+        return localMatches.slice(0, limit);
+      }
+      if (!remoteHasPrefix && localMatches.length > 0) {
+        var seen = Object.create(null);
+        list.forEach(function (it) { seen[stripAccentsLower(it.name)] = true; });
+        var prepend = localMatches.filter(function (loc) { return !seen[stripAccentsLower(loc.name)]; });
+        return prepend.concat(list).slice(0, limit);
+      }
+      return list.slice(0, limit);
+    }
+
+    function tryNominatim(countryFilter) {
+      var viewbox = countryFilter
+        ? [GABON_BBOX.minLng, GABON_BBOX.maxLat, GABON_BBOX.maxLng, GABON_BBOX.minLat].join(",")
+        : [(lng - 1.5).toFixed(3), (lat + 1.5).toFixed(3), (lng + 1.5).toFixed(3), (lat - 1.5).toFixed(3)].join(",");
       var nomUrl =
         NOMINATIM_API +
         "?format=jsonv2&q=" + encodeURIComponent(q) +
         "&accept-language=fr&limit=" + limit +
+        (countryFilter ? "&countrycodes=ga&bounded=1" : "") +
         "&viewbox=" + encodeURIComponent(viewbox);
       return fetchFn(nomUrl, { headers: { Accept: "application/json" } })
         .then(function (resp) {
@@ -798,7 +965,26 @@
         })
         .then(function (arr) {
           if (!Array.isArray(arr)) return [];
-          return arr.map(normalizeNominatimItem).filter(Boolean).slice(0, limit);
+          var norm = arr.map(normalizeNominatimItem).filter(Boolean);
+          if (countryFilter) {
+            norm = norm.filter(isGabonResult);
+          }
+          return norm.slice(0, limit);
+        });
+    }
+
+    function fallbackNominatimOrLocal() {
+      if (allowForeignOnly) return tryNominatim(false);
+      return tryNominatim(true)
+        .then(function (gaList) {
+          var merged = mergeWithLocal(gaList);
+          if (merged.length > 0) return merged;
+          return tryNominatim(false);
+        })
+        .catch(function () {
+          var localOnly = searchLocalLibrevillePlaces(q, limit);
+          if (localOnly.length > 0) return localOnly;
+          return tryNominatim(false);
         });
     }
 
@@ -809,12 +995,16 @@
       })
       .then(function (data) {
         var features = data && Array.isArray(data.features) ? data.features : [];
-        var list = features.map(normalizePhotonFeature).filter(Boolean).slice(0, limit);
-        if (list.length > 0) return list;
-        return tryNominatim();
+        var list = features.map(normalizePhotonFeature).filter(Boolean);
+        if (!allowForeignOnly) {
+          list = list.filter(isGabonResult);
+        }
+        var merged = mergeWithLocal(list);
+        if (merged.length > 0) return merged;
+        return fallbackNominatimOrLocal();
       })
       .catch(function () {
-        return tryNominatim();
+        return fallbackNominatimOrLocal();
       });
   }
 
@@ -1653,6 +1843,9 @@
     var anonymousSpeedSentCount = 0;
     var reportSheetOpen = false;
     var bgTrafficInFlight = false;
+    var currentNeighborhood = "";
+    var locationPillText = "";
+    var currentRoadName = "";
 
     function showStatus(msg, isError) {
       if (!el.statusBanner) return;
@@ -1807,11 +2000,36 @@
       if (!el.altRouteBanner) return;
       if (!altRouteSuggestion) {
         el.altRouteBanner.classList.add("hidden");
+        if (el.locationPill && locationPillText && (navigationActive || simulationActive)) {
+          el.locationPill.classList.remove("hidden");
+        }
         return;
       }
       if (el.altRouteText) el.altRouteText.textContent = altRouteSuggestion.message;
       el.altRouteBanner.classList.toggle("has-nav-banner", navigationActive);
       el.altRouteBanner.classList.remove("hidden");
+      if (el.locationPill) el.locationPill.classList.add("hidden");
+    }
+
+    function updateLocationPill(lat, lng, roadName) {
+      var nearest = findNearestLibrevillePlace(lat, lng, null, 2500);
+      currentNeighborhood = nearest ? nearest.name : "";
+      var cleanRoad = cleanStreetNameFr(roadName || "", "");
+      currentRoadName = cleanRoad;
+      var parts = [];
+      if (currentNeighborhood) parts.push(currentNeighborhood);
+      if (cleanRoad && stripAccentsLower(cleanRoad) !== stripAccentsLower(currentNeighborhood)) {
+        parts.push(cleanRoad);
+      }
+      locationPillText = parts.join(" • ");
+      if (!el.locationPill) return;
+      var hideForAlt = Boolean(altRouteSuggestion && el.altRouteBanner && !el.altRouteBanner.classList.contains("hidden"));
+      if ((!navigationActive && !simulationActive) || !locationPillText || hideForAlt) {
+        el.locationPill.classList.add("hidden");
+        return;
+      }
+      el.locationPill.textContent = locationPillText;
+      el.locationPill.classList.remove("hidden");
     }
 
     function evaluateAndShowAltBanner() {
@@ -2522,7 +2740,7 @@
         if (!map.getSource(SRC_LIBREVILLE_PLACES)) {
           map.addSource(SRC_LIBREVILLE_PLACES, {
             type: "geojson",
-            data: librevillePlacesCache || emptyFeatureCollection()
+            data: librevillePlacesCache || DEFAULT_LIBREVILLE_PLACES
           });
         }
         if (!map.getLayer(LAYER_LIBREVILLE_PLACES)) {
@@ -2536,7 +2754,7 @@
               layout: {
                 "text-field": ["get", "name"],
                 "text-font": ["Noto Sans Regular"],
-                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11, 15, 13, 17, 13.5],
+                "text-size": ["interpolate", ["linear"], ["zoom"], 12, 11.5, 14.5, 13, 16.5, 14],
                 "text-transform": "uppercase",
                 "text-letter-spacing": 0.05,
                 "text-padding": 2,
@@ -2548,11 +2766,11 @@
                 "text-optional": false
               },
               paint: {
-                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#CBD5E1", "#E2E8F0"],
-                "text-opacity": 0.92,
+                "text-color": ["case", ["==", ["get", "kind"], "landmark"], "#E2E8F0", "#F1F5F9"],
+                "text-opacity": 0.94,
                 "text-halo-color": "#0B0F17",
-                "text-halo-width": 2.0,
-                "text-halo-blur": 0.5
+                "text-halo-width": 2.2,
+                "text-halo-blur": 0.4
               }
             });
           } catch (_e) {}
@@ -3525,7 +3743,15 @@
         var passAlong = (activeRouteGeom.stepPassAlong && isFinite(activeRouteGeom.stepPassAlong[nextIdx]))
           ? activeRouteGeom.stepPassAlong[nextIdx]
           : (stepAlong + 8);
-        if (progressAlongDist >= passAlong) {
+        var exitInfo = activeRouteGeom.stepExitInfo && activeRouteGeom.stepExitInfo[nextIdx];
+        var fastRbExit = false;
+        if ((nextType === "roundabout" || nextType === "rotary") && exitInfo && isFinite(exitInfo.inflectionAlong)) {
+          var brgDiff = Math.abs(computeRelativeCarAngle(proj.segBearing, exitInfo.exitBearing));
+          if (progressAlongDist >= exitInfo.inflectionAlong + 10 && brgDiff <= 15) {
+            fastRbExit = true;
+          }
+        }
+        if (progressAlongDist >= passAlong || fastRbExit) {
           currentStepIndex = nextIdx;
           minStepDistSeen = Infinity;
           consecutiveStepGrow = 0;
@@ -3534,7 +3760,10 @@
           break;
         }
       }
-      lastMainRoadName = cleanStreetNameFr(steps[currentStepIndex] && steps[currentStepIndex].name, lastMainRoadName) || lastMainRoadName;
+      var curStepObj = steps[currentStepIndex];
+      var freshStepRoad = cleanStreetNameFr(curStepObj && curStepObj.name, "");
+      if (freshStepRoad) lastMainRoadName = freshStepRoad;
+      updateLocationPill(currentPos.lat, currentPos.lng, freshStepRoad || lastMainRoadName);
 
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
       var upcoming = steps[upcomingIdx];
@@ -3609,7 +3838,7 @@
       } else {
         syncTurnMarker(upcoming, displayStepDist);
       }
-      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName, displayStepDist);
+      var conciseAction = resolveBannerStepAction(curStepObj, upcoming, displayStepDist, lastMainRoadName);
       var spokenInstruction = buildStepInstructionFr(upcoming, displayStepDist);
       var bannerStepObj = (isUpcomingArrive && displayStepDist > 15)
         ? { maneuver: { type: "turn", modifier: "straight" } }
@@ -3727,13 +3956,16 @@
         : (activeRouteGeom && isFinite(activeRouteGeom.stepAlongDist[introIdx])
           ? Math.max(0, activeRouteGeom.stepAlongDist[introIdx] - progressAlongDist)
           : (stepsList[currentStepIndex] ? Number(stepsList[currentStepIndex].distance || 0) : remTotalInit));
-      var introAction = firstStep ? formatManeuverFr(firstStep, "", firstDist) : "Guidage démarré";
+      var introAction = firstStep ? resolveBannerStepAction(stepsList[currentStepIndex], firstStep, firstDist, lastMainRoadName) : "Guidage démarré";
       var introSpoken = firstStep ? buildStepInstructionFr(firstStep, firstDist || 0) : "Guidage démarré";
       var introBannerStep = (isFirstArrive && firstDist !== null && firstDist > 15)
         ? { maneuver: { type: "turn", modifier: "straight" } }
         : firstStep;
       syncTurnMarker(firstStep, firstDist || 0);
       updateNavBanner(introAction, firstDist, introBannerStep);
+      if (currentPos) {
+        updateLocationPill(currentPos.lat, currentPos.lng, (stepsList[currentStepIndex] && stepsList[currentStepIndex].name) || lastMainRoadName);
+      }
       updateSpeedBadge(currentPos ? currentPos.speed : 0);
       speakFr("Guidage démarré. " + introSpoken);
       updateRoutePanel();
@@ -3885,6 +4117,8 @@
       stopLiveTrafficTimers();
       hideVotePrompt();
       setReportSheetOpen(false);
+      locationPillText = "";
+      if (el.locationPill) el.locationPill.classList.add("hidden");
       if (synth) {
         try { synth.cancel(); } catch (_e) {}
       }
@@ -4166,6 +4400,16 @@
           else startSimulation();
         });
       }
+      if (el.btnOpenGmaps) {
+        el.btnOpenGmaps.addEventListener("click", function () {
+          if (!destination || !isFinite(Number(destination.lat)) || !isFinite(Number(destination.lng))) return;
+          var url = "https://www.google.com/maps/dir/?api=1&destination=" +
+            encodeURIComponent(destination.lat + "," + destination.lng) + "&travelmode=driving";
+          if (typeof root.open === "function") {
+            root.open(url, "_blank", "noopener");
+          }
+        });
+      }
     }
 
     function onTabActivated() {
@@ -4271,6 +4515,9 @@
           altRouteSuggestion: altRouteSuggestion ? Object.assign({}, altRouteSuggestion) : null,
           votePromptReportId: votePromptReport ? votePromptReport.id : null,
           anonymousSpeedSentCount: anonymousSpeedSentCount,
+          currentNeighborhood: currentNeighborhood,
+          locationPillText: locationPillText,
+          currentRoadName: currentRoadName,
           routeCount: routes.length,
           hasActiveRoute: Boolean(routes[activeRouteIndex] && routes[activeRouteIndex].coords.length >= 2),
           progressAlongDist: progressAlongDist,
@@ -4324,6 +4571,9 @@
     formatDurationFr: formatDurationFr,
     formatEtaClock: formatEtaClock,
     cleanStreetNameFr: cleanStreetNameFr,
+    resolveBannerStepAction: resolveBannerStepAction,
+    findNearestLibrevillePlace: findNearestLibrevillePlace,
+    isGabonResult: isGabonResult,
     getManeuverIconSvg: getManeuverIconSvg,
     formatManeuverFr: formatManeuverFr,
     buildStepInstructionFr: buildStepInstructionFr,

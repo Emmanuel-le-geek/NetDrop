@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.9.6</span>
+        <span class="brand-version-badge" id="lbl-version">v2.9.7</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -288,6 +288,8 @@
             </div>
           </div>
 
+          <div id="map-location-pill" class="map-location-pill hidden"></div>
+
           <div id="map-alt-route-banner" class="map-alt-route-banner hidden" role="status">
             <div id="map-alt-route-text" class="map-alt-route-text">Fort trafic devant • Route bis -3 min</div>
             <div class="map-alt-route-actions">
@@ -362,6 +364,10 @@
             <div class="map-route-head">
               <div class="map-route-head-row">
                 <div class="map-route-dest" id="map-route-dest">Destination</div>
+                <button id="btn-map-gmaps" class="map-gmaps-btn" type="button" title="Ouvrir dans Google Maps" aria-label="Ouvrir dans Google Maps">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  <span>Google Maps</span>
+                </button>
                 <span id="map-traffic-badge" class="map-traffic-badge hidden"></span>
                 <span id="map-sim-badge" class="map-sim-badge hidden">Simulation</span>
               </div>
@@ -489,7 +495,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.6</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.7</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 
