@@ -614,7 +614,7 @@
     return chosen;
   }
 
-  function formatManeuverFr(step, currentRoadContext) {
+  function formatManeuverFr(step, currentRoadContext, distMeters) {
     if (!step || typeof step !== "object") return "Continuez sur l'itinéraire";
     var man = step.maneuver || {};
     var type = String(man.type || "").toLowerCase();
@@ -622,7 +622,12 @@
     var street = cleanStreetNameFr(step.name, currentRoadContext);
     var onStreet = street ? " sur " + street : "";
 
-    if (type === "arrive") return "Vous êtes arrivé à destination";
+    if (type === "arrive") {
+      if (distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 15) {
+        return "Destination droit devant";
+      }
+      return "Vous êtes arrivé à destination";
+    }
     if (type === "depart") {
       return street ? "Démarrez sur " + street : "Démarrez sur l'itinéraire";
     }
@@ -689,13 +694,14 @@
   }
 
   function buildStepInstructionFr(step, distMeters) {
-    var action = formatManeuverFr(step);
+    var action = formatManeuverFr(step, "", distMeters);
     var d = Number(distMeters);
-    if (!isFinite(d) || d <= 20) return action;
     var man = (step && step.maneuver) || {};
-    if (String(man.type || "").toLowerCase() === "arrive" && d <= 40) {
-      return "Vous êtes arrivé à destination";
+    if (String(man.type || "").toLowerCase() === "arrive") {
+      if (!isFinite(d) || d <= 15) return "Vous êtes arrivé !";
+      return "Dans " + formatDistanceFr(d) + ", vous atteindrez votre destination";
     }
+    if (!isFinite(d) || d <= 20) return action;
     var lowered = action.charAt(0).toLowerCase() + action.slice(1);
     return "Dans " + formatDistanceFr(d) + ", " + lowered;
   }
@@ -1660,22 +1666,51 @@
       if (el.speedBadge) el.speedBadge.classList.toggle("hidden", !navigationActive);
     }
 
+    function syncFullscreenNavUi() {
+      var isFs = Boolean(navigationActive || simulationActive);
+      var doc = root && root.document;
+      if (doc && doc.body && doc.body.classList) {
+        doc.body.classList.toggle("map-nav-fullscreen", isFs);
+      }
+      if (el.activeView && el.activeView.classList) {
+        el.activeView.classList.toggle("is-nav-fullscreen", isFs);
+      }
+      if (el.routePanel && el.routePanel.classList) {
+        el.routePanel.classList.toggle("is-nav-compact", isFs);
+      }
+      if (map) {
+        setTimeout(resizeMap, 60);
+      }
+    }
+
     function syncFloatingOffsets(routeVisible) {
       var hasPanel = Boolean(routeVisible);
+      var isCompact = Boolean(hasPanel && (navigationActive || simulationActive));
       var parent = el.canvas && el.canvas.parentNode;
       if (parent && typeof parent.querySelector === "function") {
         var attrib = parent.querySelector(".map-attribution");
-        if (attrib && attrib.classList) attrib.classList.toggle("has-route-panel", hasPanel);
+        if (attrib && attrib.classList) {
+          attrib.classList.toggle("has-route-panel", hasPanel);
+          attrib.classList.toggle("is-nav-compact", isCompact);
+        }
         var fab = parent.querySelector(".map-fab-stack");
-        if (fab && fab.classList) fab.classList.toggle("has-route-panel", hasPanel);
+        if (fab && fab.classList) {
+          fab.classList.toggle("has-route-panel", hasPanel);
+          fab.classList.toggle("is-nav-compact", isCompact);
+        }
+      }
+      if (el.speedBadge && el.speedBadge.classList) {
+        el.speedBadge.classList.toggle("is-nav-compact", isCompact);
       }
       if (el.btnReport && el.btnReport.classList) {
         el.btnReport.classList.toggle("has-route-panel", hasPanel);
-        el.btnReport.classList.toggle("has-speed-badge", hasPanel && navigationActive);
+        el.btnReport.classList.toggle("has-speed-badge", isCompact);
+        el.btnReport.classList.toggle("is-nav-compact", isCompact);
         el.btnReport.classList.toggle("is-disabled-sim", simulationActive);
       }
       if (el.voteCard && el.voteCard.classList) {
         el.voteCard.classList.toggle("has-route-panel", hasPanel);
+        el.voteCard.classList.toggle("is-nav-compact", isCompact);
       }
       if (el.altRouteBanner && el.altRouteBanner.classList) {
         el.altRouteBanner.classList.toggle("has-nav-banner", navigationActive);
@@ -2099,6 +2134,7 @@
     function syncSimButton() {
       if (el.simBadge) {
         el.simBadge.classList.toggle("hidden", !simulationActive);
+        el.simBadge.textContent = (navigationActive || simulationActive) ? "SIM" : "Simulation";
       }
       if (el.btnSimulate) {
         el.btnSimulate.classList.toggle("hidden", navigationActive);
@@ -3290,22 +3326,26 @@
     }
 
     function updateNavBanner(actionText, distMeters, stepObj) {
+      var safeText = String(actionText || "");
+      if (arrived && !safeText) safeText = "Vous êtes arrivé !";
       lastStepDist = distMeters != null ? Number(distMeters) : null;
-      lastBannerAction = String(actionText || "");
+      lastBannerAction = safeText;
       var man = (stepObj && stepObj.maneuver) || {};
       var iconSvg = getManeuverIconSvg(man.type, man.modifier);
       lastBannerIconSvg = iconSvg;
       if (!el.navBanner) return;
       if (!navigationActive) {
+        el.navBanner.classList.remove("is-arrived");
         el.navBanner.classList.add("hidden");
         return;
       }
+      el.navBanner.classList.toggle("is-arrived", Boolean(arrived));
       if (el.navStepDist) {
-        var showDist = distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 0;
+        var showDist = !arrived && distMeters != null && isFinite(Number(distMeters)) && Number(distMeters) > 0;
         el.navStepDist.textContent = showDist ? formatDistanceFr(distMeters) : "";
         el.navStepDist.classList.toggle("hidden", !showDist);
       }
-      if (el.navInstruction) el.navInstruction.textContent = actionText;
+      if (el.navInstruction) el.navInstruction.textContent = safeText;
       if (el.navBannerIcon) el.navBannerIcon.innerHTML = iconSvg;
       el.navBanner.classList.remove("hidden");
     }
@@ -3384,10 +3424,31 @@
         else consecutiveOffRoute = 0;
       }
 
+      var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
+      if (arrived || remTotalDist <= 15) {
+        arrived = true;
+        progressAlongDist = activeRouteGeom.totalDist;
+        lastRemDist = 0;
+        lastRemDur = 0;
+        if (simTimer) {
+          clearInterval(simTimer);
+          simTimer = null;
+        }
+        hideTurnMarker();
+        updateSpeedBadge(0);
+        updateNavBanner("Vous êtes arrivé !", 0, { maneuver: { type: "arrive" } });
+        if (lastSpokenKey !== "arrived") {
+          lastSpokenKey = "arrived";
+          speakFr("Vous êtes arrivé à destination");
+        }
+        updateRoutePanel();
+        return;
+      }
+
       var steps = Array.isArray(active.steps) ? active.steps : [];
       if (steps.length === 0) {
         hideTurnMarker();
-        updateNavBanner("Suivez l'itinéraire tracé sur la carte", null, null);
+        updateNavBanner(remTotalDist <= 15 ? "Vous êtes arrivé !" : "Suivez l'itinéraire tracé sur la carte", remTotalDist, { maneuver: { type: "turn", modifier: "straight" } });
         updateRoutePanel();
         if (isReliableFix && !simulationActive && consecutiveOffRoute >= 2) triggerReroute();
         return;
@@ -3413,7 +3474,6 @@
       }
       lastMainRoadName = cleanStreetNameFr(steps[currentStepIndex] && steps[currentStepIndex].name, lastMainRoadName) || lastMainRoadName;
 
-      var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
       var upcomingIdx = Math.min(currentStepIndex + 1, steps.length - 1);
       var upcoming = steps[upcomingIdx];
       var uAlong = activeRouteGeom.stepAlongDist[upcomingIdx];
@@ -3423,7 +3483,8 @@
         : (uLoc ? haversineMeters(currentPos.lat, currentPos.lng, uLoc[1], uLoc[0]) : 0);
 
       // Unifier exactement la distance bandeau/panneau sur le dernier segment jusqu'à l'épingle
-      if (upcoming.maneuver && upcoming.maneuver.type === "arrive") {
+      var isUpcomingArrive = Boolean(upcoming.maneuver && upcoming.maneuver.type === "arrive");
+      if (isUpcomingArrive) {
         distAlongToStep = remTotalDist;
       }
 
@@ -3442,7 +3503,7 @@
         }
       }
 
-      if (remTotalDist <= 15 || (upcoming.maneuver && upcoming.maneuver.type === "arrive" && distAlongToStep <= 15)) {
+      if (isUpcomingArrive && distAlongToStep <= 15) {
         arrived = true;
         progressAlongDist = activeRouteGeom.totalDist;
         lastRemDist = 0;
@@ -3453,7 +3514,7 @@
         }
         hideTurnMarker();
         updateSpeedBadge(0);
-        updateNavBanner("Vous êtes arrivé à destination", 0, { maneuver: { type: "arrive" } });
+        updateNavBanner("Vous êtes arrivé !", 0, { maneuver: { type: "arrive" } });
         if (lastSpokenKey !== "arrived") {
           lastSpokenKey = "arrived";
           speakFr("Vous êtes arrivé à destination");
@@ -3463,9 +3524,12 @@
       }
 
       syncTurnMarker(upcoming, distAlongToStep);
-      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName);
+      var conciseAction = formatManeuverFr(upcoming, lastMainRoadName, distAlongToStep);
       var spokenInstruction = buildStepInstructionFr(upcoming, distAlongToStep);
-      updateNavBanner(conciseAction, distAlongToStep, upcoming);
+      var bannerStepObj = (isUpcomingArrive && distAlongToStep > 15)
+        ? { maneuver: { type: "turn", modifier: "straight" } }
+        : upcoming;
+      updateNavBanner(conciseAction, distAlongToStep, bannerStepObj);
 
       if (distAlongToStep <= 55 && lastSpokenKey !== upcomingIdx + "_50") {
         lastSpokenKey = upcomingIdx + "_50";
@@ -3553,6 +3617,7 @@
       driveMode = true;
       updateDriveButton();
       sync3dUi(is3DMode);
+      syncFullscreenNavUi();
       setKeepScreenAwake(true, wakeLockRef);
       if (!simulationActive) startWatch();
       if (currentPos && map) {
@@ -3567,10 +3632,15 @@
       }
       syncRouteSources();
       var firstStep = active.steps && active.steps[1] ? active.steps[1] : (active.steps && active.steps[0]);
-      var introAction = firstStep ? formatManeuverFr(firstStep) : "Guidage démarré";
-      var introSpoken = firstStep ? buildStepInstructionFr(firstStep, firstStep.distance || 0) : "Guidage démarré";
-      syncTurnMarker(firstStep, firstStep ? firstStep.distance : 0);
-      updateNavBanner(introAction, firstStep ? firstStep.distance : null, firstStep);
+      var firstDist = firstStep ? Number(firstStep.distance || 0) : null;
+      var isFirstArrive = Boolean(firstStep && firstStep.maneuver && firstStep.maneuver.type === "arrive");
+      var introAction = firstStep ? formatManeuverFr(firstStep, "", firstDist) : "Guidage démarré";
+      var introSpoken = firstStep ? buildStepInstructionFr(firstStep, firstDist || 0) : "Guidage démarré";
+      var introBannerStep = (isFirstArrive && firstDist !== null && firstDist > 15)
+        ? { maneuver: { type: "turn", modifier: "straight" } }
+        : firstStep;
+      syncTurnMarker(firstStep, firstDist || 0);
+      updateNavBanner(introAction, firstDist, introBannerStep);
       updateSpeedBadge(currentPos ? currentPos.speed : 0);
       speakFr("Guidage démarré. " + introSpoken);
       updateRoutePanel();
@@ -3679,7 +3749,7 @@
           }
           hideTurnMarker();
           updateSpeedBadge(0);
-          updateNavBanner("Vous êtes arrivé à destination", 0, { maneuver: { type: "arrive" } });
+          updateNavBanner("Vous êtes arrivé !", 0, { maneuver: { type: "arrive" } });
           updateRoutePanel();
           return;
         }
@@ -3728,6 +3798,7 @@
       traversedCoords = [];
       remainingCoords = routes[activeRouteIndex] ? routes[activeRouteIndex].coords.slice() : [];
       syncRouteSources();
+      syncFullscreenNavUi();
       updateNavBanner("", null, null);
       updateRoutePanel();
       if (wasSim) startWatch();
@@ -4006,6 +4077,7 @@
 
     function onTabActivated() {
       applyLicenseState();
+      syncFullscreenNavUi();
       var st = getLicenseStatus();
       if (!st || !st.is_pro) {
         if (!navigationActive) return;
@@ -4027,6 +4099,7 @@
       hideVotePrompt();
       clearIncidentMarkers();
       hideTurnMarker();
+      syncFullscreenNavUi();
       if (userMarker) {
         try { userMarker.remove(); } catch (_e) {}
         userMarker = null;

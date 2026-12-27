@@ -541,24 +541,24 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     assert not emoji_re.search(html), "Emoji détecté dans web-mobile/index.html"
 
-    # Version 2.9.3 partout + versionCode 20903 + plugin GPS natif 1 Hz
+    # Version 2.9.5 partout + versionCode 20905 + plugin GPS natif 1 Hz
     gps_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
     assert "LocationManager.GPS_PROVIDER" in gps_java and "gpsPosition" in gps_java
     main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.4"
-    assert '#define AppVersion "2.9.4"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.5"
+    assert '#define AppVersion "2.9.5"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.4"' in gradle
+    assert '?: "2.9.5"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.4"
+    assert pkg["version"] == "2.9.5"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.4"
-    assert "v2.9.4" in html
-    assert 'APP_VERSION = "2.9.4"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 4 == 20904
+    assert ext_manifest["version"] == "2.9.5"
+    assert "v2.9.5" in html
+    assert 'APP_VERSION = "2.9.5"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 5 == 20905
     print("  OK")
 
 
@@ -637,55 +637,72 @@ f.addEventListener('load', () => {{
       const cw = d.documentElement.clientWidth;
       if (sw > cw + 1) res.issues.push('overflow:' + s.id + (s.mode || '') + ':' + sw + '>' + cw);
     }}
-    // Check active simulation layout on #tab-map (banner, speed badge, attribution, 3 FABs, single Arrêter + Simulation badge, toast)
-    d.body.classList.add('map-tab-active');
+    // (b) Check fullscreen minimalist navigation / simulation layout on #tab-map
+    d.body.classList.add('map-tab-active', 'map-nav-fullscreen');
+    d.getElementById('map-active-view').classList.add('is-nav-fullscreen');
+    const hdrRectFs = d.querySelector('.app-header').getBoundingClientRect();
+    const tabRectFs = d.querySelector('.tab-bar').getBoundingClientRect();
+    const searchRectFs = d.querySelector('.map-search-wrap').getBoundingClientRect();
+    if (hdrRectFs.height > 1) res.issues.push('fs-header-visible:' + hdrRectFs.height);
+    if (tabRectFs.height > 1) res.issues.push('fs-tabbar-visible:' + tabRectFs.height);
+    if (searchRectFs.height > 1) res.issues.push('fs-search-visible:' + searchRectFs.height);
+
     const navBanner = d.getElementById('map-nav-banner');
     navBanner.classList.remove('hidden');
-    d.getElementById('map-nav-step-dist').textContent = '2,4 km';
-    d.getElementById('map-nav-instruction').textContent = 'Continuez sur Boulevard Hassan II';
+    d.getElementById('map-nav-step-dist').textContent = '190 m';
+    d.getElementById('map-nav-instruction').textContent = 'Destination droit devant';
     const simBadge = d.getElementById('map-sim-badge');
+    simBadge.textContent = 'SIM';
     simBadge.classList.remove('hidden');
     const speedBadge = d.getElementById('map-speed-badge');
     speedBadge.classList.remove('hidden');
+    speedBadge.classList.add('is-nav-compact');
     d.getElementById('map-speed-val').textContent = '54';
     const rp = d.getElementById('map-route-panel');
     rp.classList.remove('hidden');
+    rp.classList.add('is-nav-compact');
     d.getElementById('map-route-dest').textContent = 'Awendjé';
-    d.getElementById('map-route-duration').textContent = '14 min';
-    d.getElementById('map-route-eta').textContent = '22:45';
-    d.getElementById('map-route-distance').textContent = '6,4 km';
-    d.getElementById('btn-map-simulate').classList.add('hidden');
-    d.getElementById('map-route-actions').classList.add('is-single-action');
-    d.getElementById('btn-map-start-nav').textContent = 'Arrêter';
+    d.getElementById('map-route-duration').textContent = '1 min';
+    d.getElementById('map-route-eta').textContent = '13:23';
+    d.getElementById('map-route-distance').textContent = '80 m';
+    const btnStop = d.getElementById('btn-map-start-nav');
+    btnStop.textContent = 'Arrêter';
+    btnStop.classList.add('is-stop');
     const fab = d.querySelector('.map-fab-stack');
     fab.style.transition = 'none';
-    fab.classList.add('has-route-panel');
+    fab.classList.add('has-route-panel', 'is-nav-compact');
     const fabBtns = fab.querySelectorAll('.map-fab');
     res.fabCount = fabBtns.length;
     if (fabBtns.length !== 4) res.issues.push('fab-count:' + fabBtns.length);
+    for (const fb of fabBtns) {{
+      const br = parseFloat(w.getComputedStyle(fb).borderTopLeftRadius || '0');
+      if (br < 18) res.issues.push('fab-not-round:' + fb.id + ':' + br);
+    }}
     const trafficBadge = d.getElementById('map-traffic-badge');
-    trafficBadge.textContent = '+12 min trafic';
-    trafficBadge.className = 'map-traffic-badge is-heavy';
+    trafficBadge.textContent = 'Fluide';
+    trafficBadge.className = 'map-traffic-badge is-free';
     const altBanner = d.getElementById('map-alt-route-banner');
     altBanner.classList.add('has-nav-banner');
     altBanner.classList.remove('hidden');
     d.getElementById('map-alt-route-text').textContent = 'Accident devant • Route bis -5 min';
     const reportBtn = d.getElementById('btn-map-report');
     reportBtn.style.transition = 'none';
-    reportBtn.classList.add('has-route-panel', 'has-speed-badge');
+    reportBtn.classList.add('has-route-panel', 'has-speed-badge', 'is-nav-compact');
+    const repBr = parseFloat(w.getComputedStyle(reportBtn).borderTopLeftRadius || '0');
+    if (repBr < 18) res.issues.push('reportBtn-not-round:' + repBr);
     const voteCard = d.getElementById('map-vote-card');
-    voteCard.classList.add('has-route-panel');
+    voteCard.classList.add('has-route-panel', 'is-nav-compact');
     voteCard.classList.remove('hidden');
     d.getElementById('map-vote-text').textContent = 'Accident à proximité • Toujours là ?';
     let attrib = d.querySelector('.map-attribution');
     if (!attrib) {{
       attrib = d.createElement('div');
-      attrib.className = 'map-attribution has-route-panel';
+      attrib.className = 'map-attribution has-route-panel is-nav-compact';
       attrib.textContent = 'OpenFreeMap © OpenMapTiles • Données © OpenStreetMap';
       d.getElementById('map-active-view').appendChild(attrib);
     }} else {{
       attrib.style.transition = 'none';
-      attrib.classList.add('has-route-panel');
+      attrib.classList.add('has-route-panel', 'is-nav-compact');
     }}
     void fab.offsetHeight;
     void attrib.offsetHeight;
@@ -693,20 +710,24 @@ f.addEventListener('load', () => {{
     void reportBtn.offsetHeight;
     void voteCard.offsetHeight;
     void altBanner.offsetHeight;
-    const toast = d.getElementById('toast');
-    toast.classList.remove('hidden');
-    toast.textContent = 'Guidage vocal coupé';
+    void rp.offsetHeight;
     const rBanner = navBanner.getBoundingClientRect();
     const rAlt = altBanner.getBoundingClientRect();
     const rSpeed = speedBadge.getBoundingClientRect();
     const rReport = reportBtn.getBoundingClientRect();
     const rVote = voteCard.getBoundingClientRect();
     const rPanel = rp.getBoundingClientRect();
+    const rStop = btnStop.getBoundingClientRect();
+    const rEta = d.getElementById('map-route-eta').getBoundingClientRect();
     const rAttrib = attrib.getBoundingClientRect();
     const rFab = fab.getBoundingClientRect();
-    const rToast = toast.getBoundingClientRect();
     const rSim = simBadge.getBoundingClientRect();
     const rTBadge = trafficBadge.getBoundingClientRect();
+    res.compactPanelHeight = Math.round(rPanel.height);
+    res.clearMapRatio = Number(((rPanel.top - rBanner.bottom) / 800).toFixed(3));
+    if (rPanel.height > 82) res.issues.push('panel-too-tall:' + Math.round(rPanel.height));
+    if (rStop.width >= w.innerWidth * 0.45) res.issues.push('stop-btn-too-wide:' + Math.round(rStop.width));
+    if (res.clearMapRatio < 0.68) res.issues.push('clear-map-too-small:' + res.clearMapRatio);
     const overlaps = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
     if (overlaps(rAttrib, rPanel)) res.issues.push('overlap:attrib-routePanel');
     if (overlaps(rAttrib, rFab)) res.issues.push('overlap:attrib-fab');
@@ -721,13 +742,20 @@ f.addEventListener('load', () => {{
     if (overlaps(rVote, rPanel)) res.issues.push('overlap:voteCard-routePanel');
     if (overlaps(rAlt, rBanner)) res.issues.push('overlap:altBanner-navBanner');
     if (overlaps(rTBadge, rSim)) res.issues.push('overlap:trafficBadge-simBadge');
+    if (overlaps(rTBadge, rStop)) res.issues.push('overlap:trafficBadge-stopBtn');
+    if (overlaps(rTBadge, rEta)) res.issues.push('overlap:trafficBadge-eta');
+    if (overlaps(rSim, rStop)) res.issues.push('overlap:simBadge-stopBtn');
+    if (overlaps(rEta, rStop)) res.issues.push('overlap:eta-stopBtn');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
-    if (overlaps(rToast, rPanel)) res.issues.push('overlap:toast-routePanel');
-    if (overlaps(rToast, rBanner)) res.issues.push('overlap:toast-navBanner');
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
-    if (rSim.right > rPanel.right + 1) res.issues.push('simBadge-clip');
     if (rBanner.right > w.innerWidth + 1 || rBanner.left < -1) res.issues.push('banner-clip');
     if (rAlt.right > w.innerWidth + 1 || rAlt.left < -1) res.issues.push('altBanner-clip');
+    // (c) Check arrival banner visible & non-empty
+    navBanner.classList.add('is-arrived');
+    d.getElementById('map-nav-step-dist').classList.add('hidden');
+    d.getElementById('map-nav-instruction').textContent = 'Vous êtes arrivé !';
+    const rArrTxt = d.getElementById('map-nav-instruction').getBoundingClientRect();
+    if (rArrTxt.height < 12) res.issues.push('arrival-text-empty');
     // Check 4-button report sheet fits without overflow
     const reportSheet = d.getElementById('map-report-sheet');
     reportSheet.classList.remove('hidden');
@@ -767,7 +795,7 @@ f.addEventListener('load', () => {{
                 assert data["viewport"] == width, f"Viewport inattendu: {data}"
                 assert data["tabCount"] == 4, data
                 assert not data["issues"], f"Problèmes UI à {width}px : {data['issues']}"
-                print(f"  {width}px -> OK (4 onglets, 0 chevauchement, 0 overflow)")
+                print(f"  {width}px -> OK (4 onglets, plein écran {data.get('clearMapRatio')}, panneau {data.get('compactPanelHeight')}px, 0 chevauchement)")
 
 
 def test_7_gps_road_simulation_bantu_to_avorbam() -> None:
@@ -1115,12 +1143,21 @@ setTimeout(() => {
     // Vérifier que le véhicule a pivoté avec le ruban cyan vers l'Est (~90°)
     assert.ok(ctrl.getStateSnapshot().smoothedBearing > 45, "La voiture doit pivoter dans le virage à 90°");
 
-    // Tester l'état d'arrivée : DISTANCE == 0 m, DURÉE == 0 min, bouton == "Terminer", zéro écart bandeau/panneau
+    // À ~190 m avant l'arrivée sur la dernière étape 'arrive', ne JAMAIS afficher "Vous êtes arrivé"
+    ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4628, accuracy: 5, speed: 9, heading: 90 });
+    const s190 = ctrl.getStateSnapshot();
+    assert.strictEqual(s190.arrived, false, "Ne doit pas être arrivé à ~190 m");
+    assert.ok(!el.navInstruction.textContent.includes("Vous êtes arrivé"), "Message d'arrivée prématuré à ~190 m : " + el.navInstruction.textContent);
+    assert.strictEqual(el.navInstruction.textContent, "Destination droit devant");
+
+    // Tester l'état d'arrivée : DISTANCE == 0 m, DURÉE == 0 min, bouton == "Terminer", bandeau "Vous êtes arrivé !" + drapeau
     ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.46442, accuracy: 5, speed: 1, heading: 90 });
     const sArr = ctrl.getStateSnapshot();
     assert.strictEqual(sArr.arrived, true, "État arrived attendu à <= 15 m");
     assert.strictEqual(el.routeDistance.textContent, "0 m");
     assert.strictEqual(el.routeDuration.textContent, "0 min");
+    assert.strictEqual(el.navInstruction.textContent, "Vous êtes arrivé !");
+    assert.ok(el.navBannerIcon.innerHTML.includes('M5 21V4'), "Icône drapeau attendue à l'arrivée !");
     assert.strictEqual(el.btnStartNav.textContent, "Terminer");
 
     // Arrêt propre via stopNavigation (bouton Terminer) -> retour voiture au point de départ (pas l'épingle rouge)
@@ -1404,7 +1441,7 @@ def main() -> None:
     test_7_gps_road_simulation_bantu_to_avorbam()
     test_8_indoor_demo_simulation()
     test_9_realtime_traffic_and_community()
-    print("\nALL V2.9.4 3D MAP + REALTIME TRAFFIC TESTS PASSED!")
+    print("\nALL V2.9.5 3D MAP + MINIMALIST FULLSCREEN TESTS PASSED!")
 
 
 if __name__ == "__main__":
