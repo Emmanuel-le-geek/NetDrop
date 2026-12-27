@@ -6,6 +6,14 @@ autres PC à travers Internet sans aucun stockage serveur.
 
 from __future__ import annotations
 
+import multiprocessing
+import sys
+
+if __name__ == "__main__" and "--browser-worker" in sys.argv:
+    multiprocessing.freeze_support()
+    from browser_view import run_browser_worker
+    sys.exit(run_browser_worker([a for a in sys.argv[1:] if a != "--browser-worker"]))
+
 import argparse
 import ctypes
 import json
@@ -18,7 +26,6 @@ import random
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -127,7 +134,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.9.2"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -7272,4 +7279,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

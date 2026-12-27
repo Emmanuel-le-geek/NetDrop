@@ -27,9 +27,17 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-import customtkinter as ctk
-import tkinter as tk
-from tkinter import Menu
+_IS_BROWSER_WORKER = "--browser-worker" in sys.argv
+if not _IS_BROWSER_WORKER:
+    import customtkinter as ctk
+    import tkinter as tk
+    from tkinter import Menu
+    _BROWSER_BASE_FRAME: Any = ctk.CTkFrame
+else:
+    ctk = None  # type: ignore[assignment]
+    tk = None  # type: ignore[assignment]
+    Menu = None  # type: ignore[assignment]
+    _BROWSER_BASE_FRAME = object
 
 from browser_adblock import (
     ADBLOCK_DOMAINS,
@@ -102,42 +110,45 @@ def _format_hresult(exc: Any) -> str:
         return f"HRESULT={hr_val} | {msg}"
     return msg
 
-from ui_icons import (
-    ACCENT,
-    ACCENT_HOVER,
-    ACCENT_LIGHT,
-    ACCENT_SUBTLE,
-    BG_DARK,
-    BORDER,
-    BORDER_HOVER,
-    BORDER_LIGHT_TOP,
-    CARD_ALT,
-    CARD_BG,
-    CARD_TOP,
-    CYAN,
-    FONT_FAMILY,
-    GREEN,
-    GREEN_HOVER,
-    GREEN_LIGHT,
-    GREEN_SUBTLE,
-    HOVER_BG,
-    INPUT_BG,
-    ORANGE,
-    ORANGE_SUBTLE,
-    PURPLE,
-    PURPLE_LIGHT,
-    PURPLE_SUBTLE,
-    RED,
-    RED_HOVER,
-    SURFACE,
-    TEXT_PRIMARY,
-    TEXT_SECONDARY,
-    TEXT_WHITE,
-    get_accent_icon,
-    get_icon,
-    make_3d_button_kwargs,
-    style_scrollable_frame,
-)
+if not _IS_BROWSER_WORKER:
+    from ui_icons import (
+        ACCENT,
+        ACCENT_HOVER,
+        ACCENT_LIGHT,
+        ACCENT_SUBTLE,
+        BG_DARK,
+        BORDER,
+        BORDER_HOVER,
+        BORDER_LIGHT_TOP,
+        CARD_ALT,
+        CARD_BG,
+        CARD_TOP,
+        CYAN,
+        FONT_FAMILY,
+        GREEN,
+        GREEN_HOVER,
+        GREEN_LIGHT,
+        GREEN_SUBTLE,
+        HOVER_BG,
+        INPUT_BG,
+        ORANGE,
+        ORANGE_SUBTLE,
+        PURPLE,
+        PURPLE_LIGHT,
+        PURPLE_SUBTLE,
+        RED,
+        RED_HOVER,
+        SURFACE,
+        TEXT_PRIMARY,
+        TEXT_SECONDARY,
+        TEXT_WHITE,
+        get_accent_icon,
+        get_icon,
+        make_3d_button_kwargs,
+        style_scrollable_frame,
+    )
+else:
+    BG_DARK = "#0B0F17"
 
 HOME_SHORTCUTS: list[tuple[str, str, str]] = [
     ("YouTube", "https://www.youtube.com", "▶"),
@@ -940,7 +951,7 @@ _ipc_lock = threading.Lock()
 
 def _emit_ipc(msg: dict[str, Any]) -> None:
     try:
-        line = json.dumps(msg, ensure_ascii=False) + "\n"
+        line = json.dumps(msg, ensure_ascii=True) + "\n"
         with _ipc_lock:
             sys.stdout.write(line)
             sys.stdout.flush()
@@ -1224,6 +1235,11 @@ def _export_cookies_via_pywebview(
 
 def run_browser_worker(argv: list[str]) -> int:
     """Sous-processus WebView multi-onglets avec AdBlock et blocage total des pop-ups externes."""
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     _setup_browser_file_logger()
     opts = _parse_worker_args(argv)
     import webview
@@ -1238,8 +1254,8 @@ def run_browser_worker(argv: list[str]) -> int:
         whitelist=store.get_whitelist(),
     )
     profile_dir = get_browser_profile_dir()
-    profile_key = f"private" if is_private else str(profile_dir.resolve()).lower()
-    accumulated_cookies = {} if is_private else _load_existing_netscape_cookies(get_browser_cookies_txt_path())
+    profile_key = str(profile_dir.resolve()).lower()
+    accumulated_cookies = _load_existing_netscape_cookies(get_browser_cookies_txt_path())
     cookie_lock = threading.Lock()
 
     tabs: dict[str, dict[str, Any]] = {}
@@ -1257,6 +1273,7 @@ def run_browser_worker(argv: list[str]) -> int:
         "env_task": None,
         "init_queue": [],
         "init_in_progress": False,
+        "creating_private_tab": False,
         "ubol_initialized": False,
         "ubol_loading": False,
         "ubol_dir": "",
@@ -1267,7 +1284,7 @@ def run_browser_worker(argv: list[str]) -> int:
     }
 
     # Préparer uBlock Origin Lite sur Windows (téléchargement unique dans %APPDATA%\NetDrop\extensions\ubol\)
-    if sys.platform == "win32" and not is_private:
+    if sys.platform == "win32":
         try:
             import ubol_manager
             ubol_res = ubol_manager.ensure_ubol_installed(force_update=False, timeout=15)
@@ -1426,6 +1443,22 @@ def run_browser_worker(argv: list[str]) -> int:
                             state["init_in_progress"] = False
                             state["init_current_uid"] = ""
                             continue
+                        is_priv_tab = bool(next_tab.get("private") or getattr(next_ec, "_is_private_tab", False))
+                        if is_priv_tab and hasattr(state["shared_wv2_env"], "CreateCoreWebView2ControllerOptions"):
+                            try:
+                                ctrl_opts = state["shared_wv2_env"].CreateCoreWebView2ControllerOptions()
+                                ctrl_opts.IsInPrivateModeEnabled = True
+                                logger.info(
+                                    "Init onglet privé natif InPrivate (tab=%s, IsInPrivateModeEnabled=True)",
+                                    next_tab["id"],
+                                )
+                                next_wv.EnsureCoreWebView2Async(state["shared_wv2_env"], ctrl_opts)
+                                return
+                            except Exception as exc_priv:
+                                logger.warning(
+                                    "CoreWebView2ControllerOptions InPrivate indisponible, repli standard : %s",
+                                    _format_hresult(exc_priv),
+                                )
                         next_wv.EnsureCoreWebView2Async(state["shared_wv2_env"])
                         return
                     except Exception as exc_q:
@@ -1471,6 +1504,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     self_ec._pending_url = None
                     self_ec._pending_html = None
                     self_ec._cwv_ready = False
+                    self_ec._is_private_tab = bool(state.get("creating_private_tab", is_private))
 
                     new_wv = WebView2()
                     new_wv.Dock = WinForms.DockStyle.Fill
@@ -1506,7 +1540,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         return
 
                     env_opts = CoreWebView2EnvironmentOptions()
-                    env_opts.AreBrowserExtensionsEnabled = bool(state["ubol_dir"] and not is_private)
+                    env_opts.AreBrowserExtensionsEnabled = bool(state["ubol_dir"])
                     env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll"
 
                     logger.info(
@@ -1555,7 +1589,8 @@ def run_browser_worker(argv: list[str]) -> int:
 
             def _patched_load_html(self_ec: Any, content: str, _base: str = "") -> None:
                 """Charge du HTML local via NavigateToString sans jamais rappeler EnsureCoreWebView2Async(None)."""
-                html_str = str(content or "") or build_home_html(private=is_private)
+                priv_flag = bool(getattr(self_ec, "_is_private_tab", is_private))
+                html_str = str(content or "") or build_home_html(private=priv_flag)
                 self_ec.html = html_str
                 self_ec.ishtml = True
                 self_ec._pending_html = html_str
@@ -1582,7 +1617,8 @@ def run_browser_worker(argv: list[str]) -> int:
                 """Navigue vers une URL sans jamais passer '' à CoreWebView2.Navigate ni déclencher EnsureCoreWebView2Async(None)."""
                 clean_u = str(url or "").strip()
                 if not clean_u or clean_u.lower() == "about:blank":
-                    _patched_load_html(self_ec, build_home_html(private=is_private), "")
+                    priv_flag = bool(getattr(self_ec, "_is_private_tab", is_private))
+                    _patched_load_html(self_ec, build_home_html(private=priv_flag), "")
                     return
                 self_ec.ishtml = False
                 self_ec._pending_url = clean_u
@@ -1674,7 +1710,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         })
                     return
                 ubol_dir = str(state.get("ubol_dir") or "")
-                if not ubol_dir or is_private:
+                if not ubol_dir:
                     state["ubol_initialized"] = True
                     _emit_ipc({
                         "event": "ubol_status",
@@ -1804,6 +1840,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             "event": "open_new_tab",
                             "tab_id": tab["id"],
                             "url": target_uri,
+                            "private": bool(tab.get("private")),
                         })
                 except Exception:
                     logger.error("Callback _patched_new_window erreur :\n%s", traceback.format_exc())
@@ -1879,7 +1916,29 @@ def run_browser_worker(argv: list[str]) -> int:
                         _patched_load_url(self_ec, pending_url)
                     elif pending_html:
                         _patched_load_html(self_ec, pending_html, "")
-                    _ensure_ubol_loaded(cwv, self_ec)
+                    is_priv_tab = bool(tab.get("private"))
+                    if is_priv_tab:
+                        in_priv_actual = False
+                        try:
+                            prof = getattr(cwv, "Profile", None)
+                            if prof is not None:
+                                in_priv_actual = bool(getattr(prof, "IsInPrivateModeEnabled", False))
+                        except Exception:
+                            pass
+                        try:
+                            s_obj = getattr(cwv, "Settings", None)
+                            if s_obj is not None:
+                                if hasattr(s_obj, "IsGeneralAutofillEnabled"):
+                                    s_obj.IsGeneralAutofillEnabled = False
+                                if hasattr(s_obj, "IsPasswordAutosaveEnabled"):
+                                    s_obj.IsPasswordAutosaveEnabled = False
+                        except Exception as exc_st:
+                            logger.debug("Settings InPrivate autofill : %s", exc_st)
+                        logger.info("Onglet privé prêt (tab=%s, IsInPrivateModeEnabled=%s)", tab["id"], in_priv_actual)
+                        tab["in_private_enabled"] = in_priv_actual
+                    else:
+                        tab["in_private_enabled"] = False
+                        _ensure_ubol_loaded(cwv, self_ec)
                     try:
                         shield_js = (
                             f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
@@ -1986,7 +2045,10 @@ def run_browser_worker(argv: list[str]) -> int:
                                     threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                             elif mtype == "report_stream":
                                 s_url = str(data.get("url") or "")
-                                ref, ua = tab["req_meta"].get(s_url, (str(data.get("page_url") or tab["tracker"].page_url), ""))
+                                meta = tab["req_meta"].get(s_url) or (str(data.get("page_url") or tab["tracker"].page_url), "", "")
+                                ref = meta[0] if len(meta) > 0 else ""
+                                ua = meta[1] if len(meta) > 1 else ""
+                                ck = meta[2] if len(meta) > 2 else ""
                                 if data.get("title") and (data.get("is_top") is True or not tab["tracker"].page_title):
                                     tab["tracker"].set_page_title(str(data["title"]))
                                 entry = tab["tracker"].record(
@@ -1994,6 +2056,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                     referer=ref,
                                     user_agent=ua,
                                     is_master=bool(data.get("is_master")),
+                                    cookie=ck,
                                 )
                                 if entry:
                                     _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": entry, "title": tab["tracker"].page_title})
@@ -2011,7 +2074,12 @@ def run_browser_worker(argv: list[str]) -> int:
                             elif mtype == "request_new_tab":
                                 u_new = str(data.get("url") or "").strip()
                                 if u_new and not adblocker.should_block_popup(u_new, tab["tracker"].page_url):
-                                    _emit_ipc({"event": "open_new_tab", "tab_id": tab["id"], "url": u_new})
+                                    _emit_ipc({
+                                        "event": "open_new_tab",
+                                        "tab_id": tab["id"],
+                                        "url": u_new,
+                                        "private": bool(tab.get("private")),
+                                    })
                                 elif u_new:
                                     _bump_blocked(tab, u_new)
                             elif mtype == "shortcut":
@@ -2198,8 +2266,11 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["tracker"].page_url = str(page_url)
                 if title:
                     tab["tracker"].set_page_title(title)
-                ref, ua = tab["req_meta"].get(url, (page_url or tab["tracker"].page_url, ""))
-                entry = tab["tracker"].record(url, referer=ref, user_agent=ua, is_master=bool(is_master))
+                meta = tab["req_meta"].get(url) or (page_url or tab["tracker"].page_url, "", "")
+                ref = meta[0] if len(meta) > 0 else ""
+                ua = meta[1] if len(meta) > 1 else ""
+                ck = meta[2] if len(meta) > 2 else ""
+                entry = tab["tracker"].record(url, referer=ref, user_agent=ua, is_master=bool(is_master), cookie=ck)
                 if entry:
                     _emit_ipc({"event": "stream_detected", "tab_id": tab_id, "stream": entry, "title": tab["tracker"].page_title})
                     return True
@@ -2227,7 +2298,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     explicit_referer=str(page_url or ""),
                 )
                 _emit_ipc({"event": "download_request", "tab_id": tab_id, "payload": payload})
-                threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
+                if not tab["private"]:
+                    threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                 return True
 
             def report_ad_blocked(self, url: str = "") -> None:
@@ -2245,7 +2317,12 @@ def run_browser_worker(argv: list[str]) -> int:
                 if adblocker.should_block_popup(u, page_url):
                     _bump_blocked(tab, u)
                     return
-                _emit_ipc({"event": "open_new_tab", "tab_id": tab_id, "url": u})
+                _emit_ipc({
+                    "event": "open_new_tab",
+                    "tab_id": tab_id,
+                    "url": u,
+                    "private": bool(tab.get("private")) if tab else False,
+                })
 
         return _TabApi()
 
@@ -2285,8 +2362,11 @@ def run_browser_worker(argv: list[str]) -> int:
                         if str(k).lower() == "content-type":
                             ct = str(v or "")
                             break
-                ref, ua = tab["req_meta"].get(uri, (tab["tracker"].page_url, ""))
-                entry = tab["tracker"].record(uri, content_type=ct, referer=ref, user_agent=ua)
+                meta = tab["req_meta"].get(uri) or (tab["tracker"].page_url, "", "")
+                ref = meta[0] if len(meta) > 0 else ""
+                ua = meta[1] if len(meta) > 1 else ""
+                ck = meta[2] if len(meta) > 2 else ""
+                entry = tab["tracker"].record(uri, content_type=ct, referer=ref, user_agent=ua, cookie=ck)
                 if entry:
                     _emit_ipc({"event": "stream_detected", "tab_id": tab_id, "stream": entry, "title": tab["tracker"].page_title})
             except Exception:
@@ -2383,10 +2463,14 @@ def run_browser_worker(argv: list[str]) -> int:
             "text_select": True,
         }
         clean_url = (url or "").strip()
-        if clean_url:
-            win = webview.create_window("Navigateur NetDrop", url=normalize_browser_input(clean_url), **kwargs)
-        else:
-            win = webview.create_window("Navigateur NetDrop", html=build_home_html(private=private_tab), **kwargs)
+        state["creating_private_tab"] = bool(private_tab)
+        try:
+            if clean_url:
+                win = webview.create_window("Navigateur NetDrop", url=normalize_browser_input(clean_url), **kwargs)
+            else:
+                win = webview.create_window("Navigateur NetDrop", html=build_home_html(private=private_tab), **kwargs)
+        finally:
+            state["creating_private_tab"] = False
         if win is None:
             return None
         return _wire_tab_window(tab_id, win, private_tab)
@@ -2493,7 +2577,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     if cmd.get("activate", True):
                         state["active_tab_id"] = new_id
                     try:
-                        _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", is_private)))
+                        _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", False)))
                         _apply_tab_visibility()
                     except Exception as exc_ct:
                         hr_msg = _format_hresult(exc_ct)
@@ -2725,14 +2809,27 @@ def run_browser_worker(argv: list[str]) -> int:
                     if not tab["private"]:
                         threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                 elif action == "export_cookies" and tab:
-                    _export_cookies_all(tab["window"], force=True)
+                    if not tab.get("private"):
+                        _export_cookies_all(tab["window"], force=True)
+                elif action == "tab_info" and tab:
+                    req_id = cmd.get("req_id")
+                    _emit_ipc({
+                        "event": "tab_info",
+                        "tab_id": tab["id"],
+                        "req_id": req_id,
+                        "private": bool(tab.get("private")),
+                        "ready": bool(tab.get("cwv") is not None),
+                        "in_private_enabled": bool(tab.get("in_private_enabled", False)),
+                        "url": str(tab["tracker"].page_url or ""),
+                        "title": str(tab["tracker"].page_title or ""),
+                    })
                 elif action == "eval_js" and tab:
                     req_id = cmd.get("req_id")
                     res = tab["window"].evaluate_js(str(cmd.get("js") or ""))
                     _emit_ipc({"event": "eval_result", "tab_id": tab["id"], "req_id": req_id, "result": res})
                 elif action == "quit":
                     state["quitting"] = True
-                    if not is_private and tab:
+                    if not is_private and tab and not tab.get("private"):
                         _export_cookies_all(tab["window"], force=True)
                     time.sleep(0.1)
                     with tabs_lock:
@@ -2802,13 +2899,13 @@ def run_browser_worker(argv: list[str]) -> int:
     webview.start(
         func=_run_self_test if opts["self_test"] else _cmd_loop,
         gui=gui_backend,
-        private_mode=is_private,
-        storage_path=None if is_private else str(profile_dir),
+        private_mode=bool(is_private and opts["self_test"]),
+        storage_path=None if (is_private and opts["self_test"]) else str(profile_dir),
     )
     return 0
 
 
-class EmbeddedBrowserFrame(ctk.CTkFrame):
+class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     """Interface complète style Google Chrome dans l'onglet « Navigateur » de NetDrop."""
 
     def __init__(
@@ -2828,7 +2925,6 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         )
 
         self._proc: Optional[subprocess.Popen[str]] = None
-        self._priv_proc: Optional[subprocess.Popen[str]] = None
         self._started = False
         self._destroyed = False
         self._visible = False
@@ -3350,6 +3446,10 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             return
         if event.keysym in ("Return", "Tab", "Up", "Down"):
             return
+        act_t = self._tabs.get(self._active_tab_id)
+        if act_t and act_t.get("private"):
+            self._hide_suggestions()
+            return
         q = self.entry_url.get().strip()
         if len(q) < 2:
             self._hide_suggestions()
@@ -3578,11 +3678,15 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             self.lbl_placeholder.configure(text=f"Erreur navigateur : {exc}", text_color=ORANGE)
             return None
 
-    def ensure_started(self, initial_url: str = "") -> None:
+    def ensure_started(self, initial_url: str = "", initial_private: bool = False) -> None:
         if self._started or self._destroyed:
             return
         self._started = True
-        self._proc = self._spawn_worker_proc(private=False, initial_url=initial_url, tab_id=self._active_tab_id or "tab_1")
+        self._proc = self._spawn_worker_proc(
+            private=bool(initial_private),
+            initial_url=initial_url,
+            tab_id=self._active_tab_id or "tab_1",
+        )
 
     def _send_to_proc(self, proc: Optional[subprocess.Popen[str]], payload: dict[str, Any]) -> None:
         if proc is None or proc.poll() is not None or proc.stdin is None:
@@ -3599,14 +3703,13 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             return
         msg = dict(payload)
         msg.setdefault("tab_id", tab_id)
-        self._send_to_proc(self._priv_proc if t.get("private") else self._proc, msg)
+        self._send_to_proc(self._proc, msg)
 
     def _send_active(self, payload: dict[str, Any]) -> None:
         self._send_to_tab(self._active_tab_id, payload)
 
     def _send_all(self, payload: dict[str, Any]) -> None:
         self._send_to_proc(self._proc, payload)
-        self._send_to_proc(self._priv_proc, payload)
 
     def _read_events_loop(self, proc: subprocess.Popen[str], is_priv: bool) -> None:
         if proc.stdout is None:
@@ -3686,7 +3789,8 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         elif ev == "open_new_tab":
             target = str(msg.get("url") or "").strip()
             if target:
-                self.after(0, lambda u=target, p=is_priv: self.new_tab(u, private=p, bypass_debounce=True))
+                open_priv = bool(msg.get("private", tab.get("private") if tab else is_priv))
+                self.after(0, lambda u=target, p=open_priv: self.new_tab(u, private=p, bypass_debounce=True))
         elif ev == "stream_detected" and tab:
             st = msg.get("stream")
             if st:
@@ -3748,18 +3852,15 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         tid = f"tab_{self._tab_seq}_{int(time.time())}"
         target = normalize_browser_input(url) if (url or "").strip() else ""
         self._register_ui_tab(tid, url=target, title="Onglet privé" if private else "Nouvel onglet", private=private, activate=True)
-        if private:
-            if self._priv_proc is None or self._priv_proc.poll() is not None:
-                self._priv_proc = self._spawn_worker_proc(private=True, initial_url=target, tab_id=tid)
-            else:
-                self._send_to_proc(self._priv_proc, {"cmd": "create_tab", "tab_id": tid, "url": target, "private": True, "activate": True})
-            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": False})
+        # Onglet privé natif WebView2 (IsInPrivateModeEnabled=True) dans le MÊME processus worker
+        if not self._started or self._proc is None or self._proc.poll() is not None:
+            self._started = False
+            self.ensure_started(initial_url=target, initial_private=private)
         else:
-            if not self._started:
-                self.ensure_started(initial_url=target)
-            else:
-                self._send_to_proc(self._proc, {"cmd": "create_tab", "tab_id": tid, "url": target, "private": False, "activate": True})
-            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": False})
+            self._send_to_proc(
+                self._proc,
+                {"cmd": "create_tab", "tab_id": tid, "url": target, "private": bool(private), "activate": True},
+            )
         if not target:
             self.after(20, lambda: self._focus_url_bar(select_all=False))
         return tid
@@ -3772,14 +3873,8 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         self._active_tab_id = tab_id
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
-        if t.get("private"):
-            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": False})
-            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": self._visible})
-            self._send_to_proc(self._priv_proc, {"cmd": "switch_tab", "tab_id": tab_id})
-        else:
-            self._send_to_proc(self._priv_proc, {"cmd": "set_visible", "visible": False})
-            self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._visible})
-            self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
+        self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._visible})
+        self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
 
     def close_tab(self, tab_id: str) -> None:
         t = self._tabs.get(tab_id)
@@ -3802,7 +3897,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         else:
             self._render_tab_strip()
 
-        target_proc = self._priv_proc if was_private else self._proc
+        target_proc = self._proc
         self.after(0, lambda p=target_proc, x=tab_id: self._send_to_proc(p, {"cmd": "close_tab", "tab_id": x}))
         try:
             self.entry_url.configure(state="normal")
@@ -3834,7 +3929,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
         if t:
             t["url"] = ""
             t["stream"] = None
-            t["title"] = "Nouvel onglet"
+            t["title"] = "Onglet privé" if t.get("private") else "Nouvel onglet"
             self._render_tab_strip()
             self._sync_toolbar_to_active_tab()
         if not self._started:
@@ -3967,7 +4062,7 @@ class EmbeddedBrowserFrame(ctk.CTkFrame):
             except Exception:
                 pass
             self._outside_click_bind_id = None
-        for attr in ("_proc", "_priv_proc"):
+        for attr in ("_proc",):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
             if proc is not None and proc.poll() is None:
