@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.9.8</span>
+        <span class="brand-version-badge" id="lbl-version">v2.9.9</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -278,28 +278,32 @@
             <div id="map-search-results" class="map-search-results hidden"></div>
           </div>
 
-          <div id="map-nav-banner" class="map-nav-banner hidden">
-            <div id="map-nav-banner-icon" class="map-nav-banner-icon">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V5"/><polyline points="7 10 12 5 17 10"/></svg>
+          <div id="map-top-stack" class="map-top-stack">
+            <div id="map-nav-banner" class="map-nav-banner hidden">
+              <div id="map-nav-banner-icon" class="map-nav-banner-icon">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V5"/><polyline points="7 10 12 5 17 10"/></svg>
+              </div>
+              <div class="map-nav-banner-body">
+                <div id="map-nav-step-dist" class="map-nav-step-dist"></div>
+                <div id="map-nav-instruction" class="map-nav-instruction">Suivez l'itinéraire</div>
+              </div>
             </div>
-            <div class="map-nav-banner-body">
-              <div id="map-nav-step-dist" class="map-nav-step-dist"></div>
-              <div id="map-nav-instruction" class="map-nav-instruction">Suivez l'itinéraire</div>
+
+            <div id="map-location-pill" class="map-location-pill hidden"></div>
+
+            <div id="map-overview-pill" class="map-overview-pill hidden" role="status">Aperçu 2D • Retour 3D…</div>
+
+            <div id="map-alt-route-banner" class="map-alt-route-banner hidden" role="status">
+              <div id="map-alt-route-text" class="map-alt-route-text">Fort trafic devant • Route bis -3 min</div>
+              <div class="map-alt-route-actions">
+                <button id="btn-map-alt-switch" class="btn btn-primary btn-xs" type="button">Changer</button>
+                <button id="btn-map-alt-dismiss" class="map-alt-dismiss" type="button" aria-label="Ignorer">×</button>
+              </div>
             </div>
+
+            <div id="map-status-banner" class="map-status-banner hidden"></div>
+            <div id="map-gps-weak-badge" class="map-gps-weak-badge hidden">Signal GPS faible</div>
           </div>
-
-          <div id="map-location-pill" class="map-location-pill hidden"></div>
-
-          <div id="map-alt-route-banner" class="map-alt-route-banner hidden" role="status">
-            <div id="map-alt-route-text" class="map-alt-route-text">Fort trafic devant • Route bis -3 min</div>
-            <div class="map-alt-route-actions">
-              <button id="btn-map-alt-switch" class="btn btn-primary btn-xs" type="button">Changer</button>
-              <button id="btn-map-alt-dismiss" class="map-alt-dismiss" type="button" aria-label="Ignorer">×</button>
-            </div>
-          </div>
-
-          <div id="map-status-banner" class="map-status-banner hidden"></div>
-          <div id="map-gps-weak-badge" class="map-gps-weak-badge hidden">Signal GPS faible</div>
 
           <div id="map-canvas" class="map-canvas" role="region" aria-label="Carte de navigation GPS"></div>
           <div class="map-horizon-fog" aria-hidden="true"></div>
@@ -345,8 +349,6 @@
               </button>
             </div>
           </div>
-
-          <div id="map-overview-pill" class="map-overview-pill hidden" role="status">Aperçu 2D • Retour 3D…</div>
 
           <div class="map-fab-stack">
             <button id="btn-map-3d" class="map-fab map-fab-3d is-active" type="button" title="Passer en vue 2D" aria-label="Basculer 2D / 3D">3D</button>
@@ -500,7 +502,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.8</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.9</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 

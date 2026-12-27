@@ -101,9 +101,9 @@
   var DEFAULT_LIBREVILLE_PLACES = {
     type: "FeatureCollection",
     features: [
-      { type: "Feature", properties: { name: "Avorbam", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.39036, 0.50914] } },
+      { type: "Feature", properties: { name: "Avorbam", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.39366, 0.49748] } },
       { type: "Feature", properties: { name: "Angondjé", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.41439, 0.52882] } },
-      { type: "Feature", properties: { name: "Sablière", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.39161, 0.48608] } },
+      { type: "Feature", properties: { name: "Sablière", kind: "suburb", priority: 1, radius_m: 900 }, geometry: { type: "Point", coordinates: [9.38350, 0.48450] } },
       { type: "Feature", properties: { name: "Okala", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.40942, 0.48691] } },
       { type: "Feature", properties: { name: "Okala Aéroport", kind: "suburb", priority: 1 }, geometry: { type: "Point", coordinates: [9.40310, 0.47065] } },
       { type: "Feature", properties: { name: "Aéroport", kind: "landmark", priority: 1 }, geometry: { type: "Point", coordinates: [9.41131, 0.46202] } },
@@ -166,7 +166,10 @@
       var flng = Number(f.geometry.coordinates[0]);
       var flat = Number(f.geometry.coordinates[1]);
       var d = haversineMeters(la, ln, flat, flng);
-      if (d > maxD) continue;
+      var featMaxD = (props.radius_m != null && isFinite(Number(props.radius_m)))
+        ? Math.min(maxD, Number(props.radius_m))
+        : maxD;
+      if (d > featMaxD) continue;
       if (!best || d < best.distMeters) {
         best = { name: String(props.name || ""), kind: String(props.kind || "suburb"), distMeters: d };
       }
@@ -2093,6 +2096,32 @@
     function computeOverviewCoords(scope) {
       var activeRt = routes[activeRouteIndex];
       var out = [];
+      if (scope === "ahead" && activeRouteGeom && Array.isArray(activeRouteGeom.coords) && activeRouteGeom.coords.length >= 2) {
+        var stepAlongList = Array.isArray(activeRouteGeom.stepAlongDist) ? activeRouteGeom.stepAlongDist : [];
+        var upIdx = Math.min(currentStepIndex + 1, Math.max(0, stepAlongList.length - 1));
+        var upAlong = (stepAlongList.length > 0 && isFinite(Number(stepAlongList[upIdx])))
+          ? Number(stepAlongList[upIdx])
+          : activeRouteGeom.totalDist;
+        var targetAheadAlong = Math.min(
+          activeRouteGeom.totalDist,
+          Math.max(progressAlongDist + 1400, Math.min(progressAlongDist + 2800, upAlong))
+        );
+        var startPt = samplePointAtDistance(activeRouteGeom, progressAlongDist);
+        if (startPt) out.push([startPt.lng, startPt.lat]);
+        var cumD = activeRouteGeom.cumDist || [];
+        for (var ci = 0; ci < activeRouteGeom.coords.length; ci++) {
+          var cd = Number(cumD[ci] || 0);
+          if (cd > progressAlongDist && cd < targetAheadAlong) {
+            out.push(activeRouteGeom.coords[ci]);
+          }
+        }
+        var endPt = samplePointAtDistance(activeRouteGeom, targetAheadAlong);
+        if (endPt) out.push([endPt.lng, endPt.lat]);
+        if (currentPos && isFinite(currentPos.lat) && isFinite(currentPos.lng)) {
+          out.push([currentPos.lng, currentPos.lat]);
+        }
+        return out;
+      }
       if (scope === "ahead" && remainingCoords.length >= 2) {
         out = remainingCoords.slice();
       } else if (scope === "alt" && altRouteSuggestion && routes[altRouteSuggestion.routeIndex]) {
@@ -2160,11 +2189,13 @@
       driveMode = false;
       actual3dActive = false;
       carCompactMode = true;
+      var pad = { top: 108, right: 76, bottom: 132, left: 48 };
       lastCameraAction = {
         mode: targetState,
         pitch: 0,
         bearing: 0,
-        duration: 900,
+        duration: 600,
+        padding: pad,
         scope: scope,
         reason: reason,
         includesVehicle: Boolean(currentPos)
@@ -2179,8 +2210,7 @@
           for (var i = 1; i < pts.length; i++) {
             if (Array.isArray(pts[i]) && pts[i].length >= 2) bounds.extend(pts[i]);
           }
-          var pad = { top: 100, right: 56, bottom: 130, left: 48 };
-          programmaticMoveUntilMs = nowFn() + 1050;
+          programmaticMoveUntilMs = nowFn() + 750;
           try {
             if (typeof map.cameraForBounds === "function") {
               var cam = map.cameraForBounds(bounds, { padding: pad, maxZoom: 15.2 });
@@ -2190,13 +2220,13 @@
                   zoom: cam.zoom,
                   pitch: 0,
                   bearing: 0,
-                  duration: 900
+                  duration: 600
                 });
               } else {
-                map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 900 });
+                map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 600 });
               }
             } else {
-              map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 900 });
+              map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 600 });
             }
           } catch (_e) {}
         }
@@ -2243,14 +2273,21 @@
           altRouteSuggestion = null;
         } else {
           altRouteSuggestion = suggestion;
+          var actRt = routes[activeRouteIndex];
+          var upStep = actRt && Array.isArray(actRt.steps) && actRt.steps.length > 0
+            ? actRt.steps[Math.min(currentStepIndex + 1, actRt.steps.length - 1)]
+            : null;
+          var upType = String((upStep && upStep.maneuver && upStep.maneuver.type) || "").toLowerCase();
+          var upIsRb = upType === "roundabout" || upType === "rotary";
           if (
             navigationActive &&
             !arrived &&
             isAutoOverviewEnabled() &&
             cameraState === CAMERA_STATE_FOLLOW_3D &&
             key !== lastAutoAltOverviewKey &&
-            lastRemDist >= OVERVIEW_CANCEL_REM_DIST_M &&
-            (lastStepDist == null || lastStepDist > OVERVIEW_CANCEL_STEP_DIST_M)
+            lastRemDist > OVERVIEW_TRIGGER_REM_DIST_M &&
+            (lastStepDist == null || lastStepDist > OVERVIEW_TRIGGER_STEP_DIST_M) &&
+            !upIsRb
           ) {
             lastAutoAltOverviewKey = key;
             enterOverview2D(CAMERA_STATE_AUTO_OVERVIEW_2D, {
@@ -2634,9 +2671,19 @@
     }
 
     function getDriveCameraPadding() {
+      var bannerH = 0;
+      if (el.navBanner && (!el.navBanner.classList || !el.navBanner.classList.contains("hidden"))) {
+        if (typeof el.navBanner.getBoundingClientRect === "function") {
+          try { bannerH = Number(el.navBanner.getBoundingClientRect().height || 0); } catch (_e) {}
+        }
+        if (!bannerH && el.navBanner.offsetHeight) {
+          bannerH = Number(el.navBanner.offsetHeight || 0);
+        }
+      }
+      var extraTop = bannerH > 64 ? Math.min(72, Math.round(bannerH - 64)) : 0;
       return is3DMode
-        ? { top: 240, bottom: 130, left: 20, right: 20 }
-        : { top: 140, bottom: 130, left: 20, right: 20 };
+        ? { top: 240 + extraTop, bottom: 130, left: 20, right: 20 }
+        : { top: 140 + extraTop, bottom: 130, left: 20, right: 20 };
     }
 
     function applyLicenseState() {
@@ -3203,6 +3250,8 @@
           maxZoom: 19,
           maxPitch: 75,
           pitch: 0,
+          fadeDuration: 0,
+          maxTileCacheSize: 120,
           attributionControl: false
         });
       } catch (_e) {
@@ -3653,7 +3702,7 @@
     function fitPrimaryRouteBounds() {
       var primary = routes[activeRouteIndex];
       if (!primary || !Array.isArray(primary.coords) || primary.coords.length < 2) return;
-      var pad = { top: 104, right: 54, bottom: 205, left: 46 };
+      var pad = { top: 104, right: 76, bottom: 205, left: 46 };
       var maxDistForAlt = Math.max(Number(primary.distance || 0) * 1.8, Number(primary.distance || 0) + 1500);
       var includedAltCount = 0;
       for (var ra = 0; ra < routes.length; ra++) {
@@ -4111,6 +4160,7 @@
         var isSharpTurnAhead = (uModLow === "left" || uModLow === "right" || uModLow === "sharp left" || uModLow === "sharp right" || uModLow === "uturn") && displayStepDist <= OVERVIEW_TRIGGER_STEP_DIST_M;
         if (
           (nowFn() - lastAutoOverviewEndMs) >= straightInterval &&
+          distAlongToStep > OVERVIEW_TRIGGER_STEP_DIST_M &&
           displayStepDist > OVERVIEW_TRIGGER_STEP_DIST_M &&
           remTotalDist > OVERVIEW_TRIGGER_REM_DIST_M &&
           !isUpcomingRoundabout &&
@@ -4766,6 +4816,7 @@
       voteReport: voteReport,
       refreshTrafficOverlays: refreshTrafficOverlays,
       refreshLiveEtaAndTraffic: refreshLiveEtaAndTraffic,
+      selectRoute: selectRoute,
       switchToSuggestedAltRoute: switchToSuggestedAltRoute,
       triggerAnonymousSpeedNow: maybeSendAnonymousSpeed,
       locateUser: locateUser,

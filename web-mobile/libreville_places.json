@@ -18,8 +18,8 @@
     },
     {
       "type": "Feature",
-      "properties": { "name": "Sablière", "kind": "suburb", "priority": 1 },
-      "geometry": { "type": "Point", "coordinates": [9.39161, 0.48608] }
+      "properties": { "name": "Sablière", "kind": "suburb", "priority": 1, "radius_m": 900 },
+      "geometry": { "type": "Point", "coordinates": [9.38350, 0.48450] }
     },
     {
       "type": "Feature",
@@ -64,7 +64,7 @@
     {
       "type": "Feature",
       "properties": { "name": "Avorbam", "kind": "suburb", "priority": 1 },
-      "geometry": { "type": "Point", "coordinates": [9.39036, 0.50914] }
+      "geometry": { "type": "Point", "coordinates": [9.39366, 0.49748] }
     },
     {
       "type": "Feature",

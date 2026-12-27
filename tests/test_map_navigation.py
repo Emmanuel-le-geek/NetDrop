@@ -549,18 +549,22 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     main_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "MainActivity.java").read_text(encoding="utf-8")
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
+    assert 'id="map-top-stack"' in html
+    assert "fadeDuration: 0" in map_js
+    assert "maxTileCacheSize: 120" in map_js
+
     import app
-    assert app.APP_VERSION == "2.9.8"
-    assert '#define AppVersion "2.9.8"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.9"
+    assert '#define AppVersion "2.9.9"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.8"' in gradle
+    assert '?: "2.9.9"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.8"
+    assert pkg["version"] == "2.9.9"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.8"
-    assert "v2.9.8" in html
-    assert 'APP_VERSION = "2.9.8"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 8 == 20908
+    assert ext_manifest["version"] == "2.9.9"
+    assert "v2.9.9" in html
+    assert 'APP_VERSION = "2.9.9"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 9 == 20909
     print("  OK")
 
 
@@ -583,10 +587,22 @@ def test_6_mobile_geometry_360_and_412() -> None:
 <script>
 const f = document.getElementById('f');
 f.addEventListener('load', () => {{
+  const consoleErrors = [];
+  const iw = f.contentWindow;
+  if (iw) {{
+    const origErr = iw.console && iw.console.error;
+    if (iw.console) {{
+      iw.console.error = (...args) => {{
+        consoleErrors.push(args.map(String).join(' '));
+        if (origErr) origErr.apply(iw.console, args);
+      }};
+    }}
+    iw.addEventListener('error', (ev) => {{ consoleErrors.push(String(ev.message || 'error')); }});
+  }}
   setTimeout(() => {{
     const d = f.contentDocument;
     const w = f.contentWindow;
-    const res = {{ viewport: w.innerWidth, issues: [] }};
+    const res = {{ viewport: w.innerWidth, issues: [], consoleErrors }};
     // Header overlap check
     const headerItems = [
       d.querySelector('.brand'),
@@ -759,7 +775,37 @@ f.addEventListener('load', () => {{
     if (overlaps(rEta, rStop)) res.issues.push('overlap:eta-stopBtn');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
     if (overlaps(rBanner, rLocationPill) || overlaps(rPanel, rLocationPill) || overlaps(rFab, rLocationPill)) res.issues.push('overlap:locationPill');
-    if (overlaps(rOvPill, rPanel) || overlaps(rOvPill, rFab) || overlaps(rOvPill, rSpeed) || overlaps(rOvPill, rReport)) res.issues.push('overlap:overviewPill');
+    if (overlaps(rOvPill, rAttrib) || overlaps(rOvPill, rBanner) || overlaps(rOvPill, rLocationPill) || overlaps(rOvPill, rPanel) || overlaps(rOvPill, rFab) || overlaps(rOvPill, rSpeed) || overlaps(rOvPill, rReport)) res.issues.push('overlap:overviewPill');
+    // Check 2-line and 3-line instruction stacking with #map-location-pill
+    const stackTests = [
+      ['2line', 'Au rond-point, prenez la 1re sortie sur Boulevard Georges Rawiri'],
+      ['3line', "Au rond-point, prenez la 2e sortie sur Boulevard Georges Rawiri en direction d'Okala Aéroport"]
+    ];
+    for (const [label, txt] of stackTests) {{
+      d.getElementById('map-nav-instruction').textContent = txt;
+      void navBanner.offsetHeight;
+      void locPill.offsetHeight;
+      void ovPill.offsetHeight;
+      const bRect = navBanner.getBoundingClientRect();
+      const lRect = locPill.getBoundingClientRect();
+      const oRect = ovPill.getBoundingClientRect();
+      if (lRect.top < bRect.bottom + 6) {{
+        res.issues.push('stack-gap:' + label + ':' + Math.round(lRect.top - bRect.bottom));
+      }}
+      if (lRect.right > w.innerWidth - 54) {{
+        res.issues.push('locPill-fab-margin:' + label + ':' + Math.round(lRect.right));
+      }}
+      if (overlaps(oRect, rAttrib)) {{
+        res.issues.push('ovPill-attrib:' + label);
+      }}
+      if (overlaps(oRect, lRect)) {{
+        res.issues.push('ovPill-locPill:' + label);
+      }}
+    }}
+    if (res.consoleErrors.length > 0) {{
+      res.issues.push('console-errors:' + res.consoleErrors.join('|'));
+    }}
+    d.getElementById('map-nav-instruction').textContent = 'Destination droit devant';
     const gmapsRectFs = d.getElementById('btn-map-gmaps').getBoundingClientRect();
     if (gmapsRectFs.height > 1) res.issues.push('fs-gmaps-visible:' + gmapsRectFs.height);
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
@@ -1926,6 +1972,191 @@ const ctrl = mapMod.createMapController({
     print("  OK -> Startup 2D->3D, ligne droite, annulation sécurité <=450m, manuel, user_pan & arrêt propre")
 
 
+def test_13_v299_roundabout_overview_and_avorbam_sabliere() -> None:
+    print("[Test 13] v2.9.9 : pas d'aperçu 2D à 530 m d'un rond-point, padding.right >= 76, Avorbam/Sablière/Okala Aéroport...")
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const mapMod = require("./web-mobile/map_nav.js");
+const places = JSON.parse(fs.readFileSync("./web-mobile/libreville_places.json", "utf8"));
+
+// 1) Vérification géographique des quartiers
+const pJiji = mapMod.findNearestLibrevillePlace(0.49222, 9.39832, places);
+const pBambino = mapMod.findNearestLibrevillePlace(0.48980, 9.39728, places);
+const pPetro = mapMod.findNearestLibrevillePlace(0.48850, 9.39700, places);
+const pSabliere = mapMod.findNearestLibrevillePlace(0.48450, 9.38400, places);
+const pOkalaAero = mapMod.findNearestLibrevillePlace(0.47065, 9.40310, places);
+
+assert.strictEqual(pJiji && pJiji.name, "Avorbam", "Carrefour Jiji doit afficher Avorbam, got: " + JSON.stringify(pJiji));
+assert.strictEqual(pBambino && pBambino.name, "Avorbam", "Bambino Village doit afficher Avorbam, got: " + JSON.stringify(pBambino));
+assert.strictEqual(pPetro && pPetro.name, "Avorbam", "PetroGabon Avorbam 1 doit afficher Avorbam, got: " + JSON.stringify(pPetro));
+assert.strictEqual(pSabliere && pSabliere.name, "Sablière", "Côte Sablière doit afficher Sablière, got: " + JSON.stringify(pSabliere));
+assert.strictEqual(pOkalaAero && pOkalaAero.name, "Okala Aéroport", "Okala Aéroport attendu, got: " + JSON.stringify(pOkalaAero));
+
+// 2) Vérification stricte : pas d'auto_overview_2d à 530 m d'un rond-point (ligne droite + alt_route)
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach(c => set.add(c)),
+    remove: (...cs) => cs.forEach(c => set.delete(c)),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ height: 88, top: 8, bottom: 96, left: 10, right: 350, width: 340 })
+  };
+}
+
+let nowMs = new Date(2026, 11, 27, 15, 0, 0).getTime();
+let liveTrafficDelayed = false;
+// Route principale : 2 km puis rond-point puis 500 m
+const mainCoords = [
+  [9.40300, 0.49000],
+  [9.40300, 0.48000],
+  [9.40300, 0.47200], // ~2000 m -> rond-point
+  [9.40300, 0.46750]  // +500 m -> arrivée (~2500 m)
+];
+const altCoords = [
+  [9.40300, 0.49000],
+  [9.40600, 0.48000],
+  [9.40600, 0.47200],
+  [9.40300, 0.46750]
+];
+const mainSteps = [
+  { distance: 2000, duration: 160, name: "Boulevard Georges Rawiri", maneuver: { type: "depart", location: [9.40300, 0.49000] } },
+  { distance: 500, duration: 40, name: "Boulevard Georges Rawiri", maneuver: { type: "roundabout", exit: 1, location: [9.40300, 0.47200] } },
+  { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40300, 0.46750] } }
+];
+const altSteps = [
+  { distance: 2600, duration: 180, name: "Voie Express", maneuver: { type: "depart", location: [9.40300, 0.49000] } },
+  { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40300, 0.46750] } }
+];
+
+const el = {
+  lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+  navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+  locationPill: makeEl(), overviewPill: makeEl(), btnOverview: makeEl(), btnOpenGmaps: makeEl(),
+  altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+  routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+  routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+  btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+  btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+  btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+  voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+  voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  nowFn: () => nowMs,
+  startupOverviewDurationMs: 80,
+  straightOverviewDurationMs: 120,
+  manualOverviewDurationMs: 150,
+  autoOverviewSimIntervalMs: 30000,
+  autoOverviewRealIntervalMs: 60000,
+  fetchFn: async (url) => {
+    if (url.includes("/api/traffic/incidents")) {
+      return {
+        ok: true,
+        json: async () => ({
+          incidents: [{ id: "inc-1", type: "accident", lat: 0.47400, lng: 9.40300, severity: 3 }],
+          reports: [],
+          slow_cells: []
+        })
+      };
+    }
+    if (url.includes("/api/traffic/")) return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+    if (url.includes("router.project-osrm.org")) {
+      return {
+        ok: true,
+        json: async () => ({
+          code: "Ok",
+          routes: [
+            { distance: 2500, duration: liveTrafficDelayed ? 900 : 210, geometry: { coordinates: mainCoords }, legs: [{ steps: mainSteps, summary: "Boulevard Georges Rawiri" }] },
+            { distance: 2600, duration: 240, geometry: { coordinates: altCoords }, legs: [{ steps: altSteps, summary: "Voie Express" }] }
+          ]
+        })
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  },
+  onToast: () => {}
+});
+
+(async () => {
+  ctrl.ingestPosition({ latitude: 0.49000, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180 });
+  ctrl.chooseDestination({ name: "Carrefour IAI", lat: 0.46750, lng: 9.40300 });
+  await new Promise(r => setTimeout(r, 90));
+
+  // Vérifier padding.right >= 76 sur fitPrimaryRouteBounds
+  let s = ctrl.getStateSnapshot();
+  assert.ok(s.lastCameraAction && s.lastCameraAction.padding && s.lastCameraAction.padding.right >= 76, "fitPrimaryRouteBounds padding.right doit être >= 76");
+
+  // Démarrer simulation -> vérifier padding.right >= 76 sur enterOverview2D
+  ctrl.startSimulation();
+  s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.cameraState, "auto_overview_2d");
+  assert.ok(s.lastCameraAction && s.lastCameraAction.padding && s.lastCameraAction.padding.right >= 76, "enterOverview2D padding.right doit être >= 76");
+
+  // Attendre retour en 3D
+  await new Promise(r => setTimeout(r, 130));
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "follow_3d");
+
+  // Avancer progressivement (<= 400 m par pas) jusqu'à ~530 m avant le rond-point (0.47677 -> 0.47200)
+  ctrl.ingestPosition({ latitude: 0.48650, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.48300, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47950, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  nowMs += 35000;
+  ctrl.ingestPosition({ latitude: 0.47677, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.currentRoadName, "Boulevard Georges Rawiri");
+  assert.ok(s.stepDist >= 450 && s.stepDist <= 650, "stepDist attendu ~530 m, got: " + s.stepDist);
+  assert.strictEqual(s.cameraState, "follow_3d", "Ne doit PAS déclencher auto_overview_2d à 530 m d'un rond-point !");
+
+  // Vérifier aussi en navigation réelle que l'actualisation trafic (alt_route) ne déclenche pas auto_overview_2d à 530 m d'un rond-point
+  ctrl.stopNavigation();
+  liveTrafficDelayed = true;
+  ctrl.ingestPosition({ latitude: 0.49000, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180 });
+  ctrl.chooseDestination({ name: "Carrefour IAI", lat: 0.46750, lng: 9.40300 });
+  await new Promise(r => setTimeout(r, 90));
+  ctrl.selectRoute(1); // sélectionner l'itinéraire lent avec rond-point (index 1) pendant que la route rapide est à l'index 0
+  ctrl.startNavigation();
+  await new Promise(r => setTimeout(r, 130)); // laisser passer le startup overview
+  ctrl.ingestPosition({ latitude: 0.48650, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.48300, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47950, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47677, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 });
+  await ctrl.refreshTrafficOverlays([9.39, 0.46, 9.42, 0.50]);
+  s = ctrl.getStateSnapshot();
+  assert.ok(s.altRouteSuggestion !== null, "altRouteSuggestion doit être actif pour ce test");
+  assert.strictEqual(s.cameraState, "follow_3d", "alt_route ne doit PAS déclencher auto_overview_2d à 530 m d'un rond-point !");
+
+  ctrl.destroy();
+  console.log("PASS_V299_POLISH");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_V299_POLISH" in out
+    print("  OK -> Avorbam (Jiji/Bambino/PetroGabon), Sablière côte, Okala Aéroport, blocage 530m rond-point & padding.right >= 76")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -1939,7 +2170,8 @@ def main() -> None:
     test_10_short_route_roundabout_polish()
     test_11_avorbam_to_awendje_corridor_and_gabon_search()
     test_12_auto_2d_overview_state_machine()
-    print("\nALL V2.9.8 3D MAP + AUTO 2D OVERVIEW TESTS PASSED!")
+    test_13_v299_roundabout_overview_and_avorbam_sabliere()
+    print("\nALL V2.9.9 3D MAP + STACKED TOP BANNER + 2D OVERVIEW POLISH TESTS PASSED!")
 
 
 if __name__ == "__main__":

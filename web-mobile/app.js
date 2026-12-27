@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.8";
+  var APP_VERSION = "2.9.9";
 
   function svgIcon(name, size) {
     var s = size || 14;
