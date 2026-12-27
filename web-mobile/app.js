@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.7";
+  var APP_VERSION = "2.9.8";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2641,6 +2641,22 @@
   var btnLicenseSingpay = document.getElementById("btn-license-singpay");
   var btnLicenseLemon = document.getElementById("btn-license-lemon");
   var chkShareTrafficSpeed = document.getElementById("chk-share-traffic-speed");
+  var chkAutoOverview2d = document.getElementById("chk-auto-overview-2d");
+  if (chkAutoOverview2d) {
+    try {
+      var savedAutoOv = localStorage.getItem("netdrop_auto_overview_2d");
+      if (savedAutoOv === "0") chkAutoOverview2d.checked = false;
+      else chkAutoOverview2d.checked = true;
+    } catch (_e) {
+      chkAutoOverview2d.checked = true;
+    }
+    chkAutoOverview2d.addEventListener("change", function () {
+      try {
+        localStorage.setItem("netdrop_auto_overview_2d", chkAutoOverview2d.checked ? "1" : "0");
+      } catch (_e) {}
+      showToast(chkAutoOverview2d.checked ? "Aperçu 2D automatique activé" : "Aperçu 2D automatique désactivé");
+    });
+  }
   if (chkShareTrafficSpeed) {
     try {
       var savedShareSpeed = localStorage.getItem("netdrop_share_traffic_speed");
@@ -2963,6 +2979,8 @@
             speedVal: document.getElementById("map-speed-val"),
             btnLocate: document.getElementById("btn-map-locate"),
             btnToggle3d: document.getElementById("btn-map-3d"),
+            btnOverview: document.getElementById("btn-map-overview"),
+            overviewPill: document.getElementById("map-overview-pill"),
             btnTraffic: document.getElementById("btn-map-traffic"),
             btnReport: document.getElementById("btn-map-report"),
             reportSheet: document.getElementById("map-report-sheet"),
@@ -2994,6 +3012,7 @@
           getAuthToken: function () { return licenseManager && licenseManager.getAuthToken ? licenseManager.getAuthToken() : ""; },
           getDeviceId: function () { return config.deviceId || ""; },
           isAnonymousSpeedEnabled: function () { return !chkShareTrafficSpeed || Boolean(chkShareTrafficSpeed.checked); },
+          isAutoOverviewEnabled: function () { return !chkAutoOverview2d || Boolean(chkAutoOverview2d.checked); },
           onToast: showToast
         });
       }

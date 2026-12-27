@@ -79,6 +79,21 @@
   var SIM_STEP_METERS = 3.0; // ~54 km/h
   var EARTH_RADIUS_M = 6371000;
 
+  var CAMERA_STATE_FOLLOW_3D = "follow_3d";
+  var CAMERA_STATE_AUTO_OVERVIEW_2D = "auto_overview_2d";
+  var CAMERA_STATE_MANUAL_OVERVIEW_2D = "manual_overview_2d";
+  var CAMERA_STATE_USER_PAN = "user_pan";
+  var STARTUP_OVERVIEW_DURATION_MS = 3500;
+  var STRAIGHT_OVERVIEW_DURATION_MS = 5000;
+  var ALT_ROUTE_OVERVIEW_DURATION_MS = 6000;
+  var MANUAL_OVERVIEW_DURATION_MS = 8000;
+  var AUTO_OVERVIEW_REAL_INTERVAL_MS = 60000;
+  var AUTO_OVERVIEW_SIM_INTERVAL_MS = 30000;
+  var OVERVIEW_CANCEL_STEP_DIST_M = 450;
+  var OVERVIEW_CANCEL_REM_DIST_M = 300;
+  var OVERVIEW_TRIGGER_STEP_DIST_M = 1200;
+  var OVERVIEW_TRIGGER_REM_DIST_M = 1000;
+
   var trafficLightCache = Object.create(null);
   var librevillePlacesCache = null;
 
@@ -1738,6 +1753,15 @@
     var isAnonymousSpeedEnabled = typeof cfg.isAnonymousSpeedEnabled === "function"
       ? cfg.isAnonymousSpeedEnabled
       : function () { return true; };
+    var isAutoOverviewEnabled = typeof cfg.isAutoOverviewEnabled === "function"
+      ? cfg.isAutoOverviewEnabled
+      : function () { return true; };
+    var startupOverviewDurationMs = cfg.startupOverviewDurationMs != null ? Number(cfg.startupOverviewDurationMs) : STARTUP_OVERVIEW_DURATION_MS;
+    var straightOverviewDurationMs = cfg.straightOverviewDurationMs != null ? Number(cfg.straightOverviewDurationMs) : STRAIGHT_OVERVIEW_DURATION_MS;
+    var altOverviewDurationMs = cfg.altOverviewDurationMs != null ? Number(cfg.altOverviewDurationMs) : ALT_ROUTE_OVERVIEW_DURATION_MS;
+    var manualOverviewDurationMs = cfg.manualOverviewDurationMs != null ? Number(cfg.manualOverviewDurationMs) : MANUAL_OVERVIEW_DURATION_MS;
+    var autoOverviewRealIntervalMs = cfg.autoOverviewRealIntervalMs != null ? Number(cfg.autoOverviewRealIntervalMs) : AUTO_OVERVIEW_REAL_INTERVAL_MS;
+    var autoOverviewSimIntervalMs = cfg.autoOverviewSimIntervalMs != null ? Number(cfg.autoOverviewSimIntervalMs) : AUTO_OVERVIEW_SIM_INTERVAL_MS;
     var trafficServerUrl = String(cfg.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
     var trafficTimeoutMs = Number(cfg.trafficTimeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS);
     var liveRefreshMs = Number(cfg.liveRefreshMs || LIVE_ETA_REFRESH_MS);
@@ -1846,6 +1870,14 @@
     var currentNeighborhood = "";
     var locationPillText = "";
     var currentRoadName = "";
+
+    // Machine à états caméra (follow_3d | auto_overview_2d | manual_overview_2d | user_pan)
+    var cameraState = CAMERA_STATE_FOLLOW_3D;
+    var overviewReturnTimer = null;
+    var overviewReason = "";
+    var lastAutoOverviewEndMs = 0;
+    var lastAutoAltOverviewKey = "";
+    var programmaticMoveUntilMs = 0;
 
     function showStatus(msg, isError) {
       if (!el.statusBanner) return;
@@ -2032,6 +2064,176 @@
       el.locationPill.classList.remove("hidden");
     }
 
+    function clearOverviewTimers() {
+      if (overviewReturnTimer) {
+        clearTimeout(overviewReturnTimer);
+        overviewReturnTimer = null;
+      }
+      if (el.overviewPill) el.overviewPill.classList.add("hidden");
+    }
+
+    function syncOverviewUi() {
+      var inOverview = cameraState === CAMERA_STATE_AUTO_OVERVIEW_2D || cameraState === CAMERA_STATE_MANUAL_OVERVIEW_2D;
+      if (el.btnOverview) {
+        el.btnOverview.classList.toggle("is-active", inOverview);
+        el.btnOverview.title = inOverview ? "Revenir en vue 3D" : "Aperçu global 2D";
+      }
+      if (el.overviewPill) {
+        if (inOverview && navigationActive) {
+          el.overviewPill.textContent = cameraState === CAMERA_STATE_MANUAL_OVERVIEW_2D
+            ? "Aperçu 2D • Retour 3D…"
+            : "Aperçu trajet • Retour 3D…";
+          el.overviewPill.classList.remove("hidden");
+        } else {
+          el.overviewPill.classList.add("hidden");
+        }
+      }
+    }
+
+    function computeOverviewCoords(scope) {
+      var activeRt = routes[activeRouteIndex];
+      var out = [];
+      if (scope === "ahead" && remainingCoords.length >= 2) {
+        out = remainingCoords.slice();
+      } else if (scope === "alt" && altRouteSuggestion && routes[altRouteSuggestion.routeIndex]) {
+        out = (remainingCoords.length >= 2 ? remainingCoords : (activeRt ? activeRt.coords : []))
+          .concat(routes[altRouteSuggestion.routeIndex].coords || []);
+      } else if (activeRt && Array.isArray(activeRt.coords)) {
+        out = activeRt.coords.slice();
+      }
+      if (currentPos && isFinite(currentPos.lat) && isFinite(currentPos.lng)) {
+        out.push([currentPos.lng, currentPos.lat]);
+      }
+      if (destination && isFinite(destination.lat) && isFinite(destination.lng)) {
+        out.push([destination.lng, destination.lat]);
+      }
+      return out;
+    }
+
+    function returnToFollow3D(reason) {
+      clearOverviewTimers();
+      if (!navigationActive) {
+        cameraState = CAMERA_STATE_FOLLOW_3D;
+        overviewReason = "";
+        syncOverviewUi();
+        return;
+      }
+      cameraState = CAMERA_STATE_FOLLOW_3D;
+      driveMode = true;
+      is3DMode = true;
+      overviewReason = "";
+      lastAutoOverviewEndMs = nowFn();
+      lastCameraAction = {
+        mode: CAMERA_STATE_FOLLOW_3D,
+        pitch: 60,
+        bearing: cameraBearing,
+        duration: 900,
+        reason: reason || "timer",
+        includesVehicle: Boolean(currentPos)
+      };
+      sync3dUi(true);
+      syncCarMarkerVisual();
+      syncOverviewUi();
+      if (map && currentPos) {
+        programmaticMoveUntilMs = nowFn() + 1050;
+        try {
+          map.easeTo({
+            center: [currentPos.lng, currentPos.lat],
+            zoom: 17,
+            pitch: 60,
+            bearing: cameraBearing,
+            padding: getDriveCameraPadding(),
+            duration: 900
+          });
+        } catch (_e) {}
+      }
+    }
+
+    function enterOverview2D(targetState, options) {
+      var opts2d = options || {};
+      var durMs = Math.max(0, Number(opts2d.durationMs != null ? opts2d.durationMs : MANUAL_OVERVIEW_DURATION_MS));
+      var scope = String(opts2d.scope || "full");
+      var reason = String(opts2d.reason || "manual");
+      clearOverviewTimers();
+      cameraState = targetState;
+      overviewReason = reason;
+      driveMode = false;
+      actual3dActive = false;
+      carCompactMode = true;
+      lastCameraAction = {
+        mode: targetState,
+        pitch: 0,
+        bearing: 0,
+        duration: 900,
+        scope: scope,
+        reason: reason,
+        includesVehicle: Boolean(currentPos)
+      };
+      sync3dUi(false);
+      syncCarMarkerVisual();
+      syncOverviewUi();
+      if (map && root.maplibregl) {
+        var pts = computeOverviewCoords(scope);
+        if (pts.length >= 2) {
+          var bounds = new root.maplibregl.LngLatBounds(pts[0], pts[0]);
+          for (var i = 1; i < pts.length; i++) {
+            if (Array.isArray(pts[i]) && pts[i].length >= 2) bounds.extend(pts[i]);
+          }
+          var pad = { top: 100, right: 56, bottom: 130, left: 48 };
+          programmaticMoveUntilMs = nowFn() + 1050;
+          try {
+            if (typeof map.cameraForBounds === "function") {
+              var cam = map.cameraForBounds(bounds, { padding: pad, maxZoom: 15.2 });
+              if (cam) {
+                map.easeTo({
+                  center: cam.center,
+                  zoom: cam.zoom,
+                  pitch: 0,
+                  bearing: 0,
+                  duration: 900
+                });
+              } else {
+                map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 900 });
+              }
+            } else {
+              map.fitBounds(bounds, { padding: pad, maxZoom: 15.2, pitch: 0, bearing: 0, duration: 900 });
+            }
+          } catch (_e) {}
+        }
+      }
+      if (durMs > 0) {
+        overviewReturnTimer = setTimeout(function () {
+          overviewReturnTimer = null;
+          returnToFollow3D("timer");
+        }, durMs);
+      }
+    }
+
+    function enterUserPan() {
+      if (!navigationActive) return;
+      clearOverviewTimers();
+      cameraState = CAMERA_STATE_USER_PAN;
+      driveMode = false;
+      overviewReason = "user_pan";
+      syncOverviewUi();
+    }
+
+    function toggleManualOverview() {
+      if (!navigationActive) {
+        fitPrimaryRouteBounds();
+        return;
+      }
+      if (cameraState === CAMERA_STATE_MANUAL_OVERVIEW_2D) {
+        returnToFollow3D("manual_toggle");
+      } else {
+        enterOverview2D(CAMERA_STATE_MANUAL_OVERVIEW_2D, {
+          durationMs: manualOverviewDurationMs,
+          scope: "full",
+          reason: "manual"
+        });
+      }
+    }
+
     function evaluateAndShowAltBanner() {
       var allIncidents = communityReports.concat(tomtomIncidents);
       var suggestion = evaluateFasterAlternative(routes, activeRouteIndex, allIncidents, progressAlongDist, activeRouteGeom);
@@ -2041,6 +2243,22 @@
           altRouteSuggestion = null;
         } else {
           altRouteSuggestion = suggestion;
+          if (
+            navigationActive &&
+            !arrived &&
+            isAutoOverviewEnabled() &&
+            cameraState === CAMERA_STATE_FOLLOW_3D &&
+            key !== lastAutoAltOverviewKey &&
+            lastRemDist >= OVERVIEW_CANCEL_REM_DIST_M &&
+            (lastStepDist == null || lastStepDist > OVERVIEW_CANCEL_STEP_DIST_M)
+          ) {
+            lastAutoAltOverviewKey = key;
+            enterOverview2D(CAMERA_STATE_AUTO_OVERVIEW_2D, {
+              durationMs: altOverviewDurationMs,
+              scope: "alt",
+              reason: "alt_route"
+            });
+          }
         }
       } else {
         altRouteSuggestion = null;
@@ -2322,10 +2540,13 @@
       var zoom = (map && typeof map.getZoom === "function")
         ? map.getZoom()
         : (navigationActive ? 17 : 13.5);
-      var pitch = (map && typeof map.getPitch === "function")
-        ? map.getPitch()
-        : ((navigationActive && is3DMode) ? 60 : 0);
-      var isCompact = (zoom < 14.5) || (!navigationActive && pitch < 10);
+      var inOverview = cameraState === CAMERA_STATE_AUTO_OVERVIEW_2D || cameraState === CAMERA_STATE_MANUAL_OVERVIEW_2D;
+      var pitch = inOverview
+        ? 0
+        : (map && typeof map.getPitch === "function"
+          ? map.getPitch()
+          : ((navigationActive && is3DMode) ? 60 : 0));
+      var isCompact = inOverview || (zoom < 14.5) || (!navigationActive && pitch < 10);
       carCompactMode = isCompact;
       if (userMarker && typeof userMarker.getElement === "function") {
         var mEl = userMarker.getElement();
@@ -3018,6 +3239,12 @@
       map.on("pitch", sync3dUiFromMap);
       map.on("pitchend", sync3dUiFromMap);
       map.on("zoom", syncCarMarkerVisual);
+      map.on("dragstart", function (ev) {
+        if (ev && ev.originalEvent && nowFn() > programmaticMoveUntilMs) enterUserPan();
+      });
+      map.on("zoomstart", function (ev) {
+        if (ev && ev.originalEvent && nowFn() > programmaticMoveUntilMs) enterUserPan();
+      });
       map.on("moveend", function () {
         sync3dUiFromMap();
         syncCarMarkerVisual();
@@ -3205,7 +3432,8 @@
 
       if (map && root.maplibregl) {
         animateMarkerTo(visualLat, visualLng, targetVehicleBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
-        if (driveMode) {
+        if (driveMode && cameraState === CAMERA_STATE_FOLLOW_3D) {
+          programmaticMoveUntilMs = nowFn() + (simulationActive ? SIM_TICK_MS + 120 : 850);
           map.easeTo({
             center: [visualLng, visualLat],
             zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
@@ -3634,6 +3862,9 @@
       if (simulationActive || !destination || !currentPos) return;
       var nowMs = nowFn();
       if (nowMs - lastRerouteMs < REROUTE_COOLDOWN_MS) return;
+      if (cameraState === CAMERA_STATE_AUTO_OVERVIEW_2D) {
+        returnToFollow3D("reroute");
+      }
       if (rerouteAbortCtrl && typeof rerouteAbortCtrl.abort === "function") {
         try { rerouteAbortCtrl.abort(); } catch (_e) {}
       }
@@ -3855,6 +4086,44 @@
 
       updateRoutePanel();
 
+      // Sécurité anti-distraction & déclencheur auto sur longue ligne droite
+      if (cameraState === CAMERA_STATE_AUTO_OVERVIEW_2D) {
+        var isNearSafetyRisk =
+          displayStepDist <= OVERVIEW_CANCEL_STEP_DIST_M ||
+          (isUpcomingRoundabout && displayStepDist <= 600) ||
+          remTotalDist < OVERVIEW_CANCEL_REM_DIST_M ||
+          rerouting;
+        if (isNearSafetyRisk && overviewReason !== "startup") {
+          returnToFollow3D("safety");
+        } else if (isUpcomingRoundabout && displayStepDist <= OVERVIEW_CANCEL_STEP_DIST_M) {
+          returnToFollow3D("safety");
+        } else if (remTotalDist < OVERVIEW_CANCEL_REM_DIST_M) {
+          returnToFollow3D("safety");
+        }
+      } else if (
+        cameraState === CAMERA_STATE_FOLLOW_3D &&
+        isAutoOverviewEnabled() &&
+        !arrived &&
+        !rerouting
+      ) {
+        var straightInterval = simulationActive ? autoOverviewSimIntervalMs : autoOverviewRealIntervalMs;
+        var uModLow = String((upcoming.maneuver && upcoming.maneuver.modifier) || "").toLowerCase();
+        var isSharpTurnAhead = (uModLow === "left" || uModLow === "right" || uModLow === "sharp left" || uModLow === "sharp right" || uModLow === "uturn") && displayStepDist <= OVERVIEW_TRIGGER_STEP_DIST_M;
+        if (
+          (nowFn() - lastAutoOverviewEndMs) >= straightInterval &&
+          displayStepDist > OVERVIEW_TRIGGER_STEP_DIST_M &&
+          remTotalDist > OVERVIEW_TRIGGER_REM_DIST_M &&
+          !isUpcomingRoundabout &&
+          !isSharpTurnAhead
+        ) {
+          enterOverview2D(CAMERA_STATE_AUTO_OVERVIEW_2D, {
+            durationMs: straightOverviewDurationMs,
+            scope: "ahead",
+            reason: "straight"
+          });
+        }
+      }
+
       if (isReliableFix && !simulationActive && (consecutiveOffRoute >= 2 || consecutiveStepGrow >= 2)) {
         triggerReroute();
       }
@@ -3929,21 +4198,34 @@
       arrived = false;
       setActiveRouteIndex(activeRouteIndex);
       skipMicroInitialSteps();
+      lastAutoOverviewEndMs = nowFn();
+      lastAutoAltOverviewKey = "";
       driveMode = true;
       updateDriveButton();
-      sync3dUi(is3DMode);
       syncFullscreenNavUi();
       setKeepScreenAwake(true, wakeLockRef);
       if (!simulationActive) startWatch();
-      if (currentPos && map) {
-        map.easeTo({
-          center: [currentPos.lng, currentPos.lat],
-          zoom: is3DMode ? 17 : 16.5,
-          pitch: is3DMode ? 60 : 0,
-          bearing: cameraBearing,
-          padding: getDriveCameraPadding(),
-          duration: 600
+      if (isAutoOverviewEnabled() && startupOverviewDurationMs > 0) {
+        enterOverview2D(CAMERA_STATE_AUTO_OVERVIEW_2D, {
+          durationMs: startupOverviewDurationMs,
+          scope: "full",
+          reason: "startup"
         });
+      } else {
+        cameraState = CAMERA_STATE_FOLLOW_3D;
+        sync3dUi(is3DMode);
+        syncOverviewUi();
+        if (currentPos && map) {
+          programmaticMoveUntilMs = nowFn() + 700;
+          map.easeTo({
+            center: [currentPos.lng, currentPos.lat],
+            zoom: is3DMode ? 17 : 16.5,
+            pitch: is3DMode ? 60 : 0,
+            bearing: cameraBearing,
+            padding: getDriveCameraPadding(),
+            duration: 600
+          });
+        }
       }
       syncRouteSources();
       var stepsList = Array.isArray(active.steps) ? active.steps : [];
@@ -3985,6 +4267,7 @@
     }
 
     function stopSimulation(resumeRealGps) {
+      clearOverviewTimers();
       if (simTimer) {
         clearInterval(simTimer);
         simTimer = null;
@@ -4092,6 +4375,10 @@
     }
 
     function stopNavigation() {
+      clearOverviewTimers();
+      cameraState = CAMERA_STATE_FOLLOW_3D;
+      overviewReason = "";
+      syncOverviewUi();
       var wasSim = simulationActive || Boolean(preSimPos || simStartPos);
       stopSimulation(false);
       navigationActive = false;
@@ -4287,18 +4574,8 @@
       if (el.btnLocate) {
         el.btnLocate.addEventListener("click", function () {
           if (navigationActive) {
-            driveMode = true;
             setKeepScreenAwake(true, wakeLockRef);
-            if (currentPos && map) {
-              map.easeTo({
-                center: [currentPos.lng, currentPos.lat],
-                zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
-                pitch: is3DMode ? 60 : 0,
-                bearing: smoothedBearing,
-                padding: getDriveCameraPadding(),
-                duration: 500
-              });
-            }
+            returnToFollow3D("recenter");
           } else {
             locateUser(true);
           }
@@ -4306,7 +4583,16 @@
       }
       if (el.btnToggle3d) {
         el.btnToggle3d.addEventListener("click", function () {
-          toggle3D();
+          if (cameraState === CAMERA_STATE_AUTO_OVERVIEW_2D || cameraState === CAMERA_STATE_MANUAL_OVERVIEW_2D) {
+            returnToFollow3D("toggle_3d");
+          } else {
+            toggle3D();
+          }
+        });
+      }
+      if (el.btnOverview) {
+        el.btnOverview.addEventListener("click", function () {
+          toggleManualOverview();
         });
       }
       if (el.btnTraffic) {
@@ -4472,6 +4758,9 @@
       isNavigationActive: function () { return navigationActive; },
       isSimulationActive: function () { return simulationActive; },
       toggle3D: toggle3D,
+      toggleManualOverview: toggleManualOverview,
+      enterUserPan: enterUserPan,
+      returnToFollow3D: returnToFollow3D,
       toggleTrafficLayer: toggleTrafficLayer,
       submitReport: submitReport,
       voteReport: voteReport,
@@ -4518,6 +4807,9 @@
           currentNeighborhood: currentNeighborhood,
           locationPillText: locationPillText,
           currentRoadName: currentRoadName,
+          cameraState: cameraState,
+          overviewReason: overviewReason,
+          hasPendingOverviewTimer: Boolean(overviewReturnTimer),
           routeCount: routes.length,
           hasActiveRoute: Boolean(routes[activeRouteIndex] && routes[activeRouteIndex].coords.length >= 2),
           progressAlongDist: progressAlongDist,

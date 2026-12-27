@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.9.7</span>
+        <span class="brand-version-badge" id="lbl-version">v2.9.8</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -346,8 +346,13 @@
             </div>
           </div>
 
+          <div id="map-overview-pill" class="map-overview-pill hidden" role="status">Aperçu 2D • Retour 3D…</div>
+
           <div class="map-fab-stack">
             <button id="btn-map-3d" class="map-fab map-fab-3d is-active" type="button" title="Passer en vue 2D" aria-label="Basculer 2D / 3D">3D</button>
+            <button id="btn-map-overview" class="map-fab map-fab-overview" type="button" title="Aperçu global 2D" aria-label="Aperçu global 2D">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18h3.5a3 3 0 0 0 3-3V9a3 3 0 0 1 3-3"/></svg>
+            </button>
             <button id="btn-map-traffic" class="map-fab map-fab-traffic is-active" type="button" title="Afficher ou masquer le trafic" aria-label="Trafic temps réel">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="3"/><circle cx="12" cy="7" r="1.5" fill="#EF4444" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="#F59E0B" stroke="none"/><circle cx="12" cy="17" r="1.5" fill="#10B981" stroke="none"/></svg>
             </button>
@@ -495,7 +500,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.7</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.9.8</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 
@@ -556,6 +561,10 @@
       <label class="checkbox-row" for="chk-share-traffic-speed" style="margin:6px 0 0;">
         <input type="checkbox" id="chk-share-traffic-speed" checked />
         <span>Partager ma vitesse anonyme pour l'info trafic</span>
+      </label>
+      <label class="checkbox-row" for="chk-auto-overview-2d" style="margin:6px 0 0;">
+        <input type="checkbox" id="chk-auto-overview-2d" checked />
+        <span>Aperçu 2D automatique pendant les trajets</span>
       </label>
 
       <div class="subsection-divider"></div>

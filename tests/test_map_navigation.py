@@ -502,12 +502,14 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     ):
         assert token in map_js, f"Token 3D manquant dans map_nav.js : {token}"
 
-    # UI épurée : exactement 4 FABs (3D/2D, Trafic, Ma position, Son/Muet), pas de #btn-map-drive
+    # UI épurée : exactement 5 FABs ronds (3D/2D, Aperçu, Trafic, Ma position, Son/Muet), pas de #btn-map-drive
     fab_m = re.search(r'<div class="map-fab-stack"[^>]*>([\s\S]*?)</div>', html)
     assert fab_m is not None
     fab_ids = re.findall(r'id="(btn-map-[^"]+)"', fab_m.group(1))
-    assert fab_ids == ["btn-map-3d", "btn-map-traffic", "btn-map-locate", "btn-map-voice"], f"4 FABs attendus, trouvé {fab_ids}"
+    assert fab_ids == ["btn-map-3d", "btn-map-overview", "btn-map-traffic", "btn-map-locate", "btn-map-voice"], f"5 FABs attendus, trouvé {fab_ids}"
     assert 'id="btn-map-drive"' not in html
+    assert 'id="chk-auto-overview-2d"' in html
+    assert 'id="map-overview-pill"' in html
     assert 'id="btn-map-report"' in html
     assert 'id="map-report-sheet"' in html
     assert 'id="map-traffic-badge"' in html
@@ -548,17 +550,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "registerPlugin(NetDropGpsPlugin.class);" in main_java
 
     import app
-    assert app.APP_VERSION == "2.9.7"
-    assert '#define AppVersion "2.9.7"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.9.8"
+    assert '#define AppVersion "2.9.8"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.7"' in gradle
+    assert '?: "2.9.8"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.7"
+    assert pkg["version"] == "2.9.8"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.7"
-    assert "v2.9.7" in html
-    assert 'APP_VERSION = "2.9.7"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 7 == 20907
+    assert ext_manifest["version"] == "2.9.8"
+    assert "v2.9.8" in html
+    assert 'APP_VERSION = "2.9.8"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (9 * 100) + 8 == 20908
     print("  OK")
 
 
@@ -673,7 +675,7 @@ f.addEventListener('load', () => {{
     fab.classList.add('has-route-panel', 'is-nav-compact');
     const fabBtns = fab.querySelectorAll('.map-fab');
     res.fabCount = fabBtns.length;
-    if (fabBtns.length !== 4) res.issues.push('fab-count:' + fabBtns.length);
+    if (fabBtns.length !== 5) res.issues.push('fab-count:' + fabBtns.length);
     for (const fb of fabBtns) {{
       const br = parseFloat(w.getComputedStyle(fb).borderTopLeftRadius || '0');
       if (br < 18) res.issues.push('fab-not-round:' + fb.id + ':' + br);
@@ -728,6 +730,10 @@ f.addEventListener('load', () => {{
     locPill.classList.remove('hidden');
     void locPill.offsetHeight;
     const rLocationPill = locPill.getBoundingClientRect();
+    const ovPill = d.getElementById('map-overview-pill');
+    ovPill.classList.remove('hidden');
+    void ovPill.offsetHeight;
+    const rOvPill = ovPill.getBoundingClientRect();
     res.compactPanelHeight = Math.round(rPanel.height);
     res.clearMapRatio = Number(((rPanel.top - rBanner.bottom) / 800).toFixed(3));
     if (rPanel.height > 82) res.issues.push('panel-too-tall:' + Math.round(rPanel.height));
@@ -753,6 +759,7 @@ f.addEventListener('load', () => {{
     if (overlaps(rEta, rStop)) res.issues.push('overlap:eta-stopBtn');
     if (overlaps(rFab, rPanel)) res.issues.push('overlap:fab-routePanel');
     if (overlaps(rBanner, rLocationPill) || overlaps(rPanel, rLocationPill) || overlaps(rFab, rLocationPill)) res.issues.push('overlap:locationPill');
+    if (overlaps(rOvPill, rPanel) || overlaps(rOvPill, rFab) || overlaps(rOvPill, rSpeed) || overlaps(rOvPill, rReport)) res.issues.push('overlap:overviewPill');
     const gmapsRectFs = d.getElementById('btn-map-gmaps').getBoundingClientRect();
     if (gmapsRectFs.height > 1) res.issues.push('fs-gmaps-visible:' + gmapsRectFs.height);
     if (rAttrib.left < -1 || rAttrib.right > w.innerWidth + 1) res.issues.push('attrib-clip');
@@ -1096,6 +1103,7 @@ const fakeFetch = async (url) => {
 const ctrl = mapMod.createMapController({
   el,
   getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  isAutoOverviewEnabled: () => false,
   fetchFn: fakeFetch,
   onToast: () => {}
 });
@@ -1540,6 +1548,7 @@ const fakeFetch = async (url) => {
 const ctrl = mapMod.createMapController({
   el,
   getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  isAutoOverviewEnabled: () => false,
   fetchFn: fakeFetch,
   onToast: () => {}
 });
@@ -1762,6 +1771,161 @@ function makeEl() {
     print("  OK -> 'Awen' -> Awendjé #1, Okala Aéroport, Bd Georges Rawiri exact & sortie rond-point rapide")
 
 
+def test_12_auto_2d_overview_state_machine() -> None:
+    print("[Test 12] Machine à états caméra (aperçu 2D auto démarrage, ligne droite, sécurité <= 450 m, manuel, user_pan, arrêt)...")
+    script = r"""
+const assert = require("assert");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach(c => set.add(c)),
+    remove: (...cs) => cs.forEach(c => set.delete(c)),
+    toggle: (c, f) => {
+      if (typeof f === "boolean") { if (f) set.add(c); else set.delete(c); }
+      else if (set.has(c)) set.delete(c); else set.add(c);
+    },
+    contains: (c) => set.has(c)
+  };
+}
+function makeEl() {
+  return {
+    classList: makeClassList(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+let nowMs = new Date(2026, 11, 27, 15, 0, 0).getTime();
+// Longue ligne droite > 2,2 km + virage + arrivée (~2,5 km total)
+const coords = [
+  [9.40300, 0.49000],
+  [9.40300, 0.48600], // +440 m
+  [9.40300, 0.48200], // +880 m
+  [9.40300, 0.47800], // +1320 m
+  [9.40300, 0.47000], // +2210 m -> virage
+  [9.40550, 0.47000]  // arrivée (+278 m, total ~2488 m)
+];
+const steps = [
+  { distance: 2210, duration: 180, name: "Boulevard Georges Rawiri", maneuver: { type: "depart", location: [9.40300, 0.49000] } },
+  { distance: 278, duration: 25, name: "Voie Awendjé", maneuver: { type: "turn", modifier: "left", location: [9.40300, 0.47000] } },
+  { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40550, 0.47000] } }
+];
+
+const el = {
+  lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+  navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+  locationPill: makeEl(), overviewPill: makeEl(), btnOverview: makeEl(), btnOpenGmaps: makeEl(),
+  altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+  routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+  routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+  btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+  btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+  btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+  voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+  voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+};
+
+const ctrl = mapMod.createMapController({
+  el,
+  getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+  nowFn: () => nowMs,
+  startupOverviewDurationMs: 120,
+  straightOverviewDurationMs: 120,
+  manualOverviewDurationMs: 150,
+  autoOverviewSimIntervalMs: 30000,
+  autoOverviewRealIntervalMs: 60000,
+  fetchFn: async (url) => {
+    if (url.includes("/api/traffic/")) return { ok: true, json: async () => ({ available: false, routes: [], incidents: [], reports: [], slow_cells: [] }) };
+    if (url.includes("router.project-osrm.org")) {
+      return { ok: true, json: async () => ({ code: "Ok", routes: [{ distance: 2488, duration: 205, geometry: { coordinates: coords }, legs: [{ steps, summary: "Boulevard Georges Rawiri" }] }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  },
+  onToast: () => {}
+});
+
+(async () => {
+  ctrl.ingestPosition({ latitude: 0.49000, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180 });
+  ctrl.chooseDestination({ name: "Awendjé", lat: 0.47000, lng: 9.40550 });
+  await new Promise(r => setTimeout(r, 80));
+
+  // (a) Au lancement -> auto_overview_2d (pitch 0, bearing 0, marqueur compact), puis retour auto en follow_3d
+  ctrl.startSimulation();
+  let s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.cameraState, "auto_overview_2d");
+  assert.strictEqual(s.overviewReason, "startup");
+  assert.strictEqual(s.lastCameraAction.pitch, 0);
+  assert.strictEqual(s.lastCameraAction.bearing, 0);
+  assert.strictEqual(s.carCompactMode, true);
+  assert.strictEqual(s.actual3dActive, false);
+  assert.strictEqual(el.overviewPill.classList.contains("hidden"), false);
+
+  await new Promise(r => setTimeout(r, 170));
+  s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.cameraState, "follow_3d");
+  assert.strictEqual(s.lastCameraAction.pitch, 60);
+  assert.strictEqual(s.actual3dActive, true);
+  assert.strictEqual(s.carCompactMode, false);
+  assert.strictEqual(el.overviewPill.classList.contains("hidden"), true);
+
+  // (b) Longue ligne droite > 1,2 km après intervalle sim (30 s) -> auto_overview_2d (straight) -> retour follow_3d
+  nowMs += 35000;
+  ctrl.ingestPosition({ latitude: 0.48750, longitude: 9.40300, accuracy: 5, speed: 14, heading: 180 }); // > 1,9 km restants
+  s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.cameraState, "auto_overview_2d");
+  assert.strictEqual(s.overviewReason, "straight");
+
+  // (c) Sécurité anti-distraction : approche à <= 450 m de la manœuvre -> retour IMMÉDIAT en follow_3d
+  ctrl.ingestPosition({ latitude: 0.48400, longitude: 9.40300, accuracy: 5, speed: 14, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.48050, longitude: 9.40300, accuracy: 5, speed: 14, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47700, longitude: 9.40300, accuracy: 5, speed: 14, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47380, longitude: 9.40300, accuracy: 5, speed: 12, heading: 180 }); // ~420 m avant virage
+  s = ctrl.getStateSnapshot();
+  assert.strictEqual(s.cameraState, "follow_3d", "Sécurité : doit revenir immédiatement en 3D à <= 450 m");
+  assert.strictEqual(s.hasPendingOverviewTimer, false);
+
+  // (d) Bouton manuel Aperçu + user_pan
+  ctrl.toggleManualOverview();
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "manual_overview_2d");
+  ctrl.toggleManualOverview();
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "follow_3d");
+
+  ctrl.toggleManualOverview();
+  ctrl.enterUserPan();
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "user_pan");
+  assert.strictEqual(ctrl.getStateSnapshot().hasPendingOverviewTimer, false);
+  ctrl.returnToFollow3D("recenter");
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "follow_3d");
+
+  // (e) Arrêt pendant un aperçu -> timers nettoyés, zéro bascule fantôme
+  ctrl.toggleManualOverview();
+  assert.strictEqual(ctrl.getStateSnapshot().hasPendingOverviewTimer, true);
+  ctrl.stopNavigation();
+  assert.strictEqual(ctrl.getStateSnapshot().hasPendingOverviewTimer, false);
+  assert.strictEqual(ctrl.getStateSnapshot().cameraState, "follow_3d");
+  await new Promise(r => setTimeout(r, 200));
+  assert.strictEqual(ctrl.getStateSnapshot().navigationActive, false);
+  assert.strictEqual(ctrl.getStateSnapshot().lastCameraAction.mode, "fitBounds");
+
+  ctrl.destroy();
+  console.log("PASS_AUTO_OVERVIEW_2D");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_AUTO_OVERVIEW_2D" in out
+    print("  OK -> Startup 2D->3D, ligne droite, annulation sécurité <=450m, manuel, user_pan & arrêt propre")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -1774,7 +1938,8 @@ def main() -> None:
     test_9_realtime_traffic_and_community()
     test_10_short_route_roundabout_polish()
     test_11_avorbam_to_awendje_corridor_and_gabon_search()
-    print("\nALL V2.9.7 3D MAP + GABON SEARCH + CORRIDOR TESTS PASSED!")
+    test_12_auto_2d_overview_state_machine()
+    print("\nALL V2.9.8 3D MAP + AUTO 2D OVERVIEW TESTS PASSED!")
 
 
 if __name__ == "__main__":
