@@ -2864,4 +2864,15 @@ public class NetDropStoragePlugin extends Plugin {
             }
         });
     }
+
+    @PluginMethod
+    public void openExternalUrl(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("URL manquante.");
+            return;
+        }
+        MainActivity.openExternalUrl(getContext(), url);
+        call.resolve(new JSObject().put("ok", true));
+    }
 }

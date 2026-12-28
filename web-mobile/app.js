@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.10.0";
+  var APP_VERSION = "2.10.1";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2975,6 +2975,23 @@
     if (licenseManager) renderLicenseOffers(licenseManager.getStatus());
   }
 
+  function openExternalUrlSafe(url) {
+    var target = String(url || "").trim();
+    if (!target) return;
+    try {
+      var cap = window.Capacitor;
+      var plugin = cap && cap.Plugins && cap.Plugins.NetDropStorage;
+      if (plugin && typeof plugin.openExternalUrl === "function") {
+        Promise.resolve(plugin.openExternalUrl({ url: target })).catch(function () {
+          window.open(target, "_blank", "noopener,noreferrer");
+        });
+        return;
+      }
+    } catch (_e) {}
+    window.open(target, "_blank", "noopener,noreferrer");
+  }
+  window.NetDropOpenExternalUrl = openExternalUrlSafe;
+
   function triggerOfferWhatsapp(offer) {
     if (!licenseManager || !window.NetDropLicense || !offer) return;
     var url = licenseManager.buildWhatsappPurchaseUrl(offer);
@@ -2982,7 +2999,7 @@
       showToast("Contact de commande non chargé. Cliquez sur Actualiser.");
       return;
     }
-    window.open(url, "_blank");
+    openExternalUrlSafe(url);
   }
 
   function renderLicenseOffers(st) {

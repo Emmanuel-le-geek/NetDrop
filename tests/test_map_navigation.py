@@ -554,17 +554,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 120" in map_js
 
     import app
-    assert app.APP_VERSION == "2.10.0"
-    assert '#define AppVersion "2.10.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.10.1"
+    assert '#define AppVersion "2.10.1"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.10.0"' in gradle
+    assert '?: "2.10.1"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.10.0"
+    assert pkg["version"] == "2.10.1"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.10.0"
-    assert "v2.10.0" in html
-    assert 'APP_VERSION = "2.10.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (10 * 100) + 0 == 21000
+    assert ext_manifest["version"] == "2.10.1"
+    assert "v2.10.1" in html
+    assert 'APP_VERSION = "2.10.1"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (10 * 100) + 1 == 21001
     print("  OK")
 
 

@@ -4968,8 +4968,10 @@
           if (!destination || !isFinite(Number(destination.lat)) || !isFinite(Number(destination.lng))) return;
           var url = "https://www.google.com/maps/dir/?api=1&destination=" +
             encodeURIComponent(destination.lat + "," + destination.lng) + "&travelmode=driving";
-          if (typeof root.open === "function") {
-            root.open(url, "_blank", "noopener");
+          if (typeof root.NetDropOpenExternalUrl === "function") {
+            root.NetDropOpenExternalUrl(url);
+          } else if (typeof root.open === "function") {
+            root.open(url, "_blank", "noopener,noreferrer");
           }
         });
       }
