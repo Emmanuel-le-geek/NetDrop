@@ -514,6 +514,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
                 "filename": str(res.get("direct_filename") or self._title),
                 "total_bytes": self._filesize,
                 "supports_range": bool(res.get("supports_range")),
+                "range_probed": bool(res.get("range_probed", True)),
                 "content_type": "",
             }
 
@@ -1134,6 +1135,23 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         h = max(16, c.winfo_height())
         if not segments:
             return
+        has_bounds = all("start" in s and "end" in s for s in segments)
+        if has_bounds:
+            total_span = max(int(s.get("end") or 0) for s in segments) + 1
+            if total_span > 0:
+                ordered = sorted(segments, key=lambda s: int(s.get("start") or 0))
+                for seg in ordered:
+                    s_start = max(0, int(seg.get("start") or 0))
+                    s_end = max(s_start, int(seg.get("end") or 0))
+                    s_len = s_end - s_start + 1
+                    done = max(0, min(s_len, int(seg.get("downloaded") or 0)))
+                    x0 = (s_start / float(total_span)) * w
+                    fill_x = ((s_start + done) / float(total_span)) * w
+                    if fill_x > x0:
+                        c.create_rectangle(x0, 0, fill_x, h, fill=ACCENT, outline="")
+                    if s_start > 0:
+                        c.create_line(x0, 0, x0, h, fill=RED, width=2)
+                return
         count = len(segments)
         slot_w = w / float(count)
         for idx, seg in enumerate(segments):

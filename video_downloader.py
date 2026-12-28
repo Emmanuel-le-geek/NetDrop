@@ -186,13 +186,29 @@ def check_disk_space(dest_dir: Path, required_bytes: int) -> tuple[bool, int, st
     return True, free, ""
 
 MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
-MAX_CONNECTIONS = 8
+DEFAULT_DIRECT_CONNECTIONS = 8
+ALLOWED_DIRECT_CONNECTIONS = (4, 8, 16)
+MAX_CONNECTIONS = 16
+DYNAMIC_SPLIT_MIN_REMAINING = 4 * 1024 * 1024  # 4 MiB
+SOCKET_RCVBUF_BYTES = 2 * 1024 * 1024  # 2 MiB
 HLS_DEFAULT_CONNECTIONS = 6
 HLS_MAX_CONNECTIONS = 8
 PROGRESS_THROTTLE_SECONDS = 0.2
 HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 DISK_WRITE_BUFFER_SIZE = 1024 * 1024  # 1 MiB
 YTDLP_HTTP_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MiB
+
+
+def _tune_response_socket(resp: Any, rcvbuf: int = SOCKET_RCVBUF_BYTES) -> None:
+    """Agrandi le tampon TCP de réception (SO_RCVBUF) pour maximiser le débit sur gros fichiers."""
+    try:
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is None:
+            sock = getattr(resp, "fp", None)
+        if sock is not None and hasattr(sock, "setsockopt"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf))
+    except Exception:
+        pass
 
 _route_cache_lock = threading.Lock()
 _route_cache: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -2447,6 +2463,7 @@ def _probe_direct_url(
     last_err = ""
     last_status = 0
     for cand_url in candidates:
+        head_result: Optional[dict[str, Any]] = None
         # 1) Tentative HEAD
         try:
             req = urllib.request.Request(cand_url, headers=base_hdrs, method="HEAD")
@@ -2471,33 +2488,39 @@ def _probe_direct_url(
                 if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url, content_type)) and not filename.lower().endswith(".mp4"):
                     filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
                 if total > 0 or is_attachment:
-                    return {
+                    head_result = {
                         "ok": True,
                         "url": resp.geturl() or cand_url,
                         "filename": filename,
                         "total_bytes": total,
                         "supports_range": supports_range,
+                        "range_probed": True,
                         "content_type": content_type,
                         "content_disposition": content_disposition,
                     }
+                    if supports_range:
+                        return head_result
         except urllib.error.HTTPError as exc:
             last_status = int(getattr(exc, "code", 0) or 0)
             last_err = str(exc)
         except Exception as exc:
             last_err = str(exc)
 
-        # 2) Repli : GET Range: bytes=0-0 (utile si le serveur refuse HEAD ou omet Content-Length)
+        # 2) Repli / vérification Range : GET Range: bytes=0-0 (utile si le serveur refuse HEAD ou omet Accept-Ranges sur HEAD)
+        range_timeout = min(timeout, 6) if head_result is not None else timeout
         try:
             range_hdrs = dict(base_hdrs)
             range_hdrs["Range"] = "bytes=0-0"
             req = urllib.request.Request(cand_url, headers=range_hdrs, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=range_timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()) or 200)
                 content_type = str(resp.headers.get("Content-Type") or "").lower()
                 content_disposition = str(resp.headers.get("Content-Disposition") or "")
                 is_attachment = "attachment" in content_disposition.lower()
                 raw_ct = content_type.split(";", 1)[0].strip()
                 if (not is_attachment) and raw_ct.startswith(("image/", "text/html", "application/json")):
+                    if head_result is not None:
+                        return head_result
                     return {
                         "ok": False,
                         "is_image": raw_ct.startswith("image/"),
@@ -2514,9 +2537,19 @@ def _probe_direct_url(
                     total_str = content_range.rsplit("/", 1)[-1].strip()
                     if total_str.isdigit():
                         total = int(total_str)
+                elif status == 206:
+                    supports_range = True
+                    total = int(resp.headers.get("Content-Length") or 0)
                 else:
                     total = int(resp.headers.get("Content-Length") or 0)
                     supports_range = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+                if head_result is not None:
+                    merged = dict(head_result)
+                    merged["supports_range"] = bool(supports_range)
+                    merged["range_probed"] = True
+                    if merged["total_bytes"] <= 0 and total > 0:
+                        merged["total_bytes"] = total
+                    return merged
                 filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
                 if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url, content_type)) and not filename.lower().endswith(".mp4"):
                     filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
@@ -2526,13 +2559,18 @@ def _probe_direct_url(
                     "filename": filename,
                     "total_bytes": total,
                     "supports_range": supports_range,
+                    "range_probed": True,
                     "content_type": content_type,
                     "content_disposition": content_disposition,
                 }
         except urllib.error.HTTPError as exc:
+            if head_result is not None:
+                return head_result
             last_status = int(getattr(exc, "code", 0) or 0)
             last_err = str(exc)
         except Exception as exc:
+            if head_result is not None:
+                return head_result
             last_err = str(exc)
     return {
         "ok": False,
@@ -3177,6 +3215,22 @@ class DownloadManager:
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
         self._cookies_file: str = ""
+        self._direct_connections: int = DEFAULT_DIRECT_CONNECTIONS
+
+    def set_direct_connections(self, count: int) -> int:
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            n = DEFAULT_DIRECT_CONNECTIONS
+        if n not in ALLOWED_DIRECT_CONNECTIONS:
+            n = DEFAULT_DIRECT_CONNECTIONS
+        with self._lock:
+            self._direct_connections = n
+        return n
+
+    def get_direct_connections(self) -> int:
+        with self._lock:
+            return self._direct_connections
 
     def set_cookies_config(self, mode: str, file_path: str = "") -> None:
         with self._lock:
@@ -5952,6 +6006,31 @@ class DownloadManager:
         total_bytes = int(probe.get("total_bytes") or 0)
         supports_range = bool(probe.get("supports_range"))
 
+        # Ne jamais se fier aveuglément à can_resume=False remonté par WebView2 DownloadStarting
+        if (
+            direct_info
+            and direct_info.get("ok")
+            and not bool(probe.get("range_probed", True))
+            and (total_bytes == 0 or total_bytes >= MULTI_CONN_THRESHOLD_BYTES)
+        ):
+            try:
+                reprobe = _probe_direct_url(eff_url, timeout=8, headers=http_headers)
+                if reprobe.get("ok"):
+                    supports_range = bool(reprobe.get("supports_range"))
+                    re_total = int(reprobe.get("total_bytes") or 0)
+                    if re_total > 0:
+                        total_bytes = re_total
+                    re_url = str(reprobe.get("url") or "")
+                    if re_url:
+                        eff_url = re_url
+                    probe["range_probed"] = True
+                    probe["supports_range"] = supports_range
+                    probe["total_bytes"] = total_bytes
+                    if reprobe.get("content_type"):
+                        probe["content_type"] = str(reprobe["content_type"])
+            except Exception as exc:
+                logger.debug("Re-sondage Range ignoré sur %s: %s", eff_url, exc)
+
         if total_bytes > 0:
             ok_space, _free_b, space_msg = check_disk_space(dest_dir, total_bytes)
             if not ok_space:
@@ -5982,7 +6061,25 @@ class DownloadManager:
                 except OSError:
                     pass
 
-        if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES or (max_workers_override is not None and int(max_workers_override) <= 1):
+        if max_workers_override is not None:
+            if int(max_workers_override) <= 1:
+                return self._download_single_stream(
+                    download_id=download_id,
+                    url=eff_url,
+                    final_path=final_path,
+                    resume_dir=dest_dir,
+                    title=filename,
+                    total_bytes=total_bytes,
+                    cancel_ev=cancel_ev,
+                    pause_ev=pause_flag,
+                    limiter=rate_lim,
+                    http_headers=http_headers,
+                )
+            target_workers = max(2, min(MAX_CONNECTIONS, int(max_workers_override)))
+        else:
+            target_workers = self.get_direct_connections()
+
+        if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES:
             return self._download_single_stream(
                 download_id=download_id,
                 url=eff_url,
@@ -5996,17 +6093,21 @@ class DownloadManager:
                 http_headers=http_headers,
             )
 
-        num_workers = min(MAX_CONNECTIONS, max(2, total_bytes // (1024 * 1024)))
+        num_workers = min(target_workers, max(2, total_bytes // (256 * 1024)))
         seg_size = total_bytes // num_workers
-        segments: list[tuple[int, int, int]] = []
+        seg_list: list[dict[str, Any]] = []
         for idx in range(num_workers):
             start = idx * seg_size
             end = (total_bytes - 1) if idx == num_workers - 1 else (start + seg_size - 1)
-            segments.append((idx, start, end))
-
-        seg_done = [0] * num_workers
-        seg_total = [end - start + 1 for _, start, end in segments]
-        seg_status = ["Connexion…"] * num_workers
+            seg_list.append({
+                "id": idx + 1,
+                "start": start,
+                "end": end,
+                "done": 0,
+                "status": "Connexion…",
+                "state": "pending",
+            })
+        next_seg_id = len(seg_list) + 1
         resumed_ok = False
 
         if ndpart_path.is_file() and meta_path.is_file():
@@ -6016,21 +6117,45 @@ class DownloadManager:
                 if (
                     old_meta.get("mode") == "multi"
                     and int(old_meta.get("total_bytes") or -1) == total_bytes
-                    and int(old_meta.get("num_workers") or -1) == num_workers
-                    and len(saved_segs) == num_workers
+                    and saved_segs
                     and ndpart_path.stat().st_size == total_bytes
                 ):
-                    for idx, s_meta in enumerate(saved_segs):
-                        d = max(0, min(seg_total[idx], int(s_meta.get("done") or 0)))
-                        seg_done[idx] = d
-                        if d >= seg_total[idx]:
-                            seg_status[idx] = "Terminé"
-                    resumed_ok = True
+                    sorted_saved = sorted(
+                        saved_segs,
+                        key=lambda s: int(s.get("start") or 0),
+                    )
+                    # Vérifier que les segments couvrent exactement [0, total_bytes - 1] sans trou ni chevauchement
+                    contiguous = int(sorted_saved[0].get("start", -1)) == 0
+                    expected_pos = 0
+                    rebuilt: list[dict[str, Any]] = []
+                    for r_idx, s_meta in enumerate(sorted_saved):
+                        s_start = int(s_meta.get("start", -1))
+                        s_end = int(s_meta.get("end", -1))
+                        if s_start != expected_pos or s_end < s_start:
+                            contiguous = False
+                            break
+                        expected_pos = s_end + 1
+                        s_len = s_end - s_start + 1
+                        d = max(0, min(s_len, int(s_meta.get("done") or 0)))
+                        is_done = d >= s_len
+                        rebuilt.append({
+                            "id": int(s_meta.get("id") or (r_idx + 1)),
+                            "start": s_start,
+                            "end": s_end,
+                            "done": d,
+                            "status": "Terminé" if is_done else "En attente…",
+                            "state": "done" if is_done else "pending",
+                        })
+                    if contiguous and expected_pos == total_bytes:
+                        seg_list = rebuilt
+                        next_seg_id = max((s["id"] for s in seg_list), default=0) + 1
+                        resumed_ok = True
             except Exception:
                 resumed_ok = False
 
         def _save_meta() -> None:
             try:
+                ordered = sorted(seg_list, key=lambda s: s["start"])
                 meta_obj = {
                     "mode": "multi",
                     "url": eff_url,
@@ -6042,8 +6167,13 @@ class DownloadManager:
                     "num_workers": num_workers,
                     "filename": filename,
                     "segments": [
-                        {"start": start, "end": end, "done": seg_done[idx]}
-                        for idx, start, end in segments
+                        {
+                            "id": s["id"],
+                            "start": s["start"],
+                            "end": s["end"],
+                            "done": s["done"],
+                        }
+                        for s in ordered
                     ],
                 }
                 tmp_m = meta_path.with_name(meta_path.name + ".tmp")
@@ -6058,7 +6188,7 @@ class DownloadManager:
                 pre_f.truncate(total_bytes)
             _save_meta()
 
-        initial_done = sum(seg_done)
+        initial_done = sum(int(s["done"]) for s in seg_list)
         downloaded_lock = threading.Lock()
         downloaded_bytes = initial_done
         last_emit = 0.0
@@ -6066,6 +6196,10 @@ class DownloadManager:
         started_at = time.monotonic()
         fallback_single_ev = threading.Event()
         worker_errors: list[Exception] = []
+        active_worker_cap = num_workers
+        active_workers = 0
+        last_step_down_at = 0.0
+        single_cap_429_hits = 0
 
         def _interruptible_sleep(secs: float) -> bool:
             end_t = time.monotonic() + secs
@@ -6076,14 +6210,17 @@ class DownloadManager:
             return True
 
         def _snapshot_segments() -> list[dict[str, Any]]:
+            ordered = sorted(seg_list, key=lambda s: s["start"])
             return [
                 {
-                    "id": idx + 1,
-                    "downloaded": seg_done[idx],
-                    "total": seg_total[idx],
-                    "status": seg_status[idx],
+                    "id": s["id"],
+                    "start": s["start"],
+                    "end": s["end"],
+                    "downloaded": s["done"],
+                    "total": max(1, s["end"] - s["start"] + 1),
+                    "status": s["status"],
                 }
-                for idx in range(num_workers)
+                for s in ordered
             ]
 
         def _report(force: bool = False, status: str = "downloading") -> None:
@@ -6122,121 +6259,282 @@ class DownloadManager:
                 "mode": "direct_multi",
             })
 
-        def _fetch_segment(idx: int, start: int, end: int) -> None:
-            nonlocal downloaded_bytes
-            expected_len = end - start + 1
-            max_retries = 4
-            for attempt in range(max_retries + 1):
+        def _claim_next_segment() -> tuple[Optional[dict[str, Any]], bool]:
+            """Réclame un segment en attente ou découpe dynamiquement la seconde moitié du plus gros segment actif.
+
+            Retourne (segment, all_done).
+            """
+            nonlocal active_workers, next_seg_id
+            with downloaded_lock:
+                if active_workers >= active_worker_cap:
+                    return None, False
+                # 1) Segment déjà en attente
+                for s in seg_list:
+                    if s["state"] == "pending":
+                        s_len = s["end"] - s["start"] + 1
+                        if s["done"] >= s_len:
+                            s["state"] = "done"
+                            s["status"] = "Terminé"
+                            continue
+                        s["state"] = "active"
+                        s["status"] = "Connexion…"
+                        active_workers += 1
+                        return s, False
+
+                # 2) Tous terminés ?
+                active_candidates = [s for s in seg_list if s["state"] == "active"]
+                if not active_candidates:
+                    return None, True
+
+                # 3) Découpage dynamique (work-stealing) du segment actif ayant le plus d'octets restants
+                if len(seg_list) < num_workers * 4:
+                    best_seg = None
+                    best_rem = 0
+                    for s in active_candidates:
+                        rem = (s["end"] - s["start"] + 1) - s["done"]
+                        if rem > best_rem:
+                            best_rem = rem
+                            best_seg = s
+                    if best_seg is not None and best_rem > DYNAMIC_SPLIT_MIN_REMAINING:
+                        cur_pos = best_seg["start"] + best_seg["done"]
+                        new_start = cur_pos + (best_rem // 2)
+                        old_end = best_seg["end"]
+                        if new_start > cur_pos and new_start <= old_end:
+                            best_seg["end"] = new_start - 1
+                            new_seg: dict[str, Any] = {
+                                "id": next_seg_id,
+                                "start": new_start,
+                                "end": old_end,
+                                "done": 0,
+                                "status": "Connexion…",
+                                "state": "active",
+                            }
+                            next_seg_id += 1
+                            seg_list.append(new_seg)
+                            active_workers += 1
+                            logger.info(
+                                "Découpage dynamique : segment %d divisé (nouveau segment %d : %d–%d) sur %s",
+                                best_seg["id"], new_seg["id"], new_start, old_end, eff_url,
+                            )
+                            return new_seg, False
+                return None, False
+
+        def _handle_rate_limit(seg: dict[str, Any], code: int) -> bool:
+            """Réduit progressivement la concurrence (16->8->4->2->1) sans interrompre les autres segments.
+
+            Retourne True si le worker doit continuer la boucle (après pause), False s'il doit quitter.
+            """
+            nonlocal active_workers, active_worker_cap, last_step_down_at, single_cap_429_hits
+            do_sleep = 0.0
+            with downloaded_lock:
+                seg["state"] = "pending"
+                seg["status"] = "Attente (limitation serveur)…"
+                active_workers = max(0, active_workers - 1)
+                if active_worker_cap > 1:
+                    now_m = time.monotonic()
+                    if (now_m - last_step_down_at) >= 0.35:
+                        active_worker_cap = max(1, active_worker_cap // 2)
+                        last_step_down_at = now_m
+                        logger.info(
+                            "HTTP %s -> réduction connexions à %d sur %s",
+                            code, active_worker_cap, eff_url,
+                        )
+                    if active_workers >= active_worker_cap:
+                        return False
+                    do_sleep = 0.55
+                else:
+                    single_cap_429_hits += 1
+                    if single_cap_429_hits >= 4:
+                        logger.info(
+                            "HTTP %s persistant à 1 connexion sur %s -> bascule continue.",
+                            code, eff_url,
+                        )
+                        fallback_single_ev.set()
+                        return False
+                    do_sleep = min(4.0, float(2 ** (single_cap_429_hits - 1)))
+            if do_sleep > 0:
+                if not _interruptible_sleep(do_sleep):
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    if pause_flag.is_set():
+                        raise _DownloadPaused()
+                    return False
+            return True
+
+        def _worker_loop() -> None:
+            nonlocal downloaded_bytes, active_workers
+            while True:
                 if cancel_ev.is_set():
                     raise _DownloadCancelled()
                 if pause_flag.is_set():
-                    with downloaded_lock:
-                        seg_status[idx] = "En pause"
                     raise _DownloadPaused()
                 if fallback_single_ev.is_set():
                     return
                 with downloaded_lock:
-                    existing = seg_done[idx]
-                if existing >= expected_len:
-                    with downloaded_lock:
-                        seg_status[idx] = "Terminé"
+                    if active_workers >= active_worker_cap:
+                        return
+                seg, all_done = _claim_next_segment()
+                if all_done:
                     return
+                if seg is None:
+                    if not _interruptible_sleep(0.15):
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            raise _DownloadPaused()
+                        return
+                    continue
 
-                req_start = start + existing
-                seg_hdrs = dict(req_hdrs)
-                seg_hdrs["Range"] = f"bytes={req_start}-{end}"
-                req = urllib.request.Request(eff_url, headers=seg_hdrs, method="GET")
+                rate_limited_continue = False
+                released = False
+                max_retries = 4
                 try:
-                    with urllib.request.urlopen(req, timeout=45) as resp:
-                        status_code = int(getattr(resp, "status", resp.getcode()) or 0)
-                        if status_code in (429, 503, 416) or (status_code == 200 and req_start > 0) or (status_code == 200 and num_workers > 1):
-                            logger.info(
-                                "Téléchargement multi-connexions HTTP %s sur %s -> bascule automatique 1 connexion continue.",
-                                status_code, eff_url,
-                            )
-                            fallback_single_ev.set()
+                    for attempt in range(max_retries + 1):
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            with downloaded_lock:
+                                seg["status"] = "En pause"
+                                seg["state"] = "pending"
+                            raise _DownloadPaused()
+                        if fallback_single_ev.is_set():
                             return
-                        if status_code not in (200, 206):
-                            raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
-                        resp_ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                        if resp_ct == "text/html" and final_path.suffix.lower() not in (".html", ".htm"):
-                            _save_meta()
-                            raise _DownloadLinkExpired("Réponse HTML inattendue (lien expiré)", http_status=status_code)
                         with downloaded_lock:
-                            seg_status[idx] = "Réception des données…"
-                        with open(ndpart_path, "r+b", buffering=0) as f:
-                            f.seek(req_start)
-                            while True:
+                            seg_start = int(seg["start"])
+                            seg_end = int(seg["end"])
+                            existing = int(seg["done"])
+                            expected_len = seg_end - seg_start + 1
+                            if existing >= expected_len:
+                                seg["status"] = "Terminé"
+                                seg["state"] = "done"
+                                break
+
+                        req_start = seg_start + existing
+                        seg_hdrs = dict(req_hdrs)
+                        seg_hdrs["Range"] = f"bytes={req_start}-{seg_end}"
+                        req = urllib.request.Request(eff_url, headers=seg_hdrs, method="GET")
+                        try:
+                            with urllib.request.urlopen(req, timeout=45) as resp:
+                                _tune_response_socket(resp)
+                                status_code = int(getattr(resp, "status", resp.getcode()) or 0)
+                                if status_code in (429, 503):
+                                    released = True
+                                    rate_limited_continue = _handle_rate_limit(seg, status_code)
+                                    break
+                                if status_code == 416 or (status_code == 200 and req_start > 0) or (status_code == 200 and num_workers > 1):
+                                    logger.info(
+                                        "Téléchargement multi-connexions HTTP %s sur %s -> bascule automatique 1 connexion continue.",
+                                        status_code, eff_url,
+                                    )
+                                    fallback_single_ev.set()
+                                    return
+                                if status_code not in (200, 206):
+                                    raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
+                                resp_ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                                if resp_ct == "text/html" and final_path.suffix.lower() not in (".html", ".htm"):
+                                    _save_meta()
+                                    raise _DownloadLinkExpired("Réponse HTML inattendue (lien expiré)", http_status=status_code)
+                                with downloaded_lock:
+                                    seg["status"] = "Réception des données…"
+                                with open(ndpart_path, "r+b", buffering=0) as f:
+                                    while True:
+                                        if cancel_ev.is_set():
+                                            raise _DownloadCancelled()
+                                        if pause_flag.is_set():
+                                            with downloaded_lock:
+                                                seg["status"] = "En pause"
+                                                seg["state"] = "pending"
+                                            raise _DownloadPaused()
+                                        if fallback_single_ev.is_set():
+                                            return
+                                        with downloaded_lock:
+                                            remaining_seg = (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"])
+                                        if remaining_seg <= 0:
+                                            break
+                                        chunk = resp.read(min(HTTP_CHUNK_SIZE, remaining_seg))
+                                        if not chunk:
+                                            break
+                                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
+                                        with downloaded_lock:
+                                            allowed = max(0, (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"]))
+                                            if allowed <= 0:
+                                                break
+                                            write_offset = int(seg["start"]) + int(seg["done"])
+                                            write_chunk = chunk[:allowed] if len(chunk) > allowed else chunk
+                                        f.seek(write_offset)
+                                        f.write(write_chunk)
+                                        with downloaded_lock:
+                                            seg["done"] += len(write_chunk)
+                                            downloaded_bytes += len(write_chunk)
+                                        _report(force=False)
+                                with downloaded_lock:
+                                    cur_expected = int(seg["end"]) - int(seg["start"]) + 1
+                                    done_after = int(seg["done"])
+                                if done_after >= cur_expected:
+                                    with downloaded_lock:
+                                        seg["status"] = "Terminé"
+                                        seg["state"] = "done"
+                                    break
+                                raise http.client.IncompleteRead(b"", max(0, cur_expected - done_after))
+                        except (_DownloadCancelled, _DownloadPaused, _DownloadLinkExpired):
+                            raise
+                        except urllib.error.HTTPError as he:
+                            he_code = int(getattr(he, "code", 0) or 0)
+                            if is_expired_link_http_status(he_code):
+                                _save_meta()
+                                raise _DownloadLinkExpired(f"HTTP {he_code}", http_status=he_code)
+                            if he_code in (429, 503):
+                                released = True
+                                rate_limited_continue = _handle_rate_limit(seg, he_code)
+                                break
+                            if he_code == 416:
+                                logger.info(
+                                    "HTTP %s en multi-connexions sur %s -> bascule automatique 1 connexion continue.",
+                                    he.code, eff_url,
+                                )
+                                fallback_single_ev.set()
+                                return
+                            if attempt >= max_retries:
+                                raise
+                            backoff = min(8.0, float(2 ** attempt))
+                            with downloaded_lock:
+                                seg["status"] = f"Reprise dans {int(backoff)}s…"
+                            if not _interruptible_sleep(backoff):
                                 if cancel_ev.is_set():
                                     raise _DownloadCancelled()
                                 if pause_flag.is_set():
-                                    with downloaded_lock:
-                                        seg_status[idx] = "En pause"
                                     raise _DownloadPaused()
-                                if fallback_single_ev.is_set():
-                                    return
-                                with downloaded_lock:
-                                    remaining_seg = expected_len - seg_done[idx]
-                                if remaining_seg <= 0:
-                                    break
-                                chunk = resp.read(min(HTTP_CHUNK_SIZE, remaining_seg))
-                                if not chunk:
-                                    break
-                                rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
-                                f.write(chunk)
-                                with downloaded_lock:
-                                    seg_done[idx] += len(chunk)
-                                    downloaded_bytes += len(chunk)
-                                _report(force=False)
-                        with downloaded_lock:
-                            done_after = seg_done[idx]
-                        if done_after >= expected_len:
+                                return
+                        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
+                            if attempt >= max_retries:
+                                raise
+                            backoff = min(8.0, float(2 ** attempt))
                             with downloaded_lock:
-                                seg_status[idx] = "Terminé"
-                            return
-                        raise http.client.IncompleteRead(b"", max(0, expected_len - done_after))
-                except (_DownloadCancelled, _DownloadPaused, _DownloadLinkExpired):
-                    raise
-                except urllib.error.HTTPError as he:
-                    he_code = int(getattr(he, "code", 0) or 0)
-                    if is_expired_link_http_status(he_code):
-                        _save_meta()
-                        raise _DownloadLinkExpired(f"HTTP {he_code}", http_status=he_code)
-                    if he_code in (429, 503, 416):
-                        logger.info(
-                            "HTTP %s en multi-connexions sur %s -> bascule automatique 1 connexion continue.",
-                            he.code, eff_url,
-                        )
-                        fallback_single_ev.set()
-                        return
-                    if attempt >= max_retries:
-                        raise
-                    backoff = min(8.0, float(2 ** attempt))
-                    with downloaded_lock:
-                        seg_status[idx] = f"Reprise dans {int(backoff)}s…"
-                    if not _interruptible_sleep(backoff):
-                        if cancel_ev.is_set():
-                            raise _DownloadCancelled()
-                        if pause_flag.is_set():
-                            raise _DownloadPaused()
-                        return
-                except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
-                    if attempt >= max_retries:
-                        raise
-                    backoff = min(8.0, float(2 ** attempt))
-                    with downloaded_lock:
-                        seg_status[idx] = f"Reprise dans {int(backoff)}s…"
-                    if not _interruptible_sleep(backoff):
-                        if cancel_ev.is_set():
-                            raise _DownloadCancelled()
-                        if pause_flag.is_set():
-                            raise _DownloadPaused()
-                        return
+                                seg["status"] = f"Reprise dans {int(backoff)}s…"
+                            if not _interruptible_sleep(backoff):
+                                if cancel_ev.is_set():
+                                    raise _DownloadCancelled()
+                                if pause_flag.is_set():
+                                    raise _DownloadPaused()
+                                return
+                finally:
+                    if not released:
+                        with downloaded_lock:
+                            active_workers = max(0, active_workers - 1)
+                            if seg["state"] == "active":
+                                cur_len = int(seg["end"]) - int(seg["start"]) + 1
+                                if seg["done"] >= cur_len:
+                                    seg["state"] = "done"
+                                    seg["status"] = "Terminé"
+                                else:
+                                    seg["state"] = "pending"
+                if released and not rate_limited_continue:
+                    return
 
         _report(force=True, status="downloading")
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
-                futs = [pool.submit(_fetch_segment, idx, s, e) for idx, s, e in segments]
+                futs = [pool.submit(_worker_loop) for _ in range(num_workers)]
                 for fut in concurrent.futures.as_completed(futs):
                     try:
                         fut.result()
@@ -6274,10 +6572,11 @@ class DownloadManager:
                 raise worker_errors[0]
 
             # Tous les segments sont écrits directement dans .ndpart -> renommage atomique sans copie !
-            for idx in range(num_workers):
-                if seg_done[idx] < seg_total[idx]:
+            for s in seg_list:
+                s_len = int(s["end"]) - int(s["start"]) + 1
+                if int(s["done"]) < s_len:
                     _save_meta()
-                    raise RuntimeError(f"Segment {idx + 1} incomplet ({seg_done[idx]}/{seg_total[idx]} o).")
+                    raise RuntimeError(f"Segment {s['id']} incomplet ({s['done']}/{s_len} o).")
             os.replace(ndpart_path, final_path)
             try:
                 if meta_path.is_file():
@@ -6375,6 +6674,7 @@ class DownloadManager:
                 req = urllib.request.Request(url, headers=hdrs, method="GET")
                 try:
                     with urllib.request.urlopen(req, timeout=45) as resp:
+                        _tune_response_socket(resp)
                         status_code = int(getattr(resp, "status", resp.getcode()) or 200)
                         resp_ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                         if resp_ct == "text/html" and final_path.suffix.lower() not in (".html", ".htm"):

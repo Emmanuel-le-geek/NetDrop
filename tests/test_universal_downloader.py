@@ -617,9 +617,254 @@ def test_3_compiled_exe_webview2_direct_and_blob() -> None:
             pass
 
 
+def test_4_multi_8_dynamic_split_and_429_stepdown() -> None:
+    print("[Test 4] 8 connexions réelles (HEAD sans Accept-Ranges + handoff WebView2), découpage dynamique & step-down 429...")
+    payload_6m = os.urandom(6 * 1024 * 1024)
+    sha_6m = hashlib.sha256(payload_6m).hexdigest()
+    payload_4m = payload_6m[:4 * 1024 * 1024]
+    sha_4m = hashlib.sha256(payload_4m).hexdigest()
+
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {
+        "in_flight": 0,
+        "max_in_flight": 0,
+        "cap_429_hits": 0,
+        "range_hits": 0,
+        "slow_start": 0,
+    }
+
+    class _PerfHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send_range_or_full(self, data: bytes, filename: str, *, omit_head_accept_ranges: bool, max_concurrent_ok: int = 0, slow_first_byte_range: bool = False, all_delay: float = 0.0, is_head: bool = False) -> None:
+            total = len(data)
+            rng = self.headers.get("Range")
+            if is_head:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-rar-compressed")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                if not omit_head_accept_ranges:
+                    self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                return
+
+            if rng and rng.startswith("bytes="):
+                m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                if m:
+                    s = int(m.group(1))
+                    e = int(m.group(2)) if m.group(2) else (total - 1)
+                    e = min(e, total - 1)
+                    if s > e or s >= total:
+                        self.send_response(416)
+                        self.end_headers()
+                        return
+                    is_probe = (s == 0 and e == 0)
+                    if not is_probe:
+                        with state_lock:
+                            state["range_hits"] += 1
+                            if max_concurrent_ok > 0 and state["in_flight"] >= max_concurrent_ok:
+                                state["cap_429_hits"] += 1
+                                self.send_response(429)
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
+                            state["in_flight"] += 1
+                            if state["in_flight"] > state["max_in_flight"]:
+                                state["max_in_flight"] = state["in_flight"]
+                    try:
+                        sliced = data[s:e + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "application/x-rar-compressed")
+                        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {s}-{e}/{total}")
+                        self.send_header("Content-Length", str(len(sliced)))
+                        self.end_headers()
+                        step = 64 * 1024
+                        slow_this = slow_first_byte_range and (not is_probe) and s == 0
+                        if slow_this:
+                            with state_lock:
+                                state["slow_start"] += 1
+                        for off in range(0, len(sliced), step):
+                            try:
+                                self.wfile.write(sliced[off:off + step])
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                            if slow_this:
+                                time.sleep(0.06)
+                            elif all_delay > 0 and not is_probe:
+                                time.sleep(all_delay)
+                    finally:
+                        if not is_probe:
+                            with state_lock:
+                                state["in_flight"] = max(0, state["in_flight"] - 1)
+                    return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-rar-compressed")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            p = self.path.split("?", 1)[0]
+            if p == "/mf/hidden-range.rar":
+                self._send_range_or_full(payload_4m, "hidden-range.rar", omit_head_accept_ranges=True, is_head=True)
+            elif p == "/mf/split-6m.rar":
+                self._send_range_or_full(payload_6m, "split-6m.rar", omit_head_accept_ranges=False, is_head=True)
+            elif p == "/mf/cap3-4m.rar":
+                self._send_range_or_full(payload_4m, "cap3-4m.rar", omit_head_accept_ranges=False, is_head=True)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            p = self.path.split("?", 1)[0]
+            if p == "/mf/hidden-range.rar":
+                self._send_range_or_full(payload_4m, "hidden-range.rar", omit_head_accept_ranges=True)
+            elif p == "/mf/split-6m.rar":
+                self._send_range_or_full(payload_6m, "split-6m.rar", omit_head_accept_ranges=False, slow_first_byte_range=True)
+            elif p == "/mf/cap3-4m.rar":
+                self._send_range_or_full(payload_4m, "cap3-4m.rar", omit_head_accept_ranges=False, max_concurrent_ok=3, all_delay=0.04)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = _ReusableTCPServer(("127.0.0.1", 0), _PerfHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+
+    orig_split_min = vd.DYNAMIC_SPLIT_MIN_REMAINING
+    try:
+        with tempfile.TemporaryDirectory(prefix="nd_perf_") as td:
+            dest = Path(td)
+            events: list[dict[str, Any]] = []
+            ev_lock = threading.Lock()
+            done_ev = threading.Event()
+            err_holder: list[str] = []
+
+            def _on_ev(e: dict[str, Any]) -> None:
+                with ev_lock:
+                    events.append(e)
+                if e.get("type") == "download_completed":
+                    done_ev.set()
+                elif e.get("status") == "error":
+                    err_holder.append(str(e.get("error") or "err"))
+                    done_ev.set()
+
+            dm = vd.DownloadManager(on_event=_on_ev)
+            assert dm.set_direct_connections(4) == 4
+            assert dm.set_direct_connections(16) == 16
+            assert dm.set_direct_connections(99) == 8
+            assert dm.set_direct_connections(8) == 8
+
+            # (a) HEAD sans Accept-Ranges + handoff WebView2 (supports_range=False, range_probed=False) -> 8 segments N.1..N.8
+            probe = vd._probe_direct_url(f"{base}/mf/hidden-range.rar")
+            assert probe["ok"] is True and probe["supports_range"] is True and probe["range_probed"] is True, probe
+
+            events.clear()
+            done_ev.clear()
+            err_holder.clear()
+            dm.start_download(
+                url=f"{base}/mf/hidden-range.rar",
+                quality={"id": "direct", "label": "Fichier direct", "format_spec": "direct", "ext": "rar"},
+                dest_dir=str(dest),
+                title="hidden-range.rar",
+                mode="direct",
+                direct_info={
+                    "ok": True,
+                    "url": f"{base}/mf/hidden-range.rar",
+                    "filename": "hidden-range.rar",
+                    "total_bytes": len(payload_4m),
+                    "supports_range": False,
+                    "range_probed": False,
+                },
+            )
+            assert done_ev.wait(timeout=15.0) and not err_holder, f"Erreur (a) : {err_holder}"
+            out_a = dest / "hidden-range.rar"
+            assert out_a.is_file() and hashlib.sha256(out_a.read_bytes()).hexdigest() == sha_4m
+            max_segs_a = max((len(e.get("segments") or []) for e in events if e.get("type") == "download_progress"), default=0)
+            assert max_segs_a == 8, f"Attendu 8 segments N.1..N.8, obtenu {max_segs_a}"
+            print(f"  OK Handoff WebView2 + HEAD sans Accept-Ranges -> {max_segs_a} connexions (SHA-256 exact)")
+
+            # (b) Découpage dynamique (work-stealing) : segment 1 ralenti, les autres workers volent sa 2e moitié
+            vd.DYNAMIC_SPLIT_MIN_REMAINING = 256 * 1024
+            events.clear()
+            done_ev.clear()
+            err_holder.clear()
+            dm.set_direct_connections(4)
+            dm.start_download(
+                url=f"{base}/mf/split-6m.rar",
+                quality={"id": "direct", "label": "Fichier direct", "format_spec": "direct", "ext": "rar"},
+                dest_dir=str(dest),
+                title="split-6m.rar",
+                mode="direct",
+                direct_info={
+                    "ok": True,
+                    "url": f"{base}/mf/split-6m.rar",
+                    "filename": "split-6m.rar",
+                    "total_bytes": len(payload_6m),
+                    "supports_range": True,
+                    "range_probed": True,
+                },
+            )
+            assert done_ev.wait(timeout=20.0) and not err_holder, f"Erreur (b) : {err_holder}"
+            out_b = dest / "split-6m.rar"
+            assert out_b.is_file() and hashlib.sha256(out_b.read_bytes()).hexdigest() == sha_6m
+            assert not (dest / "split-6m.rar.ndpart").exists()
+            max_segs_b = max((len(e.get("segments") or []) for e in events if e.get("type") == "download_progress"), default=0)
+            assert max_segs_b > 4, f"Découpage dynamique non déclenché (max_segs={max_segs_b})"
+            print(f"  OK Découpage dynamique (work-stealing) : 4 -> {max_segs_b} segments, SHA-256 exact")
+
+            # (c) Step-down gracieux HTTP 429 quand > 3 connexions simultanées -> réussit sans échec !
+            vd.DYNAMIC_SPLIT_MIN_REMAINING = orig_split_min
+            with state_lock:
+                state["cap_429_hits"] = 0
+                state["max_in_flight"] = 0
+                state["range_hits"] = 0
+            events.clear()
+            done_ev.clear()
+            err_holder.clear()
+            dm.set_direct_connections(8)
+            dm.start_download(
+                url=f"{base}/mf/cap3-4m.rar",
+                quality={"id": "direct", "label": "Fichier direct", "format_spec": "direct", "ext": "rar"},
+                dest_dir=str(dest),
+                title="cap3-4m.rar",
+                mode="direct",
+                direct_info={
+                    "ok": True,
+                    "url": f"{base}/mf/cap3-4m.rar",
+                    "filename": "cap3-4m.rar",
+                    "total_bytes": len(payload_4m),
+                    "supports_range": True,
+                    "range_probed": True,
+                },
+            )
+            assert done_ev.wait(timeout=20.0), f"Timeout step-down 429 : {err_holder}"
+            assert not err_holder, f"Échec step-down 429 : {err_holder}"
+            out_c = dest / "cap3-4m.rar"
+            assert out_c.is_file() and hashlib.sha256(out_c.read_bytes()).hexdigest() == sha_4m
+            assert state["cap_429_hits"] >= 1, f"Le serveur devait renvoyer au moins un 429 : {state}"
+            modes_c = {e.get("mode") for e in events if e.get("type") == "download_progress"}
+            assert "direct_multi" in modes_c, f"Attendu mode direct_multi après step-down : {modes_c}"
+            print(f"  OK Step-down gracieux HTTP 429 (429={state['cap_429_hits']}, max_in_flight={state['max_in_flight']}, SHA-256 exact)")
+    finally:
+        vd.DYNAMIC_SPLIT_MIN_REMAINING = orig_split_min
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_1_unit_helpers_categories_and_disk_check()
     test_2_http_engine_multi_pause_resume_and_fallbacks()
+    test_4_multi_8_dynamic_split_and_429_stepdown()
     if "--no-exe" not in sys.argv:
         test_3_compiled_exe_webview2_direct_and_blob()
     print("\nALL UNIVERSAL DOWNLOADER TESTS PASSED!")

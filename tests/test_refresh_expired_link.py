@@ -42,7 +42,7 @@ class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def test_refresh_expired_link_full_flow() -> None:
     print("[Test 1] Reprise sur lien expiré (403, HTML, size_mismatch, refresh_link -> SHA-256 exact)...")
-    payload = os.urandom(3 * 1024 * 1024)  # 3 MiB (multi-connexions)
+    payload = os.urandom(8 * 1024 * 1024)  # 8 MiB (8 connexions × 1 MiB -> pause propre à ~50 %)
     wrong_payload = os.urandom(2 * 1024 * 1024)  # 2 MiB (taille différente)
     sha_ok = hashlib.sha256(payload).hexdigest()
     sha_wrong = hashlib.sha256(wrong_payload).hexdigest()
@@ -201,7 +201,7 @@ def test_refresh_expired_link_full_flow() -> None:
                 },
                 page_url=ref_url,
             )
-            time.sleep(0.55)
+            time.sleep(0.18)
             dm.pause_download(did)
             assert paused_ev.wait(timeout=8.0), "Pause non atteinte"
 

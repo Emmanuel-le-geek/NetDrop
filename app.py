@@ -527,6 +527,7 @@ def load_config() -> dict[str, Any]:
         "show_download_popups": True,
         "download_categories": list(DEFAULT_CATEGORIES),
         "category_paths": {},
+        "direct_download_connections": 8,
         "peers": [],
     }
     if not path.exists():
@@ -550,6 +551,11 @@ def load_config() -> dict[str, Any]:
             if dc not in cats:
                 cats.append(dc)
         loaded["download_categories"] = cats
+        try:
+            dd_conn = int(loaded.get("direct_download_connections", 8))
+        except (TypeError, ValueError):
+            dd_conn = 8
+        loaded["direct_download_connections"] = dd_conn if dd_conn in (4, 8, 16) else 8
         return loaded
     except Exception as exc:
         logger.warning("Erreur de lecture config.json: %s", exc)
@@ -1682,6 +1688,7 @@ class NetDropApp(_BaseWindow):
         )
         self.engine.start()
         self.downloader = DownloadManager(on_event=self._on_downloader_event)
+        self.downloader.set_direct_connections(int(self.config_data.get("direct_download_connections", 8)))
         self.downloader.set_cookies_config(
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
@@ -3513,6 +3520,51 @@ class NetDropApp(_BaseWindow):
             command=self._save_settings,
         ).grid(row=0, column=1, sticky="e")
 
+        # Carte Téléchargements & Maintenance
+        dl_settings_card = ctk.CTkFrame(
+            self.settings_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        dl_settings_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 8))
+        dl_settings_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            dl_settings_card,
+            text="Téléchargements & Maintenance",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 6))
+
+        ctk.CTkLabel(
+            dl_settings_card,
+            text="Connexions parallèles (téléchargement direct)",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=18, pady=(2, 12))
+
+        cur_conn = int(self.config_data.get("direct_download_connections", 8))
+        if cur_conn not in (4, 8, 16):
+            cur_conn = 8
+        self.var_direct_connections = tk.StringVar(value=str(cur_conn))
+        self.seg_direct_connections = ctk.CTkSegmentedButton(
+            dl_settings_card,
+            values=["4", "8", "16"],
+            variable=self.var_direct_connections,
+            width=160,
+            height=30,
+            fg_color=SURFACE,
+            selected_color=ACCENT,
+            selected_hover_color=ACCENT_HOVER,
+            unselected_color=CARD_ALT,
+            unselected_hover_color="#25344f",
+            command=self._on_direct_connections_changed,
+        )
+        self.seg_direct_connections.grid(row=1, column=1, sticky="e", padx=18, pady=(2, 12))
+
         # Carte Réseau, Pare-feu & Anti-blocage P2P
         net_card = ctk.CTkFrame(
             self.settings_scroll,
@@ -3521,7 +3573,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        net_card.grid(row=2, column=0, sticky="ew", padx=4, pady=(4, 8))
+        net_card.grid(row=3, column=0, sticky="ew", padx=4, pady=(4, 8))
         net_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -3657,7 +3709,7 @@ class NetDropApp(_BaseWindow):
             border_width=1,
             border_color=BORDER,
         )
-        fs_card.grid(row=3, column=0, sticky="ew", padx=4, pady=(4, 8))
+        fs_card.grid(row=4, column=0, sticky="ew", padx=4, pady=(4, 8))
         fs_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -4348,6 +4400,7 @@ class NetDropApp(_BaseWindow):
                 "filename": str(analysis.get("direct_filename") or initial_title),
                 "total_bytes": fsize,
                 "supports_range": bool(analysis.get("supports_range")),
+                "range_probed": bool(analysis.get("range_probed", True)),
                 "content_type": str(analysis.get("content_type") or ""),
             }
 
@@ -4766,6 +4819,7 @@ class NetDropApp(_BaseWindow):
                 "filename": str(analysis.get("direct_filename") or title),
                 "total_bytes": int(analysis.get("filesize") or 0),
                 "supports_range": bool(analysis.get("supports_range")),
+                "range_probed": bool(analysis.get("range_probed", True)),
                 "content_type": str(analysis.get("content_type") or ""),
             }
 
@@ -6469,6 +6523,17 @@ class NetDropApp(_BaseWindow):
         self.config_data["auto_update"] = bool(self.var_auto_update.get())
         save_config(self.config_data)
 
+    def _on_direct_connections_changed(self, value: str) -> None:
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            n = 8
+        if n not in (4, 8, 16):
+            n = 8
+        self.config_data["direct_download_connections"] = n
+        self.downloader.set_direct_connections(n)
+        save_config(self.config_data)
+
     def _save_settings(self) -> None:
         receive_dir = self.entry_receive_dir.get().strip()
         device_name = self.entry_device_name.get().strip() or socket.gethostname()
@@ -6870,6 +6935,7 @@ class NetDropApp(_BaseWindow):
                     "filesize": filesize,
                     "direct_filename": suggested_filename,
                     "supports_range": can_resume,
+                    "range_probed": False,
                     "content_type": mime_type,
                     "qualities": [{
                         "id": "direct",
