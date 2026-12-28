@@ -19,6 +19,7 @@
   }
   var GITHUB_REPO = "Emmanuel-le-geek/NetDrop";
   var GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
+  var GITHUB_RELEASES_LIST_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases?per_page=15";
   var APK_ASSET_NAME = "NetDrop.apk";
   var STORAGE_KEY = "netdrop_mobile_config_v1";
   var RECEIVED_KEY = "netdrop_mobile_received_v1";
@@ -1408,36 +1409,66 @@
 
   btnUpdateApk.addEventListener("click", startInAppApkUpdate);
 
-  function checkForUpdates(manual) {
-    if (updatingApk) return;
-    if (manual) btnCheckUpdate.textContent = "Vérif…";
-    fetch(GITHUB_RELEASES_API, {
+  function findApkInRelease(rel) {
+    if (!rel || !Array.isArray(rel.assets)) return null;
+    var apkAsset = rel.assets.find(function (a) {
+      return String(a.name || "").toLowerCase() === APK_ASSET_NAME.toLowerCase() && a.browser_download_url;
+    });
+    if (!apkAsset) return null;
+    return {
+      version: String(rel.tag_name || "").trim().replace(/^[vV]+/, ""),
+      url: apkAsset.browser_download_url,
+      size: Number(apkAsset.size || 0)
+    };
+  }
+
+  function resolveLatestApkRelease() {
+    return fetch(GITHUB_RELEASES_API, {
       headers: { Accept: "application/vnd.github+json" }
     })
       .then(function (resp) {
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         return resp.json();
       })
-      .then(function (data) {
-        var tag = String(data.tag_name || "").trim();
-        var ver = tag.replace(/^[vV]+/, "");
-        var apkAsset = (data.assets || []).find(function (a) {
-          return String(a.name || "").toLowerCase() === APK_ASSET_NAME.toLowerCase();
-        });
-        if (ver && isNewerVersion(ver, APP_VERSION) && apkAsset && apkAsset.browser_download_url) {
-          latestApkRelease = {
-            version: ver,
-            url: apkAsset.browser_download_url,
-            size: Number(apkAsset.size || 0)
-          };
-          btnCheckUpdate.textContent = "MAJ v" + ver;
+      .then(function (latestData) {
+        var found = findApkInRelease(latestData);
+        if (found && found.version) return found;
+        return fetch(GITHUB_RELEASES_LIST_API, {
+          headers: { Accept: "application/vnd.github+json" }
+        })
+          .then(function (listResp) {
+            if (!listResp.ok) return null;
+            return listResp.json();
+          })
+          .then(function (list) {
+            if (!Array.isArray(list)) return null;
+            for (var i = 0; i < list.length; i++) {
+              var rel = list[i];
+              if (!rel || rel.draft || rel.prerelease) continue;
+              var cand = findApkInRelease(rel);
+              if (cand && cand.version) return cand;
+            }
+            return null;
+          })
+          .catch(function () { return null; });
+      });
+  }
+
+  function checkForUpdates(manual) {
+    if (updatingApk) return;
+    if (manual) btnCheckUpdate.textContent = "Vérif…";
+    resolveLatestApkRelease()
+      .then(function (found) {
+        if (found && found.version && isNewerVersion(found.version, APP_VERSION) && found.url) {
+          latestApkRelease = found;
+          btnCheckUpdate.textContent = "MAJ v" + found.version;
           btnCheckUpdate.classList.add("update-ready");
           updateBannerText.textContent =
-            "Nouvelle version NetDrop v" + ver + " disponible (installée : v" + APP_VERSION + ")";
+            "Nouvelle version NetDrop v" + found.version + " disponible (installée : v" + APP_VERSION + ")";
           btnUpdateApk.textContent = "Mettre à jour";
           btnUpdateApk.disabled = false;
           updateBanner.classList.remove("hidden");
-          if (manual) showToast("Mise à jour v" + ver + " disponible !");
+          if (manual) showToast("Mise à jour v" + found.version + " disponible !");
         } else {
           latestApkRelease = null;
           btnCheckUpdate.textContent = "MAJ";

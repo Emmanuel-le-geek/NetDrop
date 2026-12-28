@@ -142,6 +142,7 @@ MACOS_LAUNCH_AGENT_LABEL = "com.netdrop.app"
 _INTERNAL_SIGNALING_URL = "wss://netdrop-signaling.onrender.com"
 GITHUB_REPO = "Emmanuel-le-geek/NetDrop"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_LIST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "NetDrop"
@@ -194,18 +195,8 @@ def get_expected_update_asset_name() -> str:
     return SETUP_ASSET_NAME
 
 
-def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
-    """Interroge l'API GitHub Releases en recherchant l'asset adapté à l'OS (Setup.exe ou .dmg)."""
-    req = urllib.request.Request(
-        GITHUB_RELEASES_API,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"NetDrop/{APP_VERSION}",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
+def _extract_release_asset(data: dict[str, Any], expected_asset: str) -> dict[str, Any]:
+    """Extrait l'asset exact attendu pour la plateforme courante depuis un objet release GitHub."""
     tag = str(data.get("tag_name") or "").strip()
     version = tag.lstrip("vV")
     html_url = str(data.get("html_url") or GITHUB_RELEASES_URL)
@@ -213,9 +204,8 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
     asset_name = ""
     asset_size = 0
     has_setup_asset = False
-    expected_asset = get_expected_update_asset_name()
 
-    # Windows : seul NetDrop_Setup.exe est utilisé (ignore les anciens .exe portables).
+    # Windows : seul NetDrop_Setup.exe est utilisé (ignore strictement NetDrop.exe portable).
     # macOS : sélectionne le .dmg correspondant à l'architecture (arm64 ou x86_64).
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
@@ -242,6 +232,43 @@ def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
         "platform_asset_type": "dmg" if sys.platform == "darwin" else "setup_exe",
         "notes": str(data.get("body") or ""),
     }
+
+
+def _fetch_github_json(url: str, timeout: float) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"NetDrop/{APP_VERSION}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_latest_release(timeout: float = 8.0) -> dict[str, Any]:
+    """Interroge GitHub Releases en recherchant l'asset de la plateforme (repli sur releases récentes)."""
+    expected_asset = get_expected_update_asset_name()
+    latest_data = _fetch_github_json(GITHUB_RELEASES_API, timeout=timeout)
+    latest_info = _extract_release_asset(latest_data, expected_asset)
+    if latest_info["has_setup_asset"]:
+        return latest_info
+
+    # Si l'asset attendu manque sur /releases/latest, parcourir les releases récentes non-draft/non-prerelease.
+    try:
+        releases = _fetch_github_json(GITHUB_RELEASES_LIST_API, timeout=timeout)
+        if isinstance(releases, list):
+            for rel in releases:
+                if not isinstance(rel, dict):
+                    continue
+                if rel.get("draft") or rel.get("prerelease"):
+                    continue
+                candidate = _extract_release_asset(rel, expected_asset)
+                if candidate["has_setup_asset"]:
+                    return candidate
+    except Exception:
+        pass
+    return latest_info
 
 
 def download_update_exe(

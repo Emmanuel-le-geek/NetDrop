@@ -1,13 +1,10 @@
 name: Build Android APK
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag de la Release cible (ex. v1.5.0). Vide = dernière Release."
+        description: "Tag de la Release cible (ex. v2.10.0). Vide = dernière Release."
         required: false
         type: string
 
@@ -105,6 +102,7 @@ jobs:
           cp "$APK_SRC" NetDrop.apk
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs NetDrop.apk
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging NetDrop.apk | head -n 3
+          python3 scripts/release_assets_guard.py validate NetDrop.apk
           ls -lh NetDrop.apk
 
       - name: Upload APK artifact
@@ -114,7 +112,7 @@ jobs:
           path: NetDrop.apk
           if-no-files-found: error
 
-      - name: Attach NetDrop.apk to GitHub Release
+      - name: Attach NetDrop.apk to GitHub Release (with carry-over)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
@@ -129,7 +127,13 @@ jobs:
           fi
           echo "Target release tag: $RELEASE_TAG"
           if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "NetDrop $RELEASE_TAG" --generate-notes
+            NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+            python3 scripts/release_assets_guard.py write-notes \
+              --out "$NOTES_FILE" \
+              --text "Publication NetDrop ${RELEASE_TAG}."
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "NetDrop $RELEASE_TAG" --notes-file "$NOTES_FILE"
+            rm -f "$NOTES_FILE"
           fi
+          python3 scripts/release_assets_guard.py validate NetDrop.apk
           gh release upload "$RELEASE_TAG" NetDrop.apk --repo "$GITHUB_REPOSITORY" --clobber
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[] | "\(.name) (\(.size) bytes)"'
+          python3 scripts/release_assets_guard.py carry-over --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"

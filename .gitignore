@@ -8,6 +8,7 @@ build/
 dist/
 dist_release/
 *.spec
+!NetDrop.spec
 
 # Caches Python
 __pycache__/

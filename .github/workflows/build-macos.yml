@@ -1,13 +1,10 @@
 name: Build macOS DMG
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag de la Release cible (ex. v1.5.0). Vide = dernière Release."
+        description: "Tag de la Release cible (ex. v2.10.0). Vide = dernière Release."
         required: false
         type: string
 
@@ -154,18 +151,27 @@ jobs:
     needs: build-macos
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Download DMG artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
 
-      - name: Attach DMGs to GitHub Release
+      - name: Attach DMGs to GitHub Release (with carry-over)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           ls -lh release-assets/*/*.dmg
+          python3 scripts/release_assets_guard.py validate release-assets/*/*.dmg
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
             RELEASE_TAG="$INPUT_TAG"
           elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
@@ -175,7 +181,12 @@ jobs:
           fi
           echo "Target release tag: $RELEASE_TAG"
           if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "NetDrop $RELEASE_TAG" --generate-notes
+            NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+            python3 scripts/release_assets_guard.py write-notes \
+              --out "$NOTES_FILE" \
+              --text "Publication NetDrop ${RELEASE_TAG}."
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "NetDrop $RELEASE_TAG" --notes-file "$NOTES_FILE"
+            rm -f "$NOTES_FILE"
           fi
           gh release upload "$RELEASE_TAG" release-assets/*/*.dmg --repo "$GITHUB_REPOSITORY" --clobber
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[] | "\(.name) (\(.size) bytes)"'
+          python3 scripts/release_assets_guard.py carry-over --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"

@@ -1,0 +1,410 @@
+name: Unified Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag de la Release cible (ex. v2.10.0). Vide = dernière Release."
+        required: false
+        type: string
+      platforms:
+        description: "Plateformes à recompiler (les autres sont reprises automatiquement)."
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - android
+          - macos
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      app_version: ${{ steps.resolve.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolve tag and ensure single GitHub Release exists
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            RELEASE_TAG="$INPUT_TAG"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            RELEASE_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName -q '.[0].tagName')"
+          fi
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "ERROR: Could not resolve release tag."
+            exit 1
+          fi
+          CLEAN_VER="${RELEASE_TAG#v}"
+          CLEAN_VER="${CLEAN_VER#V}"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "app_version=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=$RELEASE_TAG app_version=$CLEAN_VER"
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+            python3 scripts/release_assets_guard.py write-notes \
+              --out "$NOTES_FILE" \
+              --text "Publication NetDrop ${RELEASE_TAG}."
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "NetDrop $RELEASE_TAG" \
+              --notes-file "$NOTES_FILE"
+            rm -f "$NOTES_FILE"
+          fi
+
+  build-windows:
+    name: Build NetDrop_Setup.exe (Windows)
+    needs: prepare-release
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'windows'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+
+      - name: Build local --onedir bundle (not uploaded)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+
+      - name: Ensure Inno Setup 6 and build NetDrop_Setup.exe
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.app_version }}
+        run: |
+          $isccCandidates = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($c in $isccCandidates) {
+              if (Test-Path $c) { $iscc = $c; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            foreach ($c in $isccCandidates) {
+              if (Test-Path $c) { $iscc = $c; break }
+            }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe (Inno Setup 6) introuvable."
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" NetDrop.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Échec compilation Inno Setup (code $LASTEXITCODE)."
+          }
+
+      - name: Validate Windows asset whitelist (Setup only)
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe scripts\release_assets_guard.py validate dist\NetDrop_Setup.exe
+
+      - name: Upload NetDrop_Setup.exe to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          gh release upload "$env:RELEASE_TAG" dist\NetDrop_Setup.exe --repo "$env:GITHUB_REPOSITORY" --clobber
+
+  build-android:
+    name: Build NetDrop.apk (Android)
+    needs: prepare-release
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Configure preinstalled Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Node dependencies
+        run: |
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Decode permanent Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing!"
+            exit 1
+          fi
+          KS_PATH="$RUNNER_TEMP/netdrop-release.p12"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          ls -lh "$KS_PATH"
+
+      - name: Build permanently signed release APK
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.app_version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Prepare, verify and guard NetDrop.apk
+        run: |
+          set -euo pipefail
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_SRC"
+          cp "$APK_SRC" NetDrop.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs NetDrop.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging NetDrop.apk | head -n 3
+          python3 scripts/release_assets_guard.py validate NetDrop.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netdrop-android-apk
+          path: NetDrop.apk
+          if-no-files-found: error
+
+      - name: Attach NetDrop.apk to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" NetDrop.apk --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-macos:
+    name: Build ${{ matrix.dmg_name }} (macOS)
+    needs: prepare-release
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+            dmg_name: NetDrop-macOS-arm64.dmg
+          - runner: macos-15-intel
+            arch: x86_64
+            dmg_name: NetDrop-macOS-x86_64.dmg
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -c "import tkinter, customtkinter, aiortc, websockets, PIL, yt_dlp, webview, cryptography; print('Core imports OK')"
+
+      - name: Generate macOS .icns icon
+        run: |
+          mkdir -p build_icon.iconset
+          SRC="assets/netdrop.png"
+          sips -z 16 16     "$SRC" --out build_icon.iconset/icon_16x16.png
+          sips -z 32 32     "$SRC" --out build_icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     "$SRC" --out build_icon.iconset/icon_32x32.png
+          sips -z 64 64     "$SRC" --out build_icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   "$SRC" --out build_icon.iconset/icon_128x128.png
+          sips -z 256 256   "$SRC" --out build_icon.iconset/icon_128x128@2x.png
+          sips -z 256 256   "$SRC" --out build_icon.iconset/icon_256x256.png
+          sips -z 512 512   "$SRC" --out build_icon.iconset/icon_256x256@2x.png
+          sips -z 512 512   "$SRC" --out build_icon.iconset/icon_512x512.png
+          sips -z 1024 1024 "$SRC" --out build_icon.iconset/icon_512x512@2x.png
+          iconutil -c icns build_icon.iconset -o assets/netdrop.icns
+          rm -rf build_icon.iconset
+          ls -lh assets/netdrop.icns
+
+      - name: Build NetDrop.app with PyInstaller
+        run: |
+          EXTRA_ARGS=()
+          if python -c "import tkinterdnd2" 2>/dev/null; then
+            echo "tkinterdnd2 detected; collecting it"
+            EXTRA_ARGS+=(--collect-all tkinterdnd2)
+          else
+            echo "tkinterdnd2 not available on this runner; skipping"
+          fi
+          pyinstaller \
+            --noconfirm \
+            --windowed \
+            --onedir \
+            --name NetDrop \
+            --icon assets/netdrop.icns \
+            --osx-bundle-identifier com.netdrop.app \
+            --add-data "assets:assets" \
+            --add-data "browser-extension:browser-extension" \
+            --collect-all customtkinter \
+            --collect-all pylibsrtp \
+            --collect-binaries av \
+            --collect-submodules aiortc \
+            --collect-all yt_dlp \
+            --collect-data certifi \
+            --hidden-import certifi \
+            --collect-all webview \
+            --hidden-import browser_view \
+            --hidden-import browser_adblock \
+            --hidden-import ubol_manager \
+            --hidden-import filter_lists \
+            --hidden-import ui_icons \
+            --hidden-import license_manager \
+            --hidden-import license_dialog \
+            --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 \
+            --hidden-import websockets.asyncio.server \
+            --hidden-import websockets.asyncio.client \
+            "${EXTRA_ARGS[@]}" \
+            app.py
+
+      - name: Ad-hoc sign and verify NetDrop.app
+        run: |
+          codesign --force --deep --sign - dist/NetDrop.app
+          test -f dist/NetDrop.app/Contents/MacOS/NetDrop
+          file dist/NetDrop.app/Contents/MacOS/NetDrop
+          ls -lh dist/NetDrop.app/Contents/MacOS/NetDrop
+
+      - name: Package DMG
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          cp -R dist/NetDrop.app "$STAGE_DIR/NetDrop.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          sync
+          DMG_OUT="${{ matrix.dmg_name }}"
+          rm -f "$DMG_OUT"
+          SUCCESS=0
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "hdiutil create attempt $ATTEMPT/5..."
+            hdiutil detach "/Volumes/NetDrop" -force >/dev/null 2>&1 || true
+            if hdiutil create \
+              -volname "NetDrop" \
+              -srcfolder "$STAGE_DIR" \
+              -fs HFS+ \
+              -ov \
+              -format UDZO \
+              "$DMG_OUT"; then
+              SUCCESS=1
+              break
+            fi
+            echo "hdiutil busy (attempt $ATTEMPT); retrying in 10s..."
+            sleep 10
+          done
+          rm -rf "$STAGE_DIR"
+          if [[ "$SUCCESS" -ne 1 ]]; then
+            echo "ERROR: hdiutil create failed after 5 attempts"
+            exit 1
+          fi
+          ls -lh "$DMG_OUT"
+
+      - name: Validate macOS DMG asset
+        run: |
+          python3 scripts/release_assets_guard.py validate "${{ matrix.dmg_name }}"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: ${{ matrix.dmg_name }}
+          if-no-files-found: error
+
+      - name: Attach DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" "${{ matrix.dmg_name }}" --repo "$GITHUB_REPOSITORY" --clobber
+
+  finalize-release:
+    name: Carry-over missing platform assets
+    needs: [prepare-release, build-windows, build-android, build-macos]
+    if: always() && needs.prepare-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Carry-over missing assets from previous releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_assets_guard.py carry-over \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG"
