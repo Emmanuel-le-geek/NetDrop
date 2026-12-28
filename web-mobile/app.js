@@ -2718,9 +2718,10 @@
         var expTxt = st.is_lifetime ? "À vie (illimité)" : String(st.expires_at || "").slice(0, 10);
         licenseStatusDetail.textContent = "Expiration : " + expTxt + " • Appareils : " + st.devices_used + "/" + st.max_devices + " • Clé : " + (st.masked_key || "—");
       } else if (st.tier === "trial") {
-        licenseStatusDetail.textContent = "Toutes les fonctions Pro sont débloquées pendant 7 jours (jusqu'à " + st.max_devices + " appareils).";
+        var trialDevTxt = Number(st.max_devices || 1) === 1 ? "1 appareil" : "jusqu'à " + st.max_devices + " appareils";
+        licenseStatusDetail.textContent = "Toutes les fonctions Pro sont débloquées pendant 7 jours (" + trialDevTxt + ").";
       } else {
-        licenseStatusDetail.textContent = "Limites : max " + st.free_limits.p2p_max_file_mb + " Mo/fichier P2P, " + st.free_limits.video_max_height + "p et " + st.free_limits.video_max_concurrent + " téléchargement simultané.";
+        licenseStatusDetail.textContent = "1 appareil • Limites : max " + st.free_limits.p2p_max_file_mb + " Mo/fichier P2P, " + st.free_limits.video_max_height + "p et " + st.free_limits.video_max_concurrent + " téléchargement simultané.";
       }
     }
     if (licenseGauges) {

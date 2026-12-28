@@ -680,10 +680,12 @@ class LicenseDialog(ctk.CTkToplevel):
             self.lbl_status_badge.configure(text=f"Essai Pro : {days} j restant{'s' if days > 1 else ''}", fg_color=ACCENT)
             self.lbl_offline_badge.grid_forget()
             self.btn_deactivate.pack_forget()
+            max_dev = int(status.get("max_devices") or 1)
+            trial_dev_txt = "1 appareil" if max_dev == 1 else f"jusqu'à {max_dev} appareils appairés"
             self.lbl_status_details.configure(
                 text=(
                     "Toutes les fonctions Pro sont débloquées pendant votre essai gratuit de 7 jours "
-                    f"(jusqu'à {status['max_devices']} appareils appairés)."
+                    f"({trial_dev_txt})."
                 ),
                 text_color=TEXT_SECONDARY,
             )
