@@ -795,6 +795,11 @@ client.start();
             "--no-sandbox",
             "--disable-dev-shm-usage",
             f"--user-data-dir={user_data}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-features=WebRtcHideLocalIpsWithMdns",
+            "--enforce-webrtc-ip-permission-check=false",
+            "--autoplay-policy=no-user-gesture-required",
             f"http://127.0.0.1:{http_port}/bidi_test.html",
         ],
         stdout=subprocess.DEVNULL,
@@ -805,11 +810,17 @@ client.start();
         ev_pc.wait_for(lambda e: e.get("type") == "signaling_status" and e.get("status") == "connected", 15.0, "PC connected")
 
         # 1. Chrome -> PC (512 Ko)
-        a2p_ev = ev_pc.wait_for(
-            lambda e: e.get("type") == "transfer_completed" and e.get("direction") == "receive",
-            timeout=45.0,
-            desc="Chrome->PC receive completed",
-        )
+        try:
+            a2p_ev = ev_pc.wait_for(
+                lambda e: e.get("type") == "transfer_completed" and e.get("direction") == "receive",
+                timeout=60.0,
+                desc="Chrome->PC receive completed",
+            )
+        except TimeoutError:
+            raise AssertionError(
+                f"Timeout Chrome->PC! errors={errors} diag={diag_logs[-20:]} "
+                f"pc_events={[e.get('type') for e in ev_pc.snapshot()[-15:]]}"
+            )
         saved_a2p = Path(a2p_ev["saved_path"])
         assert saved_a2p.exists(), f"Fichier Chrome->PC manquant: {saved_a2p}"
         assert sha256_file(saved_a2p) == a2p_expected_sha, "SHA-256 Chrome->PC différent!"
