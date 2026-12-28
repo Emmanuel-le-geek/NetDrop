@@ -111,7 +111,8 @@ def test_youtube_cookies_and_bot_errors() -> None:
     assert vd.is_youtube_reload_error(reload_msg) is True
     assert vd.is_youtube_retryable_error(reload_msg) is True
     friendly_reload = vd.format_ytdlp_error(reload_msg, cookies_mode="none")
-    assert "Mettre à jour yt-dlp" in friendly_reload and "Cookies de session" in friendly_reload
+    assert "moteur vidéo" in friendly_reload and "Paramètres" in friendly_reload and "Cookies de session" in friendly_reload
+    assert "yt-dlp" not in friendly_reload.lower() and "ffmpeg" not in friendly_reload.lower()
 
     seen_profiles: list = []
 
@@ -250,8 +251,11 @@ def test_pause_resume_queue_segments_and_limiter() -> None:
                 time.sleep(0.05)
             assert paused_ok, "Événement paused non reçu"
 
-            # Vérifier que les fichiers .part ont été conservés
-            assert any(p.name.startswith(".netdrop_dl_") for p in Path(tmp).iterdir()), "Dossier de reprise supprimé en pause !"
+            # Vérifier que les fichiers de reprise (.ndpart / .ndpart.json ou .netdrop_dl_) ont été conservés
+            assert any(
+                p.name.endswith(".ndpart") or p.name.endswith(".ndpart.json") or p.name.startswith(".netdrop_dl_")
+                for p in Path(tmp).iterdir()
+            ), "Fichiers de reprise supprimés en pause !"
 
             # Retirer limite et reprendre!
             mgr.set_rate_limit(did, 0)

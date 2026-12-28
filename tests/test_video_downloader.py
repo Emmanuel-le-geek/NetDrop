@@ -167,20 +167,36 @@ def test_direct_multi_conn_and_resume() -> None:
             assert not any(p.name.startswith(".netdrop_dl_") for p in Path(tmp).iterdir())
             saved.unlink()
 
-            # Test de reprise (resume) depuis un segment partiel préexistant
-            key_hash = hashlib.sha1(f"{url}|{Path(tmp).resolve()}|video_6mb.mp4".encode("utf-8")).hexdigest()[:12]
-            resume_dir = Path(tmp) / f".netdrop_dl_{key_hash}"
-            resume_dir.mkdir(parents=True, exist_ok=True)
-            num_workers = min(vd.MAX_CONNECTIONS, max(2, len(payload) // (1024 * 1024)))
+            # Test de reprise (resume) depuis un fichier .ndpart + .ndpart.json préexistant
+            ndpart_path = Path(tmp) / "video_6mb.mp4.ndpart"
+            meta_path = Path(tmp) / "video_6mb.mp4.ndpart.json"
+            num_workers = min(vd.DEFAULT_DIRECT_CONNECTIONS, max(2, len(payload) // (256 * 1024)))
             seg_size = len(payload) // num_workers
-            # Pré-remplir le segment 0 en entier et la moitié du segment 1
-            (resume_dir / "meta.json").write_text(
-                f'{{"url": "{url}", "total_bytes": {len(payload)}, "num_workers": {num_workers}, "filename": "video_6mb.mp4"}}',
+            half = seg_size // 2
+            # Pré-allouer .ndpart et pré-remplir le segment 0 en entier et la moitié du segment 1
+            with open(ndpart_path, "wb") as pre_f:
+                pre_f.truncate(len(payload))
+                pre_f.seek(0)
+                pre_f.write(payload[: seg_size + half])
+            saved_segs = []
+            for idx in range(num_workers):
+                s_start = idx * seg_size
+                s_end = (len(payload) - 1) if idx == num_workers - 1 else (s_start + seg_size - 1)
+                s_done = (s_end - s_start + 1) if idx == 0 else (half if idx == 1 else 0)
+                saved_segs.append({"id": idx + 1, "start": s_start, "end": s_end, "done": s_done})
+            import json
+            meta_path.write_text(
+                json.dumps({
+                    "mode": "multi",
+                    "url": url,
+                    "total_bytes": len(payload),
+                    "total_size": len(payload),
+                    "num_workers": num_workers,
+                    "filename": "video_6mb.mp4",
+                    "segments": saved_segs,
+                }),
                 encoding="utf-8",
             )
-            (resume_dir / "part.0").write_bytes(payload[:seg_size])
-            half = seg_size // 2
-            (resume_dir / "part.1").write_bytes(payload[seg_size : seg_size + half])
 
             events2: list[dict] = []
             mgr2 = vd.DownloadManager(on_event=events2.append)
@@ -203,8 +219,8 @@ def test_direct_multi_conn_and_resume() -> None:
             assert term2["status"] == "completed", f"Reprise échouée: {term2}"
             saved2 = Path(term2["saved_path"])
             assert hashlib.sha256(saved2.read_bytes()).hexdigest() == expected_sha
-            assert not resume_dir.exists()
-            print(f"[OK] direct multi-connexions ({handler_cls.range_requests_seen} Range reqs) + reprise SHA-256 validés")
+            assert not ndpart_path.exists() and not meta_path.exists()
+            print(f"[OK] direct multi-connexions ({handler_cls.range_requests_seen} Range reqs) + reprise .ndpart SHA-256 validés")
     finally:
         server.shutdown()
         server.server_close()
@@ -255,7 +271,11 @@ def test_ui_download_tab_smoke() -> None:
             assert hasattr(ui, "entry_dl_url")
             assert hasattr(ui, "btn_dl_analyze")
             assert hasattr(ui, "btn_dl_start")
-            assert hasattr(ui, "btn_update_ytdlp")
+            assert not hasattr(ui, "btn_update_ytdlp")
+            assert not hasattr(ui, "lbl_ffmpeg_status")
+            assert not hasattr(ui, "btn_install_ffmpeg")
+            assert hasattr(ui, "btn_check_video_engine")
+            assert hasattr(ui, "seg_direct_connections")
             assert hasattr(ui, "menu_dl_quality")
 
             # Simuler la progression puis fin d'un téléchargement dans DownloadCard

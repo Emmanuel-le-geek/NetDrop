@@ -1352,7 +1352,7 @@ def is_cookie_db_locked_error(err: str) -> bool:
 
 
 def format_ytdlp_error(err: str, cookies_mode: str = "none", url: str = "") -> str:
-    raw = str(err or "Erreur de téléchargement yt-dlp.").strip()
+    raw = str(err or "Impossible de télécharger cette vidéo.").strip()
     low = raw.lower()
     if cookies_mode in YOUTUBE_COOKIE_BROWSERS and is_cookie_db_locked_error(raw):
         browser_label = cookies_mode.capitalize()
@@ -1384,14 +1384,14 @@ def format_ytdlp_error(err: str, cookies_mode: str = "none", url: str = "") -> s
         if is_youtube_reload_error(raw):
             return (
                 "YouTube a demandé le rechargement de la page malgré tous les clients de secours. "
-                "Cliquez sur « Mettre à jour yt-dlp » ou sélectionnez votre navigateur "
-                "(ou importez cookies.txt) dans le menu « Cookies de session »."
+                "Utilisez « Vérifier la mise à jour du moteur vidéo » dans Paramètres ou sélectionnez "
+                "votre navigateur (ou importez cookies.txt) dans le menu « Cookies de session »."
             )
         if is_youtube_bot_error(raw):
             return (
                 "YouTube demande une vérification anti-bot malgré tous les clients de secours. "
-                "Cliquez sur « Mettre à jour yt-dlp » ou choisissez votre navigateur "
-                "(Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies de session »."
+                "Utilisez « Vérifier la mise à jour du moteur vidéo » dans Paramètres ou choisissez "
+                "votre navigateur (Chrome, Edge, Brave, Firefox) / importez cookies.txt dans « Cookies de session »."
             )
     elif is_youtube_bot_error(raw) or is_facebook_login_or_age_error(raw):
         return (
@@ -1399,7 +1399,9 @@ def format_ytdlp_error(err: str, cookies_mode: str = "none", url: str = "") -> s
             "Connectez-vous dans le navigateur NetDrop ou sélectionnez votre navigateur / "
             "fichier cookies.txt dans le menu « Cookies de session »."
         )
-    return raw
+    cleaned = re.sub(r"yt[-_]?dlp", "moteur vidéo", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"ffmpeg", "composant média", cleaned, flags=re.IGNORECASE)
+    return cleaned
 
 
 def _find_chromium_user_data_dir(browser: str) -> Optional[Path]:
@@ -2197,8 +2199,9 @@ def ensure_universal_mp4(
         if universal:
             # Si le simple remux faststart échoue, conserver le fichier H.264/AAC original
             return src_path
-        err = (proc.stderr or proc.stdout or "Échec conversion ffmpeg H.264/AAC").strip()
-        raise RuntimeError(f"Conversion MP4 universelle échouée : {err}")
+        err = (proc.stderr or proc.stdout or "Échec de la conversion audio/vidéo.").strip()
+        logger.error("Conversion MP4 universelle ffmpeg échouée : %s", err)
+        raise RuntimeError("Échec de la conversion audio/vidéo.")
 
     final_same_stem = stage_dir / f"{src_path.stem}.mp4"
     try:
@@ -2252,16 +2255,16 @@ def download_ffmpeg_binary(
         targets = {"ffmpeg"}
         final_name = "ffmpeg"
     else:
-        return False, "Installation automatique de ffmpeg non prise en charge sur ce système."
+        return False, "Installation automatique du composant média non prise en charge sur ce système."
 
-    last_err = "Aucune source ffmpeg accessible."
+    last_err = "Aucune source accessible."
     with tempfile.TemporaryDirectory(prefix="netdrop_ffmpeg_") as tmp_dir:
         zip_path = Path(tmp_dir) / "ffmpeg.zip"
         for url in urls:
             try:
                 size = _download_file_stream(url, zip_path, progress_cb=progress_cb, timeout=180)
                 if size < 100 * 1024:
-                    raise ValueError("Archive ffmpeg incomplète.")
+                    raise ValueError("Archive du composant média incomplète.")
 
                 extracted: list[Path] = []
                 with zipfile.ZipFile(zip_path, "r") as zf:
@@ -2289,7 +2292,7 @@ def download_ffmpeg_binary(
                     except OSError:
                         pass
 
-    return False, f"Échec installation ffmpeg : {last_err}"
+    return False, f"Échec d'installation du composant média : {last_err}"
 
 
 # ---------------------------------------------------------------------------
@@ -2359,7 +2362,7 @@ def update_ytdlp(
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
                 msg = detail[-1] if detail else f"code {proc.returncode}"
-                return False, f"Échec mise à jour yt-dlp : {msg}"
+                return False, f"Échec de mise à jour du moteur vidéo : {msg}"
             vproc = subprocess.run(
                 [sys.executable, "-c", "import yt_dlp; print(yt_dlp.version.__version__)"],
                 capture_output=True,
@@ -2368,9 +2371,9 @@ def update_ytdlp(
                 **_win_subprocess_kwargs(),
             )
             ver = vproc.stdout.strip() if vproc.returncode == 0 else _get_bundled_ytdlp_version()
-            return True, f"yt-dlp mis à jour ({ver})"
+            return True, f"Moteur vidéo mis à jour ({ver})"
         except Exception as exc:
-            return False, f"Échec mise à jour yt-dlp : {exc}"
+            return False, f"Échec de mise à jour du moteur vidéo : {exc}"
 
     # Mode compilé (.exe / .app) : nightly prioritaire, repli stable
     if sys.platform == "win32":
@@ -2380,7 +2383,7 @@ def update_ytdlp(
         dl_urls = [YTDLP_MAC_NIGHTLY_URL, YTDLP_MAC_BIN_URL]
         bin_name = "yt-dlp_macos"
     else:
-        return False, "Mise à jour automatique yt-dlp non supportée sur cette plateforme."
+        return False, "Mise à jour automatique du moteur vidéo non supportée sur cette plateforme."
 
     tools_dir = get_tools_dir()
     target = tools_dir / bin_name
@@ -2390,7 +2393,7 @@ def update_ytdlp(
         try:
             size = _download_file_stream(dl_url, tmp_path, progress_cb=progress_cb, timeout=180)
             if size < 500 * 1024:
-                raise ValueError("Binaire yt-dlp incomplet.")
+                raise ValueError("Composant moteur vidéo incomplet.")
             _make_executable(tmp_path)
             vproc = subprocess.run(
                 [str(tmp_path), "--version"],
@@ -2400,11 +2403,11 @@ def update_ytdlp(
                 **_win_subprocess_kwargs(),
             )
             if vproc.returncode != 0 or not vproc.stdout.strip():
-                raise ValueError("Le binaire yt-dlp téléchargé ne répond pas correctement.")
+                raise ValueError("Le moteur vidéo téléchargé ne répond pas correctement.")
             ver = vproc.stdout.strip().splitlines()[0]
             os.replace(tmp_path, target)
             _make_executable(target)
-            return True, f"yt-dlp mis à jour ({ver})"
+            return True, f"Moteur vidéo mis à jour ({ver})"
         except Exception as exc:
             last_err = str(exc)
             if tmp_path.exists():
@@ -2412,7 +2415,7 @@ def update_ytdlp(
                     tmp_path.unlink()
                 except OSError:
                     pass
-    return False, f"Échec mise à jour yt-dlp : {last_err}"
+    return False, f"Échec de mise à jour du moteur vidéo : {last_err}"
 
 
 # ---------------------------------------------------------------------------
@@ -2766,8 +2769,9 @@ def _extract_ytdlp_info_once(
             **_win_subprocess_kwargs(),
         )
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "Échec analyse yt-dlp").strip()
-            raise RuntimeError(err.splitlines()[-1] if err else "Échec analyse yt-dlp")
+            err = (proc.stderr or proc.stdout or "").strip()
+            logger.error("Analyse yt-dlp CLI échouée : %s", err)
+            raise RuntimeError("Impossible d'analyser ce lien vidéo.")
         return json.loads(proc.stdout)
 
     import yt_dlp
@@ -4512,8 +4516,8 @@ class DownloadManager:
             out_stage_file = combined_ts
             if reencode_h:
                 if not ffmpeg_path:
-                    raise RuntimeError("ffmpeg est requis pour réencoder la vidéo en H.264.")
-                conv_rows = _build_worker_rows(est_final, default_status=f"Réencodage H.264 {reencode_h}p (ffmpeg)...")
+                    raise RuntimeError("Le composant de conversion audio/vidéo est indisponible. Vérifiez la mise à jour du moteur vidéo dans Paramètres.")
+                conv_rows = _build_worker_rows(est_final, default_status=f"Conversion vidéo {reencode_h}p…")
                 self._emit({
                     "type": "download_progress",
                     "download_id": download_id,
@@ -5052,7 +5056,7 @@ class DownloadManager:
                 "id": 1,
                 "downloaded": combined,
                 "total": max(1, combined),
-                "status": "Fusion audio/vidéo (ffmpeg)…",
+                "status": "Fusion audio/vidéo…",
             }],
             "saved_path": "",
             "error": "",
@@ -5080,7 +5084,8 @@ class DownloadManager:
                 **_win_subprocess_kwargs(),
             )
         if proc.returncode != 0 or not merged_mp4.is_file() or merged_mp4.stat().st_size <= 0:
-            raise RuntimeError(f"Fusion ffmpeg échouée: {proc.stderr or proc.stdout}")
+            logger.error("Fusion ffmpeg échouée : %s", proc.stderr or proc.stdout)
+            raise RuntimeError("Échec de la fusion audio/vidéo.")
         v_out.unlink(missing_ok=True)
         a_out.unlink(missing_ok=True)
         return merged_mp4
@@ -5113,8 +5118,8 @@ class DownloadManager:
 
         if is_audio and not ffmpeg_path:
             raise RuntimeError(
-                "ffmpeg est requis pour convertir l'audio en MP3. "
-                "Cliquez sur « Installer ffmpeg » puis réessayez."
+                "Le composant de conversion audio est indisponible. "
+                "Vérifiez la mise à jour du moteur vidéo dans Paramètres puis réessayez."
             )
 
         format_spec = str(quality.get("format_spec") or _build_universal_format_spec())
@@ -5154,7 +5159,7 @@ class DownloadManager:
                             "id": 1,
                             "downloaded": eff_cand.stat().st_size if eff_cand.is_file() else 0,
                             "total": max(1, eff_cand.stat().st_size if eff_cand.is_file() else 1),
-                            "status": "Conversion H.264/AAC (ffmpeg)…" if st == "converting" else "Optimisation MP4 (faststart)…",
+                            "status": "Conversion audio/vidéo…" if st == "converting" else "Optimisation MP4 (faststart)…",
                         }],
                         "saved_path": "",
                         "error": "",
@@ -5822,7 +5827,9 @@ class DownloadManager:
                 if pause_flag.is_set():
                     raise _DownloadPaused()
                 if rc != 0:
-                    raise RuntimeError(last_err_line or f"yt-dlp a quitté avec le code {rc}.")
+                    if last_err_line:
+                        logger.error("yt-dlp CLI terminé avec code %s : %s", rc, last_err_line)
+                    raise RuntimeError(f"Impossible de télécharger cette vidéo (code {rc}).")
             finally:
                 if proc.poll() is None:
                     try:

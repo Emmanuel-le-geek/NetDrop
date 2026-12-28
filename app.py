@@ -140,6 +140,7 @@ logger = logging.getLogger("netdrop.app")
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
 APP_VERSION = "2.11.5"
+ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
@@ -528,6 +529,7 @@ def load_config() -> dict[str, Any]:
         "download_categories": list(DEFAULT_CATEGORIES),
         "category_paths": {},
         "direct_download_connections": 8,
+        "last_engine_update_check": 0.0,
         "peers": [],
     }
     if not path.exists():
@@ -1279,7 +1281,7 @@ class DownloadCard(ctk.CTkFrame):
         elif status == "converting":
             self.lbl_status.configure(text="Conversion H.264/AAC...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
-            self.lbl_meta.configure(text="Conversion universelle H.264/AAC (ffmpeg)...")
+            self.lbl_meta.configure(text="Conversion audio/vidéo H.264/AAC...")
             self._start_progress_anim()
         elif status == "completed":
             self._stop_progress_anim()
@@ -1612,8 +1614,7 @@ class NetDropApp(_BaseWindow):
         self._dl_analysis: Optional[dict[str, Any]] = None
         self._dl_quality_map: dict[str, dict[str, Any]] = {}
         self._dl_analyzing = False
-        self._dl_installing_ffmpeg = False
-        self._dl_updating_ytdlp = False
+        self._checking_video_engine = False
         self._remote_dl_sendback: dict[str, dict[str, str]] = {}
         self.event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._tray_icon: Any = None
@@ -1707,6 +1708,7 @@ class NetDropApp(_BaseWindow):
         self.after(1800, self._check_firewall_async)
         self.after(2000, lambda: self._check_for_updates(manual=False))
         self.after(1500, self._schedule_license_sync_startup)
+        self.after(6000, self._schedule_silent_engine_update_check)
 
         if self._start_hidden:
             self.after(50, self._hide_to_tray)
@@ -3565,6 +3567,43 @@ class NetDropApp(_BaseWindow):
         )
         self.seg_direct_connections.grid(row=1, column=1, sticky="e", padx=18, pady=(2, 12))
 
+        ctk.CTkFrame(dl_settings_card, fg_color=BORDER, height=1).grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 10)
+        )
+
+        engine_info_col = ctk.CTkFrame(dl_settings_card, fg_color="transparent")
+        engine_info_col.grid(row=3, column=0, sticky="w", padx=18, pady=(0, 14))
+        ctk.CTkLabel(
+            engine_info_col,
+            text="Moteur vidéo",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+        self.lbl_video_engine_status = ctk.CTkLabel(
+            engine_info_col,
+            text="Moteur vidéo prêt",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_video_engine_status.pack(anchor="w")
+
+        self.btn_check_video_engine = ctk.CTkButton(
+            dl_settings_card,
+            text="Vérifier la mise à jour du moteur vidéo",
+            width=268,
+            height=34,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_check_video_engine_clicked,
+        )
+        self.btn_check_video_engine.grid(row=3, column=1, sticky="e", padx=18, pady=(0, 14))
+
         # Carte Réseau, Pare-feu & Anti-blocage P2P
         net_card = ctk.CTkFrame(
             self.settings_scroll,
@@ -3868,41 +3907,6 @@ class NetDropApp(_BaseWindow):
         tools_bar = ctk.CTkFrame(hdr, fg_color="transparent")
         tools_bar.grid(row=0, column=1, sticky="e")
 
-        self.lbl_ffmpeg_status = ctk.CTkLabel(
-            tools_bar,
-            text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=TEXT_SECONDARY,
-        )
-        self.lbl_ffmpeg_status.pack(side="left", padx=(0, 6))
-
-        self.btn_install_ffmpeg = ctk.CTkButton(
-            tools_bar,
-            text="Installer ffmpeg",
-            width=116,
-            height=26,
-            fg_color="#78350f",
-            hover_color="#92400e",
-            border_width=1,
-            border_color=ORANGE,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._dl_install_ffmpeg_clicked,
-        )
-
-        self.btn_update_ytdlp = ctk.CTkButton(
-            tools_bar,
-            text="Mettre à jour yt-dlp",
-            width=142,
-            height=26,
-            fg_color=CARD_ALT,
-            hover_color="#25344f",
-            border_width=1,
-            border_color=BORDER,
-            font=ctk.CTkFont(size=11),
-            command=self._dl_update_ytdlp_clicked,
-        )
-        self.btn_update_ytdlp.pack(side="left", padx=(4, 0))
-
         self.btn_open_extension = ctk.CTkButton(
             tools_bar,
             text="Extension navigateur",
@@ -3915,7 +3919,7 @@ class NetDropApp(_BaseWindow):
             font=ctk.CTkFont(size=11),
             command=self._dl_open_extension_folder,
         )
-        self.btn_open_extension.pack(side="left", padx=(6, 0))
+        self.btn_open_extension.pack(side="left", padx=0)
 
         # Barre secondaire : Cookies de session & pop-ups IDM
         dl_prefs_row = ctk.CTkFrame(url_card, fg_color="transparent")
@@ -4196,27 +4200,78 @@ class NetDropApp(_BaseWindow):
         self.lbl_no_downloads.grid(row=0, column=0, pady=28)
         set_scrollbar_visible(self.downloads_scroll, False)
 
-        self._refresh_ffmpeg_status_ui()
-        self._refresh_ytdlp_version_label()
+    def _should_run_silent_engine_check(self) -> bool:
+        try:
+            last_ts = float(self.config_data.get("last_engine_update_check") or 0.0)
+        except (TypeError, ValueError):
+            last_ts = 0.0
+        return (time.time() - last_ts) >= ENGINE_UPDATE_INTERVAL_SECONDS
 
-    def _refresh_ffmpeg_status_ui(self) -> None:
-        if not hasattr(self, "lbl_ffmpeg_status"):
+    def _schedule_silent_engine_update_check(self) -> None:
+        if self._quitting:
             return
-        ff = find_ffmpeg()
-        if ff:
-            self.lbl_ffmpeg_status.configure(text="ffmpeg prêt", text_color=GREEN)
-            self.btn_install_ffmpeg.pack_forget()
-        else:
-            self.lbl_ffmpeg_status.configure(text="ffmpeg absent", text_color=ORANGE)
-            self.btn_install_ffmpeg.pack(side="left", padx=(0, 6), before=self.btn_update_ytdlp)
+        need_media = find_ffmpeg() is None
+        need_engine = self._should_run_silent_engine_check()
+        if not need_media and not need_engine:
+            return
 
-    def _refresh_ytdlp_version_label(self) -> None:
         def _worker() -> None:
-            ver = get_ytdlp_version()
-            if not self._quitting:
-                self.event_queue.put({"type": "ytdlp_version_info", "version": ver})
+            if need_media:
+                try:
+                    ok_ff, msg_ff = download_ffmpeg_binary()
+                    if ok_ff:
+                        logger.info("Composant média installé silencieusement : %s", msg_ff)
+                    else:
+                        logger.warning("Installation silencieuse composant média échouée : %s", msg_ff)
+                except Exception as exc:
+                    logger.warning("Erreur installation silencieuse composant média : %s", exc)
+            if need_engine:
+                try:
+                    ok_eng, msg_eng = update_ytdlp()
+                    logger.info("Vérification silencieuse moteur vidéo (ok=%s) : %s", ok_eng, msg_eng)
+                    if ok_eng and not self._quitting:
+                        self.event_queue.put({"type": "engine_update_timestamp_saved", "ts": time.time()})
+                except Exception as exc:
+                    logger.warning("Erreur mise à jour silencieuse moteur vidéo : %s", exc)
 
-        threading.Thread(target=_worker, name="NetDropYtDlpVer", daemon=True).start()
+        threading.Thread(target=_worker, name="NetDropSilentEngineCheck", daemon=True).start()
+
+    def _on_check_video_engine_clicked(self) -> None:
+        if self._checking_video_engine:
+            return
+        self._checking_video_engine = True
+        if hasattr(self, "btn_check_video_engine"):
+            self.btn_check_video_engine.configure(state="disabled", text="Vérification…")
+        if hasattr(self, "lbl_video_engine_status"):
+            self.lbl_video_engine_status.configure(text="Vérification en cours…", text_color=CYAN)
+
+        def _worker() -> None:
+            try:
+                if find_ffmpeg() is None:
+                    ok_ff, msg_ff = download_ffmpeg_binary()
+                    logger.info("Installation composant média depuis Paramètres (ok=%s) : %s", ok_ff, msg_ff)
+                old_ver = get_ytdlp_version()
+                ok, raw_msg = update_ytdlp()
+                new_ver = get_ytdlp_version()
+                logger.info(
+                    "Mise à jour moteur vidéo demandée (ok=%s, old=%s, new=%s) : %s",
+                    ok, old_ver, new_ver, raw_msg,
+                )
+                updated = bool(ok and new_ver and old_ver and new_ver != old_ver)
+                self.event_queue.put({
+                    "type": "video_engine_update_result",
+                    "ok": ok,
+                    "updated": updated,
+                })
+            except Exception as exc:
+                logger.warning("Erreur vérification moteur vidéo : %s", exc)
+                self.event_queue.put({
+                    "type": "video_engine_update_result",
+                    "ok": False,
+                    "updated": False,
+                })
+
+        threading.Thread(target=_worker, name="NetDropUpdateVideoEngine", daemon=True).start()
 
     def _dl_paste_url(self) -> None:
         try:
@@ -4890,35 +4945,6 @@ class NetDropApp(_BaseWindow):
             "3. Cliquez sur « Charger l'extension non empaquetée » et sélectionnez :\n"
             f"{ext_dir}",
         )
-
-    def _dl_install_ffmpeg_clicked(self) -> None:
-        if self._dl_installing_ffmpeg:
-            return
-        self._dl_installing_ffmpeg = True
-        self.btn_install_ffmpeg.configure(state="disabled", text="Installation...")
-        self.lbl_ffmpeg_status.configure(text="Téléchargement ffmpeg...", text_color=CYAN)
-
-        def _prog(done: int, total: int) -> None:
-            pct = int(done * 100 / total) if total > 0 else 0
-            self.event_queue.put({"type": "ffmpeg_install_progress", "pct": pct})
-
-        def _worker() -> None:
-            ok, msg = download_ffmpeg_binary(progress_cb=_prog)
-            self.event_queue.put({"type": "ffmpeg_install_result", "ok": ok, "message": msg})
-
-        threading.Thread(target=_worker, name="NetDropInstallFFmpeg", daemon=True).start()
-
-    def _dl_update_ytdlp_clicked(self) -> None:
-        if self._dl_updating_ytdlp:
-            return
-        self._dl_updating_ytdlp = True
-        self.btn_update_ytdlp.configure(state="disabled", text="Mise à jour yt-dlp...")
-
-        def _worker() -> None:
-            ok, msg = update_ytdlp()
-            self.event_queue.put({"type": "ytdlp_update_result", "ok": ok, "message": msg})
-
-        threading.Thread(target=_worker, name="NetDropUpdateYtDlp", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Onglet Explorateur de fichiers distant (100 % P2P)
@@ -7010,38 +7036,39 @@ class NetDropApp(_BaseWindow):
                 )
             return
 
-        if etype == "ytdlp_version_info":
-            ver = str(event.get("version") or "")
-            if ver and hasattr(self, "btn_update_ytdlp") and not self._dl_updating_ytdlp:
-                self.btn_update_ytdlp.configure(text=f"yt-dlp {ver} • MAJ")
+        if etype == "engine_update_timestamp_saved":
+            ts_val = float(event.get("ts") or time.time())
+            self.config_data["last_engine_update_check"] = ts_val
+            try:
+                save_config(self.config_data)
+            except Exception:
+                pass
             return
 
-        if etype == "ffmpeg_install_progress":
-            pct = int(event.get("pct") or 0)
-            if hasattr(self, "lbl_ffmpeg_status"):
-                self.lbl_ffmpeg_status.configure(text=f"ffmpeg {pct}%...", text_color=CYAN)
-            return
-
-        if etype == "ffmpeg_install_result":
-            self._dl_installing_ffmpeg = False
+        if etype == "video_engine_update_result":
+            self._checking_video_engine = False
             ok = bool(event.get("ok"))
-            msg = str(event.get("message") or "")
-            self.btn_install_ffmpeg.configure(state="normal", text="Installer ffmpeg")
-            self._refresh_ffmpeg_status_ui()
-            if not ok:
-                messagebox.showerror("Installation ffmpeg", msg)
-            return
-
-        if etype == "ytdlp_update_result":
-            self._dl_updating_ytdlp = False
-            ok = bool(event.get("ok"))
-            msg = str(event.get("message") or "")
-            self.btn_update_ytdlp.configure(state="normal")
-            self._refresh_ytdlp_version_label()
+            updated = bool(event.get("updated"))
+            if hasattr(self, "btn_check_video_engine"):
+                self.btn_check_video_engine.configure(
+                    state="normal",
+                    text="Vérifier la mise à jour du moteur vidéo",
+                )
             if ok:
-                self.lbl_dl_info.configure(text=msg, text_color=GREEN)
+                self.config_data["last_engine_update_check"] = time.time()
+                try:
+                    save_config(self.config_data)
+                except Exception:
+                    pass
+                if hasattr(self, "lbl_video_engine_status"):
+                    status_txt = "Mise à jour installée" if updated else "Moteur à jour"
+                    self.lbl_video_engine_status.configure(text=status_txt, text_color=GREEN)
             else:
-                messagebox.showerror("Mise à jour yt-dlp", msg)
+                if hasattr(self, "lbl_video_engine_status"):
+                    self.lbl_video_engine_status.configure(
+                        text="Impossible de vérifier la mise à jour pour le moment.",
+                        text_color=ORANGE,
+                    )
             return
 
     # ------------------------------------------------------------------

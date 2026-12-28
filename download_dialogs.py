@@ -1385,9 +1385,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             if status == "starting":
                 seg_st = "Connexion…"
             elif status == "converting":
-                seg_st = "Conversion H.264/AAC (ffmpeg)…"
+                seg_st = "Conversion audio/vidéo…"
             elif status == "merging":
-                seg_st = "Fusion audio/vidéo (ffmpeg)…"
+                seg_st = "Fusion audio/vidéo…"
             elif status == "completed":
                 seg_st = "Terminé"
             else:
@@ -1417,11 +1417,11 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._start_progress_anim()
         elif status == "merging":
             self.btn_refresh_link.pack_forget()
-            self.lbl_statut.configure(text="Fusion audio/vidéo (ffmpeg)…", text_color=ORANGE)
+            self.lbl_statut.configure(text="Fusion audio/vidéo…", text_color=ORANGE)
             self._start_progress_anim()
         elif status == "converting":
             self.btn_refresh_link.pack_forget()
-            self.lbl_statut.configure(text="Conversion H.264/AAC (ffmpeg)…", text_color=ORANGE)
+            self.lbl_statut.configure(text="Conversion audio/vidéo…", text_color=ORANGE)
             self._start_progress_anim()
         elif status == "paused":
             self._stop_progress_anim()
