@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.9.9";
+  var APP_VERSION = "2.10.0";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2752,14 +2752,22 @@
       btn.type = "button";
       btn.className = "license-offer-card" + (offer.highlighted ? " highlighted" : "") + (isSel ? " selected" : "");
       var priceStr = window.NetDropLicense.formatPriceFcfa(offer.price, offer.currency);
-      var durStr = offer.duration_days === null ? "Paiement unique (à vie)" : (offer.duration_days === 30 ? "30 jours" : (offer.duration_days === 365 ? "1 an (365 jours)" : offer.duration_days + " jours"));
+      var eurStr = window.NetDropLicense.formatEurApprox(offer.price);
+      var priceDisplay = offer.plan === "fleet_monthly" ? ("dès " + priceStr + " / véh.") : priceStr;
+      var devLine = offer.device_note || (Number(offer.max_devices || 1) === 1 ? "1 appareil" : "Jusqu'à " + Number(offer.max_devices || 1) + " appareils");
+      var extraLine = offer.extra_device_note || offer.traffic_note || "";
+      var annualLine = offer.annual_price
+        ? "Annuel : " + window.NetDropLicense.formatPriceFcfa(offer.annual_price, offer.currency) + " (" + window.NetDropLicense.formatEurApprox(offer.annual_price) + ")"
+        : "";
       btn.innerHTML =
         '<div class="license-offer-head">' +
           '<span class="license-offer-name">' + escapeHtml(offer.label) + "</span>" +
           (offer.badge ? '<span class="license-offer-tag">' + escapeHtml(offer.badge) + "</span>" : "") +
         "</div>" +
-        '<div class="license-offer-price">' + escapeHtml(priceStr) + "</div>" +
-        '<div class="license-offer-meta">' + escapeHtml(durStr) + " • Jusqu'à " + Number(offer.max_devices || 2) + " appareils</div>";
+        '<div class="license-offer-price">' + escapeHtml(priceDisplay) + ' <span class="license-offer-eur">(' + escapeHtml(eurStr) + ")</span></div>" +
+        (annualLine ? '<div class="license-offer-meta">' + escapeHtml(annualLine) + "</div>" : "") +
+        '<div class="license-offer-meta">' + escapeHtml(devLine) + "</div>" +
+        (extraLine ? '<div class="license-offer-meta">' + escapeHtml(extraLine) + "</div>" : "");
       btn.addEventListener("click", function () {
         selectedLicensePlan = offer.plan;
         renderLicenseOffers(licenseManager.getStatus());
@@ -2768,9 +2776,10 @@
     });
     if (btnLicenseWhatsapp && selectedOffer) {
       var orderPrice = window.NetDropLicense.formatPriceFcfa(selectedOffer.price, selectedOffer.currency);
+      var orderEur = window.NetDropLicense.formatEurApprox(selectedOffer.price);
       btnLicenseWhatsapp.innerHTML =
-        '<span class="license-wa-main">Commander ' + escapeHtml(selectedOffer.label) + " • " + escapeHtml(orderPrice) + "</span>" +
-        '<span class="license-wa-sub">WhatsApp (Airtel Money / Moov Money)</span>';
+        '<span class="license-wa-main">Commander ' + escapeHtml(selectedOffer.label) + " • " + escapeHtml(orderPrice) + " (" + escapeHtml(orderEur) + ")</span>" +
+        '<span class="license-wa-sub">Gabon : Airtel / Moov Money • International : WhatsApp</span>';
     }
     var pm = st.payment_methods || {};
     if (btnLicenseSingpay) btnLicenseSingpay.classList.toggle("hidden", !pm.singpay);

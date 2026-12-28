@@ -98,6 +98,150 @@
   var librevillePlacesCache = null;
 
   var GABON_BBOX = { minLng: 8.5, minLat: -4.0, maxLng: 14.6, maxLat: 2.4 };
+  var LIBREVILLE_RADIUS_M = 25000;
+  var REVERSE_GEOCODE_MIN_INTERVAL_MS = 30000;
+  var GPS_COUNTRY_STORAGE_KEY = "netdrop_gps_country_v1";
+  var reverseGeocodeCache = Object.create(null);
+  var lastReverseGeocodeAtMs = 0;
+  var detectedCountryCache = null;
+
+  function loadDetectedCountryCache() {
+    if (detectedCountryCache) return detectedCountryCache;
+    try {
+      if (root && root.localStorage) {
+        var raw = root.localStorage.getItem(GPS_COUNTRY_STORAGE_KEY);
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.code === "string" && isFinite(Number(parsed.lat)) && isFinite(Number(parsed.lng))) {
+            detectedCountryCache = {
+              code: parsed.code.toLowerCase(),
+              lat: Number(parsed.lat),
+              lng: Number(parsed.lng)
+            };
+            return detectedCountryCache;
+          }
+        }
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function saveDetectedCountryCache(code, lat, lng) {
+    var cleanCode = String(code || "").trim().toLowerCase().slice(0, 2);
+    if (!cleanCode || !isFinite(Number(lat)) || !isFinite(Number(lng))) return;
+    detectedCountryCache = { code: cleanCode, lat: Number(lat), lng: Number(lng) };
+    try {
+      if (root && root.localStorage) {
+        root.localStorage.setItem(GPS_COUNTRY_STORAGE_KEY, JSON.stringify(detectedCountryCache));
+      }
+    } catch (_e) {}
+  }
+
+  function isWithinLibrevilleZone(lat, lng) {
+    var la = Number(lat);
+    var ln = Number(lng);
+    if (!isFinite(la) || !isFinite(ln)) return false;
+    return haversineMeters(la, ln, DEFAULT_CENTER.lat, DEFAULT_CENTER.lng) < LIBREVILLE_RADIUS_M;
+  }
+
+  function inferCountryCodeSync(lat, lng, explicitCode) {
+    var exp = String(explicitCode || "").trim().toLowerCase().slice(0, 2);
+    if (exp) return exp;
+    var la = Number(lat);
+    var ln = Number(lng);
+    if (!isFinite(la) || !isFinite(ln)) return "ga";
+    var cached = loadDetectedCountryCache();
+    if (cached && haversineMeters(la, ln, cached.lat, cached.lng) < 40000) {
+      return cached.code;
+    }
+    if (isPointInGabon(la, ln)) return "ga";
+    return "";
+  }
+
+  function reverseGridKey(lat, lng) {
+    return (Math.round(Number(lat) * 200) / 200).toFixed(3) + "," + (Math.round(Number(lng) * 200) / 200).toFixed(3);
+  }
+
+  function formatReversePlaceLabel(neighborhood, city) {
+    var n = String(neighborhood || "").trim();
+    var c = String(city || "").trim();
+    if (n && c && stripAccentsLower(n) !== stripAccentsLower(c)) return n + " • " + c;
+    return n || c || "";
+  }
+
+  function reverseGeocodeLocation(lat, lng, opts) {
+    var la = Number(lat);
+    var ln = Number(lng);
+    if (!isFinite(la) || !isFinite(ln)) return Promise.resolve(null);
+    var options = opts || {};
+    var gridKey = reverseGridKey(la, ln);
+    if (reverseGeocodeCache[gridKey]) {
+      return Promise.resolve(reverseGeocodeCache[gridKey]);
+    }
+    var fetchFn = options.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
+    if (!fetchFn) return Promise.resolve(null);
+    var nowFnOpt = options.nowFn || function () { return Date.now(); };
+    var nowMs = Number(nowFnOpt());
+    if (!options.bypassThrottle && lastReverseGeocodeAtMs > 0 && (nowMs - lastReverseGeocodeAtMs) < REVERSE_GEOCODE_MIN_INTERVAL_MS) {
+      return Promise.resolve(null);
+    }
+    lastReverseGeocodeAtMs = nowMs;
+
+    var nomUrl =
+      NOMINATIM_API.replace(/\/search$/, "/reverse") +
+      "?format=jsonv2&lat=" + la.toFixed(5) +
+      "&lon=" + ln.toFixed(5) +
+      "&zoom=14&accept-language=fr&addressdetails=1";
+
+    return fetchFn(nomUrl, { headers: { Accept: "application/json" } })
+      .then(function (resp) {
+        if (!resp || !resp.ok) throw new Error("Nominatim reverse indisponible");
+        return resp.json();
+      })
+      .then(function (data) {
+        var addr = (data && data.address) || {};
+        var neighborhood = String(addr.suburb || addr.quarter || addr.neighbourhood || addr.city_district || addr.borough || "").trim();
+        var city = String(addr.city || addr.town || addr.village || addr.municipality || addr.county || "").trim();
+        var cc = String(addr.country_code || "").trim().toLowerCase().slice(0, 2);
+        var info = {
+          countryCode: cc,
+          neighborhood: neighborhood,
+          city: city,
+          label: formatReversePlaceLabel(neighborhood, city)
+        };
+        if (info.countryCode) saveDetectedCountryCache(info.countryCode, la, ln);
+        reverseGeocodeCache[gridKey] = info;
+        return info;
+      })
+      .catch(function () {
+        var photonRev = PHOTON_API.replace(/\/api\/?$/, "/reverse") + "?lat=" + la.toFixed(5) + "&lon=" + ln.toFixed(5) + "&lang=fr";
+        return fetchFn(photonRev, { headers: { Accept: "application/json" } })
+          .then(function (r2) {
+            if (!r2 || !r2.ok) return null;
+            return r2.json();
+          })
+          .then(function (d2) {
+            var f = d2 && Array.isArray(d2.features) && d2.features[0];
+            if (!f || !f.properties) return null;
+            var p = f.properties;
+            var neighborhood = String(p.district || p.suburb || p.locality || "").trim();
+            var city = String(p.city || p.town || p.village || p.state || "").trim();
+            var cc = String(p.countrycode || "").trim().toLowerCase().slice(0, 2);
+            var info = {
+              countryCode: cc,
+              neighborhood: neighborhood,
+              city: city,
+              label: formatReversePlaceLabel(neighborhood, city)
+            };
+            if (info.countryCode) saveDetectedCountryCache(info.countryCode, la, ln);
+            reverseGeocodeCache[gridKey] = info;
+            return info;
+          })
+          .catch(function () {
+            return null;
+          });
+      });
+  }
   var DEFAULT_LIBREVILLE_PLACES = {
     type: "FeatureCollection",
     features: [
@@ -156,6 +300,7 @@
     var la = Number(lat);
     var ln = Number(lng);
     if (!isFinite(la) || !isFinite(ln)) return null;
+    if (!isWithinLibrevilleZone(la, ln)) return null;
     var maxD = maxDistMeters != null ? Number(maxDistMeters) : 2500;
     var feats = getActiveLibrevillePlaces(placesOverride);
     var best = null;
@@ -903,6 +1048,7 @@
       subtitle: parts.join(", "),
       lat: lat,
       lng: lng,
+      countryCode: String(p.countrycode || "").trim().toLowerCase().slice(0, 2),
       source: "photon"
     };
   }
@@ -917,11 +1063,13 @@
     var name = String(item.name || chunks[0] || display).trim();
     if (!name) return null;
     var subtitle = chunks.slice(chunks[0] === name ? 1 : 0, 4).join(", ");
+    var addr = item.address || {};
     return {
       name: name,
       subtitle: subtitle,
       lat: lat,
       lng: lng,
+      countryCode: String(addr.country_code || "").trim().toLowerCase().slice(0, 2),
       source: "nominatim"
     };
   }
@@ -933,49 +1081,68 @@
     var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
     if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
     var limit = Math.max(1, Math.min(10, Number(opts.limit || 6)));
-    var lat = isFinite(Number(opts.lat)) ? Number(opts.lat) : DEFAULT_CENTER.lat;
-    var lng = isFinite(Number(opts.lng)) ? Number(opts.lng) : DEFAULT_CENTER.lng;
-    var allowForeignOnly = queryMentionsForeignCountry(q);
+    var hasGps = isFinite(Number(opts.lat)) && isFinite(Number(opts.lng));
+    var lat = hasGps ? Number(opts.lat) : DEFAULT_CENTER.lat;
+    var lng = hasGps ? Number(opts.lng) : DEFAULT_CENTER.lng;
+    var inLibreville = !hasGps || isWithinLibrevilleZone(lat, lng);
+    var activeCountry = inferCountryCodeSync(lat, lng, opts.countryCode);
+    var mentionsForeign = queryMentionsForeignCountry(q);
     var qNorm = stripAccentsLower(q);
+    var fetchLimit = Math.min(15, limit + 4);
 
-    var photonBbox = allowForeignOnly ? "" : "&bbox=" + GABON_BBOX.minLng + "," + GABON_BBOX.minLat + "," + GABON_BBOX.maxLng + "," + GABON_BBOX.maxLat;
+    // Biais GPS dynamique sans jamais bloquer un pays ou une ville distante
     var photonUrl =
       PHOTON_API +
       "?q=" + encodeURIComponent(q) +
-      "&lang=fr&limit=" + limit +
+      "&lang=fr&limit=" + fetchLimit +
       "&lat=" + lat.toFixed(4) +
-      "&lon=" + lng.toFixed(4) +
-      photonBbox;
+      "&lon=" + lng.toFixed(4);
 
-    function mergeWithLocal(remoteList) {
+    function scoreItem(it) {
+      var n = stripAccentsLower(it.name || "");
+      var cc = String(it.countryCode || "").toLowerCase();
+      if (!cc && isPointInGabon(it.lat, it.lng)) cc = "ga";
+      var sameCountry = Boolean(activeCountry && cc && cc === activeCountry);
+      var prefixMatch = n.indexOf(qNorm) === 0;
+      var distKm = haversineMeters(lat, lng, Number(it.lat), Number(it.lng)) / 1000;
+      var score = 0;
+      if (prefixMatch) score += 1000;
+      if (!mentionsForeign && sameCountry) score += 500;
+      if (!mentionsForeign) score += Math.max(0, 200 - Math.min(200, distKm));
+      if (it.source === "local" && inLibreville) score += 120;
+      return score;
+    }
+
+    function mergeAndRank(remoteList) {
       var list = Array.isArray(remoteList) ? remoteList.slice() : [];
-      if (allowForeignOnly) return list.slice(0, limit);
-      var localMatches = searchLocalLibrevillePlaces(q, limit);
+      var shouldAddLocalLbv = inLibreville && !mentionsForeign;
       var remoteHasPrefix = list.some(function (it) {
         return stripAccentsLower(it.name || "").indexOf(qNorm) === 0;
       });
-      if (list.length === 0) {
-        return localMatches.slice(0, limit);
-      }
-      if (!remoteHasPrefix && localMatches.length > 0) {
+      if (shouldAddLocalLbv && (list.length === 0 || !remoteHasPrefix)) {
+        var localMatches = searchLocalLibrevillePlaces(q, limit).map(function (m) {
+          return Object.assign({ countryCode: "ga" }, m);
+        });
         var seen = Object.create(null);
         list.forEach(function (it) { seen[stripAccentsLower(it.name)] = true; });
-        var prepend = localMatches.filter(function (loc) { return !seen[stripAccentsLower(loc.name)]; });
-        return prepend.concat(list).slice(0, limit);
+        localMatches.forEach(function (loc) {
+          if (!seen[stripAccentsLower(loc.name)]) {
+            list.push(loc);
+            seen[stripAccentsLower(loc.name)] = true;
+          }
+        });
       }
+      list.sort(function (a, b) { return scoreItem(b) - scoreItem(a); });
       return list.slice(0, limit);
     }
 
-    function tryNominatim(countryFilter) {
-      var viewbox = countryFilter
-        ? [GABON_BBOX.minLng, GABON_BBOX.maxLat, GABON_BBOX.maxLng, GABON_BBOX.minLat].join(",")
-        : [(lng - 1.5).toFixed(3), (lat + 1.5).toFixed(3), (lng + 1.5).toFixed(3), (lat - 1.5).toFixed(3)].join(",");
+    function tryNominatim() {
+      var viewbox = [(lng - 1.5).toFixed(3), (lat + 1.5).toFixed(3), (lng + 1.5).toFixed(3), (lat - 1.5).toFixed(3)].join(",");
       var nomUrl =
         NOMINATIM_API +
         "?format=jsonv2&q=" + encodeURIComponent(q) +
-        "&accept-language=fr&limit=" + limit +
-        (countryFilter ? "&countrycodes=ga&bounded=1" : "") +
-        "&viewbox=" + encodeURIComponent(viewbox);
+        "&accept-language=fr&addressdetails=1&limit=" + fetchLimit +
+        "&bounded=0&viewbox=" + encodeURIComponent(viewbox);
       return fetchFn(nomUrl, { headers: { Accept: "application/json" } })
         .then(function (resp) {
           if (!resp || !resp.ok) throw new Error("Recherche indisponible");
@@ -983,26 +1150,17 @@
         })
         .then(function (arr) {
           if (!Array.isArray(arr)) return [];
-          var norm = arr.map(normalizeNominatimItem).filter(Boolean);
-          if (countryFilter) {
-            norm = norm.filter(isGabonResult);
-          }
-          return norm.slice(0, limit);
+          return arr.map(normalizeNominatimItem).filter(Boolean);
         });
     }
 
     function fallbackNominatimOrLocal() {
-      if (allowForeignOnly) return tryNominatim(false);
-      return tryNominatim(true)
-        .then(function (gaList) {
-          var merged = mergeWithLocal(gaList);
-          if (merged.length > 0) return merged;
-          return tryNominatim(false);
+      return tryNominatim()
+        .then(function (nomList) {
+          return mergeAndRank(nomList);
         })
         .catch(function () {
-          var localOnly = searchLocalLibrevillePlaces(q, limit);
-          if (localOnly.length > 0) return localOnly;
-          return tryNominatim(false);
+          return mergeAndRank([]);
         });
     }
 
@@ -1014,10 +1172,7 @@
       .then(function (data) {
         var features = data && Array.isArray(data.features) ? data.features : [];
         var list = features.map(normalizePhotonFeature).filter(Boolean);
-        if (!allowForeignOnly) {
-          list = list.filter(isGabonResult);
-        }
-        var merged = mergeWithLocal(list);
+        var merged = mergeAndRank(list);
         if (merged.length > 0) return merged;
         return fallbackNominatimOrLocal();
       })
@@ -1179,8 +1334,9 @@
   }
 
   function formatTrafficBadgeInfo(route) {
-    if (!route || route.provider !== "tomtom" || route.trafficDelay == null || !isFinite(Number(route.trafficDelay))) {
-      return null;
+    if (!route) return null;
+    if (route.provider !== "tomtom" || route.trafficDelay == null || !isFinite(Number(route.trafficDelay))) {
+      return { text: "Estimation", tone: "estimate" };
     }
     var delayS = Math.max(0, Number(route.trafficDelay));
     if (delayS >= 120) {
@@ -1343,9 +1499,23 @@
       { method: "POST", headers: headers, body: JSON.stringify(body), signal: opts.signal },
       timeoutMs
     ).then(function (resp) {
+      if (resp && resp.status === 409) {
+        return resp.json().catch(function () { return {}; }).then(function (errData) {
+          if (errData && errData.error === "traffic_active_elsewhere") {
+            return {
+              available: false,
+              reason: "traffic_active_elsewhere",
+              message: String(errData.message || "Le trafic en direct est déjà actif sur un autre appareil lié à votre compte."),
+              routes: []
+            };
+          }
+          throw new Error("Conflit trafic");
+        });
+      }
       if (!resp || !resp.ok) throw new Error("Proxy trafic indisponible");
       return resp.json();
     }).then(function (data) {
+      if (data && data.reason === "traffic_active_elsewhere") return data;
       if (!data || data.available === false) {
         return { available: false, reason: (data && data.reason) || "traffic_not_configured", routes: [] };
       }
@@ -1413,6 +1583,7 @@
         };
       }
       var reason = (tomtomRes && tomtomRes.reason) || "unavailable";
+      var reasonMsg = (tomtomRes && tomtomRes.message) || "";
       return fetchOsrmRoutes(origin, dest, opts).then(function (osrmRes) {
         osrmRes.routes.forEach(function (r) {
           r.provider = "osrm";
@@ -1425,7 +1596,8 @@
           origin: osrmRes.origin,
           dest: osrmRes.dest,
           provider: "osrm",
-          fallbackReason: reason
+          fallbackReason: reason,
+          fallbackMessage: reasonMsg
         };
       });
     }).catch(function (err) {
@@ -2046,11 +2218,57 @@
       if (el.locationPill) el.locationPill.classList.add("hidden");
     }
 
+    function readMapLibreVisiblePlace(lat, lng) {
+      if (!map || !mapReady || typeof map.queryRenderedFeatures !== "function") return "";
+      try {
+        var feats = map.queryRenderedFeatures({ layers: ["place_suburb", "place_town", "place_city", "place_village", "place_other"].filter(function (id) { return map.getLayer && map.getLayer(id); }) }) || [];
+        var best = null;
+        for (var i = 0; i < feats.length; i++) {
+          var f = feats[i];
+          if (!f || !f.properties || !f.geometry || f.geometry.type !== "Point" || !Array.isArray(f.geometry.coordinates)) continue;
+          var nm = String(f.properties["name:fr"] || f.properties.name || "").trim();
+          if (!nm) continue;
+          var d = haversineMeters(lat, lng, Number(f.geometry.coordinates[1]), Number(f.geometry.coordinates[0]));
+          if (d <= 6000 && (!best || d < best.dist)) best = { name: nm, dist: d };
+        }
+        return best ? best.name : "";
+      } catch (_e) {
+        return "";
+      }
+    }
+
     function updateLocationPill(lat, lng, roadName) {
-      var nearest = findNearestLibrevillePlace(lat, lng, null, 2500);
-      currentNeighborhood = nearest ? nearest.name : "";
       var cleanRoad = cleanStreetNameFr(roadName || "", "");
       currentRoadName = cleanRoad;
+      if (isWithinLibrevilleZone(lat, lng)) {
+        var nearest = findNearestLibrevillePlace(lat, lng, null, 2500);
+        currentNeighborhood = nearest ? nearest.name : "";
+      } else {
+        var gKey = reverseGridKey(lat, lng);
+        var revCached = reverseGeocodeCache[gKey];
+        if (revCached && revCached.label) {
+          currentNeighborhood = revCached.label;
+        } else {
+          currentNeighborhood = readMapLibreVisiblePlace(lat, lng);
+          if (!simulationActive && fetchFn) {
+            reverseGeocodeLocation(lat, lng, { fetchFn: fetchFn, nowFn: nowFn }).then(function (info) {
+              if (!info || !info.label) return;
+              if (currentPos && isFinite(currentPos.lat) && !isWithinLibrevilleZone(currentPos.lat, currentPos.lng)) {
+                currentNeighborhood = info.label;
+                var pArr = [info.label];
+                if (currentRoadName && stripAccentsLower(currentRoadName) !== stripAccentsLower(info.label)) {
+                  pArr.push(currentRoadName);
+                }
+                locationPillText = pArr.join(" • ");
+                if (el.locationPill && (navigationActive || simulationActive)) {
+                  el.locationPill.textContent = locationPillText;
+                  el.locationPill.classList.remove("hidden");
+                }
+              }
+            }).catch(function () {});
+          }
+        }
+      }
       var parts = [];
       if (currentNeighborhood) parts.push(currentNeighborhood);
       if (cleanRoad && stripAccentsLower(cleanRoad) !== stripAccentsLower(currentNeighborhood)) {
@@ -2539,6 +2757,11 @@
         syncRouteSources();
         updateRoutePanel();
         evaluateAndShowAltBanner();
+        if (res.fallbackReason === "traffic_active_elsewhere") {
+          var lockMsgLive = res.fallbackMessage || "Le trafic en direct est déjà actif sur un autre appareil lié à votre compte.";
+          showStatus(lockMsgLive, true);
+          onToast(lockMsgLive);
+        }
         return true;
       }).catch(function () {
         return false;
@@ -4546,7 +4769,11 @@
         renderRoutes(true);
         evaluateAndShowAltBanner();
         refreshTrafficOverlays();
-        if (res.provider === "osrm" && res.fallbackReason === "timeout") {
+        if (res.fallbackReason === "traffic_active_elsewhere") {
+          var lockMsg = res.fallbackMessage || "Le trafic en direct est déjà actif sur un autre appareil lié à votre compte.";
+          showStatus(lockMsg, true);
+          onToast(lockMsg);
+        } else if (res.provider === "osrm" && res.fallbackReason === "timeout") {
           scheduleBackgroundTrafficUpgrade(res._startPt, destination, res._bearingOpt);
         }
       }).catch(function (err) {
@@ -4916,6 +5143,9 @@
     cleanStreetNameFr: cleanStreetNameFr,
     resolveBannerStepAction: resolveBannerStepAction,
     findNearestLibrevillePlace: findNearestLibrevillePlace,
+    isWithinLibrevilleZone: isWithinLibrevilleZone,
+    reverseGeocodeLocation: reverseGeocodeLocation,
+    LIBREVILLE_RADIUS_M: LIBREVILLE_RADIUS_M,
     isGabonResult: isGabonResult,
     getManeuverIconSvg: getManeuverIconSvg,
     formatManeuverFr: formatManeuverFr,

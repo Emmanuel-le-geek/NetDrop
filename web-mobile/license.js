@@ -15,35 +15,99 @@
   var STORAGE_KEY = "netdrop_license_state_v1";
   var TRIAL_HMAC_SALT = "NetDrop::TrialIntegrity::v1::8e4f9a2c";
 
+  var EUR_XAF_RATE = 655.957;
+
   var DEFAULT_OFFERS = [
-    { plan: "starter_monthly", label: "Essentiel", price: 1000, currency: "FCFA", duration_days: 30, max_devices: 2, highlighted: false, badge: "" },
-    { plan: "plus_monthly", label: "Plus", price: 2000, currency: "FCFA", duration_days: 30, max_devices: 5, highlighted: true, badge: "Populaire" },
-    { plan: "business_monthly", label: "Business", price: 10000, currency: "FCFA", duration_days: 30, max_devices: 90, highlighted: false, badge: "" },
-    { plan: "enterprise_annual", label: "Entreprise Annuel", price: 40000, currency: "FCFA", duration_days: 365, max_devices: 300, highlighted: true, badge: "Meilleure valeur" },
-    { plan: "lifetime", label: "À vie", price: 100000, currency: "FCFA", duration_days: null, max_devices: 300, highlighted: false, badge: "" }
+    {
+      plan: "starter_monthly", label: "Essentiel", price: 1000, annual_price: 10000,
+      currency: "FCFA", duration_days: 30, max_devices: 1,
+      live_traffic_enabled: false, daily_traffic_route_quota: 2,
+      extra_device_price: 750, extra_device_period: "mois",
+      device_note: "1 appareil (PC ou téléphone)",
+      extra_device_note: "+750 FCFA/mois par appareil supplémentaire",
+      highlighted: false, badge: ""
+    },
+    {
+      plan: "plus_monthly", label: "Plus", price: 2000, regular_price: 2500, annual_price: 25000,
+      currency: "FCFA", duration_days: 30, max_devices: 2,
+      live_traffic_enabled: true, daily_traffic_route_quota: 30,
+      device_note: "2 appareils (ex. 1 PC + 1 téléphone)",
+      traffic_note: "Trafic GPS en direct actif sur 1 téléphone à la fois",
+      highlighted: true, badge: "Populaire"
+    },
+    {
+      plan: "business_monthly", label: "Bureau / Cyber", price: 10000, annual_price: 90000,
+      currency: "FCFA", duration_days: 30, max_devices: 15,
+      live_traffic_enabled: false, daily_traffic_route_quota: 0,
+      extra_device_price: 500, extra_device_period: "mois",
+      device_note: "Jusqu'à 15 postes",
+      extra_device_note: "+500 FCFA/mois par poste supplémentaire",
+      highlighted: false, badge: ""
+    },
+    {
+      plan: "enterprise_annual", label: "Entreprise Annuel", price: 90000,
+      currency: "FCFA", duration_days: 365, max_devices: 15,
+      live_traffic_enabled: false, daily_traffic_route_quota: 0,
+      extra_device_price: 5000, extra_device_period: "an",
+      device_note: "15 postes inclus",
+      extra_device_note: "+5 000 FCFA/an par poste supplémentaire",
+      highlighted: true, badge: "Meilleure valeur"
+    },
+    {
+      plan: "fleet_monthly", label: "Flotte", price: 1500,
+      currency: "FCFA", duration_days: 30, max_devices: 1,
+      live_traffic_enabled: true, daily_traffic_route_quota: 50,
+      min_vehicles: 5,
+      device_note: "1 appareil par véhicule (dès 5 véhicules)",
+      traffic_note: "Trafic GPS en direct inclus (50 trajets/j)",
+      highlighted: false, badge: ""
+    }
   ];
 
   var DEFAULT_FREE_LIMITS = {
+    max_devices: 1,
     p2p_transfers_per_day: 5,
     p2p_max_file_mb: 500,
     max_paired_devices: 2,
     video_downloads_per_day: 3,
     video_max_height: 720,
     video_max_concurrent: 1,
-    browser_unlimited: true
+    browser_unlimited: true,
+    live_traffic_enabled: false,
+    daily_traffic_route_quota: 0
   };
 
   var PLAN_LABELS_FR = {
     starter_monthly: "Essentiel",
+    starter_annual: "Essentiel Annuel",
     plus_monthly: "Plus",
-    business_monthly: "Business",
+    plus_annual: "Plus Annuel",
+    business_monthly: "Bureau / Cyber",
     enterprise_annual: "Entreprise Annuel",
+    fleet_monthly: "Flotte",
     lifetime: "À vie",
     trial: "Essai gratuit 7 jours",
     monthly: "Mensuel",
     quarterly: "Trimestriel",
     yearly: "Annuel"
   };
+
+  function formatEurApprox(fcfa) {
+    var val = Math.max(0, Number(fcfa || 0)) / EUR_XAF_RATE;
+    if (val >= 10) return "~" + Math.round(val) + " €";
+    var r = Math.round(val * 10) / 10;
+    if (Math.abs(r - Math.round(r)) < 0.05) return "~" + Math.round(r) + " €";
+    return "~" + r.toFixed(2).replace(".", ",") + " €";
+  }
+
+  function normalizeWhatsappDigits(raw) {
+    var digits = String(raw || "").replace(/[^0-9]/g, "");
+    if (digits.indexOf("00") === 0) digits = digits.slice(2);
+    if ((digits.length === 8 || digits.length === 9) && digits.charAt(0) === "0") {
+      digits = "241" + digits.slice(1);
+    }
+    return digits;
+  }
 
   var TERMINAL_CHECK_ERRORS = {
     revoked: true,
@@ -229,16 +293,16 @@
       var plan = String(item.plan);
       var hl = plan === "plus_monthly" || plan === "enterprise_annual";
       var badge = plan === "plus_monthly" ? "Populaire" : (plan === "enterprise_annual" ? "Meilleure valeur" : "");
-      out.push({
+      out.push(Object.assign({}, item, {
         plan: plan,
         label: String(item.label || PLAN_LABELS_FR[plan] || plan),
         price: Number(item.price || 0),
         currency: String(item.currency || "FCFA"),
         duration_days: (plan === "lifetime" || item.duration_days === null || typeof item.duration_days === "undefined") ? null : Number(item.duration_days),
-        max_devices: Number(item.max_devices || 2),
+        max_devices: Number(item.max_devices || 1),
         highlighted: typeof item.highlighted === "boolean" ? item.highlighted : hl,
         badge: typeof item.badge === "string" ? item.badge : badge
-      });
+      }));
     }
     return out.length ? out : DEFAULT_OFFERS.map(function (o) { return Object.assign({}, o); });
   }
@@ -303,6 +367,9 @@
       }).filter(Boolean);
       var suffix = names.length ? " Appareils actifs : " + names.join(", ") + "." : "";
       return "Nombre maximal d'appareils atteint pour cette clé." + suffix + " Désactivez un ancien appareil pour libérer une place.";
+    }
+    if (err === "device_swap_limit_reached") {
+      return "Limite de 2 changements d'appareil par période de 30 jours atteinte. En cas de perte ou de panne, contactez le support WhatsApp.";
     }
     if (err === "rate_limited") {
       return payload && payload.retry_after
@@ -885,17 +952,19 @@
 
     function buildWhatsappPurchaseUrl(offer) {
       var st = getStatus();
-      var digits = String(st.support_whatsapp || "").replace(/[^0-9]/g, "");
+      var digits = normalizeWhatsappDigits(st.support_whatsapp || "");
       if (!digits) return "";
       var label = String((offer && (offer.label || offer.plan)) || "NetDrop Pro");
       var priceStr = formatPriceFcfa(offer ? offer.price : 0, offer ? offer.currency : "FCFA");
-      var maxDev = Number((offer && offer.max_devices) || 2);
+      var eurStr = formatEurApprox(offer ? offer.price : 0);
+      var maxDev = Number((offer && offer.max_devices) || 1);
       var durStr = (!offer || offer.duration_days === null || typeof offer.duration_days === "undefined")
         ? "À vie"
         : Number(offer.duration_days) + " jours";
       var msg =
         "Bonjour, je souhaite activer l'offre NetDrop Pro « " + label + " » (" +
-        priceStr + " — " + durStr + " — " + maxDev + " appareils) via Mobile Money (Airtel Money / Moov Money).\n" +
+        priceStr + " / " + eurStr + " — " + durStr + " — " + maxDev + " appareil" + (maxDev > 1 ? "s" : "") + ").\n" +
+        "Gabon : Airtel Money / Moov Money • Hors Gabon : paiement international.\n" +
         "ID appareil : " + deviceId;
       return "https://wa.me/" + digits + "?text=" + encodeURIComponent(msg);
     }
@@ -934,7 +1003,10 @@
     formatLicenseKeyInput: formatLicenseKeyInput,
     normalizeLicenseCode: normalizeLicenseCode,
     maskLicenseKey: maskLicenseKey,
+    EUR_XAF_RATE: EUR_XAF_RATE,
     formatPriceFcfa: formatPriceFcfa,
+    formatEurApprox: formatEurApprox,
+    normalizeWhatsappDigits: normalizeWhatsappDigits,
     verifyEd25519Token: verifyEd25519Token,
     createManager: createManager
   };

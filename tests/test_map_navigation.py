@@ -554,17 +554,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 120" in map_js
 
     import app
-    assert app.APP_VERSION == "2.9.9"
-    assert '#define AppVersion "2.9.9"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.10.0"
+    assert '#define AppVersion "2.10.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.9.9"' in gradle
+    assert '?: "2.10.0"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.9.9"
+    assert pkg["version"] == "2.10.0"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.9.9"
-    assert "v2.9.9" in html
-    assert 'APP_VERSION = "2.9.9"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (9 * 100) + 9 == 20909
+    assert ext_manifest["version"] == "2.10.0"
+    assert "v2.10.0" in html
+    assert 'APP_VERSION = "2.10.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (10 * 100) + 0 == 21000
     print("  OK")
 
 
@@ -1287,7 +1287,7 @@ function makeEl() {
 assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 720 }), { text: "+12 min trafic", tone: "heavy" });
 assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 180 }), { text: "+3 min trafic", tone: "moderate" });
 assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 40 }), { text: "Fluide", tone: "free" });
-assert.strictEqual(mapMod.formatTrafficBadgeInfo({ provider: "osrm", trafficDelay: null }), null);
+assert.deepStrictEqual(mapMod.formatTrafficBadgeInfo({ provider: "osrm", trafficDelay: null }), { text: "Estimation", tone: "estimate" });
 
 const altCheck = mapMod.evaluateFasterAlternative(
   [
@@ -1482,7 +1482,7 @@ const ctrl = mapMod.createMapController({
   await new Promise(r => setTimeout(r, 700));
   assert.strictEqual(ctrl.getStateSnapshot().trafficProvider, "osrm");
   assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true);
-  assert.strictEqual(el.trafficBadge.textContent, "");
+  assert.strictEqual(el.trafficBadge.textContent, "Estimation");
 
   ctrl.destroy();
   console.log("PASS_REALTIME_TRAFFIC");
@@ -2157,6 +2157,129 @@ const ctrl = mapMod.createMapController({
     print("  OK -> Avorbam (Jiji/Bambino/PetroGabon), Sablière côte, Okala Aéroport, blocage 530m rond-point & padding.right >= 76")
 
 
+def test_14_all_gabon_international_and_traffic_lock() -> None:
+    print("[Test 14] Tout Gabon + International (LBV, Port-Gentil, Franceville, Paris), badge Estimation & 409 lock...")
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const mapMod = require("./web-mobile/map_nav.js");
+const places = JSON.parse(fs.readFileSync("./web-mobile/libreville_places.json", "utf8"));
+
+// (a) Libreville (< 25 km) : findNearestLibrevillePlace actif + 'Awen' -> Awendjé #1
+assert.strictEqual(mapMod.isWithinLibrevilleZone(0.4162, 9.4673), true);
+const lbvP = mapMod.findNearestLibrevillePlace(0.49222, 9.39832, places);
+assert.strictEqual(lbvP && lbvP.name, "Avorbam");
+
+// (b) Port-Gentil (-0.7193, 8.7815) : > 25 km -> JAMAIS Avorbam ni Sablière
+assert.strictEqual(mapMod.isWithinLibrevilleZone(-0.7193, 8.7815), false);
+assert.strictEqual(mapMod.findNearestLibrevillePlace(-0.7193, 8.7815, places), null);
+
+// (c) Franceville (-1.6333, 13.5836) & Paris (48.8566, 2.3522) -> jamais Libreville
+assert.strictEqual(mapMod.isWithinLibrevilleZone(-1.6333, 13.5836), false);
+assert.strictEqual(mapMod.findNearestLibrevillePlace(-1.6333, 13.5836, places), null);
+assert.strictEqual(mapMod.isWithinLibrevilleZone(48.8566, 2.3522), false);
+assert.strictEqual(mapMod.findNearestLibrevillePlace(48.8566, 2.3522, places), null);
+
+// Badge OSRM honnête = 'Estimation' (jamais 'Fluide')
+const est = mapMod.formatTrafficBadgeInfo({ provider: "osrm", trafficDelay: null });
+assert.strictEqual(est.text, "Estimation");
+assert.strictEqual(est.tone, "estimate");
+const freeTt = mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 10 });
+assert.strictEqual(freeTt.text, "Fluide");
+
+(async () => {
+  const seenUrls = [];
+  // (a) GPS Libreville + "Awen" -> Awendjé en #1, zéro bbox rigide ni countrycodes=ga
+  const lbvRes = await mapMod.searchDestinations("Awen", {
+    lat: 0.4162, lng: 9.4673,
+    fetchFn: async (u) => {
+      seenUrls.push(u);
+      return { ok: true, json: async () => ({ features: [{ geometry: { coordinates: [9.47347, 0.38968] }, properties: { name: "Awendjé", city: "Libreville", country: "Gabon", countrycode: "GA" } }] }) };
+    }
+  });
+  assert.strictEqual(lbvRes[0].name, "Awendjé");
+  assert.ok(!seenUrls[0].includes("bbox="), "Photon ne doit plus imposer bbox Gabon rigide");
+
+  // (b) GPS Port-Gentil -> résultat local Port-Gentil prioritaire, zéro Libreville
+  const pgRes = await mapMod.searchDestinations("Zone", {
+    lat: -0.7193, lng: 8.7815,
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({
+        features: [
+          { geometry: { coordinates: [2.3522, 48.8566] }, properties: { name: "Zone Test Paris", city: "Paris", country: "France", countrycode: "FR" } },
+          { geometry: { coordinates: [8.7850, -0.7150] }, properties: { name: "Zone Industrielle", city: "Port-Gentil", country: "Gabon", countrycode: "GA" } }
+        ]
+      })
+    })
+  });
+  assert.strictEqual(pgRes[0].name, "Zone Industrielle");
+  assert.ok(pgRes.every(r => r.name !== "Avorbam" && r.name !== "Sablière"));
+
+  // (c) GPS Paris -> fallback Nominatim SANS countrycodes=ga&bounded=1 + bounded=0
+  const nomUrls = [];
+  const parisRes = await mapMod.searchDestinations("Bastille", {
+    lat: 48.8566, lng: 2.3522,
+    fetchFn: async (u) => {
+      nomUrls.push(u);
+      if (u.includes("photon.komoot.io")) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        json: async () => ([
+          { lat: "48.8532", lon: "2.3692", name: "Place de la Bastille", display_name: "Place de la Bastille, Paris, France", address: { country_code: "fr" } }
+        ])
+      };
+    }
+  });
+  assert.strictEqual(parisRes[0].name, "Place de la Bastille");
+  const nomUrl = nomUrls.find(u => u.includes("nominatim"));
+  assert.ok(nomUrl && !nomUrl.includes("countrycodes=ga") && nomUrl.includes("bounded=0"), "Nominatim ne doit plus bloquer sur GA: " + nomUrl);
+
+  // Géocodage inverse Port-Gentil mis en cache (~500 m)
+  const revPg = await mapMod.reverseGeocodeLocation(-0.7193, 8.7815, {
+    bypassThrottle: true,
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ address: { suburb: "Zone Industrielle", city: "Port-Gentil", country_code: "ga" } })
+    })
+  });
+  assert.strictEqual(revPg.label, "Zone Industrielle • Port-Gentil");
+
+  // (d) Gestion HTTP 409 traffic_active_elsewhere -> repli propre OSRM sans crash
+  const hyb = await mapMod.fetchHybridRoutes(
+    { lat: 0.4162, lng: 9.4673 },
+    { lat: 0.45, lng: 9.42 },
+    {
+      fetchFn: async (u) => {
+        if (u.includes("/api/traffic/route")) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ error: "traffic_active_elsewhere", message: "Le trafic en direct est déjà actif sur un autre appareil lié à votre compte." })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            code: "Ok",
+            routes: [{ distance: 4500, duration: 420, geometry: { coordinates: [[9.4673, 0.4162], [9.42, 0.45]] }, legs: [{ steps: [], summary: "Test" }] }]
+          })
+        };
+      }
+    }
+  );
+  assert.strictEqual(hyb.provider, "osrm");
+  assert.strictEqual(hyb.fallbackReason, "traffic_active_elsewhere");
+  assert.ok(hyb.fallbackMessage.includes("autre appareil"));
+
+  console.log("PASS_V2100_GLOBAL");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_V2100_GLOBAL" in out
+    print("  OK -> Libreville/Port-Gentil/Franceville/Paris, zéro countrycodes=ga, badge Estimation & 409 fallback OK")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -2171,7 +2294,8 @@ def main() -> None:
     test_11_avorbam_to_awendje_corridor_and_gabon_search()
     test_12_auto_2d_overview_state_machine()
     test_13_v299_roundabout_overview_and_avorbam_sabliere()
-    print("\nALL V2.9.9 3D MAP + STACKED TOP BANNER + 2D OVERVIEW POLISH TESTS PASSED!")
+    test_14_all_gabon_international_and_traffic_lock()
+    print("\nALL V2.10.0 GLOBAL GABON + INTERNATIONAL + ANTI-SHARING MAP TESTS PASSED!")
 
 
 if __name__ == "__main__":

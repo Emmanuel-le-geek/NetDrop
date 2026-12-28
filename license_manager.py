@@ -48,14 +48,23 @@ _CODE_PREFIX = "ND-PRO"
 _CODE_GROUP_LEN = 4
 _CODE_GROUPS = 3
 
+EUR_XAF_RATE = 655.957
+
 DEFAULT_OFFERS: list[dict[str, Any]] = [
     {
         "plan": "starter_monthly",
         "label": "Essentiel",
         "price": 1000,
+        "annual_price": 10000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 2,
+        "max_devices": 1,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 2,
+        "extra_device_price": 750,
+        "extra_device_period": "mois",
+        "device_note": "1 appareil (PC ou téléphone)",
+        "extra_device_note": "+750 FCFA/mois par appareil supplémentaire",
         "highlighted": False,
         "badge": "",
     },
@@ -63,45 +72,70 @@ DEFAULT_OFFERS: list[dict[str, Any]] = [
         "plan": "plus_monthly",
         "label": "Plus",
         "price": 2000,
+        "regular_price": 2500,
+        "annual_price": 25000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 5,
+        "max_devices": 2,
+        "live_traffic_enabled": True,
+        "daily_traffic_route_quota": 30,
+        "device_note": "2 appareils (ex. 1 PC + 1 téléphone)",
+        "traffic_note": "Trafic GPS en direct actif sur 1 téléphone à la fois",
         "highlighted": True,
         "badge": "Populaire",
     },
     {
         "plan": "business_monthly",
-        "label": "Business",
+        "label": "Bureau / Cyber",
         "price": 10000,
+        "annual_price": 90000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 90,
+        "max_devices": 15,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 0,
+        "extra_device_price": 500,
+        "extra_device_period": "mois",
+        "device_note": "Jusqu'à 15 postes",
+        "extra_device_note": "+500 FCFA/mois par poste supplémentaire",
         "highlighted": False,
         "badge": "",
     },
     {
         "plan": "enterprise_annual",
         "label": "Entreprise Annuel",
-        "price": 40000,
+        "price": 90000,
         "currency": "FCFA",
         "duration_days": 365,
-        "max_devices": 300,
+        "max_devices": 15,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 0,
+        "extra_device_price": 5000,
+        "extra_device_period": "an",
+        "device_note": "15 postes inclus",
+        "extra_device_note": "+5 000 FCFA/an par poste supplémentaire",
         "highlighted": True,
         "badge": "Meilleure valeur",
     },
     {
-        "plan": "lifetime",
-        "label": "À vie",
-        "price": 100000,
+        "plan": "fleet_monthly",
+        "label": "Flotte",
+        "price": 1500,
         "currency": "FCFA",
-        "duration_days": None,
-        "max_devices": 300,
+        "duration_days": 30,
+        "max_devices": 1,
+        "live_traffic_enabled": True,
+        "daily_traffic_route_quota": 50,
+        "min_vehicles": 5,
+        "device_note": "1 appareil par véhicule (dès 5 véhicules)",
+        "traffic_note": "Trafic GPS en direct inclus (50 trajets/j)",
         "highlighted": False,
         "badge": "",
     },
 ]
 
 DEFAULT_FREE_LIMITS: dict[str, Any] = {
+    "max_devices": 1,
     "p2p_transfers_per_day": 5,
     "p2p_max_file_mb": 500,
     "max_paired_devices": 2,
@@ -109,19 +143,45 @@ DEFAULT_FREE_LIMITS: dict[str, Any] = {
     "video_max_height": 720,
     "video_max_concurrent": 1,
     "browser_unlimited": True,
+    "live_traffic_enabled": False,
+    "daily_traffic_route_quota": 0,
 }
 
 PLAN_LABELS_FR: dict[str, str] = {
     "starter_monthly": "Essentiel",
+    "starter_annual": "Essentiel Annuel",
     "plus_monthly": "Plus",
-    "business_monthly": "Business",
+    "plus_annual": "Plus Annuel",
+    "business_monthly": "Bureau / Cyber",
     "enterprise_annual": "Entreprise Annuel",
+    "fleet_monthly": "Flotte",
     "lifetime": "À vie",
     "trial": "Essai gratuit 7 jours",
     "monthly": "Mensuel",
     "quarterly": "Trimestriel",
     "yearly": "Annuel",
 }
+
+
+def format_eur_approx(fcfa: float | int) -> str:
+    """Convertit un montant XAF/FCFA en équivalent indicatif EUR (parité fixe 1 € = 655,957 XAF)."""
+    val = max(0.0, float(fcfa or 0.0)) / EUR_XAF_RATE
+    if val >= 10.0:
+        return f"~{int(round(val))} €"
+    rounded = round(val * 10.0) / 10.0
+    if abs(rounded - round(rounded)) < 0.05:
+        return f"~{int(round(rounded))} €"
+    return f"~{rounded:.2f}".replace(".", ",") + " €"
+
+
+def normalize_whatsapp_digits(raw: str) -> str:
+    """Normalise un numéro WhatsApp au format international digits-only (`241...`)."""
+    digits = re.sub(r"[^0-9]", "", str(raw or ""))
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) in (8, 9) and digits.startswith("0"):
+        digits = "241" + digits[1:]
+    return digits
 
 # Codes d'erreur serveur entraînant la révocation immédiate du jeton local
 _TERMINAL_CHECK_ERRORS = frozenset({
@@ -324,16 +384,18 @@ def _enrich_offers(raw_offers: Any) -> list[dict[str, Any]]:
         if not plan:
             continue
         hl, badge = highlight_map.get(plan, (False, ""))
-        enriched.append({
+        merged = dict(item)
+        merged.update({
             "plan": plan,
             "label": str(item.get("label") or PLAN_LABELS_FR.get(plan, plan)),
             "price": int(item.get("price") or 0),
             "currency": str(item.get("currency") or "FCFA"),
             "duration_days": None if (plan == "lifetime" or item.get("duration_days") is None) else int(item["duration_days"]),
-            "max_devices": int(item.get("max_devices") or 2),
+            "max_devices": int(item.get("max_devices") or 1),
             "highlighted": bool(item.get("highlighted", hl)),
             "badge": str(item.get("badge") if item.get("badge") is not None else badge),
         })
+        enriched.append(merged)
     return enriched or [dict(o) for o in DEFAULT_OFFERS]
 
 
@@ -359,6 +421,11 @@ def _translate_server_error(code: str, server_message: str, payload: Optional[di
         return (
             "Nombre maximal d'appareils atteint pour cette clé."
             f"{suffix} Désactivez un ancien appareil depuis NetDrop pour libérer une place."
+        )
+    if err == "device_swap_limit_reached":
+        return (
+            "Limite de 2 changements d'appareil par période de 30 jours atteinte. "
+            "En cas de perte ou de panne, contactez le support WhatsApp."
         )
     if err == "rate_limited":
         retry = (payload or {}).get("retry_after")
@@ -1014,20 +1081,21 @@ class LicenseManager:
         """Construit un lien WhatsApp pré-rempli pour payer via Airtel Money / Moov Money."""
         status = self.get_status()
         raw_phone = str(status.get("support_whatsapp") or "")
-        digits = re.sub(r"[^0-9]", "", raw_phone)
+        digits = normalize_whatsapp_digits(raw_phone)
         if not digits:
             return ""
         label = str(offer.get("label") or offer.get("plan") or "NetDrop Pro")
         price = int(offer.get("price") or 0)
         price_str = f"{price:,}".replace(",", " ")
         currency = str(offer.get("currency") or "FCFA")
-        max_dev = int(offer.get("max_devices") or 2)
+        eur_str = format_eur_approx(price)
+        max_dev = int(offer.get("max_devices") or 1)
         dur = offer.get("duration_days")
         dur_str = "À vie" if dur is None else f"{int(dur)} jours"
         msg = (
             f"Bonjour, je souhaite activer l'offre NetDrop Pro « {label} » "
-            f"({price_str} {currency} — {dur_str} — {max_dev} appareils) "
-            f"via Mobile Money (Airtel Money / Moov Money).\n"
+            f"({price_str} {currency} / {eur_str} — {dur_str} — {max_dev} appareil{'s' if max_dev > 1 else ''}).\n"
+            f"Gabon : Airtel Money / Moov Money • Hors Gabon : paiement international.\n"
             f"ID appareil : {self.device_id}"
         )
         return f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}"

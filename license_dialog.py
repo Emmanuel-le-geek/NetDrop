@@ -14,6 +14,7 @@ import customtkinter as ctk
 from license_manager import (
     DEFAULT_OFFERS,
     LicenseManager,
+    format_eur_approx,
     format_license_key_input,
 )
 from ui_icons import (
@@ -439,7 +440,7 @@ class LicenseDialog(ctk.CTkToplevel):
 
         self.btn_buy_whatsapp = ctk.CTkButton(
             self.payments_frame,
-            text="Commander via WhatsApp (Airtel Money / Moov Money)",
+            text="Commander via WhatsApp (Gabon & International)",
             height=40,
             corner_radius=10,
             fg_color=GREEN,
@@ -550,7 +551,7 @@ class LicenseDialog(ctk.CTkToplevel):
                     border_color=ACCENT if is_sel else (BORDER_HOVER if is_hl else BORDER),
                     cursor="hand2",
                     width=10,
-                    height=136,
+                    height=168,
                 )
                 card.grid(row=0, column=c, sticky="nsew", padx=5, pady=5)
                 card.pack_propagate(False)
@@ -586,26 +587,46 @@ class LicenseDialog(ctk.CTkToplevel):
                 lbl_name.pack(fill="x", padx=12, pady=(title_pad_top, 2))
                 self._offer_title_labels[plan] = lbl_name
 
-                price_str = _format_price_fcfa(int(offer.get("price") or 0), str(offer.get("currency") or "FCFA"))
+                price_num = int(offer.get("price") or 0)
+                cur = str(offer.get("currency") or "FCFA")
+                price_str = _format_price_fcfa(price_num, cur)
+                eur_str = format_eur_approx(price_num)
+                if plan == "fleet_monthly":
+                    price_display = f"dès {price_str}"
+                    sub_price = f"({eur_str} / véhicule / mois)"
+                else:
+                    price_display = price_str
+                    sub_price = f"({eur_str})"
                 lbl_price = ctk.CTkLabel(
                     card,
-                    text=price_str,
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+                    text=price_display,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
                     text_color=ACCENT if is_sel else TEXT_PRIMARY,
                     anchor="w",
                 )
-                lbl_price.pack(fill="x", padx=12, pady=(2, 2))
+                lbl_price.pack(fill="x", padx=12, pady=(2, 0))
 
                 dur = offer.get("duration_days")
-                dur_str = "Paiement unique (à vie)" if dur is None else ("30 jours" if int(dur) == 30 else ("1 an (365 jours)" if int(dur) == 365 else f"{int(dur)} jours"))
-                max_dev = int(offer.get("max_devices") or 2)
+                max_dev = int(offer.get("max_devices") or 1)
+                dev_note = str(offer.get("device_note") or (f"{max_dev} appareil" if max_dev == 1 else f"Jusqu'à {max_dev} appareils"))
+                extra_note = str(offer.get("extra_device_note") or offer.get("traffic_note") or "").strip()
+                annual_p = offer.get("annual_price")
+                meta_lines = [sub_price]
+                if annual_p:
+                    meta_lines.append(f"Annuel : {_format_price_fcfa(int(annual_p), cur)} ({format_eur_approx(int(annual_p))})")
+                meta_lines.append(dev_note)
+                if extra_note:
+                    meta_lines.append(extra_note)
+                elif dur is None:
+                    meta_lines.append("Paiement unique (à vie)")
                 lbl_meta = ctk.CTkLabel(
                     card,
-                    text=f"{dur_str}\nJusqu'à {max_dev} appareils",
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                    text="\n".join(meta_lines),
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10),
                     text_color=TEXT_SECONDARY,
                     anchor="w",
                     justify="left",
+                    wraplength=310 if row_parent is self._offers_row2 else 210,
                 )
                 lbl_meta.pack(fill="x", padx=12, pady=(0, 8))
 
@@ -626,8 +647,10 @@ class LicenseDialog(ctk.CTkToplevel):
         offer = self._offer_data.get(plan)
         if offer:
             lbl = str(offer.get("label") or plan)
-            price = _format_price_fcfa(int(offer.get("price") or 0), str(offer.get("currency") or "FCFA"))
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price}) — Airtel / Moov Money")
+            pnum = int(offer.get("price") or 0)
+            price = _format_price_fcfa(pnum, str(offer.get("currency") or "FCFA"))
+            eur = format_eur_approx(pnum)
+            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} / {eur}) — WhatsApp")
 
     def refresh_view(self) -> None:
         status = self.license_manager.get_status()
@@ -686,7 +709,7 @@ class LicenseDialog(ctk.CTkToplevel):
                 extra_note = " Vérification locale de l'essai invalide."
 
             self.lbl_status_details.configure(
-                text=f"Limites quotidiennes actives : max {p2p_mb} Mo par fichier P2P, max {vid_h}p et 1 téléchargement simultané.{extra_note}",
+                text=f"Version gratuite • 1 appareil • Limites : max {p2p_mb} Mo/fichier P2P, max {vid_h}p et 1 téléchargement simultané.{extra_note}",
                 text_color=TEXT_SECONDARY,
             )
             self.lbl_gauge_p2p.configure(text=f"Transferts P2P : {p2p_used} / {p2p_max} aujourd'hui")
@@ -707,8 +730,10 @@ class LicenseDialog(ctk.CTkToplevel):
         sel = self._offer_data.get(self._selected_plan)
         if sel:
             lbl = str(sel.get("label") or self._selected_plan)
-            price = _format_price_fcfa(int(sel.get("price") or 0), str(sel.get("currency") or "FCFA"))
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price}) — Airtel / Moov Money")
+            pnum = int(sel.get("price") or 0)
+            price = _format_price_fcfa(pnum, str(sel.get("currency") or "FCFA"))
+            eur = format_eur_approx(pnum)
+            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} / {eur}) — WhatsApp")
 
         pm = status.get("payment_methods") or {}
         if pm.get("singpay"):
@@ -720,13 +745,14 @@ class LicenseDialog(ctk.CTkToplevel):
         else:
             self.btn_buy_lemonsqueezy.pack_forget()
 
+        pay_note = "Gabon : Airtel Money / Moov Money via WhatsApp • International & hors Gabon : contactez-nous sur WhatsApp pour activer votre accès"
         if status.get("support_whatsapp"):
             self.lbl_payment_hint.configure(
-                text="Après paiement, vous recevrez une clé ND-PRO-XXXX-XXXX-XXXX à coller ci-dessus."
+                text=f"{pay_note}\nAprès paiement, vous recevrez une clé ND-PRO-XXXX-XXXX-XXXX à coller ci-dessus."
             )
         else:
             self.lbl_payment_hint.configure(
-                text="Le numéro WhatsApp de commande se chargera dès la connexion au serveur."
+                text=f"{pay_note}\nLe contact WhatsApp se chargera dès la connexion au serveur."
             )
 
     def _set_busy(self, busy: bool, status_text: str = "", color: str = TEXT_SECONDARY) -> None:

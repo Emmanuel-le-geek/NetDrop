@@ -671,6 +671,47 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
     print("  OK")
 
 
+def test_8_eur_whatsapp_and_tightened_limits() -> None:
+    print("[Test 8] Équivalences EUR, lien wa.me/241..., limites durcies & texte Gabon/International...")
+    assert lm.format_eur_approx(1000) == "~1,50 €"
+    assert lm.format_eur_approx(1500) == "~2,30 €"
+    assert lm.format_eur_approx(2000) == "~3 €"
+    assert lm.format_eur_approx(2500) == "~3,80 €"
+    assert lm.format_eur_approx(10000) == "~15 €"
+    assert lm.format_eur_approx(25000) == "~38 €"
+    assert lm.format_eur_approx(90000) == "~137 €"
+
+    assert lm.normalize_whatsapp_digits("+241 77 12-34 56") == "24177123456"
+    assert lm.normalize_whatsapp_digits("077123456") == "24177123456"
+    assert lm.normalize_whatsapp_digits("00241 66 00 00 00") == "24166000000"
+
+    offers = {o["plan"]: o for o in lm.DEFAULT_OFFERS}
+    assert offers["starter_monthly"]["max_devices"] == 1
+    assert offers["plus_monthly"]["max_devices"] == 2
+    assert offers["business_monthly"]["max_devices"] == 15
+    assert offers["enterprise_annual"]["max_devices"] == 15
+    assert offers["fleet_monthly"]["max_devices"] == 1
+    assert lm.DEFAULT_FREE_LIMITS["max_devices"] == 1
+
+    # Vérifier URL WhatsApp internationale générée par Python & JS
+    with tempfile.TemporaryDirectory() as tmp:
+        mgr = lm.LicenseManager("ND-INTL-0001", "PC", state_path=Path(tmp) / "s.json")
+        mgr._state["cached_config"] = {"support_whatsapp": "+241 77 12-34 56"}
+        url = mgr.build_whatsapp_purchase_url(offers["plus_monthly"])
+        assert url.startswith("https://wa.me/24177123456?text="), url
+
+    # Texte Gabon / International & zéro mention IA sur PC et Android
+    dlg_src = (ROOT / "license_dialog.py").read_text(encoding="utf-8")
+    html_src = (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
+    assert "Airtel Money / Moov Money via WhatsApp" in dlg_src
+    assert "International & hors Gabon" in dlg_src
+    assert "Airtel Money / Moov Money via WhatsApp" in html_src
+    assert "International &amp; hors Gabon" in html_src
+    for label, txt in (("license_dialog.py", dlg_src), ("license_manager.py", (ROOT / "license_manager.py").read_text(encoding="utf-8")), ("web-mobile/index.html", html_src)):
+        assert not re.search(r"\b(IA|AI|intelligence artificielle)\b", txt), f"Mention IA dans {label}"
+    print("  OK")
+
+
 def main() -> None:
     test_1_public_key_and_no_private_key()
     test_2_ed25519_python_and_android_js()
@@ -679,6 +720,7 @@ def main() -> None:
     test_5_ui_smoke_no_ai_and_android_overflow()
     test_6_app_state_path_isolation_and_restart()
     test_7_license_dialog_layout_and_zero_gauges()
+    test_8_eur_whatsapp_and_tightened_limits()
     print("\nTOUS LES TESTS DE LICENCES NETDROP PRO ONT RÉUSSI ✓")
 
 

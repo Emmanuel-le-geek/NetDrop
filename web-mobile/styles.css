@@ -1343,6 +1343,11 @@ html, body {
   font-weight: 800;
   margin-top: 2px;
 }
+.license-offer-eur {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
 .license-offer-meta {
   font-size: 11px;
   color: var(--text-sec);
@@ -2266,6 +2271,12 @@ body.map-nav-fullscreen .toast {
   background: rgba(239, 68, 68, 0.2);
   border: 1px solid rgba(239, 68, 68, 0.65);
   color: #FCA5A5;
+}
+
+.map-traffic-badge.is-estimate {
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  color: #CBD5E1;
 }
 
 .btn-xs {
