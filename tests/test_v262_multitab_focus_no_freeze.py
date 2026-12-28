@@ -133,7 +133,7 @@ def test_1_static_architecture_checks() -> None:
     ub_src = (ROOT / "ubol_manager.py").read_text(encoding="utf-8")
     app_src = (ROOT / "app.py").read_text(encoding="utf-8")
 
-    assert app.APP_VERSION == "2.9.3", app.APP_VERSION
+    assert app.APP_VERSION == "2.9.1", app.APP_VERSION
     assert '"shared_wv2_env": None' in bv_src and '"env_task": None' in bv_src
     assert '"init_queue": []' in bv_src and "def _drain_init_queue()" in bv_src
     assert "def _patched_load_html(" in bv_src and "def _patched_load_url(" in bv_src

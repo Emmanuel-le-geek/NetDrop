@@ -63,7 +63,7 @@ def _visible_webview_children(host_hwnd: int) -> list[int]:
 def test_1_static_lifecycle_and_title_checks() -> None:
     print("[Test 1] Audit statique v2.9.3 (patch on_close, closing/disposed, handlers -=, titre propre)...")
     bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
-    assert app.APP_VERSION == "2.9.3", app.APP_VERSION
+    assert app.APP_VERSION == "2.9.1", app.APP_VERSION
     assert "def _safe_wf_on_close(" in bv_src
     assert "def _safe_wf_on_closing(" in bv_src
     assert "wf.BrowserView.instances.pop(" in bv_src

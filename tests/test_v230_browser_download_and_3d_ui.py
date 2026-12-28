@@ -312,7 +312,7 @@ def test_2_zero_pixel_layout_shift_and_dialog_open() -> None:
 
 def test_3_3d_icons_glass_css_and_version() -> None:
     print("[Test 3] Icônes colorées dégradé/halo/rotation, Glass 3D PC/Android & v2.9.3...")
-    assert app.APP_VERSION == "2.9.3"
+    assert app.APP_VERSION == "2.9.1"
     i_grad = ui_icons.get_pil_icon("download", 24, "#60A5FA", color_end="#2563EB", glow=True)
     i_rot = ui_icons.get_pil_icon("refresh", 24, "#60A5FA", color_end="#2563EB", rotation_deg=72)
     assert i_grad.size == (24, 24) and i_grad.getbbox() is not None

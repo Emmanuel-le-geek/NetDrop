@@ -97,7 +97,7 @@ def test_1_pc_page_lock_static_and_controls() -> None:
     assert 'addEventListener("dragstart"' in ab_src
     assert "ev.button === 1" in ab_src
     assert "root.draggable = false" in bv_src
-    assert app.APP_VERSION == "2.9.3"
+    assert app.APP_VERSION == "2.9.1"
     print("  OK -> Verrouillage Windows + macOS (easy_drag=False, designMode=off, Bounds, dragstart) vérifié")
 
 

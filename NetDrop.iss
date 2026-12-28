@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "2.9.9"
+  #define AppVersion "2.9.1"
 #endif
 
 [Setup]
@@ -37,7 +37,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Lancer NetDrop automatiquement au démarrage de Windows (réduit près de l'horloge)"; GroupDescription: "Démarrage"; Flags: unchecked
 
 [Files]
-Source: "dist\NetDrop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\NetDrop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

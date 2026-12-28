@@ -18,40 +18,21 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
 
 & $PyInstaller `
     --noconfirm `
-    --onefile `
-    --windowed `
-    --name NetDrop `
     --distpath $DistDir `
-    --icon assets/netdrop.ico `
-    --add-data "assets;assets" `
-    --add-data "browser-extension;browser-extension" `
-    --collect-data customtkinter `
-    --collect-all customtkinter `
-    --collect-all tkinterdnd2 `
-    --collect-all pylibsrtp `
-    --collect-binaries av `
-    --collect-submodules aiortc `
-    --collect-submodules pystray `
-    --collect-all yt_dlp `
-    --collect-data certifi `
-    --hidden-import certifi `
-    --collect-all webview `
-    --collect-submodules clr_loader `
-    --collect-submodules pythonnet `
-    --hidden-import browser_view `
-    --hidden-import browser_adblock `
-    --hidden-import ubol_manager `
-    --hidden-import filter_lists `
-    --hidden-import ui_icons `
-    --hidden-import license_manager `
-    --hidden-import license_dialog `
-    --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 `
-    --hidden-import websockets.asyncio.server `
-    --hidden-import websockets.asyncio.client `
-    app.py
+    (Join-Path $PSScriptRoot "NetDrop.spec")
 
 if ($LASTEXITCODE -ne 0) {
     throw "Échec de compilation PyInstaller (code $LASTEXITCODE)."
 }
 
-Write-Host "Build terminé : $(Join-Path $DistDir 'NetDrop.exe')" -ForegroundColor Green
+$OutExe = Join-Path $DistDir "NetDrop\NetDrop.exe"
+$ThemeDir = Join-Path $DistDir "NetDrop\_internal\customtkinter\assets\themes"
+if (-not (Test-Path $OutExe)) {
+    throw "Exécutable introuvable après build : $OutExe"
+}
+if (-not (Test-Path (Join-Path $ThemeDir "blue.json"))) {
+    throw "Thèmes CustomTkinter manquants dans : $ThemeDir"
+}
+
+Write-Host "Build --onedir terminé : $OutExe" -ForegroundColor Green
+Write-Host "Thèmes CustomTkinter vérifiés : $ThemeDir" -ForegroundColor Green

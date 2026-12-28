@@ -273,6 +273,82 @@ def normalize_browser_input(raw: str) -> str:
     return f"https://www.google.com/search?q={urllib.parse.quote_plus(text)}"
 
 
+def _domain_fallback_title(url: str) -> str:
+    """Retourne un titre lisible basé sur le domaine (ex. facebook.com -> Facebook)."""
+    raw = str(url or "").strip()
+    if not raw or raw.startswith(("about:", "data:")):
+        return ""
+    try:
+        host = (urllib.parse.urlparse(raw).hostname or "").strip().lower()
+    except Exception:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    special = {
+        "youtube.com": "YouTube",
+        "youtu.be": "YouTube",
+        "facebook.com": "Facebook",
+        "fb.watch": "Facebook",
+        "fb.com": "Facebook",
+        "instagram.com": "Instagram",
+        "tiktok.com": "TikTok",
+        "google.com": "Google",
+        "google.fr": "Google",
+    }
+    if host in special:
+        return special[host]
+    if host.endswith(".youtube.com"):
+        return "YouTube"
+    if host.endswith(".facebook.com"):
+        return "Facebook"
+    parts = host.split(".")
+    base = parts[-2] if len(parts) >= 2 else parts[0]
+    return base.replace("-", " ").title() if base else host
+
+
+def build_error_html(failed_url: str, reason: str = "") -> str:
+    """Page d'erreur sombre intégrée avec bouton Réessayer (zéro emoji, zéro mention d'IA)."""
+    import html as _html
+    safe_url = _html.escape(str(failed_url or ""), quote=True)
+    safe_js_url = json.dumps(str(failed_url or ""))
+    safe_reason = _html.escape(str(reason or "Impossible de charger la page."))
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Erreur de chargement</title>
+<style>
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0B0F17; color:#F1F5F9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }}
+  .card {{ max-width:460px; width:90%; background:#121826; border:1px solid #1E293B; border-radius:14px;
+           padding:28px; box-shadow:0 16px 40px rgba(0,0,0,0.45); }}
+  h1 {{ margin:0 0 8px; font-size:20px; font-weight:700; color:#F1F5F9; }}
+  p {{ margin:0 0 12px; font-size:13px; line-height:1.5; color:#94A3B8; word-break:break-all; }}
+  .err {{ font-size:12px; color:#FCA5A5; background:#2A1215; border:1px solid #7F1D1D; border-radius:8px; padding:8px 10px; margin-bottom:16px; }}
+  button {{ height:38px; padding:0 18px; border:none; border-radius:10px; background:#3B82F6; color:#FFFFFF;
+            font-size:13px; font-weight:700; cursor:pointer; }}
+  button:hover {{ background:#2563EB; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Page inaccessible</h1>
+    <p>{safe_url}</p>
+    <div class="err">{safe_reason}</div>
+    <button id="retry-btn" type="button">Réessayer</button>
+  </div>
+  <script>
+    document.getElementById("retry-btn").addEventListener("click", function() {{
+      location.href = {safe_js_url};
+    }});
+  </script>
+</body>
+</html>"""
+
+
 def is_known_video_platform(url: str) -> bool:
     if not url:
         return False
@@ -632,7 +708,7 @@ INJECTED_DETECTOR_JS = r"""
       el.id = TOAST_ID;
       el.textContent = String(msg || "");
       el.style.cssText = [
-        "position:fixed", "right:12px", "top:56px", "z-index:2147483647",
+        "position:fixed", "right:14px", "top:112px", "z-index:2147483647",
         "max-width:260px", "padding:8px 12px", "border-radius:10px",
         "pointer-events:none",
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
@@ -858,7 +934,7 @@ INJECTED_DETECTOR_JS = r"""
       root.draggable = false;
       root.addEventListener("dragstart", function(ev) { ev.preventDefault(); ev.stopPropagation(); });
       root.style.cssText = [
-        "position:fixed", "right:12px", "top:12px", "max-width:180px",
+        "position:fixed", "right:14px", "top:68px", "max-width:180px",
         "white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis",
         "box-sizing:border-box", "z-index:2147483647",
         "pointer-events:auto", "opacity:1",
@@ -920,12 +996,20 @@ INJECTED_DETECTOR_JS = r"""
 
     // Strictement borné et visible en place (jamais détruit/recréé en boucle)
     root.style.display = "inline-flex";
-    root.style.top = "12px";
-    root.style.right = "12px";
+    root.style.top = "68px";
+    root.style.right = "14px";
     root.style.left = "auto";
     root.style.maxWidth = "180px";
     root.style.pointerEvents = "auto";
   }
+
+  var lastClickEmit = 0;
+  window.addEventListener("pointerdown", function() {
+    var now = Date.now();
+    if (now - lastClickEmit < 150) return;
+    lastClickEmit = now;
+    try { sendToNative("page_clicked", {}); } catch (_e) {}
+  }, { capture: true, passive: true });
 
   function scheduleEnsure() {
     if (moTimer) return;
@@ -1127,6 +1211,21 @@ def _win32_set_visible(child_hwnd: int, visible: bool) -> None:
     try:
         # SW_SHOWNOACTIVATE (4) évite de voler le focus clavier à la barre d'adresse lors d'un new_tab/switch_tab
         ctypes.windll.user32.ShowWindow(child_hwnd, 4 if visible else 0)
+    except Exception:
+        pass
+
+
+def _win32_bring_to_top(child_hwnd: int, width: int, height: int) -> None:
+    if sys.platform != "win32" or not child_hwnd:
+        return
+    try:
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+        HWND_TOP = 0
+        ctypes.windll.user32.SetWindowPos(
+            child_hwnd, HWND_TOP, 0, 0, max(100, int(width)), max(100, int(height)),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
     except Exception:
         pass
 
@@ -1979,13 +2078,83 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             logger.error("Callback _on_nav_start erreur :\n%s", traceback.format_exc())
 
-                    def _on_nav_done(_s: Any, _nav_args: Any) -> None:
+                    def _on_nav_done(_s: Any, nav_args: Any) -> None:
                         try:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
+                            is_ok = bool(getattr(nav_args, "IsSuccess", True))
+                            cur_src = str(getattr(cwv, "Source", "") or "")
+                            if not is_ok:
+                                err_status = str(getattr(nav_args, "WebErrorStatus", "") or "")
+                                if err_status not in ("OperationCanceled", "ConnectionAborted") and cur_src.startswith(("http://", "https://")):
+                                    try:
+                                        cwv.NavigateToString(build_error_html(cur_src, f"Erreur réseau : {err_status or 'échec de chargement'}"))
+                                    except Exception:
+                                        pass
+                                _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                                return
+                            cur_title = str(getattr(cwv, "DocumentTitle", "") or "").strip()
+                            is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
+                            if not is_local:
+                                final_title = cur_title or _domain_fallback_title(cur_src)
+                                if final_title:
+                                    tab["tracker"].set_page_title(final_title)
+                                _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                         except Exception:
                             logger.error("Callback _on_nav_done erreur :\n%s", traceback.format_exc())
+
+                    def _on_title_changed(_s: Any, _a: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            cur_src = str(getattr(cwv, "Source", "") or "")
+                            is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
+                            raw_t = str(getattr(cwv, "DocumentTitle", "") or "").strip()
+                            if is_local:
+                                if raw_t:
+                                    tab["tracker"].set_page_title(raw_t)
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": raw_t})
+                                return
+                            final_t = raw_t or _domain_fallback_title(cur_src)
+                            if final_t:
+                                tab["tracker"].set_page_title(final_t)
+                            _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
+                        except Exception:
+                            logger.error("Callback _on_title_changed erreur :\n%s", traceback.format_exc())
+
+                    def _on_source_changed(_s: Any, _a: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            cur_src = str(getattr(cwv, "Source", "") or "")
+                            if not cur_src or cur_src.startswith(("data:", "about:")):
+                                return
+                            if cur_src != tab["tracker"].page_url:
+                                tab["tracker"].reset_for_page(cur_src)
+                                tab["req_meta"].clear()
+                                _emit_ipc({"event": "stream_cleared", "tab_id": tab["id"]})
+                            raw_t = str(getattr(cwv, "DocumentTitle", "") or "").strip()
+                            final_t = raw_t or _domain_fallback_title(cur_src)
+                            if final_t:
+                                tab["tracker"].set_page_title(final_t)
+                            _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
+                        except Exception:
+                            logger.error("Callback _on_source_changed erreur :\n%s", traceback.format_exc())
+
+                    def _on_download_starting(_s: Any, dl_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            rfp = str(getattr(dl_args, "ResultFilePath", "") or "")
+                            logger.info("WebView2 DownloadStarting (tab=%s) : %s", tab["id"], rfp)
+                            if rfp:
+                                fname = Path(rfp).name
+                                dl_dir = Path.home() / "Downloads"
+                                dl_dir.mkdir(parents=True, exist_ok=True)
+                                dl_args.ResultFilePath = str(dl_dir / fname)
+                        except Exception as exc_dl:
+                            logger.debug("DownloadStarting : %s", exc_dl)
 
                     def _on_audio(_s: Any, _a: Any) -> None:
                         try:
@@ -2082,6 +2251,8 @@ def run_browser_worker(argv: list[str]) -> int:
                                     })
                                 elif u_new:
                                     _bump_blocked(tab, u_new)
+                            elif mtype == "page_clicked":
+                                _emit_ipc({"event": "page_clicked", "tab_id": tab["id"]})
                             elif mtype == "shortcut":
                                 _emit_ipc({
                                     "event": "shortcut",
@@ -2132,6 +2303,15 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["handlers"].append((cwv, "NavigationStarting", _on_nav_start))
                     cwv.NavigationCompleted += _on_nav_done
                     tab["handlers"].append((cwv, "NavigationCompleted", _on_nav_done))
+                    if hasattr(cwv, "DocumentTitleChanged"):
+                        cwv.DocumentTitleChanged += _on_title_changed
+                        tab["handlers"].append((cwv, "DocumentTitleChanged", _on_title_changed))
+                    if hasattr(cwv, "SourceChanged"):
+                        cwv.SourceChanged += _on_source_changed
+                        tab["handlers"].append((cwv, "SourceChanged", _on_source_changed))
+                    if hasattr(cwv, "DownloadStarting"):
+                        cwv.DownloadStarting += _on_download_starting
+                        tab["handlers"].append((cwv, "DownloadStarting", _on_download_starting))
                     if hasattr(cwv, "WebResourceResponseReceived"):
                         cwv.WebResourceResponseReceived += _on_resp_received
                         tab["handlers"].append((cwv, "WebResourceResponseReceived", _on_resp_received))
@@ -2503,10 +2683,15 @@ def run_browser_worker(argv: list[str]) -> int:
     def _apply_tab_visibility() -> None:
         with tabs_lock:
             snap = list(tabs.values())
-        for t in snap:
-            is_act = bool(state["visible"] and t["id"] == state["active_tab_id"])
-            if t["child_hwnd"]:
-                _win32_set_visible(t["child_hwnd"], is_act)
+        active_id = state["active_tab_id"]
+        global_vis = bool(state["visible"])
+        # Passe 1 : masquer TOUS les onglets inactifs immédiatement
+        inactive = [t for t in snap if (not global_vis or t["id"] != active_id)]
+        active_list = [t for t in snap if (global_vis and t["id"] == active_id)]
+        for t in inactive + active_list:
+            is_act = bool(global_vis and t["id"] == active_id)
+            if t["child_hwnd"] and not is_act:
+                _win32_set_visible(t["child_hwnd"], False)
             form = t.get("form")
             if form is not None and sys.platform == "win32":
                 try:
@@ -2514,33 +2699,43 @@ def run_browser_worker(argv: list[str]) -> int:
                     from System.Drawing import Point, Rectangle, Size  # type: ignore
                     import System.Windows.Forms as WinForms  # type: ignore
 
-                    def _sync_vis(t_ref: dict[str, Any] = t, act: bool = is_act) -> None:
+                    def _sync_vis(t_ref: dict[str, Any] = t) -> None:
                         try:
                             if t_ref.get("closing") or t_ref.get("disposed"):
                                 return
+                            # Réévaluer LIVE pour éliminer toute course asynchrone
+                            act = bool(state["visible"] and state["active_tab_id"] == t_ref["id"])
                             f_ref = t_ref.get("form")
                             if f_ref is not None and getattr(f_ref, "IsDisposed", False):
                                 return
-                            if t_ref.get("child_hwnd"):
-                                _win32_set_visible(int(t_ref["child_hwnd"]), act)
+                            hwnd_cur = int(t_ref.get("child_hwnd") or 0)
                             wv = t_ref.get("wv_ctrl")
-                            if wv is not None and not getattr(wv, "IsDisposed", False):
-                                wv.Visible = act
-                                ctrl = getattr(wv, "Controller", None)
+                            ctrl = getattr(wv, "Controller", None) if wv is not None else None
+                            if not act:
                                 if ctrl is not None:
                                     try:
-                                        ctrl.IsVisible = act
+                                        ctrl.IsVisible = False
                                     except Exception:
                                         pass
-                                if act:
-                                    w, h = _win32_get_client_size(opts["parent_hwnd"], state["width"], state["height"])
-                                    wv.Dock = WinForms.DockStyle.Fill
-                                    wv.Bounds = Rectangle(0, 0, w, h)
-                                    if ctrl is not None:
-                                        try:
-                                            ctrl.Bounds = Rectangle(0, 0, w, h)
-                                        except Exception:
-                                            pass
+                                if wv is not None and not getattr(wv, "IsDisposed", False):
+                                    wv.Visible = False
+                                if hwnd_cur:
+                                    _win32_set_visible(hwnd_cur, False)
+                                return
+                            w, h = _win32_get_client_size(opts["parent_hwnd"], state["width"], state["height"])
+                            if wv is not None and not getattr(wv, "IsDisposed", False):
+                                wv.Dock = WinForms.DockStyle.Fill
+                                wv.Bounds = Rectangle(0, 0, w, h)
+                                wv.Visible = True
+                            if ctrl is not None:
+                                try:
+                                    ctrl.Bounds = Rectangle(0, 0, w, h)
+                                    ctrl.IsVisible = True
+                                except Exception:
+                                    pass
+                            if hwnd_cur:
+                                _win32_set_visible(hwnd_cur, True)
+                                _win32_bring_to_top(hwnd_cur, w, h)
                         except Exception:
                             logger.error("Callback _sync_vis erreur :\n%s", traceback.format_exc())
 
@@ -2635,6 +2830,22 @@ def run_browser_worker(argv: list[str]) -> int:
                                     _win32_set_visible(int(rem.get("child_hwnd") or 0), False)
                                 except Exception:
                                     pass
+                                # 0) Couper instantanément audio/vidéo et stopper la page
+                                rem_cwv = rem.get("cwv") or (getattr(rem_wv, "CoreWebView2", None) if rem_wv is not None else None)
+                                rem_ctrl = getattr(rem_wv, "Controller", None) if rem_wv is not None else None
+                                if rem_cwv is not None:
+                                    try:
+                                        rem_cwv.IsMuted = True
+                                    except Exception:
+                                        pass
+                                    try:
+                                        rem_cwv.Stop()
+                                    except Exception:
+                                        pass
+                                    try:
+                                        rem_cwv.Navigate("about:blank")
+                                    except Exception:
+                                        pass
                                 # 1) Désabonner tous les handlers WebView2 / Frame / EdgeChrome
                                 for target_obj, ev_name, handler_fn in rem_handlers:
                                     try:
@@ -2657,8 +2868,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                                 ev_obj -= fn
                                         except Exception:
                                             pass
-                                # 2) Libérer proprement WebView2 puis fermer le Form WinForms
-                                #    (BrowserForm.on_close patché retire rem_uid sans KeyError)
+                                # 2) Fermer le Controller puis libérer WebView2 & le Form WinForms
+                                if rem_ctrl is not None:
+                                    try:
+                                        rem_ctrl.Close()
+                                    except Exception:
+                                        pass
                                 try:
                                     if rem_wv is not None and not getattr(rem_wv, "IsDisposed", False):
                                         rem_wv.Dispose()
@@ -2672,6 +2887,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                 try:
                                     if not getattr(rem_form, "IsDisposed", False):
                                         rem_form.Dispose()
+                                except Exception:
+                                    pass
+                                try:
+                                    c_hwnd = int(rem.get("child_hwnd") or 0)
+                                    if c_hwnd and ctypes.windll.user32.IsWindow(c_hwnd):
+                                        ctypes.windll.user32.DestroyWindow(c_hwnd)
                                 except Exception:
                                     pass
                                 # 3) Filet de sécurité APRES Close() uniquement
@@ -2694,7 +2915,9 @@ def run_browser_worker(argv: list[str]) -> int:
                 elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
                     tab["tracker"].reset_for_page(target)
+                    tab["req_meta"].clear()
                     tab["blocked_count"] = 0
+                    _emit_ipc({"event": "stream_cleared", "tab_id": tab["id"]})
                     _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": target})
                     tab["window"].load_url(target)
@@ -2928,7 +3151,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._started = False
         self._destroyed = False
         self._visible = False
+        self._modal_depth = 0
         self._fullscreen = False
+        self._top_configure_bind_id: Optional[str] = None
         self._last_resize: tuple[int, int] = (0, 0)
         self._tab_seq = 0
         self._active_tab_id = ""
@@ -3021,16 +3246,18 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.entry_url.bind("<Escape>", self._on_url_escape)
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
-        self.entry_url.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
+        self.entry_url.bind("<Button-1>", self._on_url_click, add="+")
         if hasattr(self.entry_url, "_entry"):
-            self.entry_url._entry.bind("<Button-1>", lambda _e: self.after(1, lambda: self._focus_url_bar(select_all=False)), add="+")
+            self.entry_url._entry.bind("<Button-1>", self._on_url_click, add="+")
             self.entry_url._entry.bind("<Return>", lambda _e: self._submit_url_entry())
             self.entry_url._entry.bind("<Escape>", self._on_url_escape)
             self.entry_url._entry.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions), add="+")
         try:
             self._outside_click_bind_id = self.winfo_toplevel().bind("<Button-1>", self._on_global_click, add="+")
+            self._top_configure_bind_id = self.winfo_toplevel().bind("<Configure>", self._on_host_configure, add="+")
         except Exception:
             self._outside_click_bind_id = None
+            self._top_configure_bind_id = None
 
         self.btn_star = ctk.CTkButton(
             nav, text="", image=get_icon("star", 15, TEXT_SECONDARY),
@@ -3151,6 +3378,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
             pill.pack(side="left", padx=(0, 4), pady=1)
             pill.pack_propagate(False)
+            pill.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
 
             ico_name = "incognito" if t["private"] else "globe"
             lbl_icon = ctk.CTkLabel(
@@ -3203,6 +3431,15 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
             b.pack(side="left", padx=(0, 5), pady=1)
             b.bind("<Button-3>", lambda _e, target=u: (self.data_store.remove_bookmark(target), self._render_bookmarks_bar(), self._sync_toolbar_to_active_tab()))
+
+    def _on_url_click(self, _event: Any = None) -> None:
+        inner = getattr(self.entry_url, "_entry", self.entry_url)
+        was_focused = False
+        try:
+            was_focused = (self.focus_get() == inner)
+        except Exception:
+            was_focused = False
+        self.after(1, lambda sel=(not was_focused): self._focus_url_bar(select_all=sel))
 
     def _focus_url_bar(self, select_all: bool = False) -> None:
         """Restitue explicitement le focus clavier Win32 hors de WebView2 vers entry_url."""
@@ -3562,6 +3799,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         dlg.title("Historique de navigation — NetDrop")
         dlg.geometry("560x420")
         dlg.configure(fg_color=BG_DARK)
+        self.track_modal(dlg)
         top = ctk.CTkFrame(dlg, fg_color="transparent")
         top.pack(fill="x", padx=12, pady=10)
         ctk.CTkLabel(top, text="Historique récent", font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
@@ -3599,6 +3837,15 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             return True
         if k == "t" and shift:
             self.reopen_closed_tab()
+            return True
+        if k == "n" and shift:
+            self.new_tab("", private=True)
+            return True
+        if k == "alt_left":
+            self._send_active({"cmd": "back"})
+            return True
+        if k == "alt_right":
+            self._send_active({"cmd": "forward"})
             return True
         if k == "w":
             self.close_tab(self._active_tab_id)
@@ -3740,7 +3987,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
             self._on_host_configure(None)
-            self._send_all({"cmd": "set_visible", "visible": self._visible})
+            self._send_all({"cmd": "set_visible", "visible": self._effective_visible()})
         elif ev == "tab_created":
             self._hide_suggestions()
             self._release_new_tab_guard()
@@ -3749,6 +3996,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         elif ev == "tab_error":
             self._release_new_tab_guard()
             logger.error("Erreur onglet navigateur (%s) : %s", tid, msg.get("message"))
+        elif ev == "stream_cleared" and tab:
+            tab["stream"] = None
+            if tid == self._active_tab_id:
+                self._sync_toolbar_to_active_tab()
+        elif ev == "page_clicked":
+            self._hide_suggestions()
         elif ev == "shortcut":
             sk = str(msg.get("key") or "")
             sh = bool(msg.get("shift"))
@@ -3873,7 +4126,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._active_tab_id = tab_id
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
-        self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._visible})
+        self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._effective_visible()})
         self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
 
     def close_tab(self, tab_id: str) -> None:
@@ -3937,9 +4190,39 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         else:
             self._send_active({"cmd": "home"})
 
+    def _effective_visible(self) -> bool:
+        return bool(self._visible and self._modal_depth == 0)
+
+    def suspend_for_modal(self) -> None:
+        self._modal_depth += 1
+        self._hide_suggestions()
+        if self._started:
+            self._send_all({"cmd": "set_visible", "visible": False})
+
+    def resume_from_modal(self) -> None:
+        if self._modal_depth > 0:
+            self._modal_depth -= 1
+        if self._effective_visible() and self._started:
+            self.switch_tab(self._active_tab_id)
+            self._on_host_configure(None)
+
+    def track_modal(self, win: Any) -> None:
+        self.suspend_for_modal()
+        released = {"done": False}
+
+        def _on_destroy(ev: Any) -> None:
+            if getattr(ev, "widget", None) is win and not released["done"]:
+                released["done"] = True
+                self.resume_from_modal()
+
+        try:
+            win.bind("<Destroy>", _on_destroy, add="+")
+        except Exception:
+            self.resume_from_modal()
+
     def set_visible(self, visible: bool) -> None:
         self._visible = bool(visible)
-        if visible:
+        if self._effective_visible():
             if not self._started:
                 self.after(30, self.ensure_started)
             else:
@@ -4062,6 +4345,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             except Exception:
                 pass
             self._outside_click_bind_id = None
+        if self._top_configure_bind_id:
+            try:
+                self.winfo_toplevel().unbind("<Configure>", self._top_configure_bind_id)
+            except Exception:
+                pass
+            self._top_configure_bind_id = None
         for attr in ("_proc",):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)

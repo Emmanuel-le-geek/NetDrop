@@ -29,7 +29,9 @@ import tkinter as tk
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DIST_EXE = ROOT / "dist" / "NetDrop.exe"
+DIST_EXE = ROOT / "dist" / "NetDrop" / "NetDrop.exe"
+DIST_SETUP = ROOT / "dist" / "NetDrop_Setup.exe"
+THEME_DIR = ROOT / "dist" / "NetDrop" / "_internal" / "customtkinter" / "assets" / "themes"
 sys.path.insert(0, str(ROOT))
 
 import browser_view  # noqa: E402
@@ -93,8 +95,18 @@ def test_1_static_inprivate_and_pyinstaller() -> None:
     )
 
     assert "collect_data_files('customtkinter')" in spec_src
-    assert "--collect-data customtkinter" in ps1_src
+    assert "COLLECT(" in spec_src and "exclude_binaries=True" in spec_src, "NetDrop.spec doit être en mode --onedir"
+    assert 'dist\\NetDrop\\*' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8"), "NetDrop.iss doit embarquer dist\\NetDrop\\*"
     assert DIST_EXE.is_file(), f"{DIST_EXE} introuvable"
+    assert (THEME_DIR / "blue.json").is_file(), f"blue.json manquant dans {THEME_DIR}"
+    assert DIST_SETUP.is_file(), f"{DIST_SETUP} introuvable"
+    assert 'top:68px' in bv_src and 'top = "68px"' in bv_src, "Bouton flottant Télécharger non décalé à top: 68px"
+    assert "DocumentTitleChanged" in bv_src and "SourceChanged" in bv_src
+    assert "DownloadStarting" in bv_src and "build_error_html" in bv_src
+    assert "track_modal" in app_src and "suspend_for_modal" in bv_src
+    assert "page_clicked" in bv_src and "stream_cleared" in bv_src
+    import app
+    assert app.APP_VERSION == "2.9.1", f"APP_VERSION attendue 2.9.1, reçu {app.APP_VERSION}"
     print("  OK")
 
 
@@ -193,17 +205,39 @@ def test_2_compiled_exe_worker_inprivate_and_isolation() -> None:
         # Compter les processus enfants PyInstaller AVANT d'ouvrir les onglets privés (1 bootloader -> 1 child Python en --onefile)
         sub_pids_before = _count_child_exe_pids(proc.pid)
 
-        # 2) Créer Nouvel onglet normal (tab_2)
+        # 2) Créer Nouvel onglet normal (tab_2), naviguer vers facebook.com et vérifier titre mis à jour
         _send({"cmd": "create_tab", "tab_id": "tab_2", "url": "", "private": False, "activate": True})
         assert _wait_ev(lambda e: e.get("event") == "tab_created" and e.get("tab_id") == "tab_2", 15.0) is not None
+        _send({"cmd": "navigate", "tab_id": "tab_2", "url": "https://www.facebook.com/"})
+        fb_ev = _wait_ev(
+            lambda e: e.get("event") == "url_changed" and e.get("tab_id") == "tab_2" and "facebook" in str(e.get("title") or "").lower(),
+            20.0,
+        )
+        assert fb_ev is not None, f"Titre Facebook non mis à jour sur tab_2"
 
-        # 3) Cliquer 2 fois sur "Onglet privé" (tab_p1 & tab_p2) dans LE MÊME processus EXE
+        # 3) Cliquer 3 fois sur "Onglet privé" (tab_p1, tab_p2, tab_p3) dans LE MÊME processus EXE
         _send({"cmd": "create_tab", "tab_id": "tab_p1", "url": "", "private": True, "activate": True})
         assert _wait_ev(lambda e: e.get("event") == "tab_created" and e.get("tab_id") == "tab_p1", 15.0) is not None
-        time.sleep(0.4)
+        time.sleep(0.3)
         _send({"cmd": "create_tab", "tab_id": "tab_p2", "url": "", "private": True, "activate": True})
         assert _wait_ev(lambda e: e.get("event") == "tab_created" and e.get("tab_id") == "tab_p2", 15.0) is not None
-        time.sleep(0.8)
+        time.sleep(0.3)
+        _send({"cmd": "create_tab", "tab_id": "tab_p3", "url": "", "private": True, "activate": True})
+        assert _wait_ev(lambda e: e.get("event") == "tab_created" and e.get("tab_id") == "tab_p3", 15.0) is not None
+        time.sleep(0.6)
+
+        # Bascule rapide 10 fois entre les 3 onglets + masquage section Envoyer/Télécharger + resize
+        for idx in range(10):
+            target_t = ["tab_1", "tab_2", "tab_p1"][idx % 3]
+            _send({"cmd": "switch_tab", "tab_id": target_t})
+            time.sleep(0.04)
+        _send({"cmd": "set_visible", "visible": False})
+        time.sleep(0.15)
+        _send({"cmd": "set_visible", "visible": True})
+        _send({"cmd": "resize", "width": 1120, "height": 680})
+        time.sleep(0.15)
+        _send({"cmd": "close_tab", "tab_id": "tab_p3"})
+        time.sleep(0.1)
 
         # Aucun processus enfant NetDrop.exe supplémentaire (tout est dans le même worker EXE)
         sub_pids_after = _count_child_exe_pids(proc.pid)
@@ -259,7 +293,16 @@ def test_2_compiled_exe_worker_inprivate_and_isolation() -> None:
         _send({"cmd": "eval_js", "tab_id": "tab_1", "req_id": 13, "js": "document.cookie='nd_iso_test=; max-age=0; path=/'; localStorage.removeItem('nd_iso_ls'); 'CLEAN'"})
         _wait_ev(lambda e: e.get("event") == "eval_result" and e.get("req_id") == 13, 8.0)
 
-        # 4) Fermeture rapide des deux onglets privés (simule x puis Ctrl+W)
+        # 4) Ouvrir & fermer rapidement 5 onglets supplémentaires (y compris un onglet média/audio)
+        for i in range(5):
+            qid = f"tab_q_{i}"
+            _send({"cmd": "create_tab", "tab_id": qid, "url": "", "private": (i % 2 == 1), "activate": True})
+            time.sleep(0.05)
+        for i in range(5):
+            _send({"cmd": "close_tab", "tab_id": f"tab_q_{i}"})
+            time.sleep(0.04)
+
+        # Fermeture rapide des deux onglets privés (simule x puis Ctrl+W)
         _send({"cmd": "close_tab", "tab_id": "tab_p2"})
         time.sleep(0.05)
         _send({"cmd": "close_tab", "tab_id": "tab_p1"})
@@ -273,12 +316,13 @@ def test_2_compiled_exe_worker_inprivate_and_isolation() -> None:
         if log_path.is_file():
             new_log = log_path.read_bytes()[log_offset:].decode("utf-8", errors="replace")
             assert "KeyError" not in new_log, f"KeyError dans browser.log:\n{new_log}"
+            assert "ValueError" not in new_log, f"ValueError dans browser.log:\n{new_log}"
             assert "0x8007139F" not in new_log, f"0x8007139F dans browser.log:\n{new_log}"
             assert "IsInPrivateModeEnabled=True" in new_log, f"Trace InPrivate absente dans browser.log:\n{new_log}"
         assert not any("KeyError" in ln or "FileNotFoundError" in ln for ln in stderr_lines), (
             f"Erreur stderr détectée: {stderr_lines}"
         )
-        print("  OK -> 2 onglets privés natifs InPrivate dans 1 seul EXE worker, isolation cookie+localStorage vérifiée, 0 popup")
+        print("  OK -> 3 onglets privés InPrivate + Facebook titre + 10 bascules + 5 ouvertures/fermetures rapides + isolation OK, 0 popup")
     finally:
         try:
             _send({"cmd": "quit"})

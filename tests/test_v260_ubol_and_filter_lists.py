@@ -73,7 +73,7 @@ def test_1_official_filter_lists_and_cache() -> None:
     wk_json = browser_adblock.AdBlocker.build_wk_content_rule_list_json(max_rules=5000)
     wk_rules = json.loads(wk_json)
     assert isinstance(wk_rules, list) and len(wk_rules) >= 1000
-    assert app.APP_VERSION == "2.9.3"
+    assert app.APP_VERSION == "2.9.1"
     print(f"  OK -> {ab.domain_count} domaines officiels, cache 7j OK, vidéo protégée, WKContentRuleList={len(wk_rules)} règles")
 
 

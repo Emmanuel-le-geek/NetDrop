@@ -62,7 +62,7 @@ def test_1_static_scroll_and_lock_rules() -> None:
     bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
     app_src = (ROOT / "app.py").read_text(encoding="utf-8")
 
-    assert app.APP_VERSION == "2.9.3", f"APP_VERSION attendue 2.9.3, reçu {app.APP_VERSION}"
+    assert app.APP_VERSION == "2.9.1", f"APP_VERSION attendue 2.9.1, reçu {app.APP_VERSION}"
     assert "overflow-x: clip !important;" in ab_src
     assert "overscroll-behavior-x: none !important;" in ab_src
     assert "overflow-x: hidden" not in ab_src

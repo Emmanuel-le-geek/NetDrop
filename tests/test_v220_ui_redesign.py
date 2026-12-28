@@ -67,7 +67,7 @@ def test_1_palette_and_vector_icons() -> None:
 
 def test_2_pc_sidebar_footer_and_screenshots() -> None:
     print("[Test 2] PC Sidebar 220px, 7 onglets, pied d'action & captures d'écran...")
-    assert app.APP_VERSION == "2.9.3"
+    assert app.APP_VERSION == "2.9.1"
 
     with tempfile.TemporaryDirectory() as tmp:
         sample_file = Path(tmp) / "Presentation_NetDrop_v2.2.pdf"

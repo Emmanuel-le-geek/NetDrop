@@ -756,17 +756,28 @@ DOCUMENT_START_SHIELD_JS = r"""
     }
   }, { passive: false });
 
-  // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+W, Ctrl+L) vers l'hôte NetDrop
+  // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+Shift+N, Ctrl+W, Ctrl+L, Ctrl+R, F5, Alt+Left/Right) vers l'hôte NetDrop
   window.addEventListener("keydown", function(ev) {
     try {
-      if (!ev.ctrlKey || ev.altKey || ev.metaKey) return;
       var k = (ev.key || "").toLowerCase();
-      if (k !== "t" && k !== "w" && k !== "l") return;
+      var shortcutKey = "";
+      var shiftFlag = Boolean(ev.shiftKey);
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        if (k === "arrowleft") shortcutKey = "alt_left";
+        else if (k === "arrowright") shortcutKey = "alt_right";
+      } else if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "f5") {
+        shortcutKey = "f5";
+      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        if (k === "t" || k === "w" || k === "l" || k === "r" || (k === "n" && shiftFlag)) {
+          shortcutKey = k;
+        }
+      }
+      if (!shortcutKey) return;
       var payload = JSON.stringify({
         __netdrop: true,
         type: "shortcut",
-        key: k,
-        shift: Boolean(ev.shiftKey)
+        key: shortcutKey,
+        shift: shiftFlag
       });
       var sent = false;
       if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
@@ -774,7 +785,7 @@ DOCUMENT_START_SHIELD_JS = r"""
         sent = true;
       } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
         window.webkit.messageHandlers.netdrop.postMessage({
-          __netdrop: true, type: "shortcut", key: k, shift: Boolean(ev.shiftKey)
+          __netdrop: true, type: "shortcut", key: shortcutKey, shift: shiftFlag
         });
         sent = true;
       }

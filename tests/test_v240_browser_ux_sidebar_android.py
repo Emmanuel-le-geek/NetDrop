@@ -68,7 +68,7 @@ def _spawn_worker(extra_args: list[str]) -> subprocess.Popen[str]:
 
 def test_1_pc_sidebar_simplified_and_actions() -> None:
     print("[Test 1] Sidebar PC simplifiée (3 onglets + Paramètres), + Ajouter & Explorer...")
-    assert app.APP_VERSION == "2.9.3"
+    assert app.APP_VERSION == "2.9.1"
 
     with tempfile.TemporaryDirectory() as tmp:
         orig_cfg = app.get_config_path

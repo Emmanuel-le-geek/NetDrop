@@ -134,7 +134,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.9.9"
+APP_VERSION = "2.9.1"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1918,13 +1918,17 @@ class NetDropApp(_BaseWindow):
         for seq, key, sh in (
             ("<Control-t>", "t", False),
             ("<Control-T>", "t", True),
+            ("<Control-N>", "n", True),
             ("<Control-w>", "w", False),
             ("<Control-W>", "w", False),
             ("<Control-Tab>", "tab", False),
             ("<Control-l>", "l", False),
             ("<Control-L>", "l", False),
             ("<Control-r>", "r", False),
+            ("<Control-R>", "r", False),
             ("<Control-f>", "f", False),
+            ("<Alt-Left>", "alt_left", False),
+            ("<Alt-Right>", "alt_right", False),
             ("<Control-plus>", "plus", False),
             ("<Control-equal>", "equal", False),
             ("<Control-minus>", "minus", False),
@@ -3672,6 +3676,11 @@ class NetDropApp(_BaseWindow):
             analyzing=(analysis is None),
         )
         self._active_info_dialogs[url] = dlg
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(dlg)
+            except Exception:
+                pass
         if analysis:
             dlg.apply_analysis(analysis)
         else:
@@ -6533,6 +6542,11 @@ class NetDropApp(_BaseWindow):
         dialog.configure(fg_color=SURFACE)
         dialog.transient(self)
         dialog.grab_set()
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(dialog)
+            except Exception:
+                pass
         dialog.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(dialog, text=label, font=ctk.CTkFont(size=13, weight="bold"), text_color=TEXT_PRIMARY).grid(
@@ -6760,6 +6774,11 @@ class NetDropApp(_BaseWindow):
             reason=reason,
             on_status_changed=self._refresh_license_ui,
         )
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(self._license_dialog)
+            except Exception:
+                pass
 
     def _on_header_update_clicked(self) -> None:
         if self._latest_release is not None:
@@ -6783,6 +6802,11 @@ class NetDropApp(_BaseWindow):
             on_update_now=self._start_or_open_update,
             on_close=lambda: setattr(self, "_update_dialog", None),
         )
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(self._update_dialog)
+            except Exception:
+                pass
         if self._downloaded_update_path is not None and self._downloaded_update_path.exists():
             self._update_dialog.progress.set(1.0)
             self._update_dialog.set_status(
