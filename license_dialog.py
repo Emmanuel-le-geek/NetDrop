@@ -486,7 +486,7 @@ class LicenseDialog(ctk.CTkToplevel):
             self.scroll,
             text=(
                 "Gabon : Airtel Money / Moov Money via WhatsApp  •  "
-                "International & hors Gabon : activation via WhatsApp  •  "
+                "International & hors Gabon : WhatsApp ou netdropofficiel@gmail.com  •  "
                 "Clé ND-PRO reçue immédiatement après paiement."
             ),
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),

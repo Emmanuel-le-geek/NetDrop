@@ -19,6 +19,7 @@ import java.util.Locale;
 
 public class MainActivity extends BridgeActivity {
     private static final String WHATSAPP_MISSING_MSG = "WhatsApp n'est pas installé sur cet appareil";
+    private static final String EMAIL_MISSING_MSG = "Aucune application de messagerie trouvée sur cet appareil";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -142,6 +143,8 @@ public class MainActivity extends BridgeActivity {
                     || lower.startsWith("https://api.whatsapp.com/")
                     || lower.startsWith("http://api.whatsapp.com/")) {
                 showToast(context, WHATSAPP_MISSING_MSG);
+            } else if (lower.startsWith("mailto:")) {
+                showToast(context, EMAIL_MISSING_MSG);
             }
         }
         return true;

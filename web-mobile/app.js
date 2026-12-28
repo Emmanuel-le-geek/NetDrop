@@ -3104,6 +3104,209 @@
   if (btnAudiencePersonal) btnAudiencePersonal.addEventListener("click", function () { setAudience("personal"); });
   if (btnAudienceBusiness) btnAudienceBusiness.addEventListener("click", function () { setAudience("business"); });
   if (btnBillingMonthly) btnBillingMonthly.addEventListener("click", function () { setBillingCycle("monthly"); });
+
+  // Service client / Support (WhatsApp pré-rempli, e-mail secours, infos techniques & FAQ)
+  var SUPPORT_WHATSAPP_FALLBACK = "24177764630";
+  var SUPPORT_EMAIL = "netdropofficiel@gmail.com";
+  var SUPPORT_REASONS = [
+    { title: "Activation & licence", sub: "Clé ND-PRO, renouvellement, paiement" },
+    { title: "Changement d'appareil", sub: "Téléphone ou PC remplacé / perdu" },
+    { title: "Signaler un problème", sub: "Bug, téléchargement, carte, navigateur" },
+    { title: "Offres Bureau / Cyber & Flotte", sub: "Devis multi-postes ou véhicules" },
+    { title: "Autre demande", sub: "Question générale" }
+  ];
+  var SUPPORT_FAQ = [
+    {
+      q: "Comment activer ma clé ND-PRO ?",
+      a: "Ouvrir Abonnement & Licence, coller la clé ND-PRO-XXXX-XXXX-XXXX et cliquer sur Activer."
+    },
+    {
+      q: "Quels sont les moyens de paiement ?",
+      a: "Au Gabon : Airtel Money et Moov Money via WhatsApp. Hors Gabon : contactez le support WhatsApp ou envoyez un e-mail à " + SUPPORT_EMAIL + " pour activer votre accès."
+    },
+    {
+      q: "Google Play Protect affiche « Analyse recommandée » à l'installation Android : que faire ?",
+      a: "C'est normal pour une application installée hors Play Store : appuyez simplement sur « Analyser l'appli » puis « Installer »."
+    },
+    {
+      q: "Puis-je changer de téléphone ou de PC avec ma licence ?",
+      a: "Oui, jusqu'à 2 changements d'appareil sur 30 jours. En cas de perte ou panne, contactez le Service client avec votre ID appareil."
+    },
+    {
+      q: "Pourquoi le trafic GPS en direct ne s'affiche pas ?",
+      a: "Le trafic en direct est inclus dans l'essai 7 jours, l'offre Plus (1 téléphone actif à la fois) et Flotte. La carte 3D et les alertes communautaires restent accessibles gratuitement."
+    }
+  ];
+
+  var btnOpenSupport = document.getElementById("btn-open-support");
+  var btnSettingsOpenSupport = document.getElementById("btn-settings-open-support");
+  var supportModal = document.getElementById("support-modal");
+  var btnCloseSupport = document.getElementById("btn-close-support");
+  var supportReasonsList = document.getElementById("support-reasons-list");
+  var btnSupportEmailSend = document.getElementById("btn-support-email-send");
+  var btnSupportEmailCopy = document.getElementById("btn-support-email-copy");
+  var supportInfoId = document.getElementById("support-info-id");
+  var supportInfoVersion = document.getElementById("support-info-version");
+  var supportInfoPlatform = document.getElementById("support-info-platform");
+  var supportInfoLicense = document.getElementById("support-info-license");
+  var btnSupportCopyInfo = document.getElementById("btn-support-copy-info");
+  var supportFaqList = document.getElementById("support-faq-list");
+
+  function getSupportContext() {
+    var st = licenseManager ? licenseManager.getStatus() : null;
+    var tierLabel = "Version gratuite";
+    var waRaw = SUPPORT_WHATSAPP_FALLBACK;
+    if (st) {
+      if (st.tier === "pro") tierLabel = "NetDrop Pro — " + (st.plan_label || st.plan || "Pro");
+      else if (st.tier === "trial") tierLabel = "Essai Pro (" + st.trial_days_left + " j restant" + (st.trial_days_left > 1 ? "s" : "") + ")";
+      if (st.support_whatsapp) waRaw = String(st.support_whatsapp);
+    }
+    var digits = (window.NetDropLicense && typeof window.NetDropLicense.normalizeWhatsappDigits === "function")
+      ? (window.NetDropLicense.normalizeWhatsappDigits(waRaw) || SUPPORT_WHATSAPP_FALLBACK)
+      : (waRaw.replace(/[^0-9]/g, "") || SUPPORT_WHATSAPP_FALLBACK);
+    return {
+      deviceId: String((config && config.deviceId) || "—"),
+      version: "v" + APP_VERSION,
+      platform: "Android",
+      tierLabel: tierLabel,
+      whatsappDigits: digits
+    };
+  }
+
+  function buildSupportWhatsappUrl(reasonLabel) {
+    var ctx = getSupportContext();
+    var body =
+      "Bonjour NetDrop,\n" +
+      "Motif : " + reasonLabel + "\n" +
+      "ID appareil : " + ctx.deviceId + "\n" +
+      "Version : " + ctx.version + "\n" +
+      "Plateforme : " + ctx.platform + "\n" +
+      "Offre actuelle : " + ctx.tierLabel + "\n\n" +
+      "Description : ";
+    return "https://wa.me/" + ctx.whatsappDigits + "?text=" + encodeURIComponent(body);
+  }
+
+  function buildSupportMailtoUrl() {
+    var ctx = getSupportContext();
+    var subject = "[NetDrop Support] Demande d'assistance (" + ctx.deviceId + ")";
+    var body =
+      "Bonjour NetDrop,\n\n" +
+      "ID appareil : " + ctx.deviceId + "\n" +
+      "Version : " + ctx.version + "\n" +
+      "Plateforme : " + ctx.platform + "\n" +
+      "Offre actuelle : " + ctx.tierLabel + "\n\n" +
+      "Description : ";
+    return "mailto:" + SUPPORT_EMAIL + "?subject=" + encodeURIComponent(subject) + "&body=" + encodeURIComponent(body);
+  }
+
+  function copyWithTempLabel(btn, text, origLabel) {
+    if (!btn) return;
+    Promise.resolve(copyText(text)).then(function () {
+      btn.textContent = "Copié !";
+      setTimeout(function () { btn.textContent = origLabel; }, 2000);
+    }).catch(function () {
+      showToast("Copie impossible.");
+    });
+  }
+
+  function renderSupportModal() {
+    var ctx = getSupportContext();
+    if (supportInfoId) supportInfoId.textContent = ctx.deviceId;
+    if (supportInfoVersion) supportInfoVersion.textContent = ctx.version;
+    if (supportInfoPlatform) supportInfoPlatform.textContent = ctx.platform;
+    if (supportInfoLicense) supportInfoLicense.textContent = ctx.tierLabel;
+
+    if (supportReasonsList) {
+      supportReasonsList.innerHTML = "";
+      SUPPORT_REASONS.forEach(function (item) {
+        var waUrl = buildSupportWhatsappUrl(item.title);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "support-reason-btn";
+        btn.setAttribute("data-wa-url", waUrl);
+        btn.innerHTML =
+          '<span class="support-reason-title">' + escapeHtml(item.title) + "</span>" +
+          '<span class="support-reason-sub">' + escapeHtml(item.sub) + "</span>" +
+          '<span class="support-reason-cta">Contacter sur WhatsApp →</span>';
+        btn.addEventListener("click", function () {
+          openExternalUrlSafe(buildSupportWhatsappUrl(item.title));
+        });
+        supportReasonsList.appendChild(btn);
+      });
+    }
+
+    if (btnSupportEmailSend) {
+      btnSupportEmailSend.setAttribute("data-mailto-url", buildSupportMailtoUrl());
+    }
+
+    if (supportFaqList && !supportFaqList.children.length) {
+      SUPPORT_FAQ.forEach(function (entry) {
+        var item = document.createElement("div");
+        item.className = "support-faq-item";
+        var qBtn = document.createElement("button");
+        qBtn.type = "button";
+        qBtn.className = "support-faq-q";
+        qBtn.setAttribute("aria-expanded", "false");
+        qBtn.innerHTML =
+          "<span>" + escapeHtml(entry.q) + "</span>" +
+          '<span class="support-faq-plus">+</span>';
+        var ans = document.createElement("div");
+        ans.className = "support-faq-a";
+        ans.textContent = entry.a;
+        qBtn.addEventListener("click", function () {
+          var isOpen = item.classList.toggle("is-open");
+          qBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+          var icon = qBtn.querySelector(".support-faq-plus");
+          if (icon) icon.textContent = isOpen ? "−" : "+";
+        });
+        item.appendChild(qBtn);
+        item.appendChild(ans);
+        supportFaqList.appendChild(item);
+      });
+    }
+  }
+
+  function openSupportModal() {
+    if (!supportModal) return;
+    if (settingsModal) settingsModal.classList.add("hidden");
+    if (licenseModal) licenseModal.classList.add("hidden");
+    renderSupportModal();
+    supportModal.classList.remove("hidden");
+  }
+
+  function closeSupportModal() {
+    if (supportModal) supportModal.classList.add("hidden");
+  }
+
+  if (btnOpenSupport) btnOpenSupport.addEventListener("click", openSupportModal);
+  if (btnSettingsOpenSupport) btnSettingsOpenSupport.addEventListener("click", openSupportModal);
+  if (btnCloseSupport) btnCloseSupport.addEventListener("click", closeSupportModal);
+  if (supportModal) {
+    supportModal.addEventListener("click", function (ev) {
+      if (ev.target === supportModal) closeSupportModal();
+    });
+  }
+  if (btnSupportEmailSend) {
+    btnSupportEmailSend.addEventListener("click", function () {
+      openExternalUrlSafe(buildSupportMailtoUrl());
+    });
+  }
+  if (btnSupportEmailCopy) {
+    btnSupportEmailCopy.addEventListener("click", function () {
+      copyWithTempLabel(btnSupportEmailCopy, SUPPORT_EMAIL, "Copier l'e-mail");
+    });
+  }
+  if (btnSupportCopyInfo) {
+    btnSupportCopyInfo.addEventListener("click", function () {
+      var ctx = getSupportContext();
+      var txt =
+        "ID appareil : " + ctx.deviceId + "\n" +
+        "Version : " + ctx.version + "\n" +
+        "Plateforme : " + ctx.platform + "\n" +
+        "Statut licence : " + ctx.tierLabel;
+      copyWithTempLabel(btnSupportCopyInfo, txt, "Copier mes infos");
+    });
+  }
   if (btnBillingAnnual) btnBillingAnnual.addEventListener("click", function () { setBillingCycle("annual"); });
   if (btnOpenLicense) btnOpenLicense.addEventListener("click", function () { openLicenseModal(""); });
   if (btnCloseLicense) btnCloseLicense.addEventListener("click", closeLicenseModal);

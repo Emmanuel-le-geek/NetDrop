@@ -336,6 +336,13 @@ def _draw_vector_icon(name: str, px: int, color: str) -> Image.Image:
     elif name == "crown":
         line([(3.5, 17.5), (5.0, 8.0), (9.5, 12.0), (12.0, 6.0), (14.5, 12.0), (19.0, 8.0), (20.5, 17.5)], closed=True)
         line([(4.2, 19.8), (19.8, 19.8)], lw=max(1, int(round(1.6 * s))))
+    elif name == "headphones":
+        d.arc([3.2 * s, 3.2 * s, 20.8 * s, 20.8 * s], start=180, end=360, fill=col, width=w)
+        rect(3.2, 12.4, 7.6, 19.6, r=1.8)
+        rect(16.4, 12.4, 20.8, 19.6, r=1.8)
+    elif name == "mail":
+        rect(2.8, 5.2, 21.2, 18.8, r=2.0)
+        line([(3.6, 6.4), (12.0, 12.8), (20.4, 6.4)])
     else:
         circle(12, 12, 7.5)
 

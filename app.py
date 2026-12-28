@@ -32,7 +32,9 @@ import time
 import tkinter as tk
 from datetime import datetime
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Optional
@@ -135,6 +137,8 @@ logger = logging.getLogger("netdrop.app")
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
 APP_VERSION = "2.10.1"
+SUPPORT_WHATSAPP_FALLBACK = "24177764630"
+SUPPORT_EMAIL = "netdropofficiel@gmail.com"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
 MACOS_DMG_ARM64 = "NetDrop-macOS-arm64.dmg"
 MACOS_DMG_X86_64 = "NetDrop-macOS-x86_64.dmg"
@@ -1912,6 +1916,7 @@ class NetDropApp(_BaseWindow):
         self.tab_phone = self.tabs.add("Téléphone", icon_name="smartphone", show_in_sidebar=False)
         self.tab_explorer = self.tabs.add("Explorateur", icon_name="folder", show_in_sidebar=False)
         self.tab_devices = self.tabs.add("Appareils", icon_name="monitor", show_in_sidebar=False)
+        self.tab_support = self.tabs.add("Service client", icon_name="headphones", footer=True, show_in_sidebar=True)
         self.tab_settings = self.tabs.add("Paramètres", icon_name="settings", footer=True, show_in_sidebar=True)
         self.tabs.configure(command=self._on_tab_changed)
 
@@ -1921,6 +1926,7 @@ class NetDropApp(_BaseWindow):
         self._build_browser_tab()
         self._build_explorer_tab()
         self._build_devices_tab()
+        self._build_support_tab()
         self._build_settings_tab()
         self.tabs.set("Envoyer", trigger=False)
 
@@ -1969,9 +1975,15 @@ class NetDropApp(_BaseWindow):
                 pass
 
     def _on_tab_changed(self) -> None:
+        current = self.tabs.get()
         if hasattr(self, "browser_view"):
             try:
-                self.browser_view.set_visible(self.tabs.get() == "Navigateur")
+                self.browser_view.set_visible(current == "Navigateur")
+            except Exception:
+                pass
+        if current == "Service client" and hasattr(self, "_refresh_support_info"):
+            try:
+                self._refresh_support_info()
             except Exception:
                 pass
 
@@ -2513,6 +2525,485 @@ class NetDropApp(_BaseWindow):
         self.devices_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(list_card, fg_color="transparent"))
         self.devices_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.devices_scroll.grid_columnconfigure(0, weight=1)
+
+    def get_logs_dir(self) -> Path:
+        """Retourne et crée le dossier permanent des journaux NetDrop (%APPDATA%\\NetDrop\\logs)."""
+        try:
+            from browser_view import get_browser_log_path
+            log_dir = get_browser_log_path().parent
+        except Exception:
+            log_dir = get_config_path().parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir
+
+    def get_support_context(self) -> dict[str, str]:
+        """Collecte les informations techniques courantes pour le Service client."""
+        dev_id = str(getattr(self, "device_id", "") or self.config_data.get("device_id") or "—")
+        plat = "macOS" if sys.platform == "darwin" else "Windows"
+        tier_label = "Version gratuite"
+        wa_raw = SUPPORT_WHATSAPP_FALLBACK
+        if hasattr(self, "license_manager") and self.license_manager is not None:
+            try:
+                st = self.license_manager.get_status()
+                tier = str(st.get("tier") or "free")
+                if tier == "pro":
+                    tier_label = f"NetDrop Pro — {st.get('plan_label') or st.get('plan') or 'Pro'}"
+                elif tier == "trial":
+                    days = int(st.get("trial_days_left") or 1)
+                    tier_label = f"Essai Pro ({days} j restant{'s' if days > 1 else ''})"
+                else:
+                    tier_label = "Version gratuite"
+                raw_phone = str(st.get("support_whatsapp") or "").strip()
+                if raw_phone:
+                    wa_raw = raw_phone
+            except Exception:
+                pass
+        from license_manager import normalize_whatsapp_digits
+        digits = normalize_whatsapp_digits(wa_raw) or SUPPORT_WHATSAPP_FALLBACK
+        return {
+            "device_id": dev_id,
+            "version": f"v{APP_VERSION}",
+            "platform": plat,
+            "tier_label": tier_label,
+            "whatsapp_digits": digits,
+        }
+
+    def build_support_whatsapp_url(self, reason_label: str) -> str:
+        """Construit un lien WhatsApp pré-rempli avec le motif et les informations techniques."""
+        ctx = self.get_support_context()
+        body = (
+            "Bonjour NetDrop,\n"
+            f"Motif : {reason_label}\n"
+            f"ID appareil : {ctx['device_id']}\n"
+            f"Version : {ctx['version']}\n"
+            f"Plateforme : {ctx['platform']}\n"
+            f"Offre actuelle : {ctx['tier_label']}\n\n"
+            "Description : "
+        )
+        return f"https://wa.me/{ctx['whatsapp_digits']}?text={urllib.parse.quote(body)}"
+
+    def build_support_mailto_url(self) -> str:
+        """Construit un lien mailto pré-rempli vers netdropofficiel@gmail.com."""
+        ctx = self.get_support_context()
+        subject = f"[NetDrop Support] Demande d'assistance ({ctx['device_id']})"
+        body = (
+            "Bonjour NetDrop,\n\n"
+            f"ID appareil : {ctx['device_id']}\n"
+            f"Version : {ctx['version']}\n"
+            f"Plateforme : {ctx['platform']}\n"
+            f"Offre actuelle : {ctx['tier_label']}\n\n"
+            "Description : "
+        )
+        return (
+            f"mailto:{SUPPORT_EMAIL}"
+            f"?subject={urllib.parse.quote(subject)}"
+            f"&body={urllib.parse.quote(body)}"
+        )
+
+    def _copy_to_clipboard_with_feedback(self, text: str, button: ctk.CTkButton, orig_text: str) -> None:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+        except Exception:
+            return
+        try:
+            button.configure(text="Copié !")
+            self.after(2000, lambda b=button, t=orig_text: b.winfo_exists() and b.configure(text=t))
+        except Exception:
+            pass
+
+    def _open_logs_folder(self) -> None:
+        log_dir = self.get_logs_dir()
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(log_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(log_dir)], close_fds=True)
+            else:
+                subprocess.Popen(["xdg-open", str(log_dir)], close_fds=True)
+        except Exception as exc:
+            messagebox.showerror("Dossier des logs", f"Impossible d'ouvrir {log_dir} :\n{exc}", parent=self)
+
+    def _refresh_support_info(self) -> None:
+        if not hasattr(self, "_support_info_labels"):
+            return
+        ctx = self.get_support_context()
+        for key in ("device_id", "version", "platform", "tier_label"):
+            lbl = self._support_info_labels.get(key)
+            if lbl is not None:
+                lbl.configure(text=ctx[key])
+
+    def _build_support_tab(self) -> None:
+        self.tab_support.grid_columnconfigure(0, weight=1)
+        self.tab_support.grid_rowconfigure(0, weight=1)
+
+        self.support_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(self.tab_support, fg_color="transparent"))
+        self.support_scroll.grid(row=0, column=0, sticky="nsew", padx=20, pady=16)
+        self.support_scroll.grid_columnconfigure(0, weight=1)
+
+        # En-tête
+        head_card = ctk.CTkFrame(
+            self.support_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        head_card.pack(fill="x", pady=(0, 14))
+        head_inner = ctk.CTkFrame(head_card, fg_color="transparent")
+        head_inner.pack(fill="x", padx=18, pady=16)
+        ctk.CTkLabel(
+            head_inner,
+            text="",
+            image=get_icon("headphones", 26, ACCENT),
+        ).pack(side="left", padx=(0, 14))
+        title_box = ctk.CTkFrame(head_inner, fg_color="transparent")
+        title_box.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            title_box,
+            text="Service client NetDrop",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=22, weight="bold"),
+            text_color="#FFFFFF",
+            anchor="w",
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            title_box,
+            text="Assistance rapide via WhatsApp • Gabon & International",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            text_color="#CBD5E1",
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        # Bloc 1 — Comment pouvons-nous vous aider ? (5 motifs WhatsApp)
+        help_card = ctk.CTkFrame(
+            self.support_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        help_card.pack(fill="x", pady=(0, 14))
+        ctk.CTkLabel(
+            help_card,
+            text="Comment pouvons-nous vous aider ?",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(14, 10))
+
+        reasons_grid = ctk.CTkFrame(help_card, fg_color="transparent")
+        reasons_grid.pack(fill="x", padx=14, pady=(0, 10))
+        reasons_grid.grid_columnconfigure(0, weight=1, uniform="sup_r")
+        reasons_grid.grid_columnconfigure(1, weight=1, uniform="sup_r")
+
+        support_reasons = [
+            ("Activation & licence", "Clé ND-PRO, renouvellement, paiement"),
+            ("Changement d'appareil", "Téléphone ou PC remplacé / perdu"),
+            ("Signaler un problème", "Bug, téléchargement, carte, navigateur"),
+            ("Offres Bureau / Cyber & Flotte", "Devis multi-postes ou véhicules"),
+            ("Autre demande", "Question générale"),
+        ]
+        self._support_reason_buttons: dict[str, ctk.CTkFrame] = {}
+
+        for idx, (r_title, r_sub) in enumerate(support_reasons):
+            row = idx // 2
+            col = idx % 2
+            span = 2 if idx == 4 else 1
+            tile = ctk.CTkFrame(
+                reasons_grid,
+                fg_color=CARD_ALT,
+                corner_radius=10,
+                border_width=1,
+                border_color=BORDER,
+                cursor="hand2",
+            )
+            tile.grid(row=row, column=col, columnspan=span, sticky="nsew", padx=5, pady=5)
+            inner = ctk.CTkFrame(tile, fg_color="transparent")
+            inner.pack(fill="x", padx=14, pady=12)
+
+            lbl_t = ctk.CTkLabel(
+                inner,
+                text=r_title,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                text_color="#FFFFFF",
+                anchor="w",
+            )
+            lbl_t.pack(fill="x")
+            lbl_s = ctk.CTkLabel(
+                inner,
+                text=r_sub,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color="#94A3B8",
+                anchor="w",
+            )
+            lbl_s.pack(fill="x", pady=(2, 0))
+            lbl_go = ctk.CTkLabel(
+                inner,
+                text="Contacter sur WhatsApp →",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color="#34D399",
+                anchor="w",
+            )
+            lbl_go.pack(fill="x", pady=(6, 0))
+
+            def _open_wa(_e: Any = None, title: str = r_title) -> None:
+                webbrowser.open(self.build_support_whatsapp_url(title))
+
+            for w in (tile, inner, lbl_t, lbl_s, lbl_go):
+                w.bind("<Button-1>", _open_wa)
+            self._support_reason_buttons[r_title] = tile
+
+        # Sous-bloc discret : Support par e-mail (secours / international)
+        email_box = ctk.CTkFrame(
+            help_card,
+            fg_color=INPUT_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER,
+        )
+        email_box.pack(fill="x", padx=18, pady=(2, 16))
+        email_box.grid_columnconfigure(0, weight=1)
+
+        email_meta = ctk.CTkFrame(email_box, fg_color="transparent")
+        email_meta.grid(row=0, column=0, sticky="w", padx=14, pady=10)
+        ctk.CTkLabel(
+            email_meta,
+            text="Support par e-mail (secours / international)",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            email_meta,
+            text=SUPPORT_EMAIL,
+            font=ctk.CTkFont(family=MONO_FAMILY, size=12),
+            text_color="#93C5FD",
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        email_btns = ctk.CTkFrame(email_box, fg_color="transparent")
+        email_btns.grid(row=0, column=1, sticky="e", padx=14, pady=10)
+
+        self.btn_support_email_send = ctk.CTkButton(
+            email_btns,
+            text="Envoyer un e-mail",
+            image=get_icon("mail", 14, TEXT_WHITE),
+            compound="left",
+            height=34,
+            width=156,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: webbrowser.open(self.build_support_mailto_url()),
+        )
+        self.btn_support_email_send.pack(side="left", padx=(0, 8))
+
+        self.btn_support_email_copy = ctk.CTkButton(
+            email_btns,
+            text="Copier l'e-mail",
+            image=get_icon("copy", 14, TEXT_SECONDARY),
+            compound="left",
+            height=34,
+            width=136,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._copy_to_clipboard_with_feedback(
+                SUPPORT_EMAIL, self.btn_support_email_copy, "Copier l'e-mail"
+            ),
+        )
+        self.btn_support_email_copy.pack(side="left")
+
+        # Bloc 2 — Carte "Vos informations d'assistance"
+        info_card = ctk.CTkFrame(
+            self.support_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        info_card.pack(fill="x", pady=(0, 14))
+        ctk.CTkLabel(
+            info_card,
+            text="Vos informations d'assistance",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(14, 10))
+
+        info_grid = ctk.CTkFrame(info_card, fg_color=INPUT_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        info_grid.pack(fill="x", padx=18, pady=(0, 12))
+        info_grid.grid_columnconfigure(1, weight=1)
+
+        self._support_info_labels: dict[str, ctk.CTkLabel] = {}
+        info_rows = [
+            ("device_id", "ID appareil"),
+            ("version", "Version"),
+            ("platform", "Plateforme"),
+            ("tier_label", "Statut licence"),
+        ]
+        for r_idx, (k, label_txt) in enumerate(info_rows):
+            ctk.CTkLabel(
+                info_grid,
+                text=f"{label_txt} :",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).grid(row=r_idx, column=0, sticky="w", padx=(14, 12), pady=(8 if r_idx == 0 else 4, 8 if r_idx == 3 else 4))
+            val_lbl = ctk.CTkLabel(
+                info_grid,
+                text="—",
+                font=ctk.CTkFont(family=MONO_FAMILY if k == "device_id" else FONT_FAMILY, size=12, weight="bold"),
+                text_color="#F1F5F9",
+                anchor="w",
+            )
+            val_lbl.grid(row=r_idx, column=1, sticky="w", padx=(0, 14), pady=(8 if r_idx == 0 else 4, 8 if r_idx == 3 else 4))
+            self._support_info_labels[k] = val_lbl
+
+        info_btns = ctk.CTkFrame(info_card, fg_color="transparent")
+        info_btns.pack(fill="x", padx=18, pady=(0, 14))
+
+        def _copy_all_info() -> None:
+            ctx = self.get_support_context()
+            txt = (
+                f"ID appareil : {ctx['device_id']}\n"
+                f"Version : {ctx['version']}\n"
+                f"Plateforme : {ctx['platform']}\n"
+                f"Statut licence : {ctx['tier_label']}"
+            )
+            self._copy_to_clipboard_with_feedback(txt, self.btn_support_copy_info, "Copier mes infos")
+
+        self.btn_support_copy_info = ctk.CTkButton(
+            info_btns,
+            text="Copier mes infos",
+            image=get_icon("copy", 14, TEXT_WHITE),
+            compound="left",
+            height=36,
+            width=158,
+            corner_radius=9,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=_copy_all_info,
+        )
+        self.btn_support_copy_info.pack(side="left", padx=(0, 10))
+
+        self.btn_support_open_logs = ctk.CTkButton(
+            info_btns,
+            text="Ouvrir le dossier des logs",
+            image=get_icon("folder", 14, TEXT_SECONDARY),
+            compound="left",
+            height=36,
+            width=206,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=self._open_logs_folder,
+        )
+        self.btn_support_open_logs.pack(side="left")
+
+        # Bloc 3 — Questions fréquentes (accordéon dépliable)
+        faq_card = ctk.CTkFrame(
+            self.support_scroll,
+            fg_color=CARD_BG,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER,
+        )
+        faq_card.pack(fill="x", pady=(0, 20))
+        ctk.CTkLabel(
+            faq_card,
+            text="Questions fréquentes",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(14, 10))
+
+        faq_entries = [
+            (
+                "Comment activer ma clé ND-PRO ?",
+                "Ouvrir Abonnement & Licence, coller la clé ND-PRO-XXXX-XXXX-XXXX et cliquer sur Activer.",
+            ),
+            (
+                "Quels sont les moyens de paiement ?",
+                f"Au Gabon : Airtel Money et Moov Money via WhatsApp. Hors Gabon : contactez le support WhatsApp ou envoyez un e-mail à {SUPPORT_EMAIL} pour activer votre accès.",
+            ),
+            (
+                "Google Play Protect affiche « Analyse recommandée » à l'installation Android : que faire ?",
+                "C'est normal pour une application installée hors Play Store : appuyez simplement sur « Analyser l'appli » puis « Installer ».",
+            ),
+            (
+                "Puis-je changer de téléphone ou de PC avec ma licence ?",
+                "Oui, jusqu'à 2 changements d'appareil sur 30 jours. En cas de perte ou panne, contactez le Service client avec votre ID appareil.",
+            ),
+            (
+                "Pourquoi le trafic GPS en direct ne s'affiche pas ?",
+                "Le trafic en direct est inclus dans l'essai 7 jours, l'offre Plus (1 téléphone actif à la fois) et Flotte. La carte 3D et les alertes communautaires restent accessibles gratuitement.",
+            ),
+        ]
+
+        self._support_faq_items: list[dict[str, Any]] = []
+        for idx, (q_txt, a_txt) in enumerate(faq_entries):
+            item_box = ctk.CTkFrame(
+                faq_card,
+                fg_color=INPUT_BG,
+                corner_radius=10,
+                border_width=1,
+                border_color=BORDER,
+            )
+            item_box.pack(fill="x", padx=18, pady=(0, 8 if idx < len(faq_entries) - 1 else 16))
+
+            ans_lbl = ctk.CTkLabel(
+                item_box,
+                text=a_txt,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color="#CBD5E1",
+                anchor="w",
+                justify="left",
+                wraplength=760,
+            )
+            state: dict[str, Any] = {"open": False, "box": item_box, "answer": ans_lbl, "question": q_txt}
+
+            q_btn = ctk.CTkButton(
+                item_box,
+                text=f"+  {q_txt}",
+                anchor="w",
+                height=38,
+                corner_radius=8,
+                fg_color="transparent",
+                hover_color=HOVER_BG,
+                text_color="#F1F5F9",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            )
+
+            def _toggle(st: dict[str, Any] = state, btn: ctk.CTkButton = q_btn, qt: str = q_txt, al: ctk.CTkLabel = ans_lbl) -> None:
+                st["open"] = not st["open"]
+                if st["open"]:
+                    btn.configure(text=f"−  {qt}")
+                    al.pack(fill="x", padx=16, pady=(0, 12))
+                else:
+                    btn.configure(text=f"+  {qt}")
+                    al.pack_forget()
+
+            q_btn.configure(command=_toggle)
+            q_btn.pack(fill="x", padx=6, pady=2)
+            state["button"] = q_btn
+            state["toggle"] = _toggle
+            self._support_faq_items.append(state)
+
+        self._refresh_support_info()
 
     def _build_settings_tab(self) -> None:
         self.tab_settings.grid_columnconfigure(0, weight=1)
