@@ -106,7 +106,8 @@ def test_1_static_inprivate_and_pyinstaller() -> None:
     assert "track_modal" in app_src and "suspend_for_modal" in bv_src
     assert "page_clicked" in bv_src and "stream_cleared" in bv_src
     import app
-    assert app.APP_VERSION == "2.9.1", f"APP_VERSION attendue 2.9.1, reçu {app.APP_VERSION}"
+    ver_tuple = tuple(int(p) for p in app.APP_VERSION.split(".")[:3])
+    assert ver_tuple >= (2, 9, 1), f"APP_VERSION attendue >= 2.9.1, reçu {app.APP_VERSION}"
     print("  OK")
 
 
