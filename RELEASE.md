@@ -11,6 +11,7 @@ Ce guide décrit le pipeline unifié de publication multiplateforme pour **Windo
   - `NetDrop-macOS-x86_64.dmg` (Mac Intel)
 - **Report automatique (`carry-over`)** : si une release est lancée pour une seule plateforme, les assets manquants des autres plateformes sont automatiquement repris depuis la release stable précédente (avec mention dans la section *Assets repris automatiquement*).
 - **Notes UTF-8 propres** : toutes les créations/mises à jour de notes utilisent `--notes-file` (UTF-8 sans BOM) afin d'éviter tout bug d'échappement des caractères spéciaux.
+- **Test P2P bidirectionnel obligatoire** : `tests/test_p2p_bidirectional.py` (Android → PC et PC → Android, SHA-256 vérifié, zéro `remote=[aucun]`) s'exécute automatiquement et bloque le build / la release en cas d'échec (localement dans `build_exe.ps1` et `publish_release.ps1`, et en CI dans le job `test-p2p` de `.github/workflows/release.yml`). Voir aussi `RELEASE_CHECKLIST.md`.
 
 ## Publication par tag Git (recommandé)
 Pousser un tag `vX.Y.Z` déclenche automatiquement le workflow unifié `.github/workflows/release.yml`, qui :

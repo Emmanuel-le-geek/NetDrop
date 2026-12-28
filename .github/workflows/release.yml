@@ -76,9 +76,37 @@ jobs:
             rm -f "$NOTES_FILE"
           fi
 
+  test-p2p:
+    name: Mandatory P2P Bidirectional Test
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install P2P test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install aiortc websockets aiohttp
+
+      - name: Run mandatory bidirectional P2P test
+        run: |
+          python tests/test_p2p_bidirectional.py
+
   build-windows:
     name: Build NetDrop_Setup.exe (Windows)
-    needs: prepare-release
+    needs: [prepare-release, test-p2p]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'windows'
     runs-on: windows-latest
     steps:
@@ -148,7 +176,7 @@ jobs:
 
   build-android:
     name: Build NetDrop.apk (Android)
-    needs: prepare-release
+    needs: [prepare-release, test-p2p]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android'
     runs-on: ubuntu-latest
     steps:
@@ -240,7 +268,7 @@ jobs:
 
   build-macos:
     name: Build ${{ matrix.dmg_name }} (macOS)
-    needs: prepare-release
+    needs: [prepare-release, test-p2p]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos'
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -309,6 +337,7 @@ jobs:
             --collect-all pylibsrtp \
             --collect-binaries av \
             --collect-submodules aiortc \
+            --collect-submodules aioice \
             --collect-all yt_dlp \
             --collect-data certifi \
             --hidden-import certifi \

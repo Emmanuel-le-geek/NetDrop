@@ -224,6 +224,38 @@
     return m ? m[1].toLowerCase() : "unknown";
   }
 
+  function extractCandidatesFromSdp(sdp) {
+    var out = [];
+    if (!sdp) return out;
+    var lines = String(sdp).split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      var m = line.match(/^a=candidate:(.+)$/i);
+      if (m && m[1]) {
+        out.push("candidate:" + m[1].trim());
+      }
+    }
+    return out;
+  }
+
+  function recordRemoteCandidate(target, candidateStr) {
+    if (!target || !candidateStr) return;
+    var norm = ensureCandidatePrefix(candidateStr);
+    if (!norm) return;
+    if (!target.seenRemoteCands) target.seenRemoteCands = new Set();
+    if (target.seenRemoteCands.has(norm)) return;
+    target.seenRemoteCands.add(norm);
+    target.remoteCandTypes.push(classifyCandidate(norm));
+  }
+
+  function recordRemoteCandidatesFromSdp(target, sdp) {
+    var list = extractCandidatesFromSdp(sdp);
+    for (var i = 0; i < list.length; i++) {
+      recordRemoteCandidate(target, list[i]);
+    }
+    return list.length;
+  }
+
   function readBlobAsArrayBuffer(blob) {
     if (blob && typeof blob.arrayBuffer === "function") {
       return blob.arrayBuffer();
@@ -594,6 +626,7 @@
     this._peerNames = new Map();
     this._outgoing = new Map();       // transferId -> tx
     this._incoming = new Map();       // transferId -> inc
+    this._earlyIce = new Map();       // transferId -> candidate payloads received before offer
     this._peerQueues = new Map();     // peerId -> tx[]
     this._peerWorking = new Set();    // peerIds currently sending
     this._wakeLock = null;
@@ -678,6 +711,7 @@
       self._closePc(inc.pc);
     });
     this._incoming.clear();
+    this._earlyIce.clear();
   };
 
   NetDropP2PClient.prototype._clearTimers = function () {
@@ -885,13 +919,15 @@
       return;
     }
 
-    if (type === "ice_candidate" || type === "candidate") {
+    if (type === "ice_candidate" || type === "ice-candidate" || type === "candidate") {
       var iceTid = String(msg.transfer_id || "");
       var payload = msg.payload != null ? msg.payload : (msg.candidate != null ? { candidate: msg.candidate } : {});
       var txIce = this._outgoing.get(iceTid);
       if (txIce) {
         if (payload && payload.candidate) {
-          txIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
+          recordRemoteCandidate(txIce, payload.candidate);
+        } else if (typeof payload === "string" && payload) {
+          recordRemoteCandidate(txIce, payload);
         }
         this._addRemoteCandidate(txIce.pc, txIce.pendingCandidates, payload);
         return;
@@ -899,9 +935,22 @@
       var incIce = this._incoming.get(iceTid);
       if (incIce) {
         if (payload && payload.candidate) {
-          incIce.remoteCandTypes.push(classifyCandidate(payload.candidate));
+          recordRemoteCandidate(incIce, payload.candidate);
+        } else if (typeof payload === "string" && payload) {
+          recordRemoteCandidate(incIce, payload);
         }
         this._addRemoteCandidate(incIce.pc, incIce.pendingCandidates, payload);
+        return;
+      }
+      if (iceTid) {
+        var earlyList = this._earlyIce.get(iceTid);
+        if (!earlyList) {
+          earlyList = [];
+          this._earlyIce.set(iceTid, earlyList);
+        }
+        if (earlyList.length < 64) {
+          earlyList.push(payload);
+        }
       }
       return;
     }
@@ -1041,6 +1090,7 @@
           pendingCandidates: [],
           localCandTypes: [],
           remoteCandTypes: [],
+          seenRemoteCands: new Set(),
           sdpSent: false,
           sentBytes: 0,
           done: false,
@@ -1287,7 +1337,7 @@
     }
 
     pc.oniceconnectionstatechange = function () {
-      self._log("info", tag + "iceConnectionState=" + pc.iceConnectionState);
+      self._log("info", tag + "ice_state=" + pc.iceConnectionState);
       if (pc.iceConnectionState === "failed") {
         var msg = buildIceFailMessage("Échec connexion ICE");
         openReject(new Error(msg));
@@ -1297,7 +1347,7 @@
 
     pc.onconnectionstatechange = function () {
       if (!pc.connectionState) return;
-      self._log("info", tag + "connectionState=" + pc.connectionState);
+      self._log("info", tag + "conn_state=" + pc.connectionState);
       if (pc.connectionState === "failed") {
         var msg = buildIceFailMessage("Échec connexion WebRTC");
         openReject(new Error(msg));
@@ -1313,10 +1363,12 @@
         self._log(
           "info",
           tag +
-            "DataChannel 'netdrop' ouvert (ICE=" +
+            "datachannel_open label=netdrop (ICE=" +
             info.pairType +
             (info.rttMs != null ? ", rtt=" + info.rttMs + "ms" : "") +
-            ", maxMessageSize=" +
+            ", remote=[" +
+            summarizeCandidateCounts(tx.remoteCandTypes) +
+            "], maxMessageSize=" +
             (sctpMax || "?") +
             " o)"
         );
@@ -1394,7 +1446,6 @@
           openResolve();
           return null;
         }
-        self._log("info", tag + "Offre SDP prête (candidats locaux: " + summarizeCandidateCounts(tx.localCandTypes) + ")");
         var sent = self._sendSignaling({
           type: "offer",
           to: tx.peerId,
@@ -1406,16 +1457,27 @@
         });
         if (!sent) throw new Error("Impossible d'envoyer l'offre WebRTC au serveur.");
         tx.sdpSent = true;
+        self._log("info", tag + "offer_sent to=" + tx.peerId + " local=[" + summarizeCandidateCounts(tx.localCandTypes) + "]");
         return answerPromise;
       })
       .then(function (answerMsg) {
         if (!answerMsg || tx.cancelled) return null;
-        self._log("info", tag + "Réponse SDP reçue, attente du DataChannel…");
         var ans = answerMsg.payload || {};
+        recordRemoteCandidatesFromSdp(tx, ans.sdp);
+        self._log("info", tag + "answer_received from=" + tx.peerId + " remote=[" + summarizeCandidateCounts(tx.remoteCandTypes) + "]");
         var ansDesc = typeof RTCSessionDescription !== "undefined" ? new RTCSessionDescription({ sdp: ans.sdp, type: ans.type }) : { sdp: ans.sdp, type: ans.type };
         return pc
           .setRemoteDescription(ansDesc)
           .then(function () {
+            var early = self._earlyIce.get(tx.transferId);
+            if (early && early.length) {
+              self._earlyIce.delete(tx.transferId);
+              early.forEach(function (ep) {
+                if (ep && ep.candidate) recordRemoteCandidate(tx, ep.candidate);
+                else if (typeof ep === "string" && ep) recordRemoteCandidate(tx, ep);
+                self._addRemoteCandidate(pc, tx.pendingCandidates, ep);
+              });
+            }
             self._flushPendingCandidates(pc, tx.pendingCandidates);
             return openPromise;
           });
@@ -1696,6 +1758,7 @@
 
   NetDropP2PClient.prototype.cancelTransfer = function (transferId, notifyPeer) {
     var shouldNotify = notifyPeer !== false;
+    this._earlyIce.delete(transferId);
     var tx = this._outgoing.get(transferId);
     if (tx) {
       tx.cancelled = true;
@@ -1796,6 +1859,7 @@
       pendingCandidates: [],
       localCandTypes: [],
       remoteCandTypes: [],
+      seenRemoteCands: new Set(),
       sdpSent: false,
       manifest: null,
       completedIndices: new Set(),
@@ -1853,7 +1917,7 @@
     }
 
     pc.oniceconnectionstatechange = function () {
-      self._log("info", tag + "iceConnectionState=" + pc.iceConnectionState);
+      self._log("info", tag + "ice_state=" + pc.iceConnectionState);
       if (pc.iceConnectionState === "failed") {
         failIncoming(
           "Échec ICE en réception (ice=failed, local=[" +
@@ -1867,7 +1931,7 @@
 
     pc.onconnectionstatechange = function () {
       if (!pc.connectionState) return;
-      self._log("info", tag + "connectionState=" + pc.connectionState);
+      self._log("info", tag + "conn_state=" + pc.connectionState);
       if (pc.connectionState === "failed") {
         failIncoming("Échec connexion WebRTC en réception (conn=failed, ice=" + pc.iceConnectionState + ")");
       }
@@ -1945,6 +2009,17 @@
     };
 
     var offerDesc = typeof RTCSessionDescription !== "undefined" ? new RTCSessionDescription({ sdp: payload.sdp, type: payload.type }) : { sdp: payload.sdp, type: payload.type };
+    recordRemoteCandidatesFromSdp(inc, payload.sdp);
+    self._log("info", tag + "offer_received from=" + senderId + " remote=[" + summarizeCandidateCounts(inc.remoteCandTypes) + "]");
+    var earlyInc = self._earlyIce.get(transferId);
+    if (earlyInc && earlyInc.length) {
+      self._earlyIce.delete(transferId);
+      earlyInc.forEach(function (ep) {
+        if (ep && ep.candidate) recordRemoteCandidate(inc, ep.candidate);
+        else if (typeof ep === "string" && ep) recordRemoteCandidate(inc, ep);
+        self._addRemoteCandidate(pc, inc.pendingCandidates, ep);
+      });
+    }
     pc.setRemoteDescription(offerDesc)
       .then(function () {
         self._flushPendingCandidates(pc, inc.pendingCandidates);
@@ -1958,7 +2033,6 @@
       })
       .then(function () {
         if (inc.cancelled) return;
-        self._log("info", tag + "Réponse SDP prête (candidats locaux: " + summarizeCandidateCounts(inc.localCandTypes) + ")");
         self._sendSignaling({
           type: "answer",
           to: senderId,
@@ -1969,6 +2043,7 @@
           }
         });
         inc.sdpSent = true;
+        self._log("info", tag + "answer_sent to=" + senderId + " local=[" + summarizeCandidateCounts(inc.localCandTypes) + "]");
       })
       .catch(function (err) {
         failIncoming("Erreur négociation SDP : " + String((err && err.message) || err));
@@ -2338,6 +2413,7 @@
       pendingCandidates: [],
       localCandTypes: [],
       remoteCandTypes: [],
+      seenRemoteCands: new Set(),
       onAnswer: null
     };
     this._outgoing.set(transferId, tx);
@@ -2417,6 +2493,7 @@
           finish(false, new Error("Réponse WebRTC invalide."));
           return;
         }
+        recordRemoteCandidatesFromSdp(tx, p.sdp);
         pc.setRemoteDescription({ type: p.type || "answer", sdp: p.sdp })
           .then(function () {
             self._flushPendingCandidates(pc, tx.pendingCandidates);
@@ -2459,6 +2536,8 @@
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,
       classifyCandidate: classifyCandidate,
+      extractCandidatesFromSdp: extractCandidatesFromSdp,
+      summarizeCandidateCounts: summarizeCandidateCounts,
       guessMimeType: guessMimeType
     };
   }
@@ -2470,7 +2549,9 @@
       selectChunkSize: selectChunkSize,
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,
-      classifyCandidate: classifyCandidate
+      classifyCandidate: classifyCandidate,
+      extractCandidatesFromSdp: extractCandidatesFromSdp,
+      summarizeCandidateCounts: summarizeCandidateCounts
     };
   }
 })(typeof window !== "undefined" ? window : globalThis);

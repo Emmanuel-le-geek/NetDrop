@@ -24,7 +24,7 @@ from websockets.http11 import Request, Response
 
 logger = logging.getLogger("netdrop.signaling")
 
-RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "candidate", "cancel"})
+RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "ice-candidate", "candidate", "cancel"})
 
 
 @dataclass

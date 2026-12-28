@@ -52,6 +52,12 @@ if (-not $IsccPath) {
     throw "ISCC.exe (Inno Setup 6) introuvable. Installez Inno Setup 6 avant de publier."
 }
 
+Write-Host "==> 0/5 Test P2P WebRTC bidirectionnel obligatoire (Android <-> PC)..." -ForegroundColor Cyan
+& $Python (Join-Path $Root "tests\test_p2p_bidirectional.py")
+if ($LASTEXITCODE -ne 0) {
+    throw "Échec du test P2P bidirectionnel obligatoire (code $LASTEXITCODE) — release bloquée."
+}
+
 Write-Host "==> 1/5 Mise à jour de APP_VERSION ($Version) dans app.py, NetDrop.iss, Android et package.json" -ForegroundColor Cyan
 $appContent = Get-Content -Path $AppPy -Raw -Encoding UTF8
 $appUpdated = [regex]::Replace($appContent, 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$Version`"", 1)

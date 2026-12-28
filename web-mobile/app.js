@@ -605,7 +605,7 @@
       signalingConnected = ev.status === "connected";
       if (ev.status === "connected") {
         sigDot.classList.add("dot-online");
-        sigLabel.textContent = "Serveur connecté";
+        sigLabel.textContent = "Connecté";
       } else if (ev.status === "reconnecting" || ev.status === "connecting") {
         sigDot.classList.add("dot-connecting");
         sigLabel.textContent = ev.status === "reconnecting" ? "Reconnexion…" : "Connexion…";

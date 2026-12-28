@@ -1731,7 +1731,8 @@ html, body {
   .status-pill {
     padding: 4px 7px;
     font-size: 9.5px;
-    max-width: 82px;
+    max-width: 96px;
+    flex-shrink: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

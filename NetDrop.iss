@@ -35,6 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Lancer NetDrop automatiquement au démarrage de Windows (réduit près de l'horloge)"; GroupDescription: "Démarrage"; Flags: unchecked
+Name: "firewall"; Description: "Autoriser NetDrop dans le pare-feu Windows (recommandé pour les transferts P2P)"; GroupDescription: "Réseau";
 
 [Files]
 Source: "dist\NetDrop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -100,6 +101,37 @@ begin
   Result := '';
 end;
 
+procedure ConfigureWindowsFirewall();
+var
+  ExePath: String;
+  PsCmd: String;
+  ResultCode: Integer;
+begin
+  ExePath := ExpandConstant('{app}\NetDrop.exe');
+  StringChangeEx(ExePath, '''', '''''', True);
+  PsCmd :=
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (Entrant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (Sortant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (TCP Entrant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (TCP Sortant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (UDP Entrant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop P2P (UDP Sortant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop Découverte (UDP 47892 Entrant)'' | Out-Null; ' +
+    'netsh advfirewall firewall delete rule name=''NetDrop Découverte (UDP 47892 Sortant)'' | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Entrant)'' dir=in action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Sortant)'' dir=out action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Entrant)'' dir=in action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Sortant)'' dir=out action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Entrant)'' dir=in action=allow protocol=UDP localport=47892 enable=yes profile=private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Sortant)'' dir=out action=allow protocol=UDP localport=47892 enable=yes profile=private,public | Out-Null"';
+
+  if IsAdminInstallMode or IsAdmin then
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else if not WizardSilent then
+    ShellExec('runas', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExistingVal: String;
@@ -114,5 +146,7 @@ begin
       if CompareText(ExistingVal, NewVal) <> 0 then
         RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NetDrop', NewVal);
     end;
+    if WizardIsTaskSelected('firewall') then
+      ConfigureWindowsFirewall();
   end;
 end;

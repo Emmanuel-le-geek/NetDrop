@@ -6,11 +6,12 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('assets', 'assets'), ('browser-extension', 'browser-extension')]
 binaries = []
-hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'ubol_manager', 'filter_lists', 'ui_icons', 'license_manager', 'license_dialog', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'websockets.asyncio.server', 'websockets.asyncio.client']
+hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'ubol_manager', 'filter_lists', 'ui_icons', 'license_manager', 'license_dialog', 'ifaddr', 'dns', 'dns.resolver', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'cryptography.hazmat.primitives.asymmetric.ec', 'cryptography.hazmat.primitives.asymmetric.rsa', 'websockets.asyncio.server', 'websockets.asyncio.client']
 datas += collect_data_files('customtkinter')
 datas += collect_data_files('certifi')
 binaries += collect_dynamic_libs('av')
 hiddenimports += collect_submodules('aiortc')
+hiddenimports += collect_submodules('aioice')
 hiddenimports += collect_submodules('pystray')
 hiddenimports += collect_submodules('clr_loader')
 hiddenimports += collect_submodules('pythonnet')

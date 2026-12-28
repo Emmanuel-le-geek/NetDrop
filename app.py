@@ -59,6 +59,7 @@ from p2p_engine import (
     DEFAULT_STUN_SERVERS,
     P2PEngine,
     add_windows_firewall_rules,
+    check_windows_firewall_rules,
     detect_active_vpn_adapters,
     is_windows_admin,
     list_local_drives,
@@ -1660,6 +1661,7 @@ class NetDropApp(_BaseWindow):
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
         self.after(50, self._poll_engine_events)
         self.after(1200, self._check_vpn_async)
+        self.after(1800, self._check_firewall_async)
         self.after(2000, lambda: self._check_for_updates(manual=False))
         self.after(1500, self._schedule_license_sync_startup)
 
@@ -2060,6 +2062,51 @@ class NetDropApp(_BaseWindow):
             fg_color="transparent",
             hover_color="#3D2B0F",
             command=self.vpn_banner.grid_forget,
+        ).grid(row=0, column=2, padx=(2, 8), pady=6)
+
+        # Bandeau d'avertissement pare-feu Windows (affiché uniquement si une règle entrante manque)
+        self.firewall_banner = ctk.CTkFrame(
+            page,
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=12,
+            border_width=1,
+            border_color=ORANGE,
+        )
+        self.firewall_banner.grid_columnconfigure(0, weight=1)
+
+        self.lbl_firewall_banner = ctk.CTkLabel(
+            self.firewall_banner,
+            text="Le pare-feu Windows peut bloquer les transferts P2P.",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color="#FDE68A",
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        )
+        self.lbl_firewall_banner.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
+
+        self.btn_firewall_banner = ctk.CTkButton(
+            self.firewall_banner,
+            text="Autoriser dans le pare-feu",
+            width=185,
+            height=30,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._on_allow_firewall_clicked,
+        )
+        self.btn_firewall_banner.grid(row=0, column=1, padx=4, pady=6)
+
+        ctk.CTkButton(
+            self.firewall_banner,
+            text="",
+            image=get_icon("x", 13, "#FDE68A"),
+            width=28,
+            height=28,
+            fg_color="transparent",
+            hover_color="#3D2B0F",
+            command=self.firewall_banner.grid_forget,
         ).grid(row=0, column=2, padx=(2, 8), pady=6)
 
         # Colonne gauche : Zone de dépôt moderne + sélection compacte
@@ -6470,6 +6517,10 @@ class NetDropApp(_BaseWindow):
             self._handle_firewall_result(event)
             return
 
+        if etype == "firewall_status":
+            self._handle_firewall_status(event)
+            return
+
         if etype == "vpn_notice":
             self._handle_vpn_notice(event)
             return
@@ -6740,11 +6791,42 @@ class NetDropApp(_BaseWindow):
             except Exception as exc:
                 messagebox.showerror("Erreur d'envoi", str(exc))
 
+    def _check_firewall_async(self) -> None:
+        if sys.platform != "win32" or self._quitting:
+            return
+
+        def _worker() -> None:
+            try:
+                status = check_windows_firewall_rules()
+            except Exception as exc:
+                status = {"checked": False, "ok": True, "message": str(exc)}
+            self.event_queue.put({"type": "firewall_status", **status})
+
+        threading.Thread(target=_worker, name="NetDropFirewallCheck", daemon=True).start()
+
+    def _handle_firewall_status(self, event: dict[str, Any]) -> None:
+        if not event.get("checked", False):
+            return
+        ok = bool(event.get("ok", True))
+        msg = str(event.get("message") or "")
+        if not ok:
+            if hasattr(self, "lbl_firewall_banner") and hasattr(self, "firewall_banner"):
+                self.lbl_firewall_banner.configure(text=msg or "Le pare-feu Windows peut bloquer les transferts P2P.")
+                self.firewall_banner.grid(row=1, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, 10))
+            if hasattr(self, "lbl_network_status"):
+                self.lbl_network_status.configure(text=msg, text_color=ORANGE)
+        else:
+            if hasattr(self, "firewall_banner"):
+                self.firewall_banner.grid_forget()
+
     def _on_allow_firewall_clicked(self) -> None:
         if self._configuring_firewall:
             return
         self._configuring_firewall = True
-        self.btn_firewall.configure(state="disabled", text="Configuration en cours...")
+        if self.btn_firewall is not None:
+            self.btn_firewall.configure(state="disabled", text="Configuration en cours...")
+        if hasattr(self, "btn_firewall_banner"):
+            self.btn_firewall_banner.configure(state="disabled", text="Configuration...")
         self.lbl_network_status.configure(
             text="Application des règles pare-feu Windows (validez la demande administrateur si affichée)...",
             text_color=TEXT_SECONDARY,
@@ -6767,16 +6849,24 @@ class NetDropApp(_BaseWindow):
 
     def _handle_firewall_result(self, event: dict[str, Any]) -> None:
         self._configuring_firewall = False
-        self.btn_firewall.configure(
-            state="normal",
-            text="Autoriser NetDrop dans le pare-feu Windows",
-        )
+        if self.btn_firewall is not None:
+            self.btn_firewall.configure(
+                state="normal",
+                text="Autoriser NetDrop dans le pare-feu Windows",
+            )
+        if hasattr(self, "btn_firewall_banner"):
+            self.btn_firewall_banner.configure(
+                state="normal",
+                text="Autoriser dans le pare-feu",
+            )
         ok = bool(event.get("ok", False))
         message = str(event.get("message") or "")
         self.lbl_network_status.configure(
             text=message,
             text_color=GREEN if ok else ORANGE,
         )
+        if ok and hasattr(self, "firewall_banner"):
+            self.firewall_banner.grid_forget()
 
     def _handle_vpn_notice(self, event: dict[str, Any]) -> None:
         level = str(event.get("level") or "info")

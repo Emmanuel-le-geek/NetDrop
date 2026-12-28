@@ -16,6 +16,7 @@ import ctypes
 import hashlib
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import posixpath
 import re
@@ -246,6 +247,88 @@ _FW_RULE_IN = "NetDrop P2P (Entrant)"
 _FW_RULE_OUT = "NetDrop P2P (Sortant)"
 _FW_RULE_UDP_IN = "NetDrop Découverte (UDP 47892 Entrant)"
 _FW_RULE_UDP_OUT = "NetDrop Découverte (UDP 47892 Sortant)"
+_FW_RULE_TCP_IN = "NetDrop P2P (TCP Entrant)"
+_FW_RULE_TCP_OUT = "NetDrop P2P (TCP Sortant)"
+_FW_RULE_UDP_P2P_IN = "NetDrop P2P (UDP Entrant)"
+_FW_RULE_UDP_P2P_OUT = "NetDrop P2P (UDP Sortant)"
+
+_SDP_CANDIDATE_RE = re.compile(r"^a=candidate:(.+)$", re.IGNORECASE)
+_P2P_FILE_HANDLER_MARKER = "_netdrop_p2p_log_handler"
+
+
+def get_p2p_log_path() -> Path:
+    """Retourne le chemin persistant du fichier de log P2P selon l'OS."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "NetDrop"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "netdrop"
+    return base / "logs" / "p2p.log"
+
+
+def configure_p2p_file_logging(log_path: Optional[Path] = None) -> Optional[Path]:
+    """Attache un RotatingFileHandler UTF-8 persistant sur netdrop.p2p (sans doublon)."""
+    target = Path(log_path) if log_path is not None else get_p2p_log_path()
+    try:
+        for h in logger.handlers:
+            if getattr(h, _P2P_FILE_HANDLER_MARKER, False):
+                return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            str(target),
+            maxBytes=1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        setattr(handler, _P2P_FILE_HANDLER_MARKER, True)
+        logger.addHandler(handler)
+        if logger.level == logging.NOTSET or logger.level > logging.INFO:
+            logger.setLevel(logging.INFO)
+        return target
+    except Exception:
+        return None
+
+
+def classify_candidate_type(candidate_str: str) -> str:
+    """Retourne le type de candidat ICE (host, srflx, relay, prflx, mDNS, unknown)."""
+    s = str(candidate_str or "")
+    if not s:
+        return "empty"
+    if re.search(r"\.local\b", s, re.IGNORECASE):
+        return "mDNS"
+    m = re.search(r"\btyp\s+([a-z]+)", s, re.IGNORECASE)
+    return m.group(1).lower() if m else "unknown"
+
+
+def extract_sdp_candidates(sdp: str) -> list[dict[str, str]]:
+    """Extrait tous les candidats ICE embarqués dans une description SDP (a=candidate:...)."""
+    result: list[dict[str, str]] = []
+    if not sdp:
+        return result
+    for raw_line in str(sdp).splitlines():
+        line = raw_line.strip()
+        m = _SDP_CANDIDATE_RE.match(line)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        full_cand = f"candidate:{body}"
+        result.append({"candidate": full_cand, "type": classify_candidate_type(full_cand)})
+    return result
+
+
+def summarize_candidate_types(types: list[str]) -> str:
+    """Formate un résumé lisible des types de candidats ICE (ex: 'host,srflx (2)' ou 'aucun')."""
+    clean = [str(t) for t in (types or []) if t and t != "empty"]
+    if not clean:
+        return "aucun"
+    uniq: list[str] = []
+    for t in clean:
+        if t not in uniq:
+            uniq.append(t)
+    return f"{','.join(uniq)} ({len(clean)})"
 
 
 def is_vpn_adapter(name: str, description: str = "") -> bool:
@@ -331,8 +414,104 @@ def detect_active_vpn_adapters() -> list[dict[str, str]]:
         return []
 
 
+def check_windows_firewall_rules(exe_path: Optional[str] = None) -> dict[str, Any]:
+    """Vérifie si des règles pare-feu Windows autorisent NetDrop (entrant TCP+UDP, Privé & Public)."""
+    target = str(Path(exe_path or sys.executable).resolve())
+    if sys.platform != "win32":
+        return {
+            "checked": False,
+            "ok": True,
+            "private_ok": True,
+            "public_ok": True,
+            "exe_path": target,
+            "message": "Vérification pare-feu non requise sur cet OS.",
+        }
+
+    ps_target = target.replace("'", "''")
+    ps_script = (
+        f"$target = '{ps_target}'; "
+        "$items = @(); "
+        "Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Program -and ($_.Program.ToLower() -eq $target.ToLower()) } | "
+        "ForEach-Object { "
+        "$r = $_ | Get-NetFirewallRule -ErrorAction SilentlyContinue; "
+        "$p = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; "
+        "if ($r -and $r.Enabled -eq 'True' -and $r.Action -eq 'Allow' -and $r.Direction -eq 'Inbound') { "
+        "$items += [PSCustomObject]@{ Profile = [string]$r.Profile; Proto = [string]$p.Protocol } "
+        "} "
+        "}; "
+        "$items | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        raw = (proc.stdout or "").strip()
+        entries: list[dict[str, Any]] = []
+        if raw:
+            parsed = json.loads(raw)
+            entries = parsed if isinstance(parsed, list) else [parsed]
+
+        priv_tcp = priv_udp = pub_tcp = pub_udp = False
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            prof = str(e.get("Profile") or "").lower()
+            proto = str(e.get("Proto") or "").lower()
+            is_priv = ("private" in prof) or ("any" in prof)
+            is_pub = ("public" in prof) or ("any" in prof)
+            is_tcp = proto in ("tcp", "any")
+            is_udp = proto in ("udp", "any")
+            if is_priv and is_tcp:
+                priv_tcp = True
+            if is_priv and is_udp:
+                priv_udp = True
+            if is_pub and is_tcp:
+                pub_tcp = True
+            if is_pub and is_udp:
+                pub_udp = True
+
+        private_ok = priv_tcp and priv_udp
+        public_ok = pub_tcp and pub_udp
+        ok = private_ok and public_ok
+        if ok:
+            msg = "Pare-feu Windows : NetDrop est autorisé (Privé & Public, TCP/UDP)."
+        else:
+            missing: list[str] = []
+            if not private_ok:
+                missing.append("Privé")
+            if not public_ok:
+                missing.append("Public")
+            msg = (
+                f"Pare-feu Windows : règle entrante manquante ({', '.join(missing)}) "
+                "pour NetDrop — les transferts P2P risquent d'être bloqués."
+            )
+        return {
+            "checked": True,
+            "ok": ok,
+            "private_ok": private_ok,
+            "public_ok": public_ok,
+            "exe_path": target,
+            "message": msg,
+        }
+    except Exception as exc:
+        logger.debug("Vérification pare-feu impossible: %s", exc)
+        return {
+            "checked": False,
+            "ok": True,
+            "private_ok": True,
+            "public_ok": True,
+            "exe_path": target,
+            "message": f"Vérification pare-feu indisponible : {exc}",
+        }
+
+
 def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, str]:
-    """Ajoute les règles entrante/sortante du pare-feu Windows pour NetDrop (Privé et Public)."""
+    """Ajoute les règles entrante/sortante du pare-feu Windows pour NetDrop (TCP+UDP, Privé et Public)."""
     if sys.platform != "win32":
         return False, "La configuration du pare-feu Windows n'est disponible que sous Windows."
 
@@ -344,21 +523,31 @@ def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, st
     ps_script = (
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_IN}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_OUT}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_TCP_IN}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_TCP_OUT}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_P2P_IN}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_P2P_OUT}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_IN}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_OUT}' | Out-Null; "
-        f"netsh advfirewall firewall add rule name='{_FW_RULE_IN}' dir=in action=allow "
-        f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_TCP_IN}' dir=in action=allow "
+        f"protocol=TCP program='{ps_target}' enable=yes profile=private,public | Out-Null; "
         "$c1 = $LASTEXITCODE; "
-        f"netsh advfirewall firewall add rule name='{_FW_RULE_OUT}' dir=out action=allow "
-        f"program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_TCP_OUT}' dir=out action=allow "
+        f"protocol=TCP program='{ps_target}' enable=yes profile=private,public | Out-Null; "
         "$c2 = $LASTEXITCODE; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_P2P_IN}' dir=in action=allow "
+        f"protocol=UDP program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        "$c3 = $LASTEXITCODE; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_P2P_OUT}' dir=out action=allow "
+        f"protocol=UDP program='{ps_target}' enable=yes profile=private,public | Out-Null; "
+        "$c4 = $LASTEXITCODE; "
         f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_IN}' dir=in action=allow "
         f"protocol=UDP localport={NEARBY_UDP_PORT} enable=yes profile=private,public | Out-Null; "
-        "$c3 = $LASTEXITCODE; "
+        "$c5 = $LASTEXITCODE; "
         f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_OUT}' dir=out action=allow "
         f"protocol=UDP localport={NEARBY_UDP_PORT} enable=yes profile=private,public | Out-Null; "
-        "$c4 = $LASTEXITCODE; "
-        "if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0) { exit 1 } else { exit 0 }"
+        "$c6 = $LASTEXITCODE; "
+        "if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0 -or $c5 -ne 0 -or $c6 -ne 0) { exit 1 } else { exit 0 }"
     )
 
     try:
@@ -821,6 +1010,10 @@ class _OutgoingTransfer:
     ice_pair: str = "unknown"
     force_safe_chunk: bool = False
     started_at: float = 0.0
+    remote_desc_set: bool = False
+    pending_ice: list[Any] = field(default_factory=list)
+    local_cand_types: list[str] = field(default_factory=list)
+    remote_cand_types: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.tracker = _SpeedTracker(total_bytes=int(self.manifest["total_bytes"]))
@@ -883,6 +1076,8 @@ class _IncomingTransfer:
     chunk_size: int = 0
     max_message_size: int = 0
     ice_pair: str = "unknown"
+    local_cand_types: list[str] = field(default_factory=list)
+    remote_cand_types: list[str] = field(default_factory=list)
 
     def flush_write_buffer(self) -> None:
         if not self.write_buffer:
@@ -1030,7 +1225,9 @@ class P2PEngine:
         """Démarre la boucle asyncio dans un thread daemon."""
         if self._thread is not None and self._thread.is_alive():
             return
+        configure_p2p_file_logging()
         self.receive_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("Démarrage P2PEngine device_id=%s name=%s stun=%s", self.device_id, self.device_name, self._stun_servers)
         self._started_event.clear()
         self._thread = threading.Thread(target=self._run_loop, name="NetDropP2PEngine", daemon=True)
         self._thread.start()
@@ -1844,7 +2041,7 @@ class P2PEngine:
                 await tx.answer_queue.put(msg)
             return
 
-        if mtype in ("ice_candidate", "candidate"):
+        if mtype in ("ice_candidate", "ice-candidate", "candidate"):
             tid = str(msg.get("transfer_id") or "")
             payload = msg.get("payload")
             if payload is None:
@@ -1855,15 +2052,25 @@ class P2PEngine:
                     await fs_session.ice_queue.put(payload)
                     return
                 fs_pc = self._fs_incoming.get(tid)
-                if fs_pc is not None:
+                if fs_pc is not None and getattr(fs_pc, "remoteDescription", None) is not None:
                     await self._apply_ice_payload(fs_pc, payload)
+                else:
+                    early = self._early_ice.setdefault(tid, [])
+                    if len(early) < 64:
+                        early.append(payload)
                 return
             tx = self._outgoing.get(tid)
             if tx is not None:
-                await tx.ice_queue.put(payload)
+                if tx.pc is not None and tx.remote_desc_set:
+                    await tx.ice_queue.put(payload)
+                elif len(tx.pending_ice) < 64:
+                    tx.pending_ice.append(payload)
                 return
             inc = self._incoming.get(tid)
             if inc is not None:
+                cand_obj = self._deserialize_candidate(payload)
+                if cand_obj is not None:
+                    inc.remote_cand_types.append(classify_candidate_type(candidate_to_sdp(cand_obj)))
                 if inc.pc is not None and inc.remote_desc_set:
                     await self._apply_ice_payload(inc.pc, payload)
                 elif len(inc.pending_ice) < 64:
@@ -2172,6 +2379,10 @@ class P2PEngine:
 
     async def _execute_outgoing_attempt(self, tx: _OutgoingTransfer) -> None:
         # Vider les files de la tentative précédente
+        tx.remote_desc_set = False
+        tx.pending_ice.clear()
+        tx.local_cand_types.clear()
+        tx.remote_cand_types.clear()
         for q in (tx.answer_queue, tx.ice_queue, tx.control_queue):
             while not q.empty():
                 try:
@@ -2201,6 +2412,14 @@ class P2PEngine:
 
         @channel.on("open")
         def on_open() -> None:
+            ice_info = inspect_ice_candidate_pair(pc)
+            logger.info(
+                "[TX %s] datachannel_open label=netdrop peer=%s ice_pair=%s max_msg=%d",
+                tx.transfer_id[:6],
+                tx.peer_id,
+                ice_info["pair_type"],
+                get_negotiated_max_message_size(pc.sctp),
+            )
             open_event.set()
 
         @channel.on("close")
@@ -2223,13 +2442,23 @@ class P2PEngine:
 
         @pc.on("iceconnectionstatechange")
         def on_ice_state() -> None:
+            logger.info("[TX %s] ice_state=%s peer=%s", tx.transfer_id[:6], pc.iceConnectionState, tx.peer_id)
             if pc.iceConnectionState in ("failed", "closed"):
+                closed_event.set()
+                buffer_low_event.set()
+
+        @pc.on("connectionstatechange")
+        def on_conn_state() -> None:
+            logger.info("[TX %s] conn_state=%s peer=%s", tx.transfer_id[:6], pc.connectionState, tx.peer_id)
+            if pc.connectionState in ("failed", "closed"):
                 closed_event.set()
                 buffer_low_event.set()
 
         @pc.on("icecandidate")
         def on_ice_candidate(candidate: Optional[RTCIceCandidate]) -> None:
             if candidate is not None:
+                cand_sdp = candidate_to_sdp(candidate)
+                tx.local_cand_types.append(classify_candidate_type(cand_sdp))
                 asyncio.create_task(
                     self._send_signaling(
                         {
@@ -2244,6 +2473,8 @@ class P2PEngine:
         # Création & envoi de l'offre WebRTC
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
+        for item in extract_sdp_candidates(pc.localDescription.sdp):
+            tx.local_cand_types.append(item["type"])
 
         sent = await self._send_signaling(
             {
@@ -2258,6 +2489,12 @@ class P2PEngine:
         )
         if not sent:
             raise ConnectionError("Impossible d'envoyer l'offre WebRTC au serveur.")
+        logger.info(
+            "[TX %s] offer_sent to=%s local=[%s]",
+            tx.transfer_id[:6],
+            tx.peer_id,
+            summarize_candidate_types(tx.local_cand_types),
+        )
 
         # Attente de la réponse SDP
         answer_msg = await self._wait_with_cancel(tx.answer_queue.get(), tx.cancel_event, timeout=20.0)
@@ -2267,9 +2504,32 @@ class P2PEngine:
             raise ConnectionError(str(answer_msg["error"]))
 
         ans_payload = answer_msg.get("payload") or {}
-        await pc.setRemoteDescription(
-            RTCSessionDescription(sdp=ans_payload["sdp"], type=ans_payload["type"])
+        ans_sdp = str(ans_payload.get("sdp") or "")
+        for item in extract_sdp_candidates(ans_sdp):
+            tx.remote_cand_types.append(item["type"])
+        logger.info(
+            "[TX %s] answer_received from=%s remote=[%s]",
+            tx.transfer_id[:6],
+            tx.peer_id,
+            summarize_candidate_types(tx.remote_cand_types),
         )
+        await pc.setRemoteDescription(
+            RTCSessionDescription(sdp=ans_sdp, type=ans_payload["type"])
+        )
+        tx.remote_desc_set = True
+
+        # Vider immédiatement les candidats ICE reçus avant setRemoteDescription
+        early = self._early_ice.pop(tx.transfer_id, [])
+        if early:
+            tx.pending_ice.extend(early)
+        if tx.pending_ice:
+            buffered = list(tx.pending_ice)
+            tx.pending_ice.clear()
+            for ice_item in buffered:
+                cand_obj = self._deserialize_candidate(ice_item)
+                if cand_obj is not None:
+                    tx.remote_cand_types.append(classify_candidate_type(candidate_to_sdp(cand_obj)))
+                await self._apply_ice_payload(pc, ice_item)
 
         # Appliquer les candidats ICE reçus en parallèle
         async def _consume_ice() -> None:
@@ -2278,6 +2538,9 @@ class P2PEngine:
                     payload = await asyncio.wait_for(tx.ice_queue.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
+                cand_obj = self._deserialize_candidate(payload)
+                if cand_obj is not None:
+                    tx.remote_cand_types.append(classify_candidate_type(candidate_to_sdp(cand_obj)))
                 await self._apply_ice_payload(pc, payload)
 
         ice_task = asyncio.create_task(_consume_ice())
@@ -2615,6 +2878,7 @@ class P2PEngine:
         @pc.on("icecandidate")
         def on_ice_candidate(candidate: Optional[RTCIceCandidate]) -> None:
             if candidate is not None:
+                inc.local_cand_types.append(classify_candidate_type(candidate_to_sdp(candidate)))
                 asyncio.create_task(
                     self._send_signaling(
                         {
@@ -2628,6 +2892,7 @@ class P2PEngine:
 
         @pc.on("iceconnectionstatechange")
         def on_ice_state() -> None:
+            logger.info("[RX %s] ice_state=%s peer=%s", transfer_id[:6], pc.iceConnectionState, sender_id)
             if pc.iceConnectionState in ("failed", "closed"):
                 inc.close_current_file()
                 if self._incoming.get(transfer_id) is inc and not inc.done and not inc.cancel_event.is_set():
@@ -2648,9 +2913,21 @@ class P2PEngine:
                             error="Coupure détectée, attente de reprise...",
                         )
 
+        @pc.on("connectionstatechange")
+        def on_conn_state() -> None:
+            logger.info("[RX %s] conn_state=%s peer=%s", transfer_id[:6], pc.connectionState, sender_id)
+
         @pc.on("datachannel")
         def on_datachannel(channel: RTCDataChannel) -> None:
             inc.channel = channel
+            ice_info = inspect_ice_candidate_pair(pc)
+            logger.info(
+                "[RX %s] datachannel_open label=%s peer=%s ice_pair=%s",
+                transfer_id[:6],
+                channel.label,
+                sender_id,
+                ice_info["pair_type"],
+            )
 
             @channel.on("message")
             def on_message(data: Any) -> None:
@@ -2678,20 +2955,34 @@ class P2PEngine:
                         )
 
         try:
+            offer_sdp = str(payload.get("sdp") or "")
+            for item in extract_sdp_candidates(offer_sdp):
+                inc.remote_cand_types.append(item["type"])
+            logger.info(
+                "[RX %s] offer_received from=%s remote=[%s]",
+                transfer_id[:6],
+                sender_id,
+                summarize_candidate_types(inc.remote_cand_types),
+            )
             early = self._early_ice.pop(transfer_id, [])
             if early:
                 inc.pending_ice.extend(early)
             await pc.setRemoteDescription(
-                RTCSessionDescription(sdp=payload["sdp"], type=payload["type"])
+                RTCSessionDescription(sdp=offer_sdp, type=payload["type"])
             )
             inc.remote_desc_set = True
             if inc.pending_ice:
                 buffered = list(inc.pending_ice)
                 inc.pending_ice.clear()
                 for ice_item in buffered:
+                    cand_obj = self._deserialize_candidate(ice_item)
+                    if cand_obj is not None:
+                        inc.remote_cand_types.append(classify_candidate_type(candidate_to_sdp(cand_obj)))
                     await self._apply_ice_payload(pc, ice_item)
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
+            for item in extract_sdp_candidates(pc.localDescription.sdp):
+                inc.local_cand_types.append(item["type"])
             await self._send_signaling(
                 {
                     "type": "answer",
@@ -2702,6 +2993,12 @@ class P2PEngine:
                         "type": pc.localDescription.type,
                     },
                 }
+            )
+            logger.info(
+                "[RX %s] answer_sent to=%s local=[%s]",
+                transfer_id[:6],
+                sender_id,
+                summarize_candidate_types(inc.local_cand_types),
             )
         except Exception as exc:
             logger.warning("Erreur lors de la réponse WebRTC à %s: %s", sender_id, exc)
@@ -3410,6 +3707,9 @@ class P2PEngine:
             await pc.setRemoteDescription(
                 RTCSessionDescription(sdp=payload["sdp"], type=payload["type"])
             )
+            early_fs = self._early_ice.pop(transfer_id, [])
+            for ice_item in early_fs:
+                await self._apply_ice_payload(pc, ice_item)
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
             await self._send_signaling(

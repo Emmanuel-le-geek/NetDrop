@@ -16,6 +16,12 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "assets\netdrop.ico"))) {
     & $Python (Join-Path $PSScriptRoot "generate_icon.py")
 }
 
+Write-Host "==> Vérification P2P WebRTC bidirectionnelle obligatoire (Android <-> PC)..." -ForegroundColor Cyan
+& $Python (Join-Path $PSScriptRoot "tests\test_p2p_bidirectional.py")
+if ($LASTEXITCODE -ne 0) {
+    throw "Échec du test P2P bidirectionnel obligatoire (code $LASTEXITCODE) — build annulé."
+}
+
 & $PyInstaller `
     --noconfirm `
     --distpath $DistDir `
