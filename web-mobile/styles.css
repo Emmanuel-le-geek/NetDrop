@@ -1208,11 +1208,13 @@ html, body {
 
 .license-modal {
   width: min(94vw, 460px);
-  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
 }
 .license-modal-subtitle {
-  margin: -4px 0 10px;
-  line-height: 1.35;
+  font-size: 13px;
+  color: #CBD5E1;
+  margin: -2px 0 12px;
+  line-height: 1.4;
 }
 .license-offers-toolbar {
   display: flex;
@@ -1246,8 +1248,11 @@ html, body {
   color: #fff;
 }
 .license-after-pay-hint {
-  margin: 8px 0 0;
-  padding-bottom: 4px;
+  font-size: 12px;
+  color: #94A3B8;
+  margin: 10px 0 0;
+  padding-bottom: 6px;
+  line-height: 1.4;
 }
 .license-reason-banner {
   background: rgba(245, 158, 11, 0.14);
@@ -1336,19 +1341,26 @@ html, body {
 .license-offers-grid {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 8px;
-  margin: 6px 0 12px;
+  gap: 12px;
+  margin: 8px 0 14px;
+}
+@media (min-width: 640px) {
+  .license-offers-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 .license-offer-card {
   background: var(--card-alt);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
+  border-radius: 12px;
+  padding: 15px 16px;
   text-align: left;
   cursor: pointer;
   color: var(--text);
   width: 100%;
   box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
 }
 .license-offer-card.highlighted {
   border-color: rgba(59, 130, 246, 0.45);
@@ -1365,33 +1377,57 @@ html, body {
   gap: 6px;
 }
 .license-offer-name {
-  font-size: 13px;
+  font-size: 16.5px;
   font-weight: 700;
+  color: #FFFFFF;
   min-width: 0;
 }
 .license-offer-tag {
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 2px 7px;
+  padding: 3px 9px;
   border-radius: 999px;
   background: var(--accent);
   color: var(--white);
   white-space: nowrap;
 }
 .license-offer-price {
-  font-size: 15px;
+  font-size: 21px;
   font-weight: 800;
-  margin-top: 2px;
+  color: #FFFFFF;
+  margin-top: 6px;
+  line-height: 1.2;
+}
+.license-offer-card.selected .license-offer-price {
+  color: #60A5FA;
 }
 .license-offer-eur {
-  font-size: 11px;
+  display: block;
+  font-size: 13px;
   font-weight: 500;
-  color: var(--text-secondary);
-}
-.license-offer-meta {
-  font-size: 11px;
-  color: var(--text-sec);
+  color: #94A3B8;
   margin-top: 2px;
+}
+.license-offer-features {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.license-offer-features li {
+  font-size: 13.5px;
+  line-height: 1.38;
+  color: #E2E8F0;
+}
+.license-offer-note {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #94A3B8;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
 }
 .license-pay-actions {
   display: flex;

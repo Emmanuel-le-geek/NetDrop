@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -608,8 +609,22 @@ console.log("JS_REBIND_OK");
     print("  OK")
 
 
+def _collect_texts(widget: Any) -> str:
+    parts: list[str] = []
+    if hasattr(widget, "cget"):
+        try:
+            t = widget.cget("text")
+            if t:
+                parts.append(str(t))
+        except Exception:
+            pass
+    for child in widget.winfo_children():
+        parts.append(_collect_texts(child))
+    return "\n".join(parts)
+
+
 def test_7_license_dialog_layout_and_zero_gauges() -> None:
-    print("[Test 7] Mise en page 2×2 + toggle Mensuel/Annuel, zéro chevauchement badges & jauges à 0 masquées...")
+    print("[Test 7] Grille 2×2 aérée, puces ✓ 14px, toggle Mensuel/Annuel & vérif Android 360+412px...")
     import customtkinter as ctk
     from license_dialog import LicenseDialog
     from ui_icons import BORDER
@@ -621,14 +636,14 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
             st_file = Path(tmp) / "free.json"
             clock = _Clock(dt.datetime(2026, 6, 1, 9, 0, tzinfo=dt.timezone.utc))
             mgr = lm.LicenseManager("ND-LAYOUT-01", "PC Layout", state_path=st_file, now_fn=clock)
-            # Avancer de 8 jours pour passer en mode Gratuit avec compteurs à 0 / 5 et 0 / 3
+            mgr._state["cached_config"] = {"support_whatsapp": "+241 77 12-34 56"}
             clock.advance(days=8)
             st = mgr.get_status()
             assert st["tier"] == "free" and st["daily_p2p_used"] == 0 and st["daily_video_used"] == 0
 
             dlg = LicenseDialog(root, mgr)
             try:
-                dlg.geometry("820x720")
+                dlg.geometry("920x780")
                 dlg.update()
                 root.update_idletasks()
                 dlg.update()
@@ -639,10 +654,20 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                 assert len(r1_cards) == 2, f"Rangée 1 attendue 2 cartes, reçu {len(r1_cards)}"
                 assert len(r2_cards) == 2, f"Rangée 2 attendue 2 cartes, reçu {len(r2_cards)}"
                 assert set(dlg._offer_data.keys()) == {"starter_monthly", "plus_monthly", "business_monthly", "fleet_monthly"}
-                assert "1 000 FCFA / mois" in "".join(
-                    w.cget("text") for w in r1_cards[0].winfo_children() if hasattr(w, "cget") and w.cget("text")
-                )
-                assert "/ mois" in dlg.btn_buy_whatsapp.cget("text")
+
+                c1_txt = _collect_texts(r1_cards[0])
+                c2_txt = _collect_texts(r1_cards[1])
+                c3_txt = _collect_texts(r2_cards[0])
+                c4_txt = _collect_texts(r2_cards[1])
+                assert "1 000 FCFA / mois" in c1_txt and "✓ Transferts P2P & vidéos HD/4K illimités" in c1_txt
+                assert "2 000 FCFA / mois" in c2_txt and "✓ GPS 3D avec trafic en direct & routes bis" in c2_txt
+                assert "10 000 FCFA / mois" in c3_txt and "✓ Idéal équipes, studios et cybercafés" in c3_txt
+                assert "dès 1 500 FCFA / mois" in c4_txt and "✓ Alertes communautaires en temps réel" in c4_txt
+                assert "+750 FCFA/mois par appareil supplémentaire" in c1_txt
+                assert "Trafic en direct actif sur 1 téléphone à la fois" in c2_txt
+                assert "+500 FCFA/mois (+5 000 FCFA/an) par poste supplémentaire" in c3_txt
+                assert "Tarif sur devis WhatsApp selon la taille de la flotte" in c4_txt
+                assert "2 000 FCFA / mois" in dlg.btn_buy_whatsapp.cget("text")
 
                 # Vérifier largeurs égales 50/50 sur la rangée 2 ET alignement strict gauche/droite sur la rangée 1
                 w0 = r2_cards[0].winfo_width()
@@ -662,7 +687,7 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                     lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width()) >= 16
                 )
 
-                # Basculer sur Annuel (-17 %) et vérifier prix / an + absence de chevauchement
+                # Basculer sur Annuel (-17 %) et vérifier prix / an, URL WhatsApp & absence de chevauchement
                 dlg._set_billing_cycle("annual")
                 dlg.update()
                 root.update_idletasks()
@@ -670,11 +695,13 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                 assert set(dlg._offer_data.keys()) == {"starter_annual", "plus_annual", "enterprise_annual", "fleet_monthly"}
                 assert dlg._selected_plan == "plus_annual"
                 assert "25 000 FCFA / an" in dlg.btn_buy_whatsapp.cget("text")
+                wa_annual = urllib.parse.unquote(mgr.build_whatsapp_purchase_url(dlg._offer_data["plus_annual"]))
+                assert "25 000 FCFA" in wa_annual and "365 jours" in wa_annual, wa_annual
                 r1_a = dlg._offers_row1.winfo_children()
                 r2_a = dlg._offers_row2.winfo_children()
-                assert "10 000 FCFA / an" in "".join(w.cget("text") for w in r1_a[0].winfo_children() if hasattr(w, "cget") and w.cget("text"))
-                assert "25 000 FCFA / an" in "".join(w.cget("text") for w in r1_a[1].winfo_children() if hasattr(w, "cget") and w.cget("text"))
-                assert "90 000 FCFA / an" in "".join(w.cget("text") for w in r2_a[0].winfo_children() if hasattr(w, "cget") and w.cget("text"))
+                assert "10 000 FCFA / an" in _collect_texts(r1_a[0])
+                assert "25 000 FCFA / an" in _collect_texts(r1_a[1])
+                assert "90 000 FCFA / an" in _collect_texts(r2_a[0])
                 for plan_id in ("starter_annual", "plus_annual", "enterprise_annual"):
                     ln = dlg._offer_title_labels[plan_id]
                     lb = dlg._offer_badge_labels[plan_id]
@@ -693,10 +720,82 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
     finally:
         root.destroy()
 
-    # Vérifier le nouveau sous-titre sur PC et Android
+    # Vérifier le nouveau sous-titre sur PC et Android + rendu réel modale Android 360px & 412px
     expected_sub = "GPS 3D trafic en direct"
     assert expected_sub in (ROOT / "license_dialog.py").read_text(encoding="utf-8")
     assert expected_sub in (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
+
+    edge = shutil.which("msedge") or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    if Path(edge).is_file():
+        app_uri = (ROOT / "web-mobile" / "index.html").as_uri()
+        for width in (360, 412):
+            with tempfile.TemporaryDirectory() as prof:
+                wrapper = Path(prof) / "check.html"
+                wrapper.write_text(
+                    f"""<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0"><iframe id="f" src="{app_uri}" style="width:{width}px;height:820px;border:0"></iframe>
+<script>
+const f = document.getElementById("f");
+f.onload = () => {{
+  setTimeout(() => {{
+    const d = f.contentDocument;
+    d.getElementById("btn-header-license").click();
+    setTimeout(() => {{
+      const modal = d.querySelector("#license-modal .license-modal");
+      const cardsM = d.querySelectorAll("#license-offers-grid .license-offer-card");
+      const monthlyText = d.getElementById("license-offers-grid").textContent;
+      const monthlyWa = d.getElementById("btn-license-whatsapp").textContent;
+      const overflowM = modal.scrollWidth > modal.clientWidth + 1;
+      const pageOverflow = d.documentElement.scrollWidth > d.documentElement.clientWidth + 1;
+      d.getElementById("btn-billing-annual").click();
+      setTimeout(() => {{
+        const annualText = d.getElementById("license-offers-grid").textContent;
+        const annualWa = d.getElementById("btn-license-whatsapp").textContent;
+        const hintTxt = d.querySelector(".license-after-pay-hint").textContent;
+        const overflowA = modal.scrollWidth > modal.clientWidth + 1;
+        const res = {{
+          count: cardsM.length,
+          overflowM, overflowA, pageOverflow,
+          hasBullets: monthlyText.includes("✓ Transferts P2P & vidéos HD/4K illimités") && monthlyText.includes("✓ GPS 3D avec trafic en direct & routes bis"),
+          monthlyOk: monthlyText.includes("1 000 FCFA / mois") && monthlyWa.includes("2 000 FCFA / mois"),
+          annualOk: annualText.includes("10 000 FCFA / an") && annualText.includes("25 000 FCFA / an") && annualText.includes("90 000 FCFA / an") && annualWa.includes("25 000 FCFA / an"),
+          hintOk: hintTxt.includes("ND-PRO-XXXX-XXXX-XXXX"),
+          modalPadBottom: f.contentWindow.getComputedStyle(modal).paddingBottom,
+        }};
+        document.body.setAttribute("data-res", JSON.stringify(res));
+      }}, 250);
+    }}, 250);
+  }}, 400);
+}};
+</script></body></html>""",
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        str(edge),
+                        "--headless=new",
+                        "--disable-gpu",
+                        f"--user-data-dir={prof}",
+                        "--allow-file-access-from-files",
+                        f"--window-size={max(width, 500)},900",
+                        "--dump-dom",
+                        "--virtual-time-budget=3500",
+                        wrapper.as_uri(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=35,
+                )
+                m = re.search(r'data-res="([^"]+)"', proc.stdout)
+                assert m is not None, f"Pas de résultat DOM Android {width}px"
+                import html as _html
+                res = json.loads(_html.unescape(m.group(1)))
+                assert res["count"] == 4, f"{width}px: attendu 4 cartes, reçu {res}"
+                assert not res["overflowM"] and not res["overflowA"] and not res["pageOverflow"], f"{width}px overflow: {res}"
+                assert res["hasBullets"] and res["monthlyOk"] and res["annualOk"] and res["hintOk"], f"{width}px check failed: {res}"
+                print(f"  Android {width}px -> OK (4 cartes, 0 overflow, puces ✓, toggle /mois->/an, padding-bottom={res['modalPadBottom']})")
     print("  OK")
 
 
