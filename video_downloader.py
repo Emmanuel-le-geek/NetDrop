@@ -266,18 +266,113 @@ def is_instagram_url(url: str) -> bool:
     return any(host in low for host in ("instagram.com", "cdninstagram.com"))
 
 
-def is_fbcdn_direct_url(url: str) -> bool:
+_FBCDN_VIDEO_HOST_RE = re.compile(r"^video[-.].*\.fbcdn\.net$", re.IGNORECASE)
+_FBCDN_SCONTENT_HOST_RE = re.compile(r"^scontent.*\.fbcdn\.net$", re.IGNORECASE)
+_FBCDN_EXTERNAL_HOST_RE = re.compile(r"^external\..*\.fbcdn\.net$", re.IGNORECASE)
+_IMAGE_PROXY_PATH_RE = re.compile(r"(?:/emg1/|/t13/|/t45\.|/t39\.|/t1\.|/t51\.|/images?/)", re.IGNORECASE)
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico|avif|bmp)(?:[?#]|$)",
+    re.IGNORECASE,
+)
+_VIDEO_STREAM_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m3u8|mpd)(?:[?#]|$)", re.IGNORECASE)
+_FB_CANONICAL_VIDEO_RE = re.compile(
+    r"(?:facebook\.com/(?:watch/?\?(?:.*&)?v=\d+|reel/\d+|[^/?#]+/videos/\d+|videos/\d+|permalink\.php\?|story\.php\?)|fb\.watch/[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+
+def is_facebook_canonical_video_url(url: str) -> bool:
     if not url or not re.match(r"^https?://", url, re.IGNORECASE):
         return False
-    if re.search(r"\.(?:jpe?g|png|webp|gif|svg|css|js)(?:[?#]|$)", url, re.IGNORECASE):
+    return bool(_FB_CANONICAL_VIDEO_RE.search(str(url)))
+
+
+def is_image_or_proxy_url(url: str) -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if _FBCDN_EXTERNAL_HOST_RE.search(host):
+            return True
+        if _IMAGE_PROXY_PATH_RE.search(path):
+            return True
+        if _STATIC_ASSET_EXT_RE.search(path):
+            return True
+        for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            if key.lower() in ("url", "src", "u", "uri", "image", "img"):
+                decoded = urllib.parse.unquote(val or "")
+                if re.search(r"/images?/", decoded, re.IGNORECASE) or _STATIC_ASSET_EXT_RE.search(decoded):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def is_allowed_media_content_type(content_type: str, url: str = "") -> Optional[bool]:
+    raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not raw_ct:
+        return None
+    if raw_ct.startswith(("image/", "text/", "font/")) or raw_ct in (
+        "application/json",
+        "application/javascript",
+        "application/x-javascript",
+    ):
+        return False
+    if raw_ct.startswith(("video/", "audio/")) or raw_ct in (
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "application/dash+xml",
+    ):
+        return True
+    if raw_ct == "application/octet-stream":
+        if not url or is_image_or_proxy_url(url):
+            return False
+        try:
+            parsed = urllib.parse.urlparse(str(url))
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+            if _FBCDN_VIDEO_HOST_RE.search(host):
+                return True
+            if _VIDEO_STREAM_EXT_RE.search(path):
+                return True
+            if _FBCDN_SCONTENT_HOST_RE.search(host) and re.search(r"/o1/v/t2/.*\.(?:mp4|webm|mov)$", path, re.IGNORECASE):
+                return True
+        except Exception:
+            return False
+        return False
+    return False
+
+
+def is_fbcdn_direct_url(url: str, content_type: str = "") -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    if is_image_or_proxy_url(url):
+        return False
+    ct_ok = is_allowed_media_content_type(content_type, url)
+    if ct_ok is False:
         return False
     try:
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or "").lower()
         if not host.endswith("fbcdn.net"):
             return False
-        p = parsed.path or ""
-        return bool(re.search(r"/o1/v/", p, re.IGNORECASE) or re.search(r"/v/t\d+", p, re.IGNORECASE) or re.search(r"\.(?:mp4|webm|mov)$", p, re.IGNORECASE))
+        path = parsed.path or ""
+        raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+        if _FBCDN_VIDEO_HOST_RE.search(host):
+            return bool(
+                _VIDEO_STREAM_EXT_RE.search(path)
+                or re.search(r"/o1/v/t2/", path, re.IGNORECASE)
+                or re.search(r"/v/t42\.", path, re.IGNORECASE)
+                or raw_ct.startswith("video/")
+            )
+        if _FBCDN_SCONTENT_HOST_RE.search(host):
+            return bool(
+                raw_ct.startswith("video/")
+                or re.search(r"/o1/v/t2/.*\.(?:mp4|webm|mov)$", path, re.IGNORECASE)
+            )
+        return False
     except Exception:
         return False
 
@@ -367,6 +462,8 @@ def _is_generic_media_title(title: str) -> bool:
         return True
     stem = os.path.splitext(raw)[0].strip().lower()
     stem = re.sub(r"^\(\d+\)\s*", "", stem).strip(" _-.")
+    if re.search(r"(?:r[eé]sultats de la recherche|search results)", stem, re.IGNORECASE):
+        return True
     return stem in _GENERIC_MEDIA_TITLES or bool(re.fullmatch(r"index[-_a-z0-9]*", stem))
 
 
@@ -2185,7 +2282,15 @@ def _probe_direct_url(
     timeout: int = 15,
     headers: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Sonde un lien HTTP direct (taille, nom de fichier, support des requêtes Range)."""
+    """Sonde un lien HTTP direct (taille, nom de fichier, support des requêtes Range, rejet images/400/403)."""
+    if is_image_or_proxy_url(url):
+        return {
+            "ok": False,
+            "is_image": True,
+            "status_code": 0,
+            "content_type": "",
+            "error": "URL d'image ou de miniature rejetée.",
+        }
     candidates = [url]
     stripped = strip_partial_byte_params(url)
     if stripped != url:
@@ -2193,6 +2298,7 @@ def _probe_direct_url(
     base_hdrs = _build_request_headers(headers)
 
     last_err = ""
+    last_status = 0
     for cand_url in candidates:
         # 1) Tentative HEAD
         try:
@@ -2202,8 +2308,17 @@ def _probe_direct_url(
                 accept_ranges = str(resp.headers.get("Accept-Ranges") or "").lower()
                 supports_range = "bytes" in accept_ranges
                 content_type = str(resp.headers.get("Content-Type") or "").lower()
+                raw_ct = content_type.split(";", 1)[0].strip()
+                if raw_ct.startswith(("image/", "text/html", "application/json")):
+                    return {
+                        "ok": False,
+                        "is_image": raw_ct.startswith("image/"),
+                        "status_code": int(getattr(resp, "status", 200) or 200),
+                        "content_type": content_type,
+                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'une vidéo.",
+                    }
                 filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
-                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url)) and not filename.lower().endswith(".mp4"):
+                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url, content_type)) and not filename.lower().endswith(".mp4"):
                     filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
                 if total > 0:
                     return {
@@ -2214,6 +2329,9 @@ def _probe_direct_url(
                         "supports_range": supports_range,
                         "content_type": content_type,
                     }
+        except urllib.error.HTTPError as exc:
+            last_status = int(getattr(exc, "code", 0) or 0)
+            last_err = str(exc)
         except Exception as exc:
             last_err = str(exc)
 
@@ -2223,7 +2341,17 @@ def _probe_direct_url(
             range_hdrs["Range"] = "bytes=0-0"
             req = urllib.request.Request(cand_url, headers=range_hdrs, method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = getattr(resp, "status", resp.getcode())
+                status = int(getattr(resp, "status", resp.getcode()) or 200)
+                content_type = str(resp.headers.get("Content-Type") or "").lower()
+                raw_ct = content_type.split(";", 1)[0].strip()
+                if raw_ct.startswith(("image/", "text/html", "application/json")):
+                    return {
+                        "ok": False,
+                        "is_image": raw_ct.startswith("image/"),
+                        "status_code": status,
+                        "content_type": content_type,
+                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'une vidéo.",
+                    }
                 content_range = str(resp.headers.get("Content-Range") or "")
                 total = 0
                 supports_range = False
@@ -2235,9 +2363,8 @@ def _probe_direct_url(
                 else:
                     total = int(resp.headers.get("Content-Length") or 0)
                     supports_range = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
-                content_type = str(resp.headers.get("Content-Type") or "").lower()
                 filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
-                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url)) and not filename.lower().endswith(".mp4"):
+                if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url, content_type)) and not filename.lower().endswith(".mp4"):
                     filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
                 return {
                     "ok": True,
@@ -2247,9 +2374,17 @@ def _probe_direct_url(
                     "supports_range": supports_range,
                     "content_type": content_type,
                 }
+        except urllib.error.HTTPError as exc:
+            last_status = int(getattr(exc, "code", 0) or 0)
+            last_err = str(exc)
         except Exception as exc:
             last_err = str(exc)
-    return {"ok": False, "error": last_err or "Serveur distant inaccessible."}
+    return {
+        "ok": False,
+        "status_code": last_status,
+        "is_image": False,
+        "error": last_err or "Serveur distant inaccessible.",
+    }
 
 
 def _is_likely_direct_binary(url: str) -> bool:
@@ -2257,7 +2392,7 @@ def _is_likely_direct_binary(url: str) -> bool:
         return True
     parsed = urllib.parse.urlparse(url)
     ext = os.path.splitext(parsed.path)[1].lower()
-    return ext in DIRECT_BINARY_EXTENSIONS
+    return ext in DIRECT_BINARY_EXTENSIONS or ext in (".mp4", ".webm", ".mov", ".m4v", ".mkv")
 
 
 def _build_universal_format_spec(max_height: Optional[int] = None) -> str:
@@ -2514,6 +2649,21 @@ def analyze_url(
             "error": "Veuillez saisir une URL valide commençant par http:// ou https://",
         }
 
+    # Garde-fou strict : rejeter toute URL d'image / proxy d'image Facebook avant toute analyse
+    if is_image_or_proxy_url(clean_url):
+        if is_facebook_canonical_video_url(page_url):
+            logger.info("URL image/proxy ignorée (%s) -> bascule sur le post Facebook canonique (%s)", clean_url, page_url)
+            clean_url = str(page_url).strip()
+        else:
+            return {
+                "ok": False,
+                "url": clean_url,
+                "error": (
+                    "Ce lien correspond à une image ou miniature, pas à une vidéo. "
+                    "Ouvrez la vidéo en plein écran ou sur sa page dédiée puis réessayez."
+                ),
+            }
+
     # Si flux HLS (.m3u8), analyser directement (master prioritaire + découverte frère) avec estimation réelle
     if is_hls_url(clean_url) or (master_url and is_hls_url(master_url)):
         hls = None
@@ -2600,9 +2750,9 @@ def analyze_url(
         if probe.get("ok"):
             raw_fname = str(probe["filename"])
             ctype = str(probe.get("content_type") or "")
-            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
+            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url, ctype) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
             if is_video_direct:
-                ext = "mp4" if (is_fbcdn_direct_url(clean_url) or "mp4" in ctype or not os.path.splitext(raw_fname)[1]) else os.path.splitext(raw_fname)[1].lstrip(".").lower()
+                ext = "mp4" if (is_fbcdn_direct_url(clean_url, ctype) or "mp4" in ctype or not os.path.splitext(raw_fname)[1]) else os.path.splitext(raw_fname)[1].lstrip(".").lower()
                 fname = build_clean_video_filename(title_hint or raw_fname, url=clean_url, page_url=page_url, ext=ext)
             else:
                 fname = raw_fname
@@ -2627,6 +2777,36 @@ def analyze_url(
                 }],
                 "error": "",
             }
+        # Garde-fou : si le serveur répond 400/403 ou image/* sur un flux direct,
+        # basculer vers le post Facebook canonique via yt-dlp ou retourner un message clair.
+        status_code = int(probe.get("status_code") or 0)
+        if probe.get("is_image") or status_code in (400, 403) or is_fbcdn_direct_url(clean_url):
+            if is_facebook_canonical_video_url(page_url) and page_url != clean_url:
+                logger.info(
+                    "Flux direct inutilisable (%s, HTTP %s) -> bascule yt-dlp sur %s",
+                    probe.get("error"),
+                    status_code,
+                    page_url,
+                )
+                clean_url = str(page_url).strip()
+            elif probe.get("is_image"):
+                return {
+                    "ok": False,
+                    "url": clean_url,
+                    "error": (
+                        "Ce lien renvoie une image au lieu d'une vidéo. "
+                        "Ouvrez la vidéo en plein écran ou sur sa page dédiée puis réessayez."
+                    ),
+                }
+            elif status_code in (400, 403):
+                return {
+                    "ok": False,
+                    "url": clean_url,
+                    "error": (
+                        f"Le serveur vidéo a refusé l'accès (HTTP {status_code}). "
+                        "Ouvrez la vidéo en plein écran ou sur sa page dédiée puis relancez le téléchargement."
+                    ),
+                }
 
     ytdlp_error = ""
     eff_mode = (cookies_mode or "none").strip().lower()
@@ -2716,13 +2896,14 @@ def analyze_url(
         ytdlp_error = str(exc)
         logger.debug("yt-dlp n'a pas pu analyser %s : %s", clean_url, exc)
 
-    # Repli automatique : sondage HTTP direct
+    # Repli automatique : sondage HTTP direct (interdit pour image/*, text/html, application/json)
     probe = _probe_direct_url(clean_url, headers=http_headers)
     if probe.get("ok"):
         ctype = str(probe.get("content_type") or "")
-        if not ctype.startswith("text/html"):
+        raw_ct = ctype.split(";", 1)[0].strip().lower()
+        if not raw_ct.startswith(("text/html", "image/", "application/json")):
             raw_fname = str(probe["filename"])
-            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
+            is_video_direct = ctype.startswith("video/") or is_fbcdn_direct_url(clean_url, ctype) or raw_fname.lower().endswith((".mp4", ".webm", ".mov"))
             if is_video_direct:
                 ext = "mp4"
                 fname = build_clean_video_filename(title_hint or raw_fname, url=clean_url, page_url=page_url, ext="mp4")

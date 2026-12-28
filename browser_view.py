@@ -177,14 +177,33 @@ IGNORE_SEGMENT_RE = re.compile(
 )
 
 MEDIA_CONTENT_TYPE_RE = re.compile(
-    r"(?:mpegurl|vnd\.apple\.mpegurl|dash\+xml|video/mp4|video/webm)",
+    r"^(?:video/|audio/|application/vnd\.apple\.mpegurl|application/x-mpegurl|application/dash\+xml)",
     re.IGNORECASE,
 )
 
 MASTER_URL_RE = re.compile(r"/(?:master|playlist)\.m3u8", re.IGNORECASE)
-FBCDN_VIDEO_HOST_RE = re.compile(r"(?:^|\.)fbcdn\.net$", re.IGNORECASE)
+FBCDN_VIDEO_HOST_RE = re.compile(r"^video[-.].*\.fbcdn\.net$", re.IGNORECASE)
+FBCDN_SCONTENT_HOST_RE = re.compile(r"^scontent.*\.fbcdn\.net$", re.IGNORECASE)
+FBCDN_EXTERNAL_HOST_RE = re.compile(r"^external\..*\.fbcdn\.net$", re.IGNORECASE)
+FBCDN_ANY_HOST_RE = re.compile(r"(?:^|\.)fbcdn\.net$", re.IGNORECASE)
 FB_PAGE_HOST_RE = re.compile(r"(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$", re.IGNORECASE)
-STATIC_ASSET_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico)(?:[?#]|$)", re.IGNORECASE)
+STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico|avif|bmp)(?:[?#]|$)",
+    re.IGNORECASE,
+)
+IMAGE_PROXY_PATH_RE = re.compile(
+    r"(?:/emg1/|/t13/|/t45\.|/t39\.|/t1\.|/t51\.|/images?/)",
+    re.IGNORECASE,
+)
+FB_CANONICAL_VIDEO_RE = re.compile(
+    r"(?:facebook\.com/(?:watch/?\?(?:.*&)?v=\d+|reel/\d+|[^/?#]+/videos/\d+|videos/\d+|permalink\.php\?|story\.php\?)|fb\.watch/[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+FB_SEARCH_OR_FEED_RE = re.compile(
+    r"facebook\.com/(?:search(?:/|$|\?)|$|home\.php|\?)",
+    re.IGNORECASE,
+)
+VIDEO_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m3u8|mpd)(?:[?#]|$)", re.IGNORECASE)
 
 
 def is_facebook_url(url: str) -> bool:
@@ -199,17 +218,107 @@ def is_facebook_url(url: str) -> bool:
         return False
 
 
-def is_fbcdn_video_url(url: str) -> bool:
+def is_facebook_canonical_video_url(url: str) -> bool:
     if not url or not re.match(r"^https?://", url, re.IGNORECASE):
         return False
-    if STATIC_ASSET_EXT_RE.search(url):
+    return bool(FB_CANONICAL_VIDEO_RE.search(str(url)))
+
+
+def is_facebook_search_or_feed_url(url: str) -> bool:
+    if not is_facebook_url(url):
+        return False
+    if is_facebook_canonical_video_url(url):
+        return False
+    return bool(FB_SEARCH_OR_FEED_RE.search(str(url)))
+
+
+def is_image_or_proxy_url(url: str) -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if FBCDN_EXTERNAL_HOST_RE.search(host):
+            return True
+        if IMAGE_PROXY_PATH_RE.search(path):
+            return True
+        if STATIC_ASSET_EXT_RE.search(path):
+            return True
+        # Vérifier aussi les paramètres proxy (&url=, &src=, &u=)
+        for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            if key.lower() in ("url", "src", "u", "uri", "image", "img"):
+                decoded = urllib.parse.unquote(val or "")
+                if re.search(r"/images?/", decoded, re.IGNORECASE) or STATIC_ASSET_EXT_RE.search(decoded):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def is_allowed_media_content_type(content_type: str, url: str = "") -> Optional[bool]:
+    raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not raw_ct:
+        return None
+    if raw_ct.startswith(("image/", "text/", "font/")) or raw_ct in (
+        "application/json",
+        "application/javascript",
+        "application/x-javascript",
+    ):
+        return False
+    if raw_ct.startswith(("video/", "audio/")) or raw_ct in (
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "application/dash+xml",
+    ):
+        return True
+    if raw_ct == "application/octet-stream":
+        if not url or is_image_or_proxy_url(url):
+            return False
+        try:
+            parsed = urllib.parse.urlparse(str(url))
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+            if FBCDN_VIDEO_HOST_RE.search(host):
+                return True
+            if VIDEO_EXT_RE.search(path):
+                return True
+            if FBCDN_SCONTENT_HOST_RE.search(host) and re.search(r"/o1/v/t2/.*\.(?:mp4|webm|mov)$", path, re.IGNORECASE):
+                return True
+        except Exception:
+            return False
+        return False
+    return False
+
+
+def is_fbcdn_video_url(url: str, content_type: str = "") -> bool:
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return False
+    if is_image_or_proxy_url(url):
+        return False
+    ct_ok = is_allowed_media_content_type(content_type, url)
+    if ct_ok is False:
         return False
     try:
         parsed = urllib.parse.urlparse(url)
-        if not FBCDN_VIDEO_HOST_RE.search(parsed.hostname or ""):
+        host = (parsed.hostname or "").lower()
+        if not FBCDN_ANY_HOST_RE.search(host):
             return False
-        p = parsed.path or ""
-        return bool(re.search(r"/o1/v/", p, re.IGNORECASE) or re.search(r"/v/t\d+", p, re.IGNORECASE) or re.search(r"\.(?:mp4|webm|mov)$", p, re.IGNORECASE))
+        path = parsed.path or ""
+        raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+        if FBCDN_VIDEO_HOST_RE.search(host):
+            return bool(
+                VIDEO_EXT_RE.search(path)
+                or re.search(r"/o1/v/t2/", path, re.IGNORECASE)
+                or re.search(r"/v/t42\.", path, re.IGNORECASE)
+                or raw_ct.startswith("video/")
+            )
+        if FBCDN_SCONTENT_HOST_RE.search(host):
+            return bool(
+                raw_ct.startswith("video/")
+                or re.search(r"/o1/v/t2/.*\.(?:mp4|webm|mov)$", path, re.IGNORECASE)
+            )
+        return False
     except Exception:
         return False
 
@@ -523,19 +632,31 @@ class StreamTracker:
         clean_url = str(url or "").strip()
         if not clean_url or not re.match(r"^https?://", clean_url, re.IGNORECASE):
             return None
+        stripped_url = strip_partial_byte_params(clean_url)
+        if is_image_or_proxy_url(clean_url):
+            with self._lock:
+                self._entries.pop(clean_url, None)
+                self._entries.pop(stripped_url, None)
+            return None
+        ct_ok = is_allowed_media_content_type(content_type, clean_url)
+        if ct_ok is False:
+            with self._lock:
+                self._entries.pop(clean_url, None)
+                self._entries.pop(stripped_url, None)
+            return None
         if IGNORE_SEGMENT_RE.search(clean_url):
             return None
         if (
             not MEDIA_URL_RE.search(clean_url)
-            and not is_fbcdn_video_url(clean_url)
-            and not MEDIA_CONTENT_TYPE_RE.search(content_type or "")
+            and not is_fbcdn_video_url(clean_url, content_type)
+            and ct_ok is not True
         ):
             return None
         kind = _detect_stream_kind(clean_url, content_type)
         if not kind:
             return None
         is_dash = kind == "direct" and is_fbcdn_dash_video_only(clean_url)
-        store_url = strip_partial_byte_params(clean_url) if (kind == "direct" and is_fbcdn_video_url(clean_url)) else clean_url
+        store_url = stripped_url if (kind == "direct" and is_fbcdn_video_url(clean_url, content_type)) else clean_url
         with self._lock:
             prev = self._entries.get(store_url) or {}
             eff_master = bool(is_master or prev.get("is_master") or (kind == "hls" and MASTER_URL_RE.search(store_url)))
@@ -591,35 +712,77 @@ class StreamTracker:
                         media = dict(item)
             return master, media
 
+    def purge(self, url: str) -> None:
+        clean_url = str(url or "").strip()
+        if not clean_url:
+            return
+        stripped = strip_partial_byte_params(clean_url)
+        with self._lock:
+            self._entries.pop(clean_url, None)
+            self._entries.pop(stripped, None)
+
     def resolve_download_payload(
         self,
         explicit_url: str = "",
         explicit_title: str = "",
         explicit_referer: str = "",
+        explicit_post_url: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             page_url = self.page_url
             page_title = self.page_title
         eff_page = explicit_referer or page_url
+        eff_post = str(explicit_post_url or "").strip()
+        if eff_post and not is_facebook_canonical_video_url(eff_post):
+            eff_post = ""
         eff_title = _clean_page_title(explicit_title) or _clean_page_title(page_title)
-        is_fb = is_facebook_url(eff_page) or is_facebook_url(explicit_url)
+        is_fb = is_facebook_url(eff_page) or is_facebook_url(explicit_url) or bool(eff_post)
         known_platform = is_known_video_platform(eff_page) or is_known_video_platform(explicit_url)
 
         best = self.get_best() if (not known_platform or is_fb) else None
         master, media = (None, None) if known_platform else self.get_hls_pair()
 
         headers: dict[str, str] = {}
-        if is_fb and best:
-            ref = str(best.get("referer") or eff_page or "").strip()
-            ua = str(best.get("user_agent") or "").strip()
-            ck = str(best.get("cookie") or "").strip()
+        if is_fb:
+            # Sur une page de recherche / fil Facebook avec permalien canonique extrait autour de la carte <video>,
+            # privilégier l'URL canonique du post vidéo pour yt-dlp (évite de prendre la mauvaise vidéo ou un flux fragmenté)
+            on_search_feed = is_facebook_search_or_feed_url(eff_page)
+            ref = str((best or {}).get("referer") or eff_page or "").strip()
+            ua = str((best or {}).get("user_agent") or "").strip()
+            ck = str((best or {}).get("cookie") or "").strip()
             if ref:
                 headers["Referer"] = ref
             if ua:
                 headers["User-Agent"] = ua
             if ck:
                 headers["Cookie"] = ck
-            if not best.get("is_dash"):
+            canonical_page = eff_post or eff_page
+            explicit_clean = str(explicit_url or "").strip()
+            if on_search_feed and eff_post:
+                if is_fbcdn_video_url(explicit_clean) and not is_fbcdn_dash_video_only(explicit_clean):
+                    return {
+                        "url": strip_partial_byte_params(explicit_clean),
+                        "master_url": "",
+                        "media_url": "",
+                        "title": eff_title,
+                        "referer": ref,
+                        "user_agent": ua,
+                        "page_url": eff_post,
+                        "http_headers": headers,
+                        "source": "inapp_browser",
+                    }
+                return {
+                    "url": eff_post,
+                    "master_url": "",
+                    "media_url": "",
+                    "title": eff_title,
+                    "referer": ref,
+                    "user_agent": ua,
+                    "page_url": eff_post,
+                    "http_headers": headers,
+                    "source": "inapp_browser",
+                }
+            if best and not best.get("is_dash") and not is_image_or_proxy_url(best["url"]):
                 return {
                     "url": strip_partial_byte_params(best["url"]),
                     "master_url": "",
@@ -627,11 +790,15 @@ class StreamTracker:
                     "title": eff_title,
                     "referer": ref,
                     "user_agent": ua,
-                    "page_url": eff_page,
+                    "page_url": canonical_page,
                     "http_headers": headers,
                     "source": "inapp_browser",
                 }
-            target_url = str(explicit_url or eff_page or "").strip()
+            target_url = eff_post or (
+                explicit_clean
+                if (explicit_clean and not is_image_or_proxy_url(explicit_clean))
+                else canonical_page
+            )
             return {
                 "url": target_url,
                 "master_url": "",
@@ -639,7 +806,7 @@ class StreamTracker:
                 "title": eff_title,
                 "referer": ref,
                 "user_agent": ua,
-                "page_url": eff_page,
+                "page_url": canonical_page,
                 "http_headers": headers,
                 "source": "inapp_browser",
             }
@@ -691,7 +858,10 @@ INJECTED_DETECTOR_JS = r"""
   var lastHref = location.href;
   var MEDIA_RE = /(?:\.m3u8(?:\?|$|#)|\.mpd(?:\?|$|#)|\/master\.m3u8|\/index[^/?#]*\.m3u8|\.(?:mp4|webm|mov)(?:\?|$|#))/i;
   var IGNORE_RE = /(?:\.ts(?:\?|$|#)|\.m4s(?:\?|$|#)|\/init\.mp4|googlevideo\.com\/videoplayback|doubleclick\.net|googlesyndication|\/ads\/)/i;
+  var IMG_PROXY_RE = /(?:external\.[^/]*\.fbcdn\.net|\/emg1\/|\/t13\/|\/t45\.|\/t39\.|\/t1\.|\/t51\.|\/images?\/|\.(?:jpe?g|png|webp|gif|svg|ico|avif|bmp)(?:[?#&]|$))/i;
+  var FB_CANONICAL_RE = /(?:facebook\.com\/(?:watch\/?\?(?:.*&)?v=\d+|reel\/\d+|[^/?#]+\/videos\/\d+|videos\/\d+|permalink\.php\?|story\.php\?)|fb\.watch\/[A-Za-z0-9_-]+)/i;
   var detectedUrls = new Set();
+  var lastInteractedVideo = null;
 
   var IS_TOP = false;
   try { IS_TOP = (window === window.top); } catch (_e) { IS_TOP = false; }
@@ -794,10 +964,21 @@ INJECTED_DETECTOR_JS = r"""
     return sent;
   }
 
+  function isImageOrProxyUrl(u) {
+    if (!u) return false;
+    try {
+      if (IMG_PROXY_RE.test(u)) return true;
+      var decoded = decodeURIComponent(u);
+      if (/[?&](?:url|src|u)=[^&]*(?:\/images?\/|\.(?:jpe?g|png|webp|gif|svg|ico|avif|bmp))/i.test(decoded)) return true;
+    } catch (_e) {}
+    return false;
+  }
+
   function reportStream(url, isMaster) {
     try {
       if (!url || typeof url !== "string") return;
       if (!/^https?:\/\//i.test(url)) return;
+      if (isImageOrProxyUrl(url)) return;
       if (IGNORE_RE.test(url) || !MEDIA_RE.test(url)) return;
       if (detectedUrls.has(url) && !isMaster) return;
       detectedUrls.add(url);
@@ -809,6 +990,51 @@ INJECTED_DETECTOR_JS = r"""
         is_top: IS_TOP
       });
     } catch (_e) {}
+  }
+
+  function extractFacebookPostInfo(videoEl) {
+    var out = { postUrl: "", postTitle: "" };
+    if (!/(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$/i.test((location.hostname || "").replace(/^www\./i, ""))) {
+      return out;
+    }
+    var cur = videoEl;
+    for (var depth = 0; cur && depth < 16; depth++, cur = cur.parentElement) {
+      if (!cur.querySelectorAll) continue;
+      var links = cur.querySelectorAll('a[href]');
+      for (var i = 0; i < links.length; i++) {
+        var href = links[i].href || links[i].getAttribute("href") || "";
+        if (!href) continue;
+        if (FB_CANONICAL_RE.test(href)) {
+          try {
+            var u = new URL(href, location.href);
+            // Nettoyer les paramètres de tracking inutiles
+            ["__cft__[0]", "__tn__", "mibextid"].forEach(function(k) { u.searchParams.delete(k); });
+            out.postUrl = u.toString();
+          } catch (_e) {
+            out.postUrl = href;
+          }
+          var txt = (links[i].getAttribute("aria-label") || links[i].textContent || "").replace(/\s+/g, " ").trim();
+          if (txt && txt.length >= 4 && txt.length <= 120 && !/^(?:facebook|regarder|voir plus|watch|réels|reels)$/i.test(txt)) {
+            out.postTitle = txt;
+          }
+          break;
+        }
+      }
+      if (out.postUrl) {
+        if (!out.postTitle) {
+          var hEl = cur.querySelector('h1, h2, h3, [dir="auto"]');
+          if (hEl) {
+            var ht = (hEl.textContent || "").replace(/\s+/g, " ").trim();
+            if (ht && ht.length >= 4 && ht.length <= 120 && !/^(?:facebook|r[eé]sultats de la recherche)/i.test(ht)) {
+              out.postTitle = ht;
+            }
+          }
+        }
+        break;
+      }
+      if (cur.getAttribute && cur.getAttribute("role") === "article") break;
+    }
+    return out;
   }
 
   function sniffTextForMaster(url, text) {
@@ -865,12 +1091,24 @@ INJECTED_DETECTOR_JS = r"""
   }
 
   function findMainVideo() {
+    if (lastInteractedVideo && document.contains(lastInteractedVideo)) {
+      var lr = lastInteractedVideo.getBoundingClientRect();
+      if (lr.width >= 200 && lr.height >= 120 && lr.bottom > 0 && lr.top < window.innerHeight) {
+        return lastInteractedVideo;
+      }
+    }
     var vids = document.querySelectorAll("video");
     var best = null, bestArea = 0;
     for (var i = 0; i < vids.length; i++) {
       var v = vids[i];
+      if (!v.__ndBind) {
+        v.__ndBind = true;
+        v.addEventListener("mouseenter", function(e) { lastInteractedVideo = e.currentTarget; }, { passive: true });
+        v.addEventListener("play", function(e) { lastInteractedVideo = e.currentTarget; }, { passive: true });
+        v.addEventListener("playing", function(e) { lastInteractedVideo = e.currentTarget; }, { passive: true });
+      }
       var s = v.currentSrc || v.src || "";
-      if (s && /^https?:\/\//i.test(s)) reportStream(s, false);
+      if (s && /^https?:\/\//i.test(s) && !isImageOrProxyUrl(s)) reportStream(s, false);
       var r = v.getBoundingClientRect();
       if (r.width >= 200 && r.height >= 120) {
         var area = r.width * r.height;
@@ -964,11 +1202,18 @@ INJECTED_DETECTOR_JS = r"""
         setTimeout(function() { try { root.style.transform = ""; } catch (_e) {} }, 140);
         setButtonState("opening");
         var curVid = findMainVideo();
-        var directSrc = (curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
+        var rawSrc = (curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
+        var directSrc = (rawSrc && !isImageOrProxyUrl(rawSrc)) ? rawSrc : "";
+        var fbInfo = extractFacebookPostInfo(curVid);
+        var effectiveTitle = document.title || "";
+        if (fbInfo.postTitle && (!effectiveTitle || /^(?:facebook|r[eé]sultats de la recherche)/i.test(effectiveTitle))) {
+          effectiveTitle = fbInfo.postTitle;
+        }
         var ok = sendToNative("request_download", {
-          url: directSrc || location.href,
-          title: document.title || "",
+          url: directSrc || fbInfo.postUrl || location.href,
+          title: effectiveTitle,
           page_url: location.href,
+          post_url: fbInfo.postUrl || "",
           is_top: IS_TOP
         });
         if (ok) {
@@ -1958,7 +2203,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         args.Response = resp
                         _bump_blocked(tab, req_uri)
                         return
-                    if MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri):
+                    if (not is_image_or_proxy_url(req_uri)) and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri)):
                         ref = ""
                         ua = ""
                         ck = ""
@@ -2202,12 +2447,13 @@ def run_browser_worker(argv: list[str]) -> int:
                                 return
                             mtype = str(data.get("type") or "")
                             if mtype == "request_download":
-                                t_title = tab["tracker"].page_title or str(data.get("title") or "")
+                                t_title = str(data.get("title") or "") or tab["tracker"].page_title
                                 t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
                                 payload = tab["tracker"].resolve_download_payload(
                                     explicit_url=str(data.get("url") or ""),
                                     explicit_title=t_title,
                                     explicit_referer=t_page,
+                                    explicit_post_url=str(data.get("post_url") or ""),
                                 )
                                 _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
                                 if not tab["private"]:
@@ -2287,7 +2533,10 @@ def run_browser_worker(argv: list[str]) -> int:
                                     ct = str(r_args.Response.Headers.GetHeader("Content-Type") or "")
                             except Exception:
                                 ct = ""
-                            if not (MEDIA_CONTENT_TYPE_RE.search(ct) or is_fbcdn_video_url(req_uri)):
+                            if is_image_or_proxy_url(req_uri) or (ct and is_allowed_media_content_type(ct, req_uri) is False):
+                                tab["tracker"].purge(req_uri)
+                                return
+                            if not (MEDIA_CONTENT_TYPE_RE.search(ct) or is_fbcdn_video_url(req_uri, ct) or is_allowed_media_content_type(ct, req_uri) is True):
                                 return
                             meta = tab["req_meta"].get(req_uri) or ("", "", "")
                             ref = meta[0] if len(meta) > 0 else ""

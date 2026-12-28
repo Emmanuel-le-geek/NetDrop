@@ -33,11 +33,14 @@
   const PLATFORM_RE =
     /(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$/i;
   const DIRECT_VIDEO_RE = /\.(?:mp4|webm|mov|m4v|mkv|m3u8|mpd)(?:[?#]|$)/i;
+  const FB_CANONICAL_RE = /(?:facebook\.com\/(?:watch\/?\?(?:.*&)?v=\d+|reel\/\d+|[^/?#]+\/videos\/\d+|videos\/\d+|permalink\.php\?|story\.php\?)|fb\.watch\/[A-Za-z0-9_-]+)/i;
+  const IMG_PROXY_RE = /(?:external\.[^/]*\.fbcdn\.net|\/emg1\/|\/t13\/|\/t45\.|\/t39\.|\/t1\.|\/t51\.|\/images?\/|\.(?:jpe?g|png|webp|gif|svg|ico|avif|bmp)(?:[?#&]|$))/i;
 
   let featureEnabled = true;
   let dismissedForUrl = new Set();
   let lastUrl = location.href;
   let activeVideo = null;
+  let lastInteractedVideo = null;
   let floatWrap = null;
   let mainBtn = null;
   let mainLabel = null;
@@ -75,12 +78,57 @@
     return location.href;
   }
 
+  function extractFacebookPostInfo(videoEl) {
+    const out = { postUrl: "", postTitle: "" };
+    if (!/(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$/i.test(location.hostname.replace(/^www\./i, ""))) {
+      return out;
+    }
+    let cur = videoEl;
+    for (let depth = 0; cur && depth < 16; depth++, cur = cur.parentElement) {
+      if (!cur.querySelectorAll) continue;
+      const links = cur.querySelectorAll("a[href]");
+      for (const a of links) {
+        const href = a.href || a.getAttribute("href") || "";
+        if (!href || !FB_CANONICAL_RE.test(href)) continue;
+        try {
+          const u = new URL(href, location.href);
+          u.searchParams.delete("__cft__[0]");
+          u.searchParams.delete("__tn__");
+          u.searchParams.delete("mibextid");
+          out.postUrl = u.toString();
+        } catch (_e) {
+          out.postUrl = href;
+        }
+        const txt = (a.getAttribute("aria-label") || a.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt && txt.length >= 4 && txt.length <= 120 && !/^(?:facebook|regarder|voir plus|watch|réels|reels)$/i.test(txt)) {
+          out.postTitle = txt;
+        }
+        break;
+      }
+      if (out.postUrl) break;
+      if (cur.getAttribute && cur.getAttribute("role") === "article") break;
+    }
+    return out;
+  }
+
   function findBestVideoElement() {
+    if (lastInteractedVideo && document.contains(lastInteractedVideo)) {
+      const lr = lastInteractedVideo.getBoundingClientRect();
+      if (lr.width >= MIN_WIDTH && lr.height >= MIN_HEIGHT && lr.bottom > 20 && lr.top < window.innerHeight - 20) {
+        return lastInteractedVideo;
+      }
+    }
     const candidates = Array.from(document.querySelectorAll("video"));
     let best = null;
     let bestArea = 0;
 
     for (const v of candidates) {
+      if (!v.__ndBound) {
+        v.__ndBound = true;
+        v.addEventListener("mouseenter", (e) => { lastInteractedVideo = e.currentTarget; }, { passive: true });
+        v.addEventListener("play", (e) => { lastInteractedVideo = e.currentTarget; }, { passive: true });
+        v.addEventListener("playing", (e) => { lastInteractedVideo = e.currentTarget; }, { passive: true });
+      }
       const rect = v.getBoundingClientRect();
       if (rect.width < MIN_WIDTH || rect.height < MIN_HEIGHT) continue;
       if (rect.bottom <= 20 || rect.top >= window.innerHeight - 20) continue;
@@ -259,6 +307,12 @@
 
   function sendCurrentVideo(retryCount = 0) {
     const targetUrl = resolveTargetUrl(activeVideo);
+    const fbInfo = extractFacebookPostInfo(activeVideo);
+    let effTitle = document.title || "";
+    if (fbInfo.postTitle && (!effTitle || /^(?:facebook|r[eé]sultats de la recherche)/i.test(effTitle))) {
+      effTitle = fbInfo.postTitle;
+    }
+    const safeTargetUrl = IMG_PROXY_RE.test(targetUrl) ? (fbInfo.postUrl || location.href) : targetUrl;
     if (retryCount === 0) {
       setButtonFeedback("Envoi…", "");
     }
@@ -271,9 +325,10 @@
       chrome.runtime.sendMessage(
         {
           type: "enqueue",
-          url: targetUrl,
+          url: safeTargetUrl,
+          postUrl: fbInfo.postUrl || "",
           referer: location.href,
-          title: document.title || "",
+          title: effTitle,
           source: "browser_ext",
           notifyOnFail: true,
         },

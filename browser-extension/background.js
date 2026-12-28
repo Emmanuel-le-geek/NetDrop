@@ -15,11 +15,19 @@ const IGNORE_SEGMENT_RE =
   /(?:\.ts(?:\?|$|#)|\.m4s(?:\?|$|#)|\.m4v(?:\?|$|#)|\.m4a(?:\?|$|#)|\/init\.mp4|googlevideo\.com\/videoplayback|doubleclick\.net|googlesyndication|\/ads\/)/i;
 
 const MEDIA_CONTENT_TYPE_RE =
-  /(?:mpegurl|vnd\.apple\.mpegurl|dash\+xml|video\/mp4|video\/webm)/i;
+  /^(?:video\/|audio\/|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml)/i;
 
-const FBCDN_VIDEO_HOST_RE = /(?:^|\.)fbcdn\.net$/i;
+const FBCDN_VIDEO_HOST_RE = /^video[-.].*\.fbcdn\.net$/i;
+const FBCDN_SCONTENT_HOST_RE = /^scontent.*\.fbcdn\.net$/i;
+const FBCDN_EXTERNAL_HOST_RE = /^external\..*\.fbcdn\.net$/i;
+const FBCDN_ANY_HOST_RE = /(?:^|\.)fbcdn\.net$/i;
 const FB_PAGE_HOST_RE = /(?:^|\.)(?:facebook\.com|fb\.watch|fb\.com)$/i;
-const STATIC_ASSET_EXT_RE = /\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico)(?:[?#]|$)/i;
+const STATIC_ASSET_EXT_RE = /\.(?:jpe?g|png|webp|gif|svg|css|js|woff2?|ico|avif|bmp)(?:[?#]|$)/i;
+const IMAGE_PROXY_PATH_RE = /(?:\/emg1\/|\/t13\/|\/t45\.|\/t39\.|\/t1\.|\/t51\.|\/images?\/)/i;
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m3u8|mpd)(?:[?#]|$)/i;
+const FB_CANONICAL_VIDEO_RE =
+  /(?:facebook\.com\/(?:watch\/?\?(?:.*&)?v=\d+|reel\/\d+|[^/?#]+\/videos\/\d+|videos\/\d+|permalink\.php\?|story\.php\?)|fb\.watch\/[A-Za-z0-9_-]+)/i;
+const FB_SEARCH_OR_FEED_RE = /facebook\.com\/(?:search(?:\/|$|\?)|$|home\.php|\?)/i;
 
 function isFacebookPageUrl(url) {
   if (!url) return false;
@@ -31,14 +39,104 @@ function isFacebookPageUrl(url) {
   }
 }
 
-function isFacebookCdnVideoUrl(url) {
+function isFacebookCanonicalVideoUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (STATIC_ASSET_EXT_RE.test(url)) return false;
+  return FB_CANONICAL_VIDEO_RE.test(String(url));
+}
+
+function isFacebookSearchOrFeedUrl(url) {
+  if (!isFacebookPageUrl(url)) return false;
+  if (isFacebookCanonicalVideoUrl(url)) return false;
+  return FB_SEARCH_OR_FEED_RE.test(String(url));
+}
+
+function isImageOrProxyUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(String(url));
+    const host = (parsed.hostname || "").toLowerCase();
+    const path = parsed.pathname || "";
+    if (FBCDN_EXTERNAL_HOST_RE.test(host)) return true;
+    if (IMAGE_PROXY_PATH_RE.test(path)) return true;
+    if (STATIC_ASSET_EXT_RE.test(path)) return true;
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const kl = String(k || "").toLowerCase();
+      if (kl === "url" || kl === "src" || kl === "u" || kl === "uri" || kl === "image" || kl === "img") {
+        let decoded = String(v || "");
+        try {
+          decoded = decodeURIComponent(decoded);
+        } catch (_e) {
+          // ignore
+        }
+        if (/\/images?\//i.test(decoded) || STATIC_ASSET_EXT_RE.test(decoded)) {
+          return true;
+        }
+      }
+    }
+  } catch (_err) {
+    // ignore
+  }
+  return false;
+}
+
+function isAllowedMediaContentType(contentType, url = "") {
+  const rawCt = String(contentType || "").split(";", 1)[0].trim().toLowerCase();
+  if (!rawCt) return null;
+  if (
+    rawCt.startsWith("image/") ||
+    rawCt.startsWith("text/") ||
+    rawCt.startsWith("font/") ||
+    rawCt === "application/json" ||
+    rawCt === "application/javascript" ||
+    rawCt === "application/x-javascript"
+  ) {
+    return false;
+  }
+  if (
+    rawCt.startsWith("video/") ||
+    rawCt.startsWith("audio/") ||
+    rawCt === "application/vnd.apple.mpegurl" ||
+    rawCt === "application/x-mpegurl" ||
+    rawCt === "application/dash+xml"
+  ) {
+    return true;
+  }
+  if (rawCt === "application/octet-stream") {
+    if (!url || isImageOrProxyUrl(url)) return false;
+    try {
+      const parsed = new URL(String(url));
+      const host = (parsed.hostname || "").toLowerCase();
+      const path = parsed.pathname || "";
+      if (FBCDN_VIDEO_HOST_RE.test(host)) return true;
+      if (VIDEO_EXT_RE.test(path)) return true;
+      if (FBCDN_SCONTENT_HOST_RE.test(host) && /\/o1\/v\/t2\/.*\.(?:mp4|webm|mov)$/i.test(path)) {
+        return true;
+      }
+    } catch (_err) {
+      return false;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isFacebookCdnVideoUrl(url, contentType = "") {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (isImageOrProxyUrl(url)) return false;
+  if (isAllowedMediaContentType(contentType, url) === false) return false;
   try {
     const parsed = new URL(url);
-    if (!FBCDN_VIDEO_HOST_RE.test(parsed.hostname)) return false;
+    const host = (parsed.hostname || "").toLowerCase();
+    if (!FBCDN_ANY_HOST_RE.test(host)) return false;
     const p = parsed.pathname || "";
-    return /\/o1\/v\//i.test(p) || /\/v\/t\d+/i.test(p) || /\.(?:mp4|webm|mov)$/i.test(p);
+    const rawCt = String(contentType || "").split(";", 1)[0].trim().toLowerCase();
+    if (FBCDN_VIDEO_HOST_RE.test(host)) {
+      return VIDEO_EXT_RE.test(p) || /\/o1\/v\/t2\//i.test(p) || /\/v\/t42\./i.test(p) || rawCt.startsWith("video/");
+    }
+    if (FBCDN_SCONTENT_HOST_RE.test(host)) {
+      return rawCt.startsWith("video/") || /\/o1\/v\/t2\/.*\.(?:mp4|webm|mov)$/i.test(p);
+    }
+    return false;
   } catch (_err) {
     return false;
   }
@@ -203,10 +301,24 @@ function getHlsPairForTab(tabId) {
   return { master, media };
 }
 
-function isCandidateMediaUrl(url) {
+function isCandidateMediaUrl(url, contentType = "") {
   if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (isImageOrProxyUrl(url)) return false;
+  if (isAllowedMediaContentType(contentType, url) === false) return false;
   if (IGNORE_SEGMENT_RE.test(url)) return false;
-  return MEDIA_STREAM_URL_RE.test(url) || isFacebookCdnVideoUrl(url);
+  return MEDIA_STREAM_URL_RE.test(url) || isFacebookCdnVideoUrl(url, contentType);
+}
+
+function purgeMediaStream(tabId, url) {
+  if (typeof tabId !== "number" || tabId < 0 || !url) return;
+  const list = tabMediaStreams.get(tabId);
+  if (!list || !list.length) return;
+  const stripped = stripPartialByteParams(url);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].url === url || list[i].url === stripped) {
+      list.splice(i, 1);
+    }
+  }
 }
 
 function buildHeadersDict(referer, origin, userAgent, cookie = "") {
@@ -221,13 +333,22 @@ function buildHeadersDict(referer, origin, userAgent, cookie = "") {
 function recordMediaStream(tabId, url, kind, meta = {}) {
   if (typeof tabId !== "number" || tabId < 0) return;
   if (!url || !/^https?:\/\//i.test(url)) return;
+  if (isImageOrProxyUrl(url)) {
+    purgeMediaStream(tabId, url);
+    return;
+  }
+  const ct = meta.contentType || "";
+  if (isAllowedMediaContentType(ct, url) === false) {
+    purgeMediaStream(tabId, url);
+    return;
+  }
   if (IGNORE_SEGMENT_RE.test(url)) return;
 
-  const effKind = kind || detectStreamKind(url, meta.contentType || "");
+  const effKind = kind || detectStreamKind(url, ct);
   if (!effKind) return;
 
   const isDash = effKind === "direct" && isFacebookDashVideoOnly(url);
-  const storeUrl = (effKind === "direct" && isFacebookCdnVideoUrl(url))
+  const storeUrl = (effKind === "direct" && isFacebookCdnVideoUrl(url, ct))
     ? stripPartialByteParams(url)
     : url;
 
@@ -382,8 +503,12 @@ function handleWebRequestCompleted(details) {
   if (statusCode && (statusCode < 200 || statusCode >= 300)) return;
 
   const contentType = extractHeaderValue(details.responseHeaders, "content-type");
-  const urlMatch = isCandidateMediaUrl(details.url);
-  const ctMatch = !IGNORE_SEGMENT_RE.test(details.url) && MEDIA_CONTENT_TYPE_RE.test(contentType);
+  if (isImageOrProxyUrl(details.url) || isAllowedMediaContentType(contentType, details.url) === false) {
+    purgeMediaStream(tabId, details.url);
+    return;
+  }
+  const urlMatch = isCandidateMediaUrl(details.url, contentType);
+  const ctMatch = !IGNORE_SEGMENT_RE.test(details.url) && isAllowedMediaContentType(contentType, details.url) === true;
 
   if (urlMatch || ctMatch) {
     const kind = detectStreamKind(details.url, contentType);
@@ -591,40 +716,54 @@ async function resolveEnqueueTarget(message, sender) {
   }
 
   const rawUrl = String(message.url || "").trim();
-  const isFacebook = isFacebookPageUrl(tabUrl) || isFacebookPageUrl(rawUrl);
+  const postUrl = isFacebookCanonicalVideoUrl(message.postUrl || "") ? String(message.postUrl).trim() : "";
+  const isFacebook = isFacebookPageUrl(tabUrl) || isFacebookPageUrl(rawUrl) || Boolean(postUrl);
   const isKnownPlatform = isKnownVideoPlatformUrl(tabUrl) || isKnownVideoPlatformUrl(rawUrl);
   const bestStream = (!isKnownPlatform || isFacebook) ? getBestStreamForTab(tabId) : null;
   const hlsPair = !isKnownPlatform ? getHlsPairForTab(tabId) : { master: null, media: null };
-  const bestTitle = cleanPageTitle(tabTitle) || cleanPageTitle(message.title) || tabTitle || message.title || "";
+  const bestTitle = cleanPageTitle(message.title) || cleanPageTitle(tabTitle) || tabTitle || message.title || "";
 
-  if (isFacebook && bestStream && bestStream.url) {
-    const referer = bestStream.referer || message.referer || tabUrl || "";
-    const userAgent = bestStream.userAgent || "";
-    const headers = { ...(bestStream.headers || {}) };
+  if (isFacebook) {
+    const referer = (bestStream && bestStream.referer) || message.referer || tabUrl || "";
+    const userAgent = (bestStream && bestStream.userAgent) || "";
+    const headers = { ...((bestStream && bestStream.headers) || {}) };
     if (referer && !headers.Referer) headers.Referer = referer;
     if (userAgent && !headers["User-Agent"]) headers["User-Agent"] = userAgent;
-    if (bestStream.cookie && !headers.Cookie) headers.Cookie = bestStream.cookie;
-    // Flux progressif -> envoi direct (nettoyé de bytestart/byteend) + page_url en secours
-    if (!bestStream.isDash) {
+    if (bestStream && bestStream.cookie && !headers.Cookie) headers.Cookie = bestStream.cookie;
+    const canonicalPage = postUrl || tabUrl || rawUrl;
+
+    if (isFacebookSearchOrFeedUrl(tabUrl) && postUrl) {
+      return {
+        url: postUrl,
+        title: bestTitle,
+        meta: {
+          referer,
+          user_agent: userAgent,
+          page_url: postUrl,
+          headers,
+        },
+      };
+    }
+
+    if (bestStream && bestStream.url && !bestStream.isDash && !isImageOrProxyUrl(bestStream.url)) {
       return {
         url: stripPartialByteParams(bestStream.url),
         title: bestTitle,
         meta: {
           referer,
           user_agent: userAgent,
-          page_url: tabUrl || rawUrl,
+          page_url: canonicalPage,
           headers,
         },
       };
     }
-    // Flux DASH vidéo-only -> bascule automatique sur yt-dlp (page_url) avec cookies de session
     return {
-      url: tabUrl || rawUrl,
+      url: postUrl || (isImageOrProxyUrl(rawUrl) ? canonicalPage : (tabUrl || rawUrl)),
       title: bestTitle,
       meta: {
         referer,
         user_agent: userAgent,
-        page_url: tabUrl || rawUrl,
+        page_url: canonicalPage,
         headers,
       },
     };
