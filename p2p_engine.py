@@ -251,6 +251,8 @@ _FW_RULE_TCP_IN = "NetDrop P2P (TCP Entrant)"
 _FW_RULE_TCP_OUT = "NetDrop P2P (TCP Sortant)"
 _FW_RULE_UDP_P2P_IN = "NetDrop P2P (UDP Entrant)"
 _FW_RULE_UDP_P2P_OUT = "NetDrop P2P (UDP Sortant)"
+_FW_RULE_LAN_TCP_IN = "NetDrop LAN (TCP 47891 Entrant)"
+_FW_RULE_LAN_UDP_IN = "NetDrop LAN (UDP 47890 Entrant)"
 
 _SDP_CANDIDATE_RE = re.compile(r"^a=candidate:(.+)$", re.IGNORECASE)
 _P2P_FILE_HANDLER_MARKER = "_netdrop_p2p_log_handler"
@@ -529,6 +531,8 @@ def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, st
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_P2P_OUT}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_IN}' | Out-Null; "
         f"netsh advfirewall firewall delete rule name='{_FW_RULE_UDP_OUT}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_LAN_TCP_IN}' | Out-Null; "
+        f"netsh advfirewall firewall delete rule name='{_FW_RULE_LAN_UDP_IN}' | Out-Null; "
         f"netsh advfirewall firewall add rule name='{_FW_RULE_TCP_IN}' dir=in action=allow "
         f"protocol=TCP program='{ps_target}' enable=yes profile=private,public | Out-Null; "
         "$c1 = $LASTEXITCODE; "
@@ -547,7 +551,13 @@ def add_windows_firewall_rules(exe_path: Optional[str] = None) -> tuple[bool, st
         f"netsh advfirewall firewall add rule name='{_FW_RULE_UDP_OUT}' dir=out action=allow "
         f"protocol=UDP localport={NEARBY_UDP_PORT} enable=yes profile=private,public | Out-Null; "
         "$c6 = $LASTEXITCODE; "
-        "if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0 -or $c5 -ne 0 -or $c6 -ne 0) { exit 1 } else { exit 0 }"
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_LAN_TCP_IN}' dir=in action=allow "
+        f"protocol=TCP localport={LAN_HTTP_PORT} enable=yes profile=private,public | Out-Null; "
+        "$c7 = $LASTEXITCODE; "
+        f"netsh advfirewall firewall add rule name='{_FW_RULE_LAN_UDP_IN}' dir=in action=allow "
+        f"protocol=UDP localport={LAN_DISCOVERY_PORT} enable=yes profile=private,public | Out-Null; "
+        "$c8 = $LASTEXITCODE; "
+        "if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0 -or $c5 -ne 0 -or $c6 -ne 0 -or $c7 -ne 0 -or $c8 -ne 0) { exit 1 } else { exit 0 }"
     )
 
     try:

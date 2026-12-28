@@ -960,8 +960,12 @@
             activeLanTransfers.set(handle.transferId, handle);
             return handle.promise
               .catch(function (err) {
+                var isCancelled = Boolean(err && (err.cancelled || String(err.message || "") === "Annulé"));
+                if (isCancelled) {
+                  return;
+                }
                 pushDiagLog("warn", "[LAN HTTP] Échec " + file.name + " : " + String((err && err.message) || err));
-                if (signalingConnected && String((err && err.message) || "") !== "Annulé") {
+                if (signalingConnected) {
                   pushDiagLog("info", "Bascule automatique vers WebRTC pour " + lp.device_name);
                   try { client.sendFiles([file], [lp.device_id], names); } catch (_e) {}
                 }
@@ -1116,6 +1120,11 @@
           var lanH = activeLanTransfers.get(t.transfer_id);
           if (lanH) lanH.abort();
           else client.cancelTransfer(t.transfer_id, true);
+          var cur = transfers.get(t.transfer_id);
+          if (cur && cur.status !== "cancelled" && cur.status !== "completed") {
+            transfers.set(t.transfer_id, Object.assign({}, cur, { status: "cancelled", error: "" }));
+            scheduleRenderTransfers(true);
+          }
         });
       }
       var dismissBtn = card.querySelector(".btn-dismiss");

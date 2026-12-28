@@ -49,7 +49,7 @@ _CORS_HEADERS = (
         "Content-Type, X-NetDrop-Filename, X-NetDrop-RelPath, X-NetDrop-Sha256, "
         "X-NetDrop-Size, X-NetDrop-Sender-Id, X-NetDrop-Sender-Name, "
         "X-NetDrop-Target-Dir, X-NetDrop-Transfer-Id, X-NetDrop-Root-Name, "
-        "X-NetDrop-Is-Folder, X-NetDrop-Total-Bytes",
+        "X-NetDrop-Is-Folder, X-NetDrop-Total-Bytes, X-NetDrop-Offset",
     ),
     ("Access-Control-Allow-Private-Network", "true"),
 )
@@ -338,6 +338,18 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/upload/init":
+            self._handle_upload_init()
+            return
+        if path == "/upload/chunk":
+            self._handle_upload_chunk()
+            return
+        if path == "/upload/finish":
+            self._handle_upload_finish()
+            return
+        if path == "/upload/cancel":
+            self._handle_upload_cancel()
+            return
         if path != "/upload":
             self._send_json(404, {"ok": False, "error": "Endpoint inconnu."})
             return
@@ -595,6 +607,334 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _drain_request_body(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        remaining = max(0, length)
+        while remaining > 0:
+            data = self.rfile.read(min(65536, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+
+    def _handle_upload_init(self) -> None:
+        self._drain_request_body()
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        raw_filename = _decode_header(self.headers.get("X-NetDrop-Filename"), "fichier")
+        raw_rel_path = _decode_header(self.headers.get("X-NetDrop-RelPath"), raw_filename)
+        sender_id = _decode_header(self.headers.get("X-NetDrop-Sender-Id"), self.client_address[0])
+        sender_name = _decode_header(self.headers.get("X-NetDrop-Sender-Name"), sender_id)
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), uuid.uuid4().hex)
+        target_dir_raw = _decode_header(self.headers.get("X-NetDrop-Target-Dir"), "").strip()
+        root_name_raw = _decode_header(self.headers.get("X-NetDrop-Root-Name"), "").strip()
+        is_folder = _decode_header(self.headers.get("X-NetDrop-Is-Folder"), "0") in ("1", "true", "yes")
+        raw_total = self.headers.get("X-NetDrop-Total-Bytes") or self.headers.get("X-NetDrop-Size") or "0"
+        try:
+            total_bytes = int(raw_total)
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Taille totale invalide."})
+            return
+        if total_bytes < 0:
+            self._send_json(400, {"ok": False, "error": "Taille totale négative."})
+            return
+        try:
+            safe_rel = _sanitize_rel_path(raw_rel_path)
+            safe_name = Path(safe_rel).name or "fichier"
+            if not safe_name or safe_name in (".", ".."):
+                raise ValueError("Nom de fichier invalide.")
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        dest_base = owner.receive_dir
+        if target_dir_raw:
+            if owner.authorize_target_dir is None:
+                self._send_json(403, {"ok": False, "error": "Dépôt ciblé non autorisé."})
+                return
+            allowed, err_msg, resolved_dir = owner.authorize_target_dir(sender_id, target_dir_raw)
+            if not allowed or resolved_dir is None:
+                self._send_json(403, {"ok": False, "error": err_msg or "Accès refusé."})
+                return
+            dest_base = resolved_dir
+
+        dest_base.mkdir(parents=True, exist_ok=True)
+        partial_dir = owner.receive_dir / ".netdrop_partial" / f"lan_{transfer_id}"
+        partial_dir.mkdir(parents=True, exist_ok=True)
+        part_path = partial_dir / f"{uuid.uuid4().hex}.part"
+        fh = part_path.open("wb", buffering=LAN_STREAM_CHUNK)
+        item_label = root_name_raw or safe_name
+
+        sess: dict[str, Any] = {
+            "transfer_id": transfer_id,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "safe_rel": safe_rel,
+            "safe_name": safe_name,
+            "item_label": item_label,
+            "is_folder": is_folder,
+            "target_dir_raw": target_dir_raw,
+            "dest_base": dest_base,
+            "partial_dir": partial_dir,
+            "part_path": part_path,
+            "fh": fh,
+            "hasher": hashlib.sha256(),
+            "tracker": _LanProgressTracker(total_bytes),
+            "total_bytes": total_bytes,
+            "received": 0,
+            "started_at": time.monotonic(),
+            "lock": threading.Lock(),
+            "cancelled": False,
+        }
+        with owner._chunked_lock:
+            old = owner._chunked_sessions.pop(transfer_id, None)
+            owner._chunked_sessions[transfer_id] = sess
+        if old is not None:
+            try:
+                old["fh"].close()
+            except Exception:
+                pass
+            shutil.rmtree(old["partial_dir"], ignore_errors=True)
+
+        _emit_progress(
+            owner.on_event,
+            transfer_id=transfer_id,
+            direction="receive",
+            peer_id=sender_id,
+            peer_name=sender_name,
+            item_name=item_label,
+            is_folder=is_folder,
+            total_bytes=total_bytes,
+            transferred_bytes=0,
+            speed_mbps=0.0,
+            eta_seconds=None,
+            status="transferring",
+        )
+        self._send_json(200, {"ok": True, "transfer_id": transfer_id})
+
+    def _handle_upload_chunk(self) -> None:
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), "").strip()
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Content-Length invalide."})
+            return
+        with owner._chunked_lock:
+            sess = owner._chunked_sessions.get(transfer_id)
+        if sess is None or sess.get("cancelled"):
+            self._drain_request_body()
+            self._send_json(404, {"ok": False, "error": "Session de transfert introuvable ou annulée."})
+            return
+
+        remaining = max(0, content_length)
+        written_here = 0
+        with sess["lock"]:
+            if sess.get("cancelled"):
+                self._drain_request_body()
+                self._send_json(409, {"ok": False, "error": "Transfert annulé."})
+                return
+            fh = sess["fh"]
+            hasher = sess["hasher"]
+            while remaining > 0:
+                data = self.rfile.read(min(LAN_STREAM_CHUNK, remaining))
+                if not data:
+                    break
+                fh.write(data)
+                hasher.update(data)
+                written_here += len(data)
+                remaining -= len(data)
+            sess["received"] += written_here
+            received = int(sess["received"])
+            metrics = sess["tracker"].update(received)
+
+        if metrics is not None:
+            spd, eta = metrics
+            _emit_progress(
+                owner.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=int(sess["total_bytes"]),
+                transferred_bytes=received,
+                speed_mbps=spd,
+                eta_seconds=eta,
+                status="transferring",
+            )
+        self._send_json(200, {"ok": True, "received": received, "chunk_bytes": written_here})
+
+    def _handle_upload_finish(self) -> None:
+        self._drain_request_body()
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), "").strip()
+        expected_sha = _decode_header(self.headers.get("X-NetDrop-Sha256"), "").strip().lower()
+        with owner._chunked_lock:
+            sess = owner._chunked_sessions.pop(transfer_id, None)
+        if sess is None or sess.get("cancelled"):
+            self._send_json(404, {"ok": False, "error": "Session introuvable ou annulée."})
+            return
+
+        with sess["lock"]:
+            try:
+                sess["fh"].flush()
+                sess["fh"].close()
+            except Exception:
+                pass
+            received = int(sess["received"])
+            total_bytes = int(sess["total_bytes"])
+            computed_sha = sess["hasher"].hexdigest().lower()
+
+        part_path: Path = sess["part_path"]
+        partial_dir: Path = sess["partial_dir"]
+        if received != total_bytes:
+            part_path.unlink(missing_ok=True)
+            shutil.rmtree(partial_dir, ignore_errors=True)
+            err = f"Réception incomplète ({received}/{total_bytes} octets)."
+            _emit_progress(
+                owner.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=total_bytes,
+                transferred_bytes=received,
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="failed",
+                error=err,
+            )
+            self._send_json(422, {"ok": False, "error": err})
+            return
+
+        if expected_sha and computed_sha != expected_sha:
+            part_path.unlink(missing_ok=True)
+            shutil.rmtree(partial_dir, ignore_errors=True)
+            err = f"Empreinte SHA-256 invalide (attendu {expected_sha[:10]}..., reçu {computed_sha[:10]}...)."
+            _emit_progress(
+                owner.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=total_bytes,
+                transferred_bytes=received,
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="failed",
+                error=err,
+            )
+            self._send_json(422, {"ok": False, "error": err, "sha256": computed_sha})
+            return
+
+        dest_base: Path = sess["dest_base"]
+        safe_rel: str = sess["safe_rel"]
+        safe_name: str = sess["safe_name"]
+        if sess["is_folder"] and "/" in safe_rel:
+            target_path = (dest_base / Path(safe_rel)).resolve()
+            if not str(target_path).startswith(str(dest_base.resolve())):
+                part_path.unlink(missing_ok=True)
+                shutil.rmtree(partial_dir, ignore_errors=True)
+                self._send_json(400, {"ok": False, "error": "Tentative de sortie du dossier de réception."})
+                return
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path = _make_unique_path(target_path.parent, target_path.name)
+        else:
+            dest_path = _make_unique_path(dest_base, safe_name)
+
+        shutil.move(str(part_path), str(dest_path))
+        shutil.rmtree(partial_dir, ignore_errors=True)
+
+        duration_s = max(0.001, time.monotonic() - float(sess["started_at"]))
+        avg_speed = (received / (1024 * 1024)) / duration_s
+        saved_str = str(dest_path)
+        _emit_progress(
+            owner.on_event,
+            transfer_id=transfer_id,
+            direction="receive",
+            peer_id=sess["sender_id"],
+            peer_name=sess["sender_name"],
+            item_name=sess["item_label"],
+            is_folder=sess["is_folder"],
+            total_bytes=total_bytes,
+            transferred_bytes=received,
+            speed_mbps=avg_speed,
+            eta_seconds=0.0,
+            status="completed",
+            saved_path=saved_str,
+            duration_seconds=round(duration_s, 3),
+            avg_speed_mbps=round(avg_speed, 2),
+        )
+        if owner.on_event is not None:
+            owner.on_event(
+                {
+                    "type": "transfer_completed",
+                    "transfer_id": transfer_id,
+                    "direction": "receive",
+                    "peer_id": sess["sender_id"],
+                    "peer_name": sess["sender_name"],
+                    "item_name": sess["item_label"],
+                    "total_bytes": received,
+                    "saved_path": saved_str,
+                    "sha256": computed_sha,
+                    "duration_seconds": round(duration_s, 3),
+                    "avg_speed_mbps": round(avg_speed, 2),
+                    "transport": "lan_http",
+                }
+            )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "saved_path": saved_str,
+                "file_name": dest_path.name,
+                "sha256": computed_sha,
+                "size": received,
+                "duration_seconds": round(duration_s, 3),
+                "avg_speed_mbps": round(avg_speed, 2),
+            },
+        )
+
+    def _handle_upload_cancel(self) -> None:
+        self._drain_request_body()
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), "").strip()
+        with owner._chunked_lock:
+            sess = owner._chunked_sessions.pop(transfer_id, None)
+        if sess is not None:
+            with sess["lock"]:
+                sess["cancelled"] = True
+                try:
+                    sess["fh"].close()
+                except Exception:
+                    pass
+            shutil.rmtree(sess["partial_dir"], ignore_errors=True)
+            _emit_progress(
+                owner.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=int(sess["total_bytes"]),
+                transferred_bytes=int(sess["received"]),
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="cancelled",
+            )
+        elif transfer_id:
+            orphan = owner.receive_dir / ".netdrop_partial" / f"lan_{transfer_id}"
+            shutil.rmtree(orphan, ignore_errors=True)
+        self._send_json(200, {"ok": True, "cancelled": True})
+
 
 class LanHttpServer:
     """Mini serveur HTTP local de réception directe (/ping et /upload)."""
@@ -620,6 +960,8 @@ class LanHttpServer:
         self.authorize_target_dir = authorize_target_dir
         self._httpd: Optional[_NetDropHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        self._chunked_lock = threading.Lock()
+        self._chunked_sessions: dict[str, dict[str, Any]] = {}
 
     def start(self) -> int:
         if self._httpd is not None:
@@ -643,6 +985,19 @@ class LanHttpServer:
         return self.bound_port
 
     def stop(self) -> None:
+        with self._chunked_lock:
+            sessions = list(self._chunked_sessions.values())
+            self._chunked_sessions.clear()
+        for sess in sessions:
+            fh = sess.get("fh")
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            pdir = sess.get("partial_dir")
+            if pdir is not None:
+                shutil.rmtree(pdir, ignore_errors=True)
         httpd = self._httpd
         self._httpd = None
         if httpd is not None:

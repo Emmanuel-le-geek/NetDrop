@@ -855,11 +855,207 @@ client.start();
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_suite4_lan_streaming_cancel_and_fallback() -> None:
+    print("[SUITE 4] LAN streaming 6 Mo, annulation instantanée (<500 ms) & fallback timeout (<6 s)...")
+    import socket
+    from lan_transfer import LanHttpServer
+
+    node = shutil.which("node")
+    assert node is not None, "Node.js requis pour valider web-mobile/lan_client.js"
+
+    # (d) Vérification CSS .btn-cancel et capacitor.config.json
+    styles_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+    assert ".transfer-card .btn-cancel" in styles_css
+    assert "white-space: nowrap;" in styles_css
+    assert "flex-shrink: 0;" in styles_css
+    assert "min-width: max-content;" in styles_css
+    cap_cfg = json.loads((ROOT / "capacitor.config.json").read_text(encoding="utf-8"))
+    assert cap_cfg.get("android", {}).get("allowMixedContent") is True, "allowMixedContent doit être true pour LAN HTTP"
+
+    tmp = Path(tempfile.mkdtemp(prefix="nd_lan_s4_"))
+    recv_dir = tmp / "pc_recv"
+    recv_dir.mkdir(parents=True, exist_ok=True)
+    lan_events: list[dict[str, Any]] = []
+
+    lan_srv = LanHttpServer(
+        device_id="ND-LAN-S4",
+        device_name="PC-LAN-S4",
+        device_type="pc",
+        receive_dir=recv_dir,
+        port=0,
+        on_event=lan_events.append,
+    )
+    lan_port = lan_srv.start()
+
+    # Serveur TCP noir/silencieux (accepte la connexion mais ne répond jamais)
+    blackhole = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blackhole.bind(("127.0.0.1", 0))
+    blackhole.listen(4)
+    bh_port = blackhole.getsockname()[1]
+    bh_stop = threading.Event()
+    bh_conns: list[socket.socket] = []
+
+    def _accept_loop() -> None:
+        blackhole.settimeout(0.2)
+        while not bh_stop.is_set():
+            try:
+                conn, _ = blackhole.accept()
+                bh_conns.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    bh_thread = threading.Thread(target=_accept_loop, daemon=True)
+    bh_thread.start()
+
+    try:
+        script = f"""
+const assert = require("assert");
+const crypto = require("crypto");
+const path = require("path");
+global.StreamingSha256 = require(path.resolve("web-mobile/sha256.js")).StreamingSha256;
+const lan = require(path.resolve("web-mobile/lan_client.js"));
+
+async function run() {{
+  assert.strictEqual(lan.LAN_CONNECT_TIMEOUT_MS, 5000, "Timeout LAN par défaut doit être 5000 ms");
+
+  // (a) Annulation instantanée pendant 'Connexion...' (< 500 ms)
+  const cancelEvents = [];
+  let cancelAt = 0;
+  let cancelSeenAt = 0;
+  const dummyFile = {{
+    name: "big_758mb_sim.mp4",
+    size: 758 * 1024 * 1024,
+    arrayBuffer: () => {{ throw new Error("INTERDIT: arrayBuffer() complet ne doit jamais être appelé!"); }},
+    slice: () => {{ throw new Error("slice ne doit pas être lu pendant Connexion..."); }}
+  }};
+  const hCancel = lan.sendFileLanHttp(
+    dummyFile,
+    {{ device_id: "ND-BH", device_name: "PC-BH", ip: "127.0.0.1", http_port: {bh_port} }},
+    {{ deviceId: "ND-ANDR", deviceName: "Android" }},
+    (ev) => {{
+      cancelEvents.push(ev.status);
+      if (ev.status === "cancelled" && !cancelSeenAt) cancelSeenAt = Date.now();
+    }}
+  );
+  await new Promise((r) => setTimeout(r, 100));
+  cancelAt = Date.now();
+  hCancel.abort();
+  let gotCancelErr = false;
+  try {{ await hCancel.promise; }} catch (e) {{ gotCancelErr = Boolean(e && e.cancelled); }}
+  assert.strictEqual(gotCancelErr, true, "La promesse doit rejeter avec cancelled=true");
+  assert.ok(cancelSeenAt > 0, "status='cancelled' doit être émis");
+  assert.ok((cancelSeenAt - cancelAt) < 500, "Annulation trop lente: " + (cancelSeenAt - cancelAt) + " ms");
+  assert.ok(!cancelEvents.includes("failed"), "Aucun 'failed' ne doit suivre 'cancelled'");
+  console.log("  [PASS] (a) Annulation pendant Connexion... en " + (cancelSeenAt - cancelAt) + " ms");
+
+  // (b) Fallback timeout LAN strict (<= 6 s) sur hôte silencieux
+  const t0 = Date.now();
+  const toEvents = [];
+  const hTo = lan.sendFileLanHttp(
+    dummyFile,
+    {{ device_id: "ND-BH", device_name: "PC-BH", ip: "127.0.0.1", http_port: {bh_port} }},
+    {{ deviceId: "ND-ANDR", deviceName: "Android" }},
+    (ev) => toEvents.push(ev.status)
+  );
+  let toErr = null;
+  try {{ await hTo.promise; }} catch (e) {{ toErr = e; }}
+  const elapsedMs = Date.now() - t0;
+  assert.ok(toErr && !toErr.cancelled, "Le timeout doit déclencher une erreur non annulée (bascule WebRTC)");
+  assert.ok(elapsedMs >= 4500 && elapsedMs < 6000, "Timeout LAN hors bornes (attendu ~5s): " + elapsedMs + " ms");
+  assert.ok(toEvents.includes("failed"), "status='failed' attendu après timeout");
+  console.log("  [PASS] (b) Timeout LAN strict déclenché en " + (elapsedMs / 1000).toFixed(2) + " s (bascule WebRTC prête)");
+
+  // (c) Streaming par chunks (6 Mo) vers vrai LanHttpServer PC + SHA-256 vérifié
+  const totalBytes = 6 * 1024 * 1024;
+  const buf = Buffer.allocUnsafe(totalBytes);
+  for (let i = 0; i < totalBytes; i += 4096) {{
+    buf.writeUInt32LE((i * 2654435761) >>> 0, i);
+  }}
+  const expectedSha = crypto.createHash("sha256").update(buf).digest("hex");
+  let sliceCalls = 0;
+  const streamFile = {{
+    name: "stream_6mb.bin",
+    size: totalBytes,
+    arrayBuffer: () => {{ throw new Error("INTERDIT: file.arrayBuffer() complet appelé!"); }},
+    slice: (start, end) => {{
+      sliceCalls += 1;
+      const part = buf.subarray(start, end);
+      return {{
+        arrayBuffer: async () => part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength)
+      }};
+    }}
+  }};
+  const streamEvents = [];
+  const hStream = lan.sendFileLanHttp(
+    streamFile,
+    {{ device_id: "ND-LAN-S4", device_name: "PC-LAN-S4", ip: "127.0.0.1", http_port: {lan_port} }},
+    {{ deviceId: "ND-ANDR", deviceName: "Android" }},
+    (ev) => {{
+      if (ev.type === "transfer_progress") streamEvents.push({{ status: ev.status, bytes: ev.transferred_bytes }});
+    }},
+    {{ chunkSize: 1024 * 1024 }}
+  );
+  const res = await hStream.promise;
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.sha256.toLowerCase(), expectedSha.toLowerCase(), "SHA-256 LAN chunked différent!");
+  assert.strictEqual(sliceCalls, 6, "Doit lire exactement 6 chunks de 1 Mo, got " + sliceCalls);
+  assert.ok(streamEvents.some((e) => e.status === "transferring" && e.bytes > 0 && e.bytes < totalBytes), "Progression intermédiaire manquante");
+  console.log("  [PASS] (c) Streaming 6 Mo (" + sliceCalls + " chunks de 1 Mo), SHA-256=" + expectedSha.slice(0, 16) + "...");
+
+  // (c2) Vérification /upload/cancel côté serveur (suppression du .part)
+  const cancelTid = "lan_cancel_verify_1";
+  const rInit = await fetch("http://127.0.0.1:{lan_port}/upload/init", {{
+    method: "POST",
+    headers: {{
+      "X-NetDrop-Transfer-Id": cancelTid,
+      "X-NetDrop-Filename": "abort.bin",
+      "X-NetDrop-Total-Bytes": "2048"
+    }}
+  }});
+  assert.strictEqual(rInit.status, 200);
+  const rCan = await fetch("http://127.0.0.1:{lan_port}/upload/cancel", {{
+    method: "POST",
+    headers: {{ "X-NetDrop-Transfer-Id": cancelTid }}
+  }});
+  assert.strictEqual(rCan.status, 200);
+}}
+
+run().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+        proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise AssertionError(f"Suite 4 échouée:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        print(proc.stdout.strip())
+
+        partial_left = recv_dir / ".netdrop_partial" / "lan_cancel_verify_1"
+        assert not partial_left.exists(), f"Le dossier partiel annulé existe encore : {partial_left}"
+        saved_files = [p for p in recv_dir.iterdir() if p.is_file()]
+        assert len(saved_files) == 1 and saved_files[0].stat().st_size == 6 * 1024 * 1024
+        print("  [PASS] (d) Nettoyage /upload/cancel, CSS .btn-cancel & Capacitor allowMixedContent OK")
+    finally:
+        bh_stop.set()
+        for c in bh_conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+        try:
+            blackhole.close()
+        except Exception:
+            pass
+        bh_thread.join(timeout=2.0)
+        lan_srv.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> None:
     test_suite1_bidirectional_aiortc()
     test_suite2_js_protocol_node()
     test_suite3_chromium_bidi()
-    print("\nALL BIDIRECTIONAL P2P TESTS PASSED!")
+    test_suite4_lan_streaming_cancel_and_fallback()
+    print("\nALL BIDIRECTIONAL P2P & LAN TESTS PASSED!")
 
 
 if __name__ == "__main__":

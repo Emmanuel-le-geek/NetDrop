@@ -5,6 +5,9 @@
   var LAN_HTTP_PORT = 47891;
   var LAN_DISCOVERY_PORT = 47890;
   var LAN_PROGRESS_THROTTLE_MS = 200;
+  var LAN_CONNECT_TIMEOUT_MS = 5000;
+  var LAN_CHUNK_TIMEOUT_MS = 15000;
+  var LAN_CHUNK_SIZE = 1024 * 1024; // 1 Mo par chunk (zéro pic RAM même pour 758 Mo - 2 Go)
 
   var Sha256Ctor =
     (typeof root !== "undefined" && root.StreamingSha256) ||
@@ -189,7 +192,67 @@
     return readNext();
   }
 
-  function sendFileLanHttp(file, lanPeer, senderInfo, onEvent) {
+  function makeCancelledError() {
+    var err = new Error("Annulé");
+    err.cancelled = true;
+    return err;
+  }
+
+  function readSliceAsUint8(blob) {
+    if (blob && typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer().then(function (buf) {
+        return new Uint8Array(buf);
+      });
+    }
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(new Uint8Array(r.result)); };
+      r.onerror = function () { reject(r.error || new Error("Lecture fichier échouée")); };
+      r.readAsArrayBuffer(blob);
+    });
+  }
+
+  function fetchWithTimeoutCtrl(url, options, timeoutMs, onCtrl) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (typeof onCtrl === "function") onCtrl(ctrl);
+    var opts = Object.assign({}, options || {});
+    if (ctrl) opts.signal = ctrl.signal;
+    var timer = null;
+    var timedOut = false;
+    var timeoutPromise = null;
+    if (timeoutMs && timeoutMs > 0) {
+      timeoutPromise = new Promise(function (_resolve, reject) {
+        timer = setTimeout(function () {
+          timedOut = true;
+          if (ctrl) {
+            try { ctrl.abort(); } catch (_e) {}
+          }
+          var tErr = new Error("Délai dépassé (" + Math.round(timeoutMs / 1000) + " s)");
+          tErr.timedOut = true;
+          reject(tErr);
+        }, timeoutMs);
+      });
+    }
+    var fetchPromise = fetch(url, opts).finally(function () {
+      if (timer) clearTimeout(timer);
+      if (typeof onCtrl === "function") onCtrl(null);
+    });
+    if (!timeoutPromise) return fetchPromise;
+    return Promise.race([fetchPromise, timeoutPromise]).catch(function (err) {
+      if (timedOut) {
+        var tErr = new Error("Délai dépassé (" + Math.round(timeoutMs / 1000) + " s)");
+        tErr.timedOut = true;
+        throw tErr;
+      }
+      throw err;
+    });
+  }
+
+  function sendFileLanHttp(file, lanPeer, senderInfo, onEvent, options) {
+    var opts = options || {};
+    var connectTimeoutMs = Math.max(200, Number(opts.connectTimeoutMs) || LAN_CONNECT_TIMEOUT_MS);
+    var chunkTimeoutMs = Math.max(500, Number(opts.chunkTimeoutMs) || LAN_CHUNK_TIMEOUT_MS);
+    var chunkSize = Math.max(64 * 1024, Number(opts.chunkSize) || LAN_CHUNK_SIZE);
     var transferId = "lan_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
     var emit = typeof onEvent === "function" ? onEvent : function () {};
     var ep = parseLanEndpoint(lanPeer.ip + ":" + (lanPeer.http_port || LAN_HTTP_PORT));
@@ -201,52 +264,93 @@
       };
     }
 
-    var xhr = null;
+    var baseUrl = "http://" + ep.ip + ":" + ep.port;
+    var activeXhr = null;
+    var activeCtrl = null;
     var aborted = false;
+    var cancelledEmitted = false;
+    var initStarted = false;
     var startedAt = Date.now();
     var lastEmit = 0;
     var lastBytes = 0;
     var lastTime = Date.now();
     var emaBps = 0;
 
-    emit({
-      type: "transfer_progress",
-      transfer_id: transferId,
-      direction: "send",
-      peer_id: lanPeer.device_id,
-      peer_name: lanPeer.device_name || lanPeer.ip,
-      item_name: file.name,
-      total_bytes: file.size,
-      transferred_bytes: 0,
-      progress: 0,
-      speed_mbps: 0,
-      eta_seconds: null,
-      status: "connecting",
-      transport: "lan_http"
-    });
+    function baseHeaders(extra) {
+      var h = {
+        "X-NetDrop-Filename": encodeURIComponent(file.name),
+        "X-NetDrop-RelPath": encodeURIComponent(file.name),
+        "X-NetDrop-Size": String(file.size),
+        "X-NetDrop-Total-Bytes": String(file.size),
+        "X-NetDrop-Sender-Id": encodeURIComponent((senderInfo && senderInfo.deviceId) || ""),
+        "X-NetDrop-Sender-Name": encodeURIComponent((senderInfo && senderInfo.deviceName) || "Android"),
+        "X-NetDrop-Transfer-Id": encodeURIComponent(transferId),
+        "X-NetDrop-Root-Name": encodeURIComponent(file.name),
+        "X-NetDrop-Is-Folder": "0"
+      };
+      if (extra) {
+        Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+      }
+      return h;
+    }
 
-    var promise = computeBlobSha256(file).then(function (shaHex) {
-      if (aborted) throw new Error("Annulé");
-      startedAt = Date.now();
-      lastTime = startedAt;
+    function emitState(status, extra) {
+      var payload = Object.assign({
+        type: "transfer_progress",
+        transfer_id: transferId,
+        direction: "send",
+        peer_id: lanPeer.device_id,
+        peer_name: lanPeer.device_name || lanPeer.ip,
+        item_name: file.name,
+        total_bytes: file.size,
+        transferred_bytes: 0,
+        progress: 0,
+        speed_mbps: 0,
+        eta_seconds: null,
+        status: status,
+        transport: "lan_http"
+      }, extra || {});
+      emit(payload);
+    }
+
+    function emitCancelledOnce() {
+      if (cancelledEmitted) return;
+      cancelledEmitted = true;
+      emitState("cancelled");
+    }
+
+    function emitFailedOnce(errMsg) {
+      if (aborted || cancelledEmitted) return;
+      emitState("failed", { error: errMsg });
+    }
+
+    function notifyServerCancel() {
+      if (!initStarted) return;
+      try {
+        fetch(baseUrl + "/upload/cancel", {
+          method: "POST",
+          headers: baseHeaders()
+        }).catch(function () {});
+      } catch (_e) {}
+    }
+
+    function sendLegacyDirectUpload() {
       return new Promise(function (resolve, reject) {
-        xhr = new XMLHttpRequest();
-        xhr.open("POST", "http://" + ep.ip + ":" + ep.port + "/upload", true);
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-        xhr.setRequestHeader("X-NetDrop-Filename", encodeURIComponent(file.name));
-        xhr.setRequestHeader("X-NetDrop-RelPath", encodeURIComponent(file.name));
-        xhr.setRequestHeader("X-NetDrop-Size", String(file.size));
-        xhr.setRequestHeader("X-NetDrop-Sender-Id", encodeURIComponent((senderInfo && senderInfo.deviceId) || ""));
-        xhr.setRequestHeader("X-NetDrop-Sender-Name", encodeURIComponent((senderInfo && senderInfo.deviceName) || "Android"));
-        xhr.setRequestHeader("X-NetDrop-Transfer-Id", encodeURIComponent(transferId));
-        xhr.setRequestHeader("X-NetDrop-Root-Name", encodeURIComponent(file.name));
-        xhr.setRequestHeader("X-NetDrop-Is-Folder", "0");
-        if (shaHex) {
-          xhr.setRequestHeader("X-NetDrop-Sha256", shaHex);
+        if (aborted) {
+          emitCancelledOnce();
+          reject(makeCancelledError());
+          return;
         }
+        var xhr = new XMLHttpRequest();
+        activeXhr = xhr;
+        xhr.open("POST", baseUrl + "/upload", true);
+        xhr.timeout = chunkTimeoutMs;
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        var h = baseHeaders();
+        Object.keys(h).forEach(function (k) { xhr.setRequestHeader(k, h[k]); });
 
         xhr.upload.onprogress = function (ev) {
-          if (!ev.lengthComputable) return;
+          if (aborted || !ev.lengthComputable) return;
           var now = Date.now();
           if (ev.loaded < ev.total && now - lastEmit < LAN_PROGRESS_THROTTLE_MS) return;
           var dt = (now - lastTime) / 1000;
@@ -259,66 +363,33 @@
           lastEmit = now;
           var mbps = emaBps / (1024 * 1024);
           var eta = emaBps > 1024 ? Math.max(0, ev.total - ev.loaded) / emaBps : null;
-          emit({
-            type: "transfer_progress",
-            transfer_id: transferId,
-            direction: "send",
-            peer_id: lanPeer.device_id,
-            peer_name: lanPeer.device_name || lanPeer.ip,
-            item_name: file.name,
-            total_bytes: ev.total,
+          emitState("transferring", {
             transferred_bytes: ev.loaded,
             progress: ev.total > 0 ? ev.loaded / ev.total : 1,
             speed_mbps: mbps,
-            eta_seconds: eta,
-            status: "transferring",
-            transport: "lan_http"
+            eta_seconds: eta
           });
         };
 
         xhr.onload = function () {
+          activeXhr = null;
+          if (aborted) {
+            emitCancelledOnce();
+            reject(makeCancelledError());
+            return;
+          }
           var data = {};
           try { data = JSON.parse(xhr.responseText || "{}"); } catch (_e) {}
           if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
-            if (shaHex && data.sha256 && String(data.sha256).toLowerCase() !== shaHex.toLowerCase()) {
-              var mismatch = "Empreinte SHA-256 invalide après envoi LAN.";
-              emit({
-                type: "transfer_progress",
-                transfer_id: transferId,
-                direction: "send",
-                peer_id: lanPeer.device_id,
-                peer_name: lanPeer.device_name || lanPeer.ip,
-                item_name: file.name,
-                total_bytes: file.size,
-                transferred_bytes: 0,
-                progress: 0,
-                speed_mbps: 0,
-                eta_seconds: null,
-                status: "failed",
-                error: mismatch,
-                transport: "lan_http"
-              });
-              reject(new Error(mismatch));
-              return;
-            }
             var durSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
             var avgMbps = (file.size / (1024 * 1024)) / durSec;
-            emit({
-              type: "transfer_progress",
-              transfer_id: transferId,
-              direction: "send",
-              peer_id: lanPeer.device_id,
-              peer_name: lanPeer.device_name || lanPeer.ip,
-              item_name: file.name,
-              total_bytes: file.size,
+            emitState("completed", {
               transferred_bytes: file.size,
               progress: 1,
               speed_mbps: avgMbps,
               avg_speed_mbps: Number(avgMbps.toFixed(2)),
               duration_seconds: Number(durSec.toFixed(3)),
-              eta_seconds: 0,
-              status: "completed",
-              transport: "lan_http"
+              eta_seconds: 0
             });
             emit({
               type: "transfer_completed",
@@ -335,77 +406,213 @@
             resolve(data);
           } else {
             var errMsg = String(data.error || ("Erreur HTTP LAN " + xhr.status));
-            emit({
-              type: "transfer_progress",
-              transfer_id: transferId,
-              direction: "send",
-              peer_id: lanPeer.device_id,
-              peer_name: lanPeer.device_name || lanPeer.ip,
-              item_name: file.name,
-              total_bytes: file.size,
-              transferred_bytes: 0,
-              progress: 0,
-              speed_mbps: 0,
-              eta_seconds: null,
-              status: "failed",
-              error: errMsg,
-              transport: "lan_http"
-            });
+            emitFailedOnce(errMsg);
             reject(new Error(errMsg));
           }
         };
 
         xhr.onerror = function () {
+          activeXhr = null;
+          if (aborted) {
+            emitCancelledOnce();
+            reject(makeCancelledError());
+            return;
+          }
           var errMsg = "Connexion LAN impossible vers " + ep.ip + ":" + ep.port;
-          emit({
-            type: "transfer_progress",
-            transfer_id: transferId,
-            direction: "send",
-            peer_id: lanPeer.device_id,
-            peer_name: lanPeer.device_name || lanPeer.ip,
-            item_name: file.name,
-            total_bytes: file.size,
-            transferred_bytes: 0,
-            progress: 0,
-            speed_mbps: 0,
-            eta_seconds: null,
-            status: "failed",
-            error: errMsg,
-            transport: "lan_http"
-          });
+          emitFailedOnce(errMsg);
+          reject(new Error(errMsg));
+        };
+
+        xhr.ontimeout = function () {
+          activeXhr = null;
+          if (aborted) {
+            emitCancelledOnce();
+            reject(makeCancelledError());
+            return;
+          }
+          var errMsg = "Connexion LAN expirée vers " + ep.ip + ":" + ep.port;
+          emitFailedOnce(errMsg);
           reject(new Error(errMsg));
         };
 
         xhr.onabort = function () {
-          emit({
-            type: "transfer_progress",
-            transfer_id: transferId,
-            direction: "send",
-            peer_id: lanPeer.device_id,
-            peer_name: lanPeer.device_name || lanPeer.ip,
-            item_name: file.name,
-            total_bytes: file.size,
-            transferred_bytes: 0,
-            progress: 0,
-            speed_mbps: 0,
-            eta_seconds: null,
-            status: "cancelled",
-            transport: "lan_http"
-          });
-          reject(new Error("Annulé"));
+          activeXhr = null;
+          emitCancelledOnce();
+          reject(makeCancelledError());
         };
 
         xhr.send(file);
       });
-    });
+    }
+
+    // Émission immédiate de l'état Connexion... avant toute opération réseau
+    emitState("connecting");
+
+    var promise = fetchWithTimeoutCtrl(
+      baseUrl + "/ping",
+      { method: "GET", cache: "no-store" },
+      connectTimeoutMs,
+      function (c) { activeCtrl = c; }
+    )
+      .then(function (pingResp) {
+        if (aborted) throw makeCancelledError();
+        if (!pingResp || !pingResp.ok) {
+          throw new Error("PC LAN injoignable sur " + ep.ip + ":" + ep.port);
+        }
+        return fetchWithTimeoutCtrl(
+          baseUrl + "/upload/init",
+          { method: "POST", headers: baseHeaders() },
+          connectTimeoutMs,
+          function (c) { activeCtrl = c; }
+        );
+      })
+      .then(function (initResp) {
+        if (aborted) throw makeCancelledError();
+        if (initResp.status === 404) {
+          // Ancienne version PC sans /upload/init -> repli propre sans pré-hachage bloquant
+          return sendLegacyDirectUpload().then(function (d) { return { __legacyDone: true, data: d }; });
+        }
+        if (!initResp.ok) {
+          throw new Error("Initialisation LAN refusée (HTTP " + initResp.status + ")");
+        }
+        initStarted = true;
+        startedAt = Date.now();
+        lastTime = startedAt;
+        emitState("transferring", { transferred_bytes: 0, progress: 0 });
+
+        var hasher = Sha256Ctor ? new Sha256Ctor() : null;
+        var offset = 0;
+
+        function pumpNextChunk() {
+          if (aborted) throw makeCancelledError();
+          if (offset >= file.size) {
+            return Promise.resolve(hasher ? hasher.hex() : "");
+          }
+          var end = Math.min(offset + chunkSize, file.size);
+          var slice = file.slice(offset, end);
+          return readSliceAsUint8(slice).then(function (u8) {
+            if (aborted) throw makeCancelledError();
+            if (hasher && u8.byteLength > 0) hasher.update(u8);
+            var sendOffset = offset;
+            return fetchWithTimeoutCtrl(
+              baseUrl + "/upload/chunk",
+              {
+                method: "POST",
+                headers: baseHeaders({
+                  "Content-Type": "application/octet-stream",
+                  "X-NetDrop-Offset": String(sendOffset)
+                }),
+                body: u8
+              },
+              chunkTimeoutMs,
+              function (c) { activeCtrl = c; }
+            ).then(function (resp) {
+              if (aborted) throw makeCancelledError();
+              if (!resp || !resp.ok) {
+                throw new Error("Erreur envoi chunk LAN (HTTP " + (resp ? resp.status : "?") + ")");
+              }
+              offset = end;
+              var now = Date.now();
+              if (offset >= file.size || now - lastEmit >= LAN_PROGRESS_THROTTLE_MS) {
+                var dt = (now - lastTime) / 1000;
+                if (dt >= 0.05) {
+                  var inst = Math.max(0, offset - lastBytes) / dt;
+                  emaBps = emaBps <= 0 ? inst : 0.35 * inst + 0.65 * emaBps;
+                  lastTime = now;
+                  lastBytes = offset;
+                }
+                lastEmit = now;
+                var mbps = emaBps / (1024 * 1024);
+                var eta = emaBps > 1024 ? Math.max(0, file.size - offset) / emaBps : null;
+                emitState("transferring", {
+                  transferred_bytes: offset,
+                  progress: file.size > 0 ? offset / file.size : 1,
+                  speed_mbps: mbps,
+                  eta_seconds: eta
+                });
+              }
+              return pumpNextChunk();
+            });
+          });
+        }
+
+        return pumpNextChunk().then(function (finalSha) {
+          if (aborted) throw makeCancelledError();
+          var finishHeaders = baseHeaders(finalSha ? { "X-NetDrop-Sha256": finalSha } : {});
+          return fetchWithTimeoutCtrl(
+            baseUrl + "/upload/finish",
+            { method: "POST", headers: finishHeaders },
+            chunkTimeoutMs,
+            function (c) { activeCtrl = c; }
+          ).then(function (finResp) {
+            return finResp.json().catch(function () { return {}; }).then(function (data) {
+              if (aborted) throw makeCancelledError();
+              if (!finResp.ok || !data.ok) {
+                throw new Error(String(data.error || ("Erreur finalisation LAN (HTTP " + finResp.status + ")")));
+              }
+              if (finalSha && data.sha256 && String(data.sha256).toLowerCase() !== finalSha.toLowerCase()) {
+                throw new Error("Empreinte SHA-256 invalide après envoi LAN.");
+              }
+              var durSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+              var avgMbps = (file.size / (1024 * 1024)) / durSec;
+              emitState("completed", {
+                transferred_bytes: file.size,
+                progress: 1,
+                speed_mbps: avgMbps,
+                avg_speed_mbps: Number(avgMbps.toFixed(2)),
+                duration_seconds: Number(durSec.toFixed(3)),
+                eta_seconds: 0
+              });
+              emit({
+                type: "transfer_completed",
+                transfer_id: transferId,
+                direction: "send",
+                peer_id: lanPeer.device_id,
+                peer_name: lanPeer.device_name || lanPeer.ip,
+                item_name: file.name,
+                total_bytes: file.size,
+                avg_speed_mbps: Number(avgMbps.toFixed(2)),
+                duration_seconds: Number(durSec.toFixed(3)),
+                transport: "lan_http"
+              });
+              return data;
+            });
+          });
+        });
+      })
+      .then(function (res) {
+        if (res && res.__legacyDone) return res.data;
+        return res;
+      })
+      .catch(function (err) {
+        if (aborted || (err && err.cancelled)) {
+          notifyServerCancel();
+          emitCancelledOnce();
+          throw makeCancelledError();
+        }
+        notifyServerCancel();
+        var msg = (err && err.timedOut)
+          ? ("Connexion LAN expirée (" + Math.round(connectTimeoutMs / 1000) + " s) vers " + ep.ip + ":" + ep.port)
+          : String((err && err.message) || ("Connexion LAN impossible vers " + ep.ip + ":" + ep.port));
+        emitFailedOnce(msg);
+        throw new Error(msg);
+      });
 
     return {
       transferId: transferId,
       abort: function () {
+        if (aborted) return;
         aborted = true;
-        if (xhr) {
-          try { xhr.abort(); } catch (_e) {}
+        if (activeCtrl) {
+          try { activeCtrl.abort(); } catch (_e) {}
+          activeCtrl = null;
         }
+        if (activeXhr) {
+          try { activeXhr.abort(); } catch (_e) {}
+          activeXhr = null;
+        }
+        notifyServerCancel();
+        emitCancelledOnce();
       },
       promise: promise
     };
@@ -414,6 +621,8 @@
   var api = {
     LAN_HTTP_PORT: LAN_HTTP_PORT,
     LAN_DISCOVERY_PORT: LAN_DISCOVERY_PORT,
+    LAN_CONNECT_TIMEOUT_MS: LAN_CONNECT_TIMEOUT_MS,
+    LAN_CHUNK_SIZE: LAN_CHUNK_SIZE,
     isPrivateLanHost: isPrivateLanHost,
     parseLanEndpoint: parseLanEndpoint,
     pingLanPeer: pingLanPeer,

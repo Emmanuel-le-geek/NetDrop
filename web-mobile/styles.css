@@ -666,7 +666,7 @@ html, body {
 
 .transfer-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
@@ -674,13 +674,22 @@ html, body {
   min-width: 0;
 }
 
+.transfer-card .btn-cancel {
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-width: max-content;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 .transfer-name {
   font-size: 13px;
   font-weight: 600;
   min-width: 0;
   flex: 1 1 auto;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .transfer-status {
