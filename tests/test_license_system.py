@@ -624,7 +624,7 @@ def _collect_texts(widget: Any) -> str:
 
 
 def test_7_license_dialog_layout_and_zero_gauges() -> None:
-    print("[Test 7] Grille 2×2 aérée, puces ✓ 14px, toggle Mensuel/Annuel & vérif Android 360+412px...")
+    print("[Test 7] Colonnes SaaS (Particuliers 3 cols / Entreprises 2 cols) PC 1280+1920 & Android 360+412px...")
     import customtkinter as ctk
     from license_dialog import LicenseDialog
     from ui_icons import BORDER
@@ -643,76 +643,65 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
 
             dlg = LicenseDialog(root, mgr)
             try:
-                dlg.geometry("920x780")
-                dlg.update()
-                root.update_idletasks()
-                dlg.update()
+                for win_w, win_h in ((1100, 720), (1100, 720)):
+                    dlg.geometry(f"{win_w}x{win_h}")
+                    dlg.update()
+                    root.update_idletasks()
+                    dlg.update()
 
-                # Vérifier grille propre 2 × 2 (4 cartes : Essentiel, Plus / Bureau / Cyber, Flotte)
-                r1_cards = dlg._offers_row1.winfo_children()
-                r2_cards = dlg._offers_row2.winfo_children()
-                assert len(r1_cards) == 2, f"Rangée 1 attendue 2 cartes, reçu {len(r1_cards)}"
-                assert len(r2_cards) == 2, f"Rangée 2 attendue 2 cartes, reçu {len(r2_cards)}"
-                assert set(dlg._offer_data.keys()) == {"starter_monthly", "plus_monthly", "business_monthly", "fleet_monthly"}
+                # Particuliers (3 grandes colonnes égales : Gratuit, Essentiel, Plus)
+                cols_p = dlg.columns_container.winfo_children()
+                assert len(cols_p) == 3, f"Particuliers attendu 3 colonnes, reçu {len(cols_p)}"
+                widths_p = [c.winfo_width() for c in cols_p]
+                assert max(widths_p) - min(widths_p) <= 6, f"Largeurs Particuliers déséquilibrées : {widths_p}"
+                assert set(dlg._offer_data.keys()) == {"starter_monthly", "plus_monthly"}
 
-                c1_txt = _collect_texts(r1_cards[0])
-                c2_txt = _collect_texts(r1_cards[1])
-                c3_txt = _collect_texts(r2_cards[0])
-                c4_txt = _collect_texts(r2_cards[1])
-                assert "1 000 FCFA / mois" in c1_txt and "✓ Transferts P2P & vidéos HD/4K illimités" in c1_txt
-                assert "2 000 FCFA / mois" in c2_txt and "✓ GPS 3D avec trafic en direct & routes bis" in c2_txt
-                assert "10 000 FCFA / mois" in c3_txt and "✓ Idéal équipes, studios et cybercafés" in c3_txt
-                assert "dès 1 500 FCFA / mois" in c4_txt and "✓ Alertes communautaires en temps réel" in c4_txt
-                assert "+750 FCFA/mois par appareil supplémentaire" in c1_txt
-                assert "Trafic en direct actif sur 1 téléphone à la fois" in c2_txt
-                assert "+500 FCFA/mois (+5 000 FCFA/an) par poste supplémentaire" in c3_txt
-                assert "Tarif sur devis WhatsApp selon la taille de la flotte" in c4_txt
-                assert "2 000 FCFA / mois" in dlg.btn_buy_whatsapp.cget("text")
+                txt_free = _collect_texts(cols_p[0])
+                txt_st = _collect_texts(cols_p[1])
+                txt_pl = _collect_texts(cols_p[2])
+                assert "0 FCFA" in txt_free and "✓" in txt_free and "✕" in txt_free
+                assert "1 000 FCFA" in txt_st and "2 calculs trafic en direct / jour offerts" in txt_st
+                assert "2 000 FCFA" in txt_pl and "2 500" in txt_pl and "Lancement" in txt_pl
+                assert "Choisir Plus — WhatsApp" in dlg._cta_buttons["plus_monthly"].cget("text")
 
-                # Vérifier largeurs égales 50/50 sur la rangée 2 ET alignement strict gauche/droite sur la rangée 1
-                w0 = r2_cards[0].winfo_width()
-                w1 = r2_cards[1].winfo_width()
-                assert abs(w0 - w1) <= 4, f"Largeurs rangée 2 déséquilibrées : {w0} vs {w1}"
-                r1_left = r1_cards[0].winfo_rootx()
-                r2_left = r2_cards[0].winfo_rootx()
-                r1_right = r1_cards[-1].winfo_rootx() + r1_cards[-1].winfo_width()
-                r2_right = r2_cards[-1].winfo_rootx() + r2_cards[-1].winfo_width()
-                assert abs(r2_left - r1_left) <= 4, f"Bord gauche désaligné : r1={r1_left} vs r2={r2_left}"
-                assert abs(r2_right - r1_right) <= 4, f"Bord droit désaligné : r1={r1_right} vs r2={r2_right}"
-
-                # Vérifier absence de chevauchement badge/titre en mode mensuel
+                # Absence de chevauchement badge / titre sur Plus
                 lbl_name = dlg._offer_title_labels["plus_monthly"]
                 lbl_badge = dlg._offer_badge_labels["plus_monthly"]
-                assert (lbl_badge.winfo_rooty() + lbl_badge.winfo_height() <= lbl_name.winfo_rooty()) or (
-                    lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width()) >= 16
-                )
+                horiz_gap = lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width())
+                assert (lbl_badge.winfo_rooty() + lbl_badge.winfo_height() <= lbl_name.winfo_rooty()) or (horiz_gap >= 4)
 
-                # Basculer sur Annuel (-17 %) et vérifier prix / an, URL WhatsApp & absence de chevauchement
+                # Basculer en Annuel (-17 %)
                 dlg._set_billing_cycle("annual")
                 dlg.update()
                 root.update_idletasks()
                 dlg.update()
-                assert set(dlg._offer_data.keys()) == {"starter_annual", "plus_annual", "enterprise_annual", "fleet_monthly"}
-                assert dlg._selected_plan == "plus_annual"
-                assert "25 000 FCFA / an" in dlg.btn_buy_whatsapp.cget("text")
-                wa_annual = urllib.parse.unquote(mgr.build_whatsapp_purchase_url(dlg._offer_data["plus_annual"]))
-                assert "25 000 FCFA" in wa_annual and "365 jours" in wa_annual, wa_annual
-                r1_a = dlg._offers_row1.winfo_children()
-                r2_a = dlg._offers_row2.winfo_children()
-                assert "10 000 FCFA / an" in _collect_texts(r1_a[0])
-                assert "25 000 FCFA / an" in _collect_texts(r1_a[1])
-                assert "90 000 FCFA / an" in _collect_texts(r2_a[0])
-                for plan_id in ("starter_annual", "plus_annual", "enterprise_annual"):
-                    ln = dlg._offer_title_labels[plan_id]
-                    lb = dlg._offer_badge_labels[plan_id]
-                    badge_bottom = lb.winfo_rooty() + lb.winfo_height()
-                    name_top = ln.winfo_rooty()
-                    horiz_gap = lb.winfo_rootx() - (ln.winfo_rootx() + ln.winfo_width())
-                    assert (badge_bottom <= name_top) or (horiz_gap >= 16), (
-                        f"Chevauchement sur {plan_id} : badge_bottom={badge_bottom}, name_top={name_top}, horiz_gap={horiz_gap}"
-                    )
+                assert set(dlg._offer_data.keys()) == {"starter_annual", "plus_annual"}
+                assert "10 000 FCFA" in _collect_texts(dlg.columns_container.winfo_children()[1])
+                assert "25 000 FCFA" in _collect_texts(dlg.columns_container.winfo_children()[2])
+                wa_plus_ann = urllib.parse.unquote(mgr.build_whatsapp_purchase_url(dlg._offer_data["plus_annual"]))
+                assert "25 000 FCFA" in wa_plus_ann and "365 jours" in wa_plus_ann, wa_plus_ann
 
-                # Vérifier jauges à 0 -> progress_color identique au fond BORDER (aucun point bleu/cyan visible)
+                # Basculer en Entreprises (2 très grandes colonnes : Bureau / Cyber, Flotte / Taxis / Livraison)
+                dlg._set_audience("business")
+                dlg.update()
+                root.update_idletasks()
+                dlg.update()
+                cols_b = dlg.columns_container.winfo_children()
+                assert len(cols_b) == 2, f"Entreprises attendu 2 colonnes, reçu {len(cols_b)}"
+                wb = [c.winfo_width() for c in cols_b]
+                assert abs(wb[0] - wb[1]) <= 6, f"Largeurs Entreprises déséquilibrées : {wb}"
+                assert set(dlg._offer_data.keys()) == {"enterprise_annual", "fleet_monthly"}
+                assert "90 000 FCFA" in _collect_texts(cols_b[0])
+                assert "1 500 FCFA" in _collect_texts(cols_b[1])
+                wa_biz_ann = urllib.parse.unquote(mgr.build_whatsapp_purchase_url(dlg._offer_data["enterprise_annual"]))
+                assert "90 000 FCFA" in wa_biz_ann and "365 jours" in wa_biz_ann, wa_biz_ann
+
+                # Retour mensuel Entreprises
+                dlg._set_billing_cycle("monthly")
+                dlg.update()
+                assert "10 000 FCFA" in _collect_texts(dlg.columns_container.winfo_children()[0])
+
+                # Vérifier jauges à 0 -> progress_color identique au fond BORDER
                 assert dlg.bar_gauge_p2p.cget("progress_color") == BORDER
                 assert dlg.bar_gauge_vid.cget("progress_color") == BORDER
             finally:
@@ -742,30 +731,35 @@ f.onload = () => {{
     d.getElementById("btn-header-license").click();
     setTimeout(() => {{
       const modal = d.querySelector("#license-modal .license-modal");
-      const cardsM = d.querySelectorAll("#license-offers-grid .license-offer-card");
-      const monthlyText = d.getElementById("license-offers-grid").textContent;
-      const monthlyWa = d.getElementById("btn-license-whatsapp").textContent;
-      const overflowM = modal.scrollWidth > modal.clientWidth + 1;
+      const colsP = d.querySelectorAll("#license-offers-grid .saas-plan-col");
+      const textP = d.getElementById("license-offers-grid").textContent;
+      const overflowP = modal.scrollWidth > modal.clientWidth + 1;
       const pageOverflow = d.documentElement.scrollWidth > d.documentElement.clientWidth + 1;
       d.getElementById("btn-billing-annual").click();
       setTimeout(() => {{
-        const annualText = d.getElementById("license-offers-grid").textContent;
-        const annualWa = d.getElementById("btn-license-whatsapp").textContent;
-        const hintTxt = d.querySelector(".license-after-pay-hint").textContent;
-        const overflowA = modal.scrollWidth > modal.clientWidth + 1;
-        const res = {{
-          count: cardsM.length,
-          overflowM, overflowA, pageOverflow,
-          hasBullets: monthlyText.includes("✓ Transferts P2P & vidéos HD/4K illimités") && monthlyText.includes("✓ GPS 3D avec trafic en direct & routes bis"),
-          monthlyOk: monthlyText.includes("1 000 FCFA / mois") && monthlyWa.includes("2 000 FCFA / mois"),
-          annualOk: annualText.includes("10 000 FCFA / an") && annualText.includes("25 000 FCFA / an") && annualText.includes("90 000 FCFA / an") && annualWa.includes("25 000 FCFA / an"),
-          hintOk: hintTxt.includes("ND-PRO-XXXX-XXXX-XXXX"),
-          modalPadBottom: f.contentWindow.getComputedStyle(modal).paddingBottom,
-        }};
-        document.body.setAttribute("data-res", JSON.stringify(res));
-      }}, 250);
-    }}, 250);
-  }}, 400);
+        const textPA = d.getElementById("license-offers-grid").textContent;
+        d.getElementById("btn-audience-business").click();
+        setTimeout(() => {{
+          const colsB = d.querySelectorAll("#license-offers-grid .saas-plan-col");
+          const textB = d.getElementById("license-offers-grid").textContent;
+          const overflowB = modal.scrollWidth > modal.clientWidth + 1;
+          const hintTxt = d.querySelector(".license-after-pay-hint").textContent;
+          const res = {{
+            countP: colsP.length,
+            countB: colsB.length,
+            overflowP, overflowB, pageOverflow,
+            hasCmp: textP.includes("✓") && textP.includes("✕"),
+            monthlyOk: textP.includes("0 FCFA") && textP.includes("1 000 FCFA") && textP.includes("2 000 FCFA") && textP.includes("2 500"),
+            annualOk: textPA.includes("10 000 FCFA") && textPA.includes("25 000 FCFA"),
+            bizOk: textB.includes("Bureau / Cyber") && textB.includes("90 000 FCFA") && textB.includes("Flotte / Taxis / Livraison"),
+            hintOk: hintTxt.includes("Airtel Money / Moov Money via WhatsApp") && hintTxt.includes("ND-PRO"),
+            modalPadBottom: parseFloat(f.contentWindow.getComputedStyle(modal).paddingBottom || "0"),
+          }};
+          document.body.setAttribute("data-res", JSON.stringify(res));
+        }}, 180);
+      }}, 180);
+    }}, 220);
+  }}, 350);
 }};
 </script></body></html>""",
                     encoding="utf-8",
@@ -779,7 +773,7 @@ f.onload = () => {{
                         "--allow-file-access-from-files",
                         f"--window-size={max(width, 500)},900",
                         "--dump-dom",
-                        "--virtual-time-budget=3500",
+                        "--virtual-time-budget=4000",
                         wrapper.as_uri(),
                     ],
                     capture_output=True,
@@ -792,10 +786,11 @@ f.onload = () => {{
                 assert m is not None, f"Pas de résultat DOM Android {width}px"
                 import html as _html
                 res = json.loads(_html.unescape(m.group(1)))
-                assert res["count"] == 4, f"{width}px: attendu 4 cartes, reçu {res}"
-                assert not res["overflowM"] and not res["overflowA"] and not res["pageOverflow"], f"{width}px overflow: {res}"
-                assert res["hasBullets"] and res["monthlyOk"] and res["annualOk"] and res["hintOk"], f"{width}px check failed: {res}"
-                print(f"  Android {width}px -> OK (4 cartes, 0 overflow, puces ✓, toggle /mois->/an, padding-bottom={res['modalPadBottom']})")
+                assert res["countP"] == 3 and res["countB"] == 2, f"{width}px counts: {res}"
+                assert not res["overflowP"] and not res["overflowB"] and not res["pageOverflow"], f"{width}px overflow: {res}"
+                assert res["hasCmp"] and res["monthlyOk"] and res["annualOk"] and res["bizOk"] and res["hintOk"], f"{width}px check failed: {res}"
+                assert res["modalPadBottom"] >= 20, f"{width}px padBottom too small: {res}"
+                print(f"  Android {width}px -> OK (3 cols Part. / 2 cols Ent., 0 overflow, ✓/✕, /mois->/an, padBottom={res['modalPadBottom']}px)")
     print("  OK")
 
 

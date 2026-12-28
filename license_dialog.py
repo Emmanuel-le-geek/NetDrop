@@ -1,4 +1,4 @@
-"""NetDrop — Fenêtre moderne d'abonnement, d'essai gratuit 7 jours et d'activation de licence."""
+"""NetDrop — Fenêtre moderne d'abonnement en colonnes verticales comparatives (PC/Mac)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from license_manager import (
 from ui_icons import (
     ACCENT,
     ACCENT_HOVER,
-    ACCENT_SUBTLE,
     BG_DARK,
     BORDER,
     BORDER_HOVER,
@@ -29,8 +28,6 @@ from ui_icons import (
     CYAN,
     FONT_FAMILY,
     GREEN,
-    GREEN_HOVER,
-    GREEN_SUBTLE,
     HOVER_BG,
     INPUT_BG,
     MONO_FAMILY,
@@ -42,7 +39,6 @@ from ui_icons import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     TEXT_WHITE,
-    get_icon,
     style_scrollable_frame,
 )
 
@@ -65,7 +61,7 @@ def _format_expiry_fr(expires_at: Optional[str], is_lifetime: bool) -> str:
 
 
 class LicenseDialog(ctk.CTkToplevel):
-    """Modale NetDrop Pro (statut, jauges gratuites, 5 offres, Mobile Money, activation Ed25519)."""
+    """Modale NetDrop Pro en grandes colonnes verticales SaaS (Particuliers / Entreprises, Mensuel / Annuel)."""
 
     def __init__(
         self,
@@ -80,24 +76,27 @@ class LicenseDialog(ctk.CTkToplevel):
         self._on_status_changed = on_status_changed
         self._busy = False
         self._formatting_key = False
+        self._audience: str = "personal"  # "personal" | "business"
+        self._billing_cycle: str = "monthly"  # "monthly" | "annual"
         self._selected_plan: str = "plus_monthly"
-        self._billing_cycle: str = "monthly"
         self._raw_offers: list[dict[str, Any]] = []
         self._offer_cards: dict[str, ctk.CTkFrame] = {}
         self._offer_title_labels: dict[str, ctk.CTkLabel] = {}
         self._offer_badge_labels: dict[str, ctk.CTkLabel] = {}
         self._offer_data: dict[str, dict[str, Any]] = {}
+        self._cta_buttons: dict[str, ctk.CTkButton] = {}
         self._wake_timer_id: Optional[str] = None
 
         self.title("NetDrop Pro — Abonnement & Licence")
-        win_w = 920
         try:
-            scr_h = int(self.winfo_screenheight() or 860)
+            scr_w = int(self.winfo_screenwidth() or 1280)
+            scr_h = int(self.winfo_screenheight() or 720)
         except Exception:
-            scr_h = 860
-        win_h = min(780, max(660, scr_h - 80))
+            scr_w, scr_h = 1280, 720
+        win_w = min(1100, max(960, scr_w - 60))
+        win_h = min(720, max(600, scr_h - 80))
         self.geometry(f"{win_w}x{win_h}")
-        self.minsize(880, 640)
+        self.minsize(960, 600)
         self.configure(fg_color=BG_DARK)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -134,7 +133,7 @@ class LicenseDialog(ctk.CTkToplevel):
         self._reason = str(reason or "").strip()
         if self._reason:
             self.lbl_reason.configure(text=self._reason)
-            self.reason_banner.pack(fill="x", padx=20, pady=(0, 10), before=self.status_card)
+            self.reason_banner.pack(fill="x", padx=20, pady=(4, 8), before=self.status_bar)
         else:
             self.reason_banner.pack_forget()
 
@@ -142,37 +141,191 @@ class LicenseDialog(ctk.CTkToplevel):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        # En-tête fixe
-        header = ctk.CTkFrame(self, fg_color=CARD_BG, corner_radius=0, border_width=1, border_color=BORDER)
+        # ------------------------------------------------------------------
+        # En-tête supérieur propre sur une seule ligne
+        # ------------------------------------------------------------------
+        header = ctk.CTkFrame(
+            self,
+            fg_color=CARD_BG,
+            corner_radius=0,
+            border_width=1,
+            border_color=BORDER,
+        )
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(1, weight=1)
+        header.grid_columnconfigure(0, weight=1)
+
+        head_left = ctk.CTkFrame(header, fg_color="transparent")
+        head_left.grid(row=0, column=0, sticky="w", padx=(22, 12), pady=12)
+
+        title_row = ctk.CTkFrame(head_left, fg_color="transparent")
+        title_row.pack(anchor="w")
 
         ctk.CTkLabel(
-            header,
-            text="",
-            image=get_icon("crown", 24, ORANGE),
-        ).grid(row=0, column=0, rowspan=2, padx=(20, 12), pady=14)
-
-        ctk.CTkLabel(
-            header,
-            text="NetDrop Pro",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=19, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            title_row,
+            text="Nos offres",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=25, weight="bold"),
+            text_color="#FFFFFF",
             anchor="w",
-        ).grid(row=0, column=1, sticky="sw", pady=(12, 0))
+        ).pack(side="left")
+
+        self.lbl_status_badge = ctk.CTkLabel(
+            title_row,
+            text="Essai gratuit",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=TEXT_WHITE,
+            fg_color=ACCENT,
+            corner_radius=7,
+            padx=10,
+            pady=3,
+        )
+        self.lbl_status_badge.pack(side="left", padx=(12, 0))
+
+        self.lbl_offline_badge = ctk.CTkLabel(
+            title_row,
+            text="Mode hors ligne",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color="#FDE68A",
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=7,
+            padx=9,
+            pady=2,
+        )
+
+        self.btn_refresh = ctk.CTkButton(
+            title_row,
+            text="Actualiser",
+            width=82,
+            height=26,
+            corner_radius=7,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._on_refresh_clicked,
+        )
+        self.btn_refresh.pack(side="left", padx=(8, 0))
+
+        self.btn_deactivate = ctk.CTkButton(
+            title_row,
+            text="Désactiver",
+            width=88,
+            height=26,
+            corner_radius=7,
+            fg_color=RED_SUBTLE,
+            hover_color="#451A22",
+            border_width=1,
+            border_color=RED,
+            text_color="#FCA5A5",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._on_deactivate_clicked,
+        )
 
         ctk.CTkLabel(
-            header,
-            text="Transferts P2P illimités, téléchargements HD/4K, GPS 3D trafic en direct et gestion multi-appareils.",
+            head_left,
+            text="Transferts P2P, téléchargements HD/4K, navigateur anti-pub et GPS 3D trafic en direct.",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             text_color="#CBD5E1",
             anchor="w",
-        ).grid(row=1, column=1, sticky="nw", pady=(2, 12))
+        ).pack(anchor="w", pady=(2, 0))
+
+        head_right = ctk.CTkFrame(header, fg_color="transparent")
+        head_right.grid(row=0, column=1, sticky="e", padx=(8, 18), pady=12)
+
+        # 1. Sélecteur pilule Particuliers | Entreprises
+        self.audience_toggle = ctk.CTkFrame(
+            head_right,
+            fg_color=INPUT_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.audience_toggle.pack(side="left", padx=(0, 8))
+
+        self.btn_aud_personal = ctk.CTkButton(
+            self.audience_toggle,
+            text="Particuliers",
+            width=96,
+            height=30,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._set_audience("personal"),
+        )
+        self.btn_aud_personal.pack(side="left", padx=3, pady=3)
+
+        self.btn_aud_business = ctk.CTkButton(
+            self.audience_toggle,
+            text="Entreprises",
+            width=96,
+            height=30,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._set_audience("business"),
+        )
+        self.btn_aud_business.pack(side="left", padx=(0, 3), pady=3)
+
+        # 2. Toggle Mensuel | Annuel + pastille -17 %
+        self.billing_toggle = ctk.CTkFrame(
+            head_right,
+            fg_color=INPUT_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.billing_toggle.pack(side="left", padx=(0, 10))
+
+        self.btn_billing_monthly = ctk.CTkButton(
+            self.billing_toggle,
+            text="Mensuel",
+            width=74,
+            height=30,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._set_billing_cycle("monthly"),
+        )
+        self.btn_billing_monthly.pack(side="left", padx=3, pady=3)
+
+        self.btn_billing_annual = ctk.CTkButton(
+            self.billing_toggle,
+            text="Annuel",
+            width=66,
+            height=30,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: self._set_billing_cycle("annual"),
+        )
+        self.btn_billing_annual.pack(side="left", padx=(0, 2), pady=3)
+
+        self.lbl_discount_pill = ctk.CTkLabel(
+            self.billing_toggle,
+            text="-17 %",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+            text_color="#6EE7B7",
+            fg_color="#064E3B",
+            corner_radius=6,
+            padx=6,
+            pady=2,
+        )
+        self.lbl_discount_pill.pack(side="left", padx=(2, 5), pady=5)
+        self.lbl_discount_pill.bind("<Button-1>", lambda _e: self._set_billing_cycle("annual"))
 
         ctk.CTkButton(
-            header,
+            head_right,
             text="Fermer",
-            width=84,
+            width=74,
             height=34,
             corner_radius=9,
             fg_color=CARD_ALT,
@@ -182,11 +335,13 @@ class LicenseDialog(ctk.CTkToplevel):
             text_color=TEXT_SECONDARY,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             command=self._on_close,
-        ).grid(row=0, column=2, rowspan=2, padx=18, pady=12)
+        ).pack(side="left")
 
-        # Corps scrollable
+        # ------------------------------------------------------------------
+        # Corps scrollable principal
+        # ------------------------------------------------------------------
         self.scroll = style_scrollable_frame(ctk.CTkScrollableFrame(self, fg_color="transparent"))
-        self.scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
+        self.scroll.grid(row=1, column=0, sticky="nsew", padx=6, pady=6)
 
         # Bannière contextuelle si ouvert suite à une limite atteinte
         self.reason_banner = ctk.CTkFrame(
@@ -201,102 +356,34 @@ class LicenseDialog(ctk.CTkToplevel):
             text=self._reason,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             text_color="#FDE68A",
-            wraplength=710,
+            wraplength=980,
             justify="left",
             anchor="w",
         )
-        self.lbl_reason.pack(fill="x", padx=14, pady=10)
+        self.lbl_reason.pack(fill="x", padx=14, pady=8)
         if self._reason:
-            self.reason_banner.pack(fill="x", padx=20, pady=(4, 10))
+            self.reason_banner.pack(fill="x", padx=20, pady=(4, 8))
 
-        # Carte Statut actuel
-        self.status_card = ctk.CTkFrame(
-            self.scroll,
-            fg_color=CARD_BG,
-            corner_radius=12,
-            border_width=1,
-            border_color=BORDER,
-        )
-        self.status_card.pack(fill="x", padx=20, pady=(4, 12))
-
-        st_top = ctk.CTkFrame(self.status_card, fg_color="transparent")
-        st_top.pack(fill="x", padx=16, pady=(14, 6))
-        st_top.grid_columnconfigure(2, weight=1)
-
-        self.lbl_status_badge = ctk.CTkLabel(
-            st_top,
-            text="Essai gratuit",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-            text_color=TEXT_WHITE,
-            fg_color=ACCENT,
-            corner_radius=8,
-            padx=12,
-            pady=4,
-        )
-        self.lbl_status_badge.grid(row=0, column=0, sticky="w")
-
-        self.lbl_offline_badge = ctk.CTkLabel(
-            st_top,
-            text="Mode hors ligne",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            text_color="#FDE68A",
-            fg_color=ORANGE_SUBTLE,
-            corner_radius=7,
-            padx=10,
-            pady=3,
-        )
-
-        st_btns = ctk.CTkFrame(st_top, fg_color="transparent")
-        st_btns.grid(row=0, column=3, sticky="e")
-
-        self.btn_refresh = ctk.CTkButton(
-            st_btns,
-            text="Actualiser le statut",
-            width=142,
-            height=30,
-            corner_radius=8,
-            fg_color=CARD_ALT,
-            hover_color=HOVER_BG,
-            border_width=1,
-            border_color=BORDER,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            command=self._on_refresh_clicked,
-        )
-        self.btn_refresh.pack(side="left", padx=(0, 6))
-
-        self.btn_deactivate = ctk.CTkButton(
-            st_btns,
-            text="Désactiver cet appareil",
-            width=158,
-            height=30,
-            corner_radius=8,
-            fg_color=RED_SUBTLE,
-            hover_color="#451A22",
-            border_width=1,
-            border_color=RED,
-            text_color="#FCA5A5",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            command=self._on_deactivate_clicked,
-        )
+        # Fine ligne de détail de statut + jauges gratuites (compactes, masquées hors gratuit)
+        self.status_bar = ctk.CTkFrame(self.scroll, fg_color="transparent")
+        self.status_bar.pack(fill="x", padx=22, pady=(4, 8))
 
         self.lbl_status_details = ctk.CTkLabel(
-            self.status_card,
+            self.status_bar,
             text="",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=TEXT_SECONDARY,
             anchor="w",
             justify="left",
-            wraplength=710,
+            wraplength=980,
         )
-        self.lbl_status_details.pack(fill="x", padx=16, pady=(2, 8))
+        self.lbl_status_details.pack(fill="x")
 
-        # Jauges journalières (affichées en mode Gratuit)
-        self.gauges_frame = ctk.CTkFrame(self.status_card, fg_color="transparent")
+        self.gauges_frame = ctk.CTkFrame(self.status_bar, fg_color="transparent")
         self.gauges_frame.grid_columnconfigure(0, weight=1)
         self.gauges_frame.grid_columnconfigure(1, weight=1)
 
-        p2p_box = ctk.CTkFrame(self.gauges_frame, fg_color=INPUT_BG, corner_radius=9, border_width=1, border_color=BORDER)
+        p2p_box = ctk.CTkFrame(self.gauges_frame, fg_color=INPUT_BG, corner_radius=8, border_width=1, border_color=BORDER)
         p2p_box.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=2)
         self.lbl_gauge_p2p = ctk.CTkLabel(
             p2p_box,
@@ -305,12 +392,12 @@ class LicenseDialog(ctk.CTkToplevel):
             text_color=TEXT_PRIMARY,
             anchor="w",
         )
-        self.lbl_gauge_p2p.pack(fill="x", padx=10, pady=(7, 4))
-        self.bar_gauge_p2p = ctk.CTkProgressBar(p2p_box, height=7, corner_radius=4, fg_color=BORDER, progress_color=ACCENT)
-        self.bar_gauge_p2p.pack(fill="x", padx=10, pady=(0, 8))
+        self.lbl_gauge_p2p.pack(fill="x", padx=10, pady=(5, 3))
+        self.bar_gauge_p2p = ctk.CTkProgressBar(p2p_box, height=6, corner_radius=3, fg_color=BORDER, progress_color=BORDER)
+        self.bar_gauge_p2p.pack(fill="x", padx=10, pady=(0, 6))
         self.bar_gauge_p2p.set(0.0)
 
-        vid_box = ctk.CTkFrame(self.gauges_frame, fg_color=INPUT_BG, corner_radius=9, border_width=1, border_color=BORDER)
+        vid_box = ctk.CTkFrame(self.gauges_frame, fg_color=INPUT_BG, corner_radius=8, border_width=1, border_color=BORDER)
         vid_box.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=2)
         self.lbl_gauge_vid = ctk.CTkLabel(
             vid_box,
@@ -319,238 +406,105 @@ class LicenseDialog(ctk.CTkToplevel):
             text_color=TEXT_PRIMARY,
             anchor="w",
         )
-        self.lbl_gauge_vid.pack(fill="x", padx=10, pady=(7, 4))
-        self.bar_gauge_vid = ctk.CTkProgressBar(vid_box, height=7, corner_radius=4, fg_color=BORDER, progress_color=CYAN)
-        self.bar_gauge_vid.pack(fill="x", padx=10, pady=(0, 8))
+        self.lbl_gauge_vid.pack(fill="x", padx=10, pady=(5, 3))
+        self.bar_gauge_vid = ctk.CTkProgressBar(vid_box, height=6, corner_radius=3, fg_color=BORDER, progress_color=BORDER)
+        self.bar_gauge_vid.pack(fill="x", padx=10, pady=(0, 6))
         self.bar_gauge_vid.set(0.0)
 
-        self.lbl_free_browser_note = ctk.CTkLabel(
-            self.gauges_frame,
-            text="Navigateur intégré et bloqueur de publicités : gratuits et illimités.",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-            text_color=GREEN,
-            anchor="w",
-        )
-        self.lbl_free_browser_note.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        # Grille principale de grandes colonnes verticales SaaS
+        self.columns_container = ctk.CTkFrame(self.scroll, fg_color="transparent")
+        self.columns_container.pack(fill="x", padx=14, pady=(2, 12))
 
-        self.lbl_status_id = ctk.CTkLabel(
-            self.status_card,
-            text=f"ID appareil : {self.license_manager.device_id}",
-            font=ctk.CTkFont(family=MONO_FAMILY, size=11),
-            text_color=TEXT_MUTED,
-            anchor="w",
-        )
-        self.lbl_status_id.pack(fill="x", padx=16, pady=(4, 12))
-
-        # Section Activation de clé
-        act_card = ctk.CTkFrame(
+        # Barre horizontale compacte d'activation de clé (~48 px)
+        self.activation_bar = ctk.CTkFrame(
             self.scroll,
             fg_color=CARD_BG,
-            corner_radius=12,
+            corner_radius=11,
             border_width=1,
             border_color=BORDER,
         )
-        act_card.pack(fill="x", padx=20, pady=(0, 12))
-        act_card.grid_columnconfigure(0, weight=1)
+        self.activation_bar.pack(fill="x", padx=20, pady=(4, 6))
+        act_row = ctk.CTkFrame(self.activation_bar, fg_color="transparent")
+        act_row.pack(fill="x", padx=14, pady=6)
+        act_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
-            act_card,
-            text="Activer une clé NetDrop Pro",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            act_row,
+            text="Clé Pro :",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             text_color=TEXT_PRIMARY,
-            anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 2))
-
-        ctk.CTkLabel(
-            act_card,
-            text="Saisissez votre clé reçue après paiement (format ND-PRO-XXXX-XXXX-XXXX).",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 8))
+        ).grid(row=0, column=0, padx=(0, 10))
 
         self.entry_key = ctk.CTkEntry(
-            act_card,
+            act_row,
             placeholder_text="ND-PRO-XXXX-XXXX-XXXX",
-            height=40,
-            corner_radius=10,
+            height=36,
+            corner_radius=8,
             fg_color=INPUT_BG,
             border_color=BORDER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=MONO_FAMILY, size=14, weight="bold"),
+            font=ctk.CTkFont(family=MONO_FAMILY, size=13, weight="bold"),
         )
-        self.entry_key.grid(row=2, column=0, sticky="ew", padx=(16, 8), pady=(0, 6))
+        self.entry_key.grid(row=0, column=1, sticky="ew", padx=(0, 8))
         self.entry_key.bind("<KeyRelease>", self._on_key_release)
         self.entry_key.bind("<Return>", lambda _e: self._on_activate_clicked())
 
         self.btn_activate = ctk.CTkButton(
-            act_card,
+            act_row,
             text="Activer",
-            width=128,
-            height=40,
-            corner_radius=10,
+            width=110,
+            height=36,
+            corner_radius=8,
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             text_color=TEXT_WHITE,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             command=self._on_activate_clicked,
         )
-        self.btn_activate.grid(row=2, column=1, padx=(0, 16), pady=(0, 6))
+        self.btn_activate.grid(row=0, column=2, padx=(0, 12))
+
+        self.lbl_status_id = ctk.CTkLabel(
+            act_row,
+            text=f"ID : {self.license_manager.device_id}",
+            font=ctk.CTkFont(family=MONO_FAMILY, size=11),
+            text_color=TEXT_MUTED,
+        )
+        self.lbl_status_id.grid(row=0, column=3, sticky="e")
 
         self.lbl_feedback = ctk.CTkLabel(
-            act_card,
-            text="",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-            justify="left",
-            wraplength=710,
-        )
-        self.lbl_feedback.grid(row=3, column=0, columnspan=2, sticky="w", padx=16, pady=(2, 12))
-
-        # Section Catalogue des 4 offres + toggle Mensuel / Annuel (-17 %)
-        offers_card = ctk.CTkFrame(
-            self.scroll,
-            fg_color=CARD_BG,
-            corner_radius=12,
-            border_width=1,
-            border_color=BORDER,
-        )
-        offers_card.pack(fill="x", padx=20, pady=(0, 16))
-
-        offers_head = ctk.CTkFrame(offers_card, fg_color="transparent")
-        offers_head.pack(fill="x", padx=16, pady=(12, 10))
-        offers_head.grid_columnconfigure(0, weight=1)
-
-        offers_titles = ctk.CTkFrame(offers_head, fg_color="transparent")
-        offers_titles.grid(row=0, column=0, sticky="w")
-
-        ctk.CTkLabel(
-            offers_titles,
-            text="Choisir une offre NetDrop Pro",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
-            text_color=TEXT_PRIMARY,
-            anchor="w",
-        ).pack(fill="x")
-
-        ctk.CTkLabel(
-            offers_titles,
-            text="Sélectionnez une formule ci-dessous puis choisissez votre moyen de paiement.",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        ).pack(fill="x", pady=(2, 0))
-
-        self.billing_toggle = ctk.CTkFrame(
-            offers_head,
-            fg_color=INPUT_BG,
-            corner_radius=9,
-            border_width=1,
-            border_color=BORDER,
-        )
-        self.billing_toggle.grid(row=0, column=1, sticky="e", padx=(12, 0))
-
-        self.btn_billing_monthly = ctk.CTkButton(
-            self.billing_toggle,
-            text="Mensuel",
-            width=82,
-            height=30,
-            corner_radius=7,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_WHITE,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            command=lambda: self._set_billing_cycle("monthly"),
-        )
-        self.btn_billing_monthly.pack(side="left", padx=2, pady=2)
-
-        self.btn_billing_annual = ctk.CTkButton(
-            self.billing_toggle,
-            text="Annuel (-17 %)",
-            width=112,
-            height=30,
-            corner_radius=7,
-            fg_color="transparent",
-            hover_color=HOVER_BG,
-            text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            command=lambda: self._set_billing_cycle("annual"),
-        )
-        self.btn_billing_annual.pack(side="left", padx=(0, 2), pady=2)
-
-        self.offers_grid = ctk.CTkFrame(offers_card, fg_color="transparent")
-        self.offers_grid.pack(fill="x", padx=14, pady=(0, 10))
-        self.offers_grid.grid_columnconfigure(0, weight=1)
-        self._offers_row1 = ctk.CTkFrame(self.offers_grid, fg_color="transparent", width=1, height=1)
-        self._offers_row1.pack(fill="x", expand=True)
-        self._offers_row2 = ctk.CTkFrame(self.offers_grid, fg_color="transparent", width=1, height=1)
-        self._offers_row2.pack(fill="x", expand=True)
-
-        # Boutons de paiement
-        self.payments_frame = ctk.CTkFrame(offers_card, fg_color="transparent")
-        self.payments_frame.pack(fill="x", padx=16, pady=(2, 14))
-
-        self.btn_buy_whatsapp = ctk.CTkButton(
-            self.payments_frame,
-            text="Commander via WhatsApp (Gabon & International)",
-            height=40,
-            corner_radius=10,
-            fg_color=GREEN,
-            hover_color=GREEN_HOVER,
-            text_color=TEXT_WHITE,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-            command=self._on_buy_whatsapp,
-        )
-        self.btn_buy_whatsapp.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        self.btn_buy_singpay = ctk.CTkButton(
-            self.payments_frame,
-            text="Payer avec SingPay",
-            height=40,
-            width=155,
-            corner_radius=10,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            text_color=TEXT_WHITE,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-            command=lambda: self._on_buy_whatsapp(note="SingPay"),
-        )
-
-        self.btn_buy_lemonsqueezy = ctk.CTkButton(
-            self.payments_frame,
-            text="Carte bancaire (Lemon Squeezy)",
-            height=40,
-            width=195,
-            corner_radius=10,
-            fg_color=CARD_ALT,
-            hover_color=HOVER_BG,
-            border_width=1,
-            border_color=BORDER_HOVER,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-            command=lambda: self._on_buy_whatsapp(note="Lemon Squeezy"),
-        )
-
-        self.lbl_payment_hint = ctk.CTkLabel(
-            offers_card,
+            self.activation_bar,
             text="",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-            text_color="#94A3B8",
+            text_color=TEXT_SECONDARY,
             anchor="w",
             justify="left",
-            wraplength=820,
+            wraplength=980,
         )
-        self.lbl_payment_hint.pack(fill="x", padx=16, pady=(0, 18))
 
-        # Espace respirant >= 20 px en bas du scroll pour ne jamais couper le texte d'aide
-        ctk.CTkFrame(self.scroll, fg_color="transparent", height=22).pack(fill="x")
+        # Pied de page propre avec 20 px de marge basse
+        self.lbl_payment_hint = ctk.CTkLabel(
+            self.scroll,
+            text=(
+                "Gabon : Airtel Money / Moov Money via WhatsApp  •  "
+                "International & hors Gabon : activation via WhatsApp  •  "
+                "Clé ND-PRO reçue immédiatement après paiement."
+            ),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            text_color="#94A3B8",
+            anchor="center",
+            justify="center",
+            wraplength=1000,
+        )
+        self.lbl_payment_hint.pack(fill="x", padx=22, pady=(8, 6))
+
+        ctk.CTkFrame(self.scroll, fg_color="transparent", height=20).pack(fill="x")
 
     def _on_key_release(self, event: Any) -> None:
         if self._formatting_key:
             return
-        if getattr(event, "keysym", "") in ("Left", "Right", "Up", "Down", "Shift_L", "Shift_R", "Control_L", "Control_R", "Tab"):
-            return
-        if getattr(event, "keysym", "") == "BackSpace":
+        if getattr(event, "keysym", "") in (
+            "Left", "Right", "Up", "Down", "Shift_L", "Shift_R", "Control_L", "Control_R", "Tab", "BackSpace"
+        ):
             return
         raw = self.entry_key.get()
         formatted = format_license_key_input(raw)
@@ -562,329 +516,484 @@ class LicenseDialog(ctk.CTkToplevel):
             finally:
                 self._formatting_key = False
 
-    def _update_billing_toggle_style(self) -> None:
-        is_annual = self._billing_cycle == "annual"
+    def _update_toggle_styles(self) -> None:
+        is_biz = self._audience == "business"
+        self.btn_aud_personal.configure(
+            fg_color="transparent" if is_biz else ACCENT,
+            hover_color=HOVER_BG if is_biz else ACCENT_HOVER,
+            text_color=TEXT_SECONDARY if is_biz else TEXT_WHITE,
+        )
+        self.btn_aud_business.configure(
+            fg_color=ACCENT if is_biz else "transparent",
+            hover_color=ACCENT_HOVER if is_biz else HOVER_BG,
+            text_color=TEXT_WHITE if is_biz else TEXT_SECONDARY,
+        )
+        is_ann = self._billing_cycle == "annual"
         self.btn_billing_monthly.configure(
-            fg_color="transparent" if is_annual else ACCENT,
-            hover_color=HOVER_BG if is_annual else ACCENT_HOVER,
-            text_color=TEXT_SECONDARY if is_annual else TEXT_WHITE,
+            fg_color="transparent" if is_ann else ACCENT,
+            hover_color=HOVER_BG if is_ann else ACCENT_HOVER,
+            text_color=TEXT_SECONDARY if is_ann else TEXT_WHITE,
         )
         self.btn_billing_annual.configure(
-            fg_color=ACCENT if is_annual else "transparent",
-            hover_color=ACCENT_HOVER if is_annual else HOVER_BG,
-            text_color=TEXT_WHITE if is_annual else TEXT_SECONDARY,
+            fg_color=ACCENT if is_ann else "transparent",
+            hover_color=ACCENT_HOVER if is_ann else HOVER_BG,
+            text_color=TEXT_WHITE if is_ann else TEXT_SECONDARY,
         )
+
+    def _set_audience(self, audience: str) -> None:
+        target = "business" if audience == "business" else "personal"
+        if target == self._audience:
+            return
+        self._audience = target
+        self._update_toggle_styles()
+        self._rebuild_columns(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
 
     def _set_billing_cycle(self, cycle: str) -> None:
         target = "annual" if cycle == "annual" else "monthly"
         if target == self._billing_cycle:
             return
         self._billing_cycle = target
-        plan_map = {
-            "monthly": {
-                "starter_annual": "starter_monthly",
-                "plus_annual": "plus_monthly",
-                "enterprise_annual": "business_monthly",
-            },
-            "annual": {
-                "starter_monthly": "starter_annual",
-                "plus_monthly": "plus_annual",
-                "business_monthly": "enterprise_annual",
-            },
-        }
-        self._selected_plan = plan_map[target].get(self._selected_plan, self._selected_plan)
-        self._update_billing_toggle_style()
-        self._rebuild_offers_grid(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
-        self._update_whatsapp_button()
+        self._update_toggle_styles()
+        self._rebuild_columns(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
 
-    def _build_display_offers(self, raw_offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not raw_offers:
-            raw_offers = [dict(o) for o in DEFAULT_OFFERS]
-        ent_offer = next((o for o in raw_offers if str(o.get("plan") or "") == "enterprise_annual"), {})
+    def _get_raw_offer(self, plan_id: str) -> dict[str, Any]:
+        for o in self._raw_offers:
+            if str(o.get("plan") or "") == plan_id:
+                return dict(o)
+        for o in DEFAULT_OFFERS:
+            if str(o.get("plan") or "") == plan_id:
+                return dict(o)
+        return {}
+
+    def _build_columns_spec(self, tier: str) -> list[dict[str, Any]]:
         is_annual = self._billing_cycle == "annual"
-        display: list[dict[str, Any]] = []
 
-        bullets_map: dict[str, list[str]] = {
-            "starter_monthly": [
-                "✓ Transferts P2P & vidéos HD/4K illimités",
-                "✓ Navigateur anti-pub + Carte 3D simple",
-                "✓ 1 appareil (PC ou téléphone)",
-            ],
-            "plus_monthly": [
-                "✓ Tout Essentiel inclus",
-                "✓ GPS 3D avec trafic en direct & routes bis",
-                "✓ 2 appareils (ex. 1 PC + 1 téléphone)",
-            ],
-            "business_monthly": [
-                "✓ P2P, vidéos HD/4K & navigateur anti-pub",
-                "✓ Jusqu'à 15 postes inclus",
-                "✓ Idéal équipes, studios et cybercafés",
-            ],
-            "fleet_monthly": [
-                "✓ GPS 3D trafic en direct (50 trajets/jour)",
-                "✓ Alertes communautaires en temps réel",
-                "✓ 1 appareil par véhicule (dès 5 véhicules)",
-            ],
-        }
-        footnotes_map: dict[str, str] = {
-            "starter_monthly": "+750 FCFA/mois par appareil supplémentaire",
-            "plus_monthly": "Trafic en direct actif sur 1 téléphone à la fois",
-            "business_monthly": "+500 FCFA/mois (+5 000 FCFA/an) par poste supplémentaire",
-            "fleet_monthly": "Tarif sur devis WhatsApp selon la taille de la flotte",
-        }
+        if self._audience == "personal":
+            st_raw = self._get_raw_offer("starter_monthly")
+            pl_raw = self._get_raw_offer("plus_monthly")
+            st_price = int(st_raw.get("annual_price") or 10000) if is_annual else int(st_raw.get("price") or 1000)
+            pl_price = int(pl_raw.get("annual_price") or 25000) if is_annual else int(pl_raw.get("price") or 2000)
+            pl_reg = int(pl_raw.get("regular_price") or 2500)
+            period = "/ an" if is_annual else "/ mois"
+            dur = 365 if is_annual else 30
 
-        for raw in raw_offers:
-            plan = str(raw.get("plan") or "")
-            if plan == "enterprise_annual":
-                continue
-            cur = str(raw.get("currency") or "FCFA")
-            max_dev = int(raw.get("max_devices") or 1)
-            dev_note = str(raw.get("device_note") or (f"{max_dev} appareil" if max_dev == 1 else f"Jusqu'à {max_dev} appareils"))
-            bullets = list(bullets_map.get(plan, [f"✓ {dev_note}"]))
-            footnote = footnotes_map.get(plan, str(raw.get("extra_device_note") or raw.get("traffic_note") or "").strip())
+            free_cta = "Plan actuel" if tier == "free" else "Inclus gratuitement"
+            return [
+                {
+                    "plan": "free",
+                    "orderable": False,
+                    "title": "Gratuit",
+                    "tagline": "Pour découvrir NetDrop au quotidien.",
+                    "badge": "",
+                    "head_bg": "#182032",
+                    "head_border": "#273449",
+                    "badge_bg": "#334155",
+                    "badge_fg": "#E2E8F0",
+                    "price_display": "0 FCFA",
+                    "period_display": "/ mois",
+                    "strike_price": "",
+                    "eur_display": "Sans carte ni engagement",
+                    "cta_text": free_cta,
+                    "quota_title": "1 appareil • 5 transferts P2P/j (500 Mo) • 3 vidéos/j (720p)",
+                    "quota_note": "Aucune carte requise",
+                    "features": [
+                        (True, "Navigateur anti-pub illimité"),
+                        (True, "Carte 3D simple & alertes communautaires"),
+                        (False, "Transferts & vidéos HD/4K illimités"),
+                        (False, "GPS 3D trafic en direct & routes bis"),
+                    ],
+                },
+                {
+                    "plan": "starter_annual" if is_annual else "starter_monthly",
+                    "orderable": True,
+                    "offer": {
+                        **st_raw,
+                        "plan": "starter_annual" if is_annual else "starter_monthly",
+                        "label": "Essentiel Annuel" if is_annual else "Essentiel",
+                        "price": st_price,
+                        "currency": "FCFA",
+                        "duration_days": dur,
+                        "max_devices": int(st_raw.get("max_devices") or 1),
+                    },
+                    "title": "Essentiel",
+                    "tagline": "Transferts et téléchargements sans limites.",
+                    "badge": "-17 %" if is_annual else "",
+                    "head_bg": "#1E293B",
+                    "head_border": "#334155",
+                    "badge_bg": "#064E3B",
+                    "badge_fg": "#6EE7B7",
+                    "price_display": _format_price_fcfa(st_price, "FCFA"),
+                    "period_display": period,
+                    "strike_price": "",
+                    "eur_display": f"{format_eur_approx(st_price)} {period}",
+                    "cta_text": "Choisir Essentiel Annuel" if is_annual else "Choisir Essentiel",
+                    "quota_title": "1 appareil (PC ou téléphone)",
+                    "quota_note": "+750 FCFA/mois par appareil supp.",
+                    "features": [
+                        (True, "Transferts P2P illimités (sans limite de taille)"),
+                        (True, "Téléchargements vidéo Full HD & 4K illimités"),
+                        (True, "Navigateur anti-pub + Carte 3D & alertes"),
+                        (True, "2 calculs trafic en direct / jour offerts"),
+                        (False, "Trafic GPS en direct continu & routes bis"),
+                    ],
+                },
+                {
+                    "plan": "plus_annual" if is_annual else "plus_monthly",
+                    "orderable": True,
+                    "offer": {
+                        **pl_raw,
+                        "plan": "plus_annual" if is_annual else "plus_monthly",
+                        "label": "Plus Annuel" if is_annual else "Plus",
+                        "price": pl_price,
+                        "currency": "FCFA",
+                        "duration_days": dur,
+                        "max_devices": int(pl_raw.get("max_devices") or 2),
+                    },
+                    "title": "Plus",
+                    "tagline": "L'expérience complète PC + téléphone + GPS live.",
+                    "badge": "★ Populaire • -17 %" if is_annual else "★ Populaire",
+                    "head_bg": "#1D4ED8",
+                    "head_border": "#60A5FA",
+                    "badge_bg": "#FFFFFF",
+                    "badge_fg": "#1E3A8A",
+                    "price_display": _format_price_fcfa(pl_price, "FCFA"),
+                    "period_display": period,
+                    "strike_price": "" if is_annual else f"{pl_reg:,}".replace(",", " "),
+                    "eur_display": (
+                        f"{format_eur_approx(pl_price)} {period}"
+                        if is_annual
+                        else f"• {format_eur_approx(pl_price)} • Lancement"
+                    ),
+                    "cta_text": "Choisir Plus Annuel — WhatsApp" if is_annual else "Choisir Plus — WhatsApp",
+                    "quota_title": "2 appareils (ex. 1 PC + 1 téléphone)",
+                    "quota_note": "Trafic en direct actif sur 1 téléphone à la fois",
+                    "features": [
+                        (True, "Tout Essentiel inclus"),
+                        (True, "GPS 3D trafic en direct (30 trajets/jour)"),
+                        (True, "Routes vert / orange / rouge & routes bis auto"),
+                        (True, "Alertes embouteillages & temps d'arrivée réel"),
+                    ],
+                },
+            ]
 
-            if is_annual and plan == "starter_monthly" and raw.get("annual_price"):
-                price = int(raw["annual_price"])
-                display.append({
-                    **raw,
-                    "plan": "starter_annual",
-                    "label": "Essentiel Annuel",
-                    "price": price,
-                    "currency": cur,
-                    "duration_days": 365,
-                    "period_unit": "/ an",
-                    "highlighted": False,
-                    "badge": "-17 %",
-                    "bullets": bullets,
-                    "footnote": footnote,
-                })
-            elif is_annual and plan == "plus_monthly" and raw.get("annual_price"):
-                price = int(raw["annual_price"])
-                display.append({
-                    **raw,
-                    "plan": "plus_annual",
-                    "label": "Plus Annuel",
-                    "price": price,
-                    "currency": cur,
-                    "duration_days": 365,
-                    "period_unit": "/ an",
-                    "highlighted": True,
-                    "badge": "Populaire • -17 %",
-                    "bullets": bullets,
-                    "footnote": footnote,
-                })
-            elif is_annual and plan == "business_monthly":
-                price = int(ent_offer.get("price") or raw.get("annual_price") or 90000)
-                display.append({
-                    **raw,
-                    "plan": "enterprise_annual",
-                    "label": "Bureau / Cyber Annuel",
-                    "price": price,
-                    "currency": cur,
-                    "duration_days": 365,
-                    "period_unit": "/ an",
-                    "highlighted": True,
-                    "badge": "Meilleure valeur",
-                    "bullets": bullets,
-                    "footnote": footnote,
-                })
-            elif plan == "fleet_monthly":
-                display.append({
-                    **raw,
+        # Onglet Entreprises — 2 très grandes colonnes côte à côte
+        bus_raw = self._get_raw_offer("business_monthly")
+        ent_raw = self._get_raw_offer("enterprise_annual")
+        fl_raw = self._get_raw_offer("fleet_monthly")
+        bus_price = int(ent_raw.get("price") or 90000) if is_annual else int(bus_raw.get("price") or 10000)
+        bus_period = "/ an" if is_annual else "/ mois"
+        bus_dur = 365 if is_annual else 30
+        fl_price = int(fl_raw.get("price") or 1500)
+
+        return [
+            {
+                "plan": "enterprise_annual" if is_annual else "business_monthly",
+                "orderable": True,
+                "offer": {
+                    **bus_raw,
+                    "plan": "enterprise_annual" if is_annual else "business_monthly",
+                    "label": "Bureau / Cyber Annuel" if is_annual else "Bureau / Cyber",
+                    "price": bus_price,
+                    "currency": "FCFA",
+                    "duration_days": bus_dur,
+                    "max_devices": int((ent_raw if is_annual else bus_raw).get("max_devices") or 15),
+                },
+                "title": "Bureau / Cyber",
+                "tagline": "Idéal équipes, studios et cybercafés.",
+                "badge": "Meilleure valeur" if is_annual else "Multi-postes",
+                "head_bg": "#172554",
+                "head_border": "#3B82F6",
+                "badge_bg": "#1E3A8A",
+                "badge_fg": "#93C5FD",
+                "price_display": _format_price_fcfa(bus_price, "FCFA"),
+                "period_display": bus_period,
+                "strike_price": "",
+                "eur_display": f"{format_eur_approx(bus_price)} {bus_period}",
+                "cta_text": "Commander Bureau / Cyber Annuel" if is_annual else "Commander Bureau / Cyber",
+                "quota_title": "Jusqu'à 15 postes inclus",
+                "quota_note": "+500 FCFA/mois ou +5 000 FCFA/an par poste supp.",
+                "features": [
+                    (True, "Transferts P2P & vidéos HD/4K illimités"),
+                    (True, "Navigateur anti-pub sur tous les postes"),
+                    (True, "Carte 3D simple & alertes communautaires"),
+                    (False, "Trafic GPS en direct (voir offre Flotte)"),
+                ],
+            },
+            {
+                "plan": "fleet_monthly",
+                "orderable": True,
+                "offer": {
+                    **fl_raw,
                     "plan": "fleet_monthly",
-                    "label": str(raw.get("label") or "Flotte"),
-                    "price": int(raw.get("price") or 0),
-                    "currency": cur,
-                    "duration_days": int(raw.get("duration_days") or 30),
-                    "period_unit": "/ mois",
-                    "is_fleet": True,
-                    "bullets": bullets,
-                    "footnote": footnote,
-                })
-            else:
-                dur = raw.get("duration_days")
-                unit = "/ an" if dur == 365 else "/ mois"
-                display.append({
-                    **raw,
-                    "plan": plan,
-                    "label": str(raw.get("label") or plan),
-                    "price": int(raw.get("price") or 0),
-                    "currency": cur,
-                    "duration_days": dur,
-                    "period_unit": unit,
-                    "bullets": bullets,
-                    "footnote": footnote,
-                })
-        return display
+                    "label": "Flotte / Taxis / Livraison",
+                    "price": fl_price,
+                    "currency": "FCFA",
+                    "duration_days": 30,
+                    "max_devices": 1,
+                },
+                "title": "Flotte / Taxis / Livraison",
+                "tagline": "Guidage trafic temps réel pour vos véhicules.",
+                "badge": "Mobilité Pro",
+                "head_bg": "#064E3B",
+                "head_border": "#10B981",
+                "badge_bg": "#047857",
+                "badge_fg": "#D1FAE5",
+                "price_display": f"dès {_format_price_fcfa(fl_price, 'FCFA')}",
+                "period_display": "/ véhicule / mois",
+                "strike_price": "",
+                "eur_display": f"{format_eur_approx(fl_price)} / véhicule / mois",
+                "cta_text": "Demander un devis WhatsApp",
+                "quota_title": "1 appareil par véhicule (dès 5 véhicules)",
+                "quota_note": "Tarif dégressif selon la taille de la flotte",
+                "features": [
+                    (True, "GPS 3D trafic en direct (50 trajets/jour)"),
+                    (True, "Routes bis automatiques & alertes en temps réel"),
+                    (True, "Suivi & activation dédiée sur WhatsApp"),
+                ],
+            },
+        ]
 
-    def _update_whatsapp_button(self) -> None:
-        offer = self._offer_data.get(self._selected_plan)
-        if not offer:
-            return
-        lbl = str(offer.get("label") or self._selected_plan)
-        pnum = int(offer.get("price") or 0)
-        price = _format_price_fcfa(pnum, str(offer.get("currency") or "FCFA"))
-        unit = str(offer.get("period_unit") or ("/ an" if offer.get("duration_days") == 365 else "/ mois"))
-        eur = format_eur_approx(pnum)
-        if offer.get("is_fleet"):
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} (dès {price} {unit} • {eur}) — WhatsApp")
-        else:
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} {unit} • {eur}) — WhatsApp")
-
-    def _rebuild_offers_grid(self, offers: list[dict[str, Any]]) -> None:
-        for container in (self._offers_row1, self._offers_row2):
-            for w in container.winfo_children():
-                w.destroy()
+    def _rebuild_columns(self, offers: list[dict[str, Any]]) -> None:
+        for w in self.columns_container.winfo_children():
+            w.destroy()
         self._offer_cards.clear()
         self._offer_title_labels.clear()
         self._offer_badge_labels.clear()
         self._offer_data.clear()
+        self._cta_buttons.clear()
 
         self._raw_offers = [dict(o) for o in (offers or DEFAULT_OFFERS)]
-        display_offers = self._build_display_offers(self._raw_offers)
-        self._update_billing_toggle_style()
+        self._update_toggle_styles()
 
-        if not any(o.get("plan") == self._selected_plan for o in display_offers):
-            self._selected_plan = str(display_offers[0].get("plan") or "plus_monthly")
+        status = self.license_manager.get_status()
+        tier = str(status.get("tier") or "free")
+        specs = self._build_columns_spec(tier)
 
-        # Grille propre 2 × 2 (Essentiel, Plus / Bureau / Cyber, Flotte)
-        row1_offers = display_offers[:2]
-        row2_offers = display_offers[2:4]
+        n_cols = len(specs)
+        uniform_key = "saas_cols" if n_cols == 3 else "saas_cols_biz"
+        for i in range(3):
+            self.columns_container.grid_columnconfigure(i, weight=0, uniform="")
+        for i in range(n_cols):
+            self.columns_container.grid_columnconfigure(i, weight=1, uniform=uniform_key)
+        self.columns_container.grid_rowconfigure(0, weight=1)
 
-        for col in range(max(1, len(row1_offers))):
-            self._offers_row1.grid_columnconfigure(col, weight=1, uniform="offers_r1")
-        for col in range(max(1, len(row2_offers))):
-            self._offers_row2.grid_columnconfigure(col, weight=1, uniform="offers_r2")
+        wrap_w = 275 if n_cols == 3 else 430
+        pad_x = 8 if n_cols == 3 else 12
 
-        if row2_offers:
-            if not self._offers_row2.winfo_manager():
-                self._offers_row2.pack(fill="x", expand=True)
-        else:
-            self._offers_row2.pack_forget()
+        for col_idx, spec in enumerate(specs):
+            plan = str(spec["plan"])
+            if spec.get("orderable") and spec.get("offer"):
+                self._offer_data[plan] = spec["offer"]
 
-        for row_parent, row_items in ((self._offers_row1, row1_offers), (self._offers_row2, row2_offers)):
-            for c, offer in enumerate(row_items):
-                plan = str(offer.get("plan") or "")
-                self._offer_data[plan] = offer
-                is_hl = bool(offer.get("highlighted"))
-                badge = str(offer.get("badge") or "")
-                is_sel = plan == self._selected_plan
+            col_frame = ctk.CTkFrame(self.columns_container, fg_color="transparent")
+            col_frame.grid(row=0, column=col_idx, sticky="nsew", padx=pad_x, pady=4)
+            self._offer_cards[plan] = col_frame
 
-                card = ctk.CTkFrame(
-                    row_parent,
-                    fg_color=ACCENT_SUBTLE if is_sel else CARD_ALT,
-                    corner_radius=12,
-                    border_width=2 if is_sel else 1,
-                    border_color=ACCENT if is_sel else (BORDER_HOVER if is_hl else BORDER),
-                    cursor="hand2",
+            # Partie haute : carte colorée arrondie
+            head_card = ctk.CTkFrame(
+                col_frame,
+                fg_color=spec["head_bg"],
+                corner_radius=16,
+                border_width=2 if plan.startswith("plus") else 1,
+                border_color=spec["head_border"],
+            )
+            head_card.pack(fill="x")
+
+            head_inner = ctk.CTkFrame(head_card, fg_color="transparent")
+            head_inner.pack(fill="x", padx=20, pady=20)
+
+            top_line = ctk.CTkFrame(head_inner, fg_color="transparent")
+            top_line.pack(fill="x")
+
+            lbl_title = ctk.CTkLabel(
+                top_line,
+                text=spec["title"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=20, weight="bold"),
+                text_color="#FFFFFF",
+                anchor="w",
+            )
+            lbl_title.pack(side="left")
+            self._offer_title_labels[plan] = lbl_title
+
+            if spec.get("badge"):
+                lbl_badge = ctk.CTkLabel(
+                    top_line,
+                    text=spec["badge"],
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    text_color=spec["badge_fg"],
+                    fg_color=spec["badge_bg"],
+                    corner_radius=8,
+                    padx=9,
+                    pady=3,
                 )
-                card.grid(row=0, column=c, sticky="nsew", padx=6, pady=6)
-                self._offer_cards[plan] = card
+                lbl_badge.pack(side="right", padx=(8, 0))
+                self._offer_badge_labels[plan] = lbl_badge
 
-                inner = ctk.CTkFrame(card, fg_color="transparent")
-                inner.pack(fill="both", expand=True, padx=18, pady=16)
+            ctk.CTkLabel(
+                head_inner,
+                text=spec["tagline"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+                text_color="#E2E8F0" if plan.startswith("plus") else "#CBD5E1",
+                anchor="w",
+                justify="left",
+                wraplength=wrap_w,
+            ).pack(fill="x", pady=(6, 12))
 
-                clickable_widgets: list[Any] = [card, inner]
+            price_row = ctk.CTkFrame(head_inner, fg_color="transparent")
+            price_row.pack(fill="x")
 
-                if badge:
-                    # Badge sur une ligne dédiée au-dessus du titre : zéro chevauchement quel que soit le DPI Windows
-                    lbl_b = ctk.CTkLabel(
-                        inner,
-                        text=badge,
-                        font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
-                        text_color=CYAN if plan == "enterprise_annual" else TEXT_WHITE,
-                        fg_color=ACCENT if plan in ("plus_monthly", "plus_annual") else "#1E3A5F",
-                        corner_radius=6,
-                        padx=9,
-                        pady=3,
-                    )
-                    lbl_b.pack(anchor="w", pady=(0, 6))
-                    self._offer_badge_labels[plan] = lbl_b
-                    clickable_widgets.append(lbl_b)
+            ctk.CTkLabel(
+                price_row,
+                text=spec["price_display"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=28, weight="bold"),
+                text_color="#FFFFFF",
+                anchor="w",
+            ).pack(side="left")
 
-                lbl_name = ctk.CTkLabel(
-                    inner,
-                    text=str(offer.get("label") or plan),
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=17, weight="bold"),
-                    text_color="#FFFFFF",
+            ctk.CTkLabel(
+                price_row,
+                text=f" {spec['period_display']}",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                text_color="#CBD5E1",
+                anchor="w",
+            ).pack(side="left", pady=(8, 0))
+
+            eur_row = ctk.CTkFrame(head_inner, fg_color="transparent")
+            eur_row.pack(fill="x", pady=(2, 14))
+
+            if spec.get("strike_price"):
+                ctk.CTkLabel(
+                    eur_row,
+                    text=spec["strike_price"],
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, overstrike=True),
+                    text_color="#BFDBFE",
                     anchor="w",
+                ).pack(side="left", padx=(0, 6))
+
+            ctk.CTkLabel(
+                eur_row,
+                text=spec["eur_display"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+                text_color="#DBEAFE" if plan.startswith("plus") else "#94A3B8",
+                anchor="w",
+            ).pack(side="left")
+
+            if spec.get("orderable"):
+                cta_btn = ctk.CTkButton(
+                    head_inner,
+                    text=spec["cta_text"],
+                    height=42,
+                    corner_radius=10,
+                    fg_color="#FFFFFF",
+                    hover_color="#E2E8F0",
+                    text_color="#0F172A",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                    command=lambda p=plan: self._on_buy_plan(p),
                 )
-                lbl_name.pack(fill="x", pady=(0, 2))
-                self._offer_title_labels[plan] = lbl_name
-                clickable_widgets.append(lbl_name)
-
-                price_num = int(offer.get("price") or 0)
-                cur = str(offer.get("currency") or "FCFA")
-                unit = str(offer.get("period_unit") or ("/ an" if offer.get("duration_days") == 365 else "/ mois"))
-                price_str = _format_price_fcfa(price_num, cur)
-                eur_str = format_eur_approx(price_num)
-                if offer.get("is_fleet"):
-                    price_display = f"dès {price_str} / mois"
-                    sub_price = (
-                        f"{eur_str} / véhicule / mois • facturation mensuelle"
-                        if self._billing_cycle == "annual"
-                        else f"{eur_str} / véhicule / mois"
-                    )
-                else:
-                    price_display = f"{price_str} {unit}"
-                    sub_price = f"{eur_str} {unit}"
-
-                lbl_price = ctk.CTkLabel(
-                    inner,
-                    text=price_display,
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=22, weight="bold"),
-                    text_color=ACCENT if is_sel else "#FFFFFF",
-                    anchor="w",
+            else:
+                cta_btn = ctk.CTkButton(
+                    head_inner,
+                    text=spec["cta_text"],
+                    height=42,
+                    corner_radius=10,
+                    fg_color="#243047",
+                    hover_color="#243047",
+                    text_color="#CBD5E1",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                    state="disabled",
+                    text_color_disabled="#CBD5E1",
                 )
-                lbl_price.pack(fill="x", pady=(6, 0))
-                clickable_widgets.append(lbl_price)
+            cta_btn.pack(fill="x")
+            self._cta_buttons[plan] = cta_btn
 
-                lbl_eur = ctk.CTkLabel(
-                    inner,
-                    text=sub_price,
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            # Partie basse : bloc quotas + liste comparative ✓ / ✕
+            body_card = ctk.CTkFrame(
+                col_frame,
+                fg_color="#0F172A",
+                corner_radius=14,
+                border_width=1,
+                border_color="#1E293B",
+            )
+            body_card.pack(fill="both", expand=True, pady=(10, 0))
+
+            body_inner = ctk.CTkFrame(body_card, fg_color="transparent")
+            body_inner.pack(fill="both", expand=True, padx=16, pady=16)
+
+            ctk.CTkLabel(
+                body_inner,
+                text=spec["quota_title"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+                text_color="#F1F5F9",
+                anchor="w",
+                justify="left",
+                wraplength=wrap_w,
+            ).pack(fill="x")
+
+            if spec.get("quota_note"):
+                ctk.CTkLabel(
+                    body_inner,
+                    text=spec["quota_note"],
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=12),
                     text_color="#94A3B8",
                     anchor="w",
-                )
-                lbl_eur.pack(fill="x", pady=(2, 10))
-                clickable_widgets.append(lbl_eur)
+                    justify="left",
+                    wraplength=wrap_w,
+                ).pack(fill="x", pady=(3, 0))
 
-                for bullet in offer.get("bullets") or []:
-                    lbl_bul = ctk.CTkLabel(
-                        inner,
-                        text=str(bullet),
-                        font=ctk.CTkFont(family=FONT_FAMILY, size=14),
-                        text_color="#E2E8F0",
-                        anchor="w",
-                        justify="left",
-                        wraplength=360,
-                    )
-                    lbl_bul.pack(fill="x", pady=3)
-                    clickable_widgets.append(lbl_bul)
+            ctk.CTkFrame(body_inner, height=1, fg_color="#1E293B").pack(fill="x", pady=(12, 10))
 
-                footnote = str(offer.get("footnote") or "").strip()
-                if footnote:
-                    sep = ctk.CTkFrame(inner, height=1, fg_color=BORDER)
-                    sep.pack(fill="x", pady=(10, 8))
-                    lbl_foot = ctk.CTkLabel(
-                        inner,
-                        text=footnote,
-                        font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-                        text_color="#94A3B8",
-                        anchor="w",
-                        justify="left",
-                        wraplength=360,
-                    )
-                    lbl_foot.pack(fill="x")
-                    clickable_widgets.extend([sep, lbl_foot])
+            for included, feat_text in spec["features"]:
+                row_f = ctk.CTkFrame(body_inner, fg_color="transparent")
+                row_f.pack(fill="x", pady=5)
+                row_f.grid_columnconfigure(1, weight=1)
 
-                for w in clickable_widgets:
-                    w.bind("<Button-1>", lambda _e, pl=plan: self._select_plan(pl))
+                ctk.CTkLabel(
+                    row_f,
+                    text="✓" if included else "✕",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+                    text_color="#34D399" if included else "#64748B",
+                    width=20,
+                    anchor="nw",
+                ).grid(row=0, column=0, sticky="nw")
 
-    def _select_plan(self, plan: str) -> None:
+                ctk.CTkLabel(
+                    row_f,
+                    text=feat_text,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=14),
+                    text_color="#F1F5F9" if included else "#64748B",
+                    anchor="w",
+                    justify="left",
+                    wraplength=wrap_w - 28,
+                ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+    def _on_buy_plan(self, plan: str) -> None:
         self._selected_plan = plan
-        self._rebuild_offers_grid(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
-        self._update_whatsapp_button()
+        offer = self._offer_data.get(plan) or DEFAULT_OFFERS[1]
+        url = self.license_manager.build_whatsapp_purchase_url(offer)
+        if not url:
+            messagebox.showinfo(
+                "Commande NetDrop Pro",
+                "Le contact de paiement n'est pas encore chargé.\n"
+                "Vérifiez votre connexion internet et cliquez sur « Actualiser ».",
+                parent=self,
+            )
+            return
+        try:
+            webbrowser.open(url)
+            self._show_feedback(
+                f"Demande ouverte pour {offer.get('label')} sur WhatsApp. Collez la clé reçue ci-dessus.",
+                CYAN,
+            )
+        except Exception as exc:
+            messagebox.showerror("Erreur d'ouverture", str(exc), parent=self)
+
+    def _show_feedback(self, text: str, color: str = TEXT_SECONDARY) -> None:
+        self.lbl_feedback.configure(text=text, text_color=color)
+        if text:
+            if not self.lbl_feedback.winfo_manager():
+                self.lbl_feedback.pack(fill="x", padx=14, pady=(0, 8))
+        else:
+            self.lbl_feedback.pack_forget()
 
     def refresh_view(self) -> None:
         status = self.license_manager.get_status()
@@ -903,16 +1012,21 @@ class LicenseDialog(ctk.CTkToplevel):
                 text_color=TEXT_PRIMARY,
             )
             self.gauges_frame.pack_forget()
-            self.btn_deactivate.pack(side="left")
+            self.btn_deactivate.pack(side="left", padx=(6, 0))
             if status.get("offline_grace"):
-                self.lbl_offline_badge.configure(text=f"Mode hors ligne ({int(status.get('offline_grace_hours_left') or 0)} h restantes)")
-                self.lbl_offline_badge.grid(row=0, column=1, sticky="w", padx=(8, 0))
+                self.lbl_offline_badge.configure(
+                    text=f"Hors ligne ({int(status.get('offline_grace_hours_left') or 0)} h)"
+                )
+                self.lbl_offline_badge.pack(side="left", padx=(6, 0))
             else:
-                self.lbl_offline_badge.grid_forget()
+                self.lbl_offline_badge.pack_forget()
         elif tier == "trial":
             days = int(status.get("trial_days_left") or 1)
-            self.lbl_status_badge.configure(text=f"Essai Pro : {days} j restant{'s' if days > 1 else ''}", fg_color=ACCENT)
-            self.lbl_offline_badge.grid_forget()
+            self.lbl_status_badge.configure(
+                text=f"Essai Pro : {days} j restant{'s' if days > 1 else ''}",
+                fg_color=ACCENT,
+            )
+            self.lbl_offline_badge.pack_forget()
             self.btn_deactivate.pack_forget()
             max_dev = int(status.get("max_devices") or 1)
             trial_dev_txt = "1 appareil" if max_dev == 1 else f"jusqu'à {max_dev} appareils appairés"
@@ -926,7 +1040,7 @@ class LicenseDialog(ctk.CTkToplevel):
             self.gauges_frame.pack_forget()
         else:
             self.lbl_status_badge.configure(text="Version gratuite", fg_color=BORDER_HOVER)
-            self.lbl_offline_badge.grid_forget()
+            self.lbl_offline_badge.pack_forget()
             self.btn_deactivate.pack_forget()
             limits = status["free_limits"]
             p2p_used = int(status["daily_p2p_used"])
@@ -959,31 +1073,9 @@ class LicenseDialog(ctk.CTkToplevel):
             self.bar_gauge_vid.configure(
                 progress_color=BORDER if vid_used == 0 else (RED if vid_used >= vid_max else CYAN)
             )
+            self.gauges_frame.pack(fill="x", pady=(6, 0))
 
-            self.gauges_frame.pack(fill="x", padx=16, pady=(2, 6), before=self.lbl_status_id)
-
-        self._rebuild_offers_grid(list(status.get("offers") or DEFAULT_OFFERS))
-        self._update_whatsapp_button()
-
-        pm = status.get("payment_methods") or {}
-        if pm.get("singpay"):
-            self.btn_buy_singpay.pack(side="left", padx=(0, 6))
-        else:
-            self.btn_buy_singpay.pack_forget()
-        if pm.get("lemonsqueezy"):
-            self.btn_buy_lemonsqueezy.pack(side="left")
-        else:
-            self.btn_buy_lemonsqueezy.pack_forget()
-
-        pay_note = "Gabon : Airtel Money / Moov Money via WhatsApp • International & hors Gabon : contactez-nous sur WhatsApp pour activer votre accès"
-        if status.get("support_whatsapp"):
-            self.lbl_payment_hint.configure(
-                text=f"{pay_note}\nAprès paiement, vous recevrez une clé ND-PRO-XXXX-XXXX-XXXX à coller ci-dessus."
-            )
-        else:
-            self.lbl_payment_hint.configure(
-                text=f"{pay_note}\nLe contact WhatsApp se chargera dès la connexion au serveur."
-            )
+        self._rebuild_columns(list(status.get("offers") or DEFAULT_OFFERS))
 
     def _set_busy(self, busy: bool, status_text: str = "", color: str = TEXT_SECONDARY) -> None:
         self._busy = busy
@@ -992,16 +1084,16 @@ class LicenseDialog(ctk.CTkToplevel):
         self.btn_refresh.configure(state=state)
         self.btn_deactivate.configure(state=state)
         if status_text:
-            self.lbl_feedback.configure(text=status_text, text_color=color)
+            self._show_feedback(status_text, color)
 
     def _schedule_wake_hint(self) -> None:
         self._cancel_wake_timer()
 
         def _hint() -> None:
             if self._busy and self.winfo_exists():
-                self.lbl_feedback.configure(
-                    text="Serveur en cours de réveil… patientez encore quelques secondes (jusqu'à 60 s).",
-                    text_color=ORANGE,
+                self._show_feedback(
+                    "Serveur en cours de réveil… patientez encore quelques secondes (jusqu'à 60 s).",
+                    ORANGE,
                 )
 
         self._wake_timer_id = self.after(4000, _hint)
@@ -1018,7 +1110,7 @@ class LicenseDialog(ctk.CTkToplevel):
             return
         code = self.entry_key.get().strip()
         if not code:
-            self.lbl_feedback.configure(text="Veuillez saisir votre clé d'activation.", text_color=ORANGE)
+            self._show_feedback("Veuillez saisir votre clé d'activation.", ORANGE)
             return
         self._set_busy(True, "Vérification de la clé en cours…", CYAN)
         self._schedule_wake_hint()
@@ -1037,11 +1129,11 @@ class LicenseDialog(ctk.CTkToplevel):
         if res.get("ok"):
             self.entry_key.delete(0, tk.END)
             self.reason_banner.pack_forget()
-            self.lbl_feedback.configure(text=str(res.get("message") or "Licence activée !"), text_color=GREEN)
+            self._show_feedback(str(res.get("message") or "Licence activée !"), GREEN)
             self.refresh_view()
             self._notify_parent()
         else:
-            self.lbl_feedback.configure(text=str(res.get("message") or "Activation refusée."), text_color=RED)
+            self._show_feedback(str(res.get("message") or "Activation refusée."), RED)
 
     def _on_refresh_clicked(self) -> None:
         if self._busy:
@@ -1064,14 +1156,14 @@ class LicenseDialog(ctk.CTkToplevel):
         self.refresh_view()
         self._notify_parent()
         if chk_res.get("offline") or not cfg_res.get("ok"):
-            self.lbl_feedback.configure(
-                text=str(chk_res.get("message") or cfg_res.get("message") or "Mode hors ligne."),
-                text_color=ORANGE,
+            self._show_feedback(
+                str(chk_res.get("message") or cfg_res.get("message") or "Mode hors ligne."),
+                ORANGE,
             )
         elif not chk_res.get("ok"):
-            self.lbl_feedback.configure(text=str(chk_res.get("message") or "Statut mis à jour."), text_color=RED)
+            self._show_feedback(str(chk_res.get("message") or "Statut mis à jour."), RED)
         else:
-            self.lbl_feedback.configure(text="Statut et offres à jour ✓", text_color=GREEN)
+            self._show_feedback("Statut et offres à jour ✓", GREEN)
 
     def _on_deactivate_clicked(self) -> None:
         if self._busy:
@@ -1098,29 +1190,8 @@ class LicenseDialog(ctk.CTkToplevel):
             return
         self._set_busy(False)
         if res.get("ok"):
-            self.lbl_feedback.configure(text=str(res.get("message") or "Appareil désactivé."), text_color=GREEN)
+            self._show_feedback(str(res.get("message") or "Appareil désactivé."), GREEN)
             self.refresh_view()
             self._notify_parent()
         else:
-            self.lbl_feedback.configure(text=str(res.get("message") or "Échec de la désactivation."), text_color=RED)
-
-    def _on_buy_whatsapp(self, note: str = "") -> None:
-        offer = self._offer_data.get(self._selected_plan) or DEFAULT_OFFERS[1]
-        url = self.license_manager.build_whatsapp_purchase_url(offer)
-        if not url:
-            messagebox.showinfo(
-                "Commande NetDrop Pro",
-                "Le contact de paiement n'est pas encore chargé.\n"
-                "Vérifiez votre connexion internet et cliquez sur « Actualiser le statut ».",
-                parent=self,
-            )
-            return
-        try:
-            webbrowser.open(url)
-            if note:
-                self.lbl_feedback.configure(
-                    text=f"Demande ouverte pour {offer.get('label')} ({note}). Collez la clé reçue ci-dessus.",
-                    text_color=CYAN,
-                )
-        except Exception as exc:
-            messagebox.showerror("Erreur d'ouverture", str(exc), parent=self)
+            self._show_feedback(str(res.get("message") or "Échec de la désactivation."), RED)

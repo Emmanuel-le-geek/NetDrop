@@ -2643,6 +2643,7 @@
   var licenseManager = null;
   var mapController = null;
   var selectedLicensePlan = "plus_monthly";
+  var selectedAudience = "personal";
   var selectedBillingCycle = "monthly";
   var btnHeaderLicense = document.getElementById("btn-header-license");
   var navMapLock = document.getElementById("nav-map-lock");
@@ -2669,6 +2670,8 @@
   var btnLicenseActivate = document.getElementById("btn-license-activate");
   var licenseFeedback = document.getElementById("license-feedback");
   var licenseOffersGrid = document.getElementById("license-offers-grid");
+  var btnAudiencePersonal = document.getElementById("btn-audience-personal");
+  var btnAudienceBusiness = document.getElementById("btn-audience-business");
   var btnBillingMonthly = document.getElementById("btn-billing-monthly");
   var btnBillingAnnual = document.getElementById("btn-billing-annual");
   var btnLicenseWhatsapp = document.getElementById("btn-license-whatsapp");
@@ -2772,195 +2775,283 @@
     renderLicenseOffers(st);
   }
 
-  function buildDisplayLicenseOffers(rawOffers, cycle) {
+  function getRawOfferByPlan(rawOffers, planId) {
     var list = Array.isArray(rawOffers) && rawOffers.length ? rawOffers : window.NetDropLicense.DEFAULT_OFFERS;
-    var entOffer = list.find(function (o) { return o.plan === "enterprise_annual"; }) || {};
-    var isAnnual = cycle === "annual";
-    var bulletsMap = {
-      starter_monthly: [
-        "✓ Transferts P2P & vidéos HD/4K illimités",
-        "✓ Navigateur anti-pub + Carte 3D simple",
-        "✓ 1 appareil (PC ou téléphone)"
-      ],
-      plus_monthly: [
-        "✓ Tout Essentiel inclus",
-        "✓ GPS 3D avec trafic en direct & routes bis",
-        "✓ 2 appareils (ex. 1 PC + 1 téléphone)"
-      ],
-      business_monthly: [
-        "✓ P2P, vidéos HD/4K & navigateur anti-pub",
-        "✓ Jusqu'à 15 postes inclus",
-        "✓ Idéal équipes, studios et cybercafés"
-      ],
-      fleet_monthly: [
-        "✓ GPS 3D trafic en direct (50 trajets/jour)",
-        "✓ Alertes communautaires en temps réel",
-        "✓ 1 appareil par véhicule (dès 5 véhicules)"
-      ]
-    };
-    var footnotesMap = {
-      starter_monthly: "+750 FCFA/mois par appareil supplémentaire",
-      plus_monthly: "Trafic en direct actif sur 1 téléphone à la fois",
-      business_monthly: "+500 FCFA/mois (+5 000 FCFA/an) par poste supplémentaire",
-      fleet_monthly: "Tarif sur devis WhatsApp selon la taille de la flotte"
-    };
-    var out = [];
-    list.forEach(function (raw) {
-      if (!raw || raw.plan === "enterprise_annual") return;
-      var cur = raw.currency || "FCFA";
-      var maxDev = Number(raw.max_devices || 1);
-      var devNote = raw.device_note || (maxDev === 1 ? "1 appareil" : "Jusqu'à " + maxDev + " appareils");
-      var bullets = bulletsMap[raw.plan] || ["✓ " + devNote];
-      var footnote = footnotesMap[raw.plan] || raw.extra_device_note || raw.traffic_note || "";
+    var found = list.find(function (o) { return o && o.plan === planId; });
+    if (found) return Object.assign({}, found);
+    var fb = window.NetDropLicense.DEFAULT_OFFERS.find(function (o) { return o.plan === planId; });
+    return fb ? Object.assign({}, fb) : {};
+  }
 
-      if (isAnnual && raw.plan === "starter_monthly" && raw.annual_price) {
-        out.push(Object.assign({}, raw, {
-          plan: "starter_annual",
-          label: "Essentiel Annuel",
-          price: Number(raw.annual_price),
-          currency: cur,
-          duration_days: 365,
-          period_unit: "/ an",
-          highlighted: false,
-          badge: "-17 %",
-          bullets: bullets,
-          footnote: footnote
-        }));
-      } else if (isAnnual && raw.plan === "plus_monthly" && raw.annual_price) {
-        out.push(Object.assign({}, raw, {
-          plan: "plus_annual",
-          label: "Plus Annuel",
-          price: Number(raw.annual_price),
-          currency: cur,
-          duration_days: 365,
-          period_unit: "/ an",
-          highlighted: true,
-          badge: "Populaire • -17 %",
-          bullets: bullets,
-          footnote: footnote
-        }));
-      } else if (isAnnual && raw.plan === "business_monthly") {
-        var entPrice = Number(entOffer.price || raw.annual_price || 90000);
-        out.push(Object.assign({}, raw, {
-          plan: "enterprise_annual",
-          label: "Bureau / Cyber Annuel",
-          price: entPrice,
-          currency: cur,
-          duration_days: 365,
-          period_unit: "/ an",
-          highlighted: true,
-          badge: "Meilleure valeur",
-          bullets: bullets,
-          footnote: footnote
-        }));
-      } else if (raw.plan === "fleet_monthly") {
-        out.push(Object.assign({}, raw, {
+  function buildSaasColumnsSpec(st, audience, cycle) {
+    var isAnnual = cycle === "annual";
+    var rawOffers = st.offers;
+    var fmtFcfa = window.NetDropLicense.formatPriceFcfa;
+    var fmtEur = window.NetDropLicense.formatEurApprox;
+
+    if (audience === "personal") {
+      var stRaw = getRawOfferByPlan(rawOffers, "starter_monthly");
+      var plRaw = getRawOfferByPlan(rawOffers, "plus_monthly");
+      var stPrice = isAnnual ? Number(stRaw.annual_price || 10000) : Number(stRaw.price || 1000);
+      var plPrice = isAnnual ? Number(plRaw.annual_price || 25000) : Number(plRaw.price || 2000);
+      var plReg = Number(plRaw.regular_price || 2500);
+      var period = isAnnual ? "/ an" : "/ mois";
+      var dur = isAnnual ? 365 : 30;
+      var freeCta = st.tier === "free" ? "Plan actuel" : "Inclus gratuitement";
+
+      return [
+        {
+          plan: "free",
+          orderable: false,
+          theme: "theme-free",
+          title: "Gratuit",
+          badge: "",
+          badgeClass: "",
+          tagline: "Pour découvrir NetDrop au quotidien.",
+          priceDisplay: "0 FCFA",
+          periodDisplay: "/ mois",
+          strikePrice: "",
+          eurDisplay: "Sans carte ni engagement",
+          ctaText: freeCta,
+          quotaTitle: "1 appareil • 5 transferts P2P/j (500 Mo) • 3 vidéos/j (720p)",
+          quotaNote: "Aucune carte requise",
+          features: [
+            [true, "Navigateur anti-pub illimité"],
+            [true, "Carte 3D simple & alertes communautaires"],
+            [false, "Transferts & vidéos HD/4K illimités"],
+            [false, "GPS 3D trafic en direct & routes bis"]
+          ]
+        },
+        {
+          plan: isAnnual ? "starter_annual" : "starter_monthly",
+          orderable: true,
+          offer: Object.assign({}, stRaw, {
+            plan: isAnnual ? "starter_annual" : "starter_monthly",
+            label: isAnnual ? "Essentiel Annuel" : "Essentiel",
+            price: stPrice,
+            currency: "FCFA",
+            duration_days: dur,
+            max_devices: Number(stRaw.max_devices || 1)
+          }),
+          theme: "theme-starter",
+          title: "Essentiel",
+          badge: isAnnual ? "-17 %" : "",
+          badgeClass: "is-discount",
+          tagline: "Transferts et téléchargements sans limites.",
+          priceDisplay: fmtFcfa(stPrice, "FCFA"),
+          periodDisplay: period,
+          strikePrice: "",
+          eurDisplay: fmtEur(stPrice) + " " + period,
+          ctaText: isAnnual ? "Choisir Essentiel Annuel" : "Choisir Essentiel",
+          quotaTitle: "1 appareil (PC ou téléphone)",
+          quotaNote: "+750 FCFA/mois par appareil supp.",
+          features: [
+            [true, "Transferts P2P illimités (sans limite de taille)"],
+            [true, "Téléchargements vidéo Full HD & 4K illimités"],
+            [true, "Navigateur anti-pub + Carte 3D & alertes"],
+            [true, "2 calculs trafic en direct / jour offerts"],
+            [false, "Trafic GPS en direct continu & routes bis"]
+          ]
+        },
+        {
+          plan: isAnnual ? "plus_annual" : "plus_monthly",
+          orderable: true,
+          offer: Object.assign({}, plRaw, {
+            plan: isAnnual ? "plus_annual" : "plus_monthly",
+            label: isAnnual ? "Plus Annuel" : "Plus",
+            price: plPrice,
+            currency: "FCFA",
+            duration_days: dur,
+            max_devices: Number(plRaw.max_devices || 2)
+          }),
+          theme: "theme-plus",
+          title: "Plus",
+          badge: isAnnual ? "★ Populaire • -17 %" : "★ Populaire",
+          badgeClass: "is-popular",
+          tagline: "L'expérience complète PC + téléphone + GPS live.",
+          priceDisplay: fmtFcfa(plPrice, "FCFA"),
+          periodDisplay: period,
+          strikePrice: isAnnual ? "" : fmtFcfa(plReg, "").trim(),
+          eurDisplay: isAnnual ? (fmtEur(plPrice) + " " + period) : ("• " + fmtEur(plPrice) + " • Lancement"),
+          ctaText: isAnnual ? "Choisir Plus Annuel — WhatsApp" : "Choisir Plus — WhatsApp",
+          quotaTitle: "2 appareils (ex. 1 PC + 1 téléphone)",
+          quotaNote: "Trafic en direct actif sur 1 téléphone à la fois",
+          features: [
+            [true, "Tout Essentiel inclus"],
+            [true, "GPS 3D trafic en direct (30 trajets/jour)"],
+            [true, "Routes vert / orange / rouge & routes bis auto"],
+            [true, "Alertes embouteillages & temps d'arrivée réel"]
+          ]
+        }
+      ];
+    }
+
+    var busRaw = getRawOfferByPlan(rawOffers, "business_monthly");
+    var entRaw = getRawOfferByPlan(rawOffers, "enterprise_annual");
+    var flRaw = getRawOfferByPlan(rawOffers, "fleet_monthly");
+    var busPrice = isAnnual ? Number(entRaw.price || 90000) : Number(busRaw.price || 10000);
+    var busPeriod = isAnnual ? "/ an" : "/ mois";
+    var busDur = isAnnual ? 365 : 30;
+    var flPrice = Number(flRaw.price || 1500);
+
+    return [
+      {
+        plan: isAnnual ? "enterprise_annual" : "business_monthly",
+        orderable: true,
+        offer: Object.assign({}, busRaw, {
+          plan: isAnnual ? "enterprise_annual" : "business_monthly",
+          label: isAnnual ? "Bureau / Cyber Annuel" : "Bureau / Cyber",
+          price: busPrice,
+          currency: "FCFA",
+          duration_days: busDur,
+          max_devices: Number((isAnnual ? entRaw : busRaw).max_devices || 15)
+        }),
+        theme: "theme-business",
+        title: "Bureau / Cyber",
+        badge: isAnnual ? "Meilleure valeur" : "Multi-postes",
+        badgeClass: isAnnual ? "is-discount" : "",
+        tagline: "Idéal équipes, studios et cybercafés.",
+        priceDisplay: fmtFcfa(busPrice, "FCFA"),
+        periodDisplay: busPeriod,
+        strikePrice: "",
+        eurDisplay: fmtEur(busPrice) + " " + busPeriod,
+        ctaText: isAnnual ? "Commander Bureau / Cyber Annuel" : "Commander Bureau / Cyber",
+        quotaTitle: "Jusqu'à 15 postes inclus",
+        quotaNote: "+500 FCFA/mois ou +5 000 FCFA/an par poste supp.",
+        features: [
+          [true, "Transferts P2P & vidéos HD/4K illimités"],
+          [true, "Navigateur anti-pub sur tous les postes"],
+          [true, "Carte 3D simple & alertes communautaires"],
+          [false, "Trafic GPS en direct (voir offre Flotte)"]
+        ]
+      },
+      {
+        plan: "fleet_monthly",
+        orderable: true,
+        offer: Object.assign({}, flRaw, {
           plan: "fleet_monthly",
-          label: raw.label || "Flotte",
-          price: Number(raw.price || 0),
-          currency: cur,
-          duration_days: Number(raw.duration_days || 30),
-          period_unit: "/ mois",
-          is_fleet: true,
-          bullets: bullets,
-          footnote: footnote
-        }));
-      } else {
-        var unit = raw.duration_days === 365 ? "/ an" : "/ mois";
-        out.push(Object.assign({}, raw, {
-          plan: raw.plan,
-          label: raw.label || raw.plan,
-          price: Number(raw.price || 0),
-          currency: cur,
-          duration_days: raw.duration_days,
-          period_unit: unit,
-          bullets: bullets,
-          footnote: footnote
-        }));
+          label: "Flotte / Taxis / Livraison",
+          price: flPrice,
+          currency: "FCFA",
+          duration_days: 30,
+          max_devices: 1
+        }),
+        theme: "theme-fleet",
+        title: "Flotte / Taxis / Livraison",
+        badge: "Mobilité Pro",
+        badgeClass: "is-discount",
+        tagline: "Guidage trafic temps réel pour vos véhicules.",
+        priceDisplay: "dès " + fmtFcfa(flPrice, "FCFA"),
+        periodDisplay: "/ véhicule / mois",
+        strikePrice: "",
+        eurDisplay: fmtEur(flPrice) + " / véhicule / mois",
+        ctaText: "Demander un devis WhatsApp",
+        quotaTitle: "1 appareil par véhicule (dès 5 véhicules)",
+        quotaNote: "Tarif dégressif selon la taille de la flotte",
+        features: [
+          [true, "GPS 3D trafic en direct (50 trajets/jour)"],
+          [true, "Routes bis automatiques & alertes en temps réel"],
+          [true, "Suivi & activation dédiée sur WhatsApp"]
+        ]
       }
-    });
-    return out;
+    ];
+  }
+
+  function setAudience(audience) {
+    var target = audience === "business" ? "business" : "personal";
+    if (target === selectedAudience) return;
+    selectedAudience = target;
+    if (btnAudiencePersonal) btnAudiencePersonal.classList.toggle("active", target === "personal");
+    if (btnAudienceBusiness) btnAudienceBusiness.classList.toggle("active", target === "business");
+    if (licenseManager) renderLicenseOffers(licenseManager.getStatus());
   }
 
   function setBillingCycle(cycle) {
     var target = cycle === "annual" ? "annual" : "monthly";
     if (target === selectedBillingCycle) return;
     selectedBillingCycle = target;
-    var planMap = {
-      monthly: {
-        starter_annual: "starter_monthly",
-        plus_annual: "plus_monthly",
-        enterprise_annual: "business_monthly"
-      },
-      annual: {
-        starter_monthly: "starter_annual",
-        plus_monthly: "plus_annual",
-        business_monthly: "enterprise_annual"
-      }
-    };
-    if (planMap[target][selectedLicensePlan]) {
-      selectedLicensePlan = planMap[target][selectedLicensePlan];
-    }
     if (btnBillingMonthly) btnBillingMonthly.classList.toggle("active", target === "monthly");
     if (btnBillingAnnual) btnBillingAnnual.classList.toggle("active", target === "annual");
     if (licenseManager) renderLicenseOffers(licenseManager.getStatus());
   }
 
+  function triggerOfferWhatsapp(offer) {
+    if (!licenseManager || !window.NetDropLicense || !offer) return;
+    var url = licenseManager.buildWhatsappPurchaseUrl(offer);
+    if (!url) {
+      showToast("Contact de commande non chargé. Cliquez sur Actualiser.");
+      return;
+    }
+    window.open(url, "_blank");
+  }
+
   function renderLicenseOffers(st) {
     if (!licenseOffersGrid || !window.NetDropLicense) return;
-    var offers = buildDisplayLicenseOffers(st.offers, selectedBillingCycle);
-    if (!offers.length) return;
-    if (!offers.some(function (o) { return o.plan === selectedLicensePlan; })) {
-      selectedLicensePlan = offers[0].plan;
-    }
+    var specs = buildSaasColumnsSpec(st, selectedAudience, selectedBillingCycle);
+    if (btnAudiencePersonal) btnAudiencePersonal.classList.toggle("active", selectedAudience === "personal");
+    if (btnAudienceBusiness) btnAudienceBusiness.classList.toggle("active", selectedAudience === "business");
     if (btnBillingMonthly) btnBillingMonthly.classList.toggle("active", selectedBillingCycle === "monthly");
     if (btnBillingAnnual) btnBillingAnnual.classList.toggle("active", selectedBillingCycle === "annual");
+
+    licenseOffersGrid.className = "saas-plans-grid " + (specs.length === 2 ? "cols-2" : "cols-3");
     licenseOffersGrid.innerHTML = "";
-    var selectedOffer = null;
-    offers.forEach(function (offer) {
-      var isSel = offer.plan === selectedLicensePlan;
-      if (isSel) selectedOffer = offer;
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "license-offer-card" + (offer.highlighted ? " highlighted" : "") + (isSel ? " selected" : "");
-      var priceStr = window.NetDropLicense.formatPriceFcfa(offer.price, offer.currency);
-      var eurStr = window.NetDropLicense.formatEurApprox(offer.price);
-      var unit = offer.period_unit || (offer.duration_days === 365 ? "/ an" : "/ mois");
-      var priceDisplay = offer.is_fleet ? ("dès " + priceStr + " / mois") : (priceStr + " " + unit);
-      var eurDisplay = offer.is_fleet
-        ? (selectedBillingCycle === "annual" ? eurStr + " / véh. / mois • facturation mensuelle" : eurStr + " / véh. / mois")
-        : (eurStr + " " + unit);
-      var featuresHtml = (offer.bullets || []).map(function (line) {
-        return "<li>" + escapeHtml(line) + "</li>";
+
+    specs.forEach(function (spec) {
+      var col = document.createElement("div");
+      col.className = "saas-plan-col";
+      col.setAttribute("data-plan", spec.plan);
+
+      var featuresHtml = spec.features.map(function (pair) {
+        var yes = !!pair[0];
+        return '<li class="saas-cmp-item ' + (yes ? "is-yes" : "is-no") + '">' +
+          '<span class="saas-cmp-icon">' + (yes ? "✓" : "✕") + "</span>" +
+          "<span>" + escapeHtml(pair[1]) + "</span>" +
+        "</li>";
       }).join("");
-      var footHtml = offer.footnote ? '<div class="license-offer-note">' + escapeHtml(offer.footnote) + "</div>" : "";
-      btn.innerHTML =
-        '<div class="license-offer-head">' +
-          '<span class="license-offer-name">' + escapeHtml(offer.label) + "</span>" +
-          (offer.badge ? '<span class="license-offer-tag">' + escapeHtml(offer.badge) + "</span>" : "") +
+
+      var badgeHtml = spec.badge
+        ? '<span class="saas-plan-badge ' + escapeHtml(spec.badgeClass || "") + '">' + escapeHtml(spec.badge) + "</span>"
+        : "";
+      var strikeHtml = spec.strikePrice
+        ? '<span class="saas-plan-strike">' + escapeHtml(spec.strikePrice) + "</span>"
+        : "";
+      var waPreview = spec.orderable && licenseManager ? licenseManager.buildWhatsappPurchaseUrl(spec.offer) : "";
+
+      col.innerHTML =
+        '<div class="saas-plan-head ' + escapeHtml(spec.theme) + '">' +
+          '<div class="saas-plan-top">' +
+            '<span class="saas-plan-title">' + escapeHtml(spec.title) + "</span>" +
+            badgeHtml +
+          "</div>" +
+          '<div class="saas-plan-tagline">' + escapeHtml(spec.tagline) + "</div>" +
+          '<div class="saas-plan-price-row">' +
+            '<span class="saas-plan-price">' + escapeHtml(spec.priceDisplay) + "</span>" +
+            '<span class="saas-plan-period">' + escapeHtml(spec.periodDisplay) + "</span>" +
+          "</div>" +
+          '<div class="saas-plan-subprice">' + strikeHtml + "<span>" + escapeHtml(spec.eurDisplay) + "</span></div>" +
+          '<button type="button" class="saas-plan-cta' + (spec.orderable ? "" : " is-neutral") + '"' +
+            (spec.orderable ? "" : " disabled") +
+            (waPreview ? ' data-wa-url="' + escapeHtml(waPreview) + '"' : "") +
+          ">" + escapeHtml(spec.ctaText) + "</button>" +
         "</div>" +
-        '<div class="license-offer-price">' + escapeHtml(priceDisplay) + "</div>" +
-        '<div class="license-offer-eur">' + escapeHtml(eurDisplay) + "</div>" +
-        '<ul class="license-offer-features">' + featuresHtml + "</ul>" +
-        footHtml;
-      btn.addEventListener("click", function () {
-        selectedLicensePlan = offer.plan;
-        renderLicenseOffers(licenseManager.getStatus());
-      });
-      licenseOffersGrid.appendChild(btn);
+        '<div class="saas-plan-body">' +
+          '<div class="saas-plan-quota">' + escapeHtml(spec.quotaTitle) + "</div>" +
+          (spec.quotaNote ? '<div class="saas-plan-quota-note">' + escapeHtml(spec.quotaNote) + "</div>" : "") +
+          '<div class="saas-plan-divider"></div>' +
+          '<ul class="saas-cmp-list">' + featuresHtml + "</ul>" +
+        "</div>";
+
+      if (spec.orderable && spec.offer) {
+        var cta = col.querySelector(".saas-plan-cta");
+        if (cta) {
+          cta.addEventListener("click", function () {
+            selectedLicensePlan = spec.plan;
+            triggerOfferWhatsapp(spec.offer);
+          });
+        }
+      }
+      licenseOffersGrid.appendChild(col);
     });
-    if (btnLicenseWhatsapp && selectedOffer) {
-      var orderPrice = window.NetDropLicense.formatPriceFcfa(selectedOffer.price, selectedOffer.currency);
-      var orderUnit = selectedOffer.period_unit || (selectedOffer.duration_days === 365 ? "/ an" : "/ mois");
-      var orderEur = window.NetDropLicense.formatEurApprox(selectedOffer.price);
-      var pricePart = selectedOffer.is_fleet ? ("dès " + orderPrice + " " + orderUnit) : (orderPrice + " " + orderUnit);
-      btnLicenseWhatsapp.innerHTML =
-        '<span class="license-wa-main">Commander ' + escapeHtml(selectedOffer.label) + " • " + escapeHtml(pricePart) + " (" + escapeHtml(orderEur) + ")</span>" +
-        '<span class="license-wa-sub">Gabon : Airtel / Moov Money • International : WhatsApp</span>';
-    }
-    var pm = st.payment_methods || {};
-    if (btnLicenseSingpay) btnLicenseSingpay.classList.toggle("hidden", !pm.singpay);
-    if (btnLicenseLemon) btnLicenseLemon.classList.toggle("hidden", !pm.lemonsqueezy);
   }
 
   function openLicenseModal(reason) {
@@ -2985,17 +3076,16 @@
   function openWhatsappOrder() {
     if (!licenseManager || !window.NetDropLicense) return;
     var st = licenseManager.getStatus();
-    var offers = buildDisplayLicenseOffers(st.offers, selectedBillingCycle);
-    var sel = offers.find(function (o) { return o.plan === selectedLicensePlan; }) || offers[0];
-    var url = licenseManager.buildWhatsappPurchaseUrl(sel);
-    if (!url) {
-      showToast("Contact de commande non chargé. Cliquez sur Actualiser.");
-      return;
-    }
-    window.open(url, "_blank");
+    var specs = buildSaasColumnsSpec(st, selectedAudience, selectedBillingCycle);
+    var match = specs.find(function (s) { return s.orderable && s.plan === selectedLicensePlan; }) ||
+      specs.find(function (s) { return s.orderable; });
+    if (!match || !match.offer) return;
+    triggerOfferWhatsapp(match.offer);
   }
 
   if (btnHeaderLicense) btnHeaderLicense.addEventListener("click", function () { openLicenseModal(""); });
+  if (btnAudiencePersonal) btnAudiencePersonal.addEventListener("click", function () { setAudience("personal"); });
+  if (btnAudienceBusiness) btnAudienceBusiness.addEventListener("click", function () { setAudience("business"); });
   if (btnBillingMonthly) btnBillingMonthly.addEventListener("click", function () { setBillingCycle("monthly"); });
   if (btnBillingAnnual) btnBillingAnnual.addEventListener("click", function () { setBillingCycle("annual"); });
   if (btnOpenLicense) btnOpenLicense.addEventListener("click", function () { openLicenseModal(""); });

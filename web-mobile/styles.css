@@ -1207,52 +1207,296 @@ html, body {
 }
 
 .license-modal {
-  width: min(94vw, 460px);
-  padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  width: min(96vw, 1080px);
+  max-height: 88vh;
+  padding: 16px 14px calc(22px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+}
+.license-head-titles {
+  min-width: 0;
+  flex: 1;
+}
+.license-main-title {
+  font-size: 22px;
+  font-weight: 800;
+  color: #FFFFFF;
+  margin: 0;
 }
 .license-modal-subtitle {
   font-size: 13px;
   color: #CBD5E1;
-  margin: -2px 0 12px;
-  line-height: 1.4;
+  margin: 3px 0 0;
+  line-height: 1.38;
 }
-.license-offers-toolbar {
+.license-controls-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin: 12px 0 12px;
 }
+.license-pill-switch,
 .license-billing-toggle {
   display: inline-flex;
+  align-items: center;
   background: var(--input-bg, #0B0F17);
   border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 2px;
+  border-radius: 10px;
+  padding: 3px;
   gap: 2px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
+.pill-switch-btn,
 .billing-toggle-btn {
-  padding: 5px 10px;
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  font-size: 12px;
   font-weight: 700;
   border: none;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-sec);
   cursor: pointer;
   white-space: nowrap;
 }
+.pill-switch-btn.active,
 .billing-toggle-btn.active {
   background: var(--accent);
-  color: #fff;
+  color: #FFFFFF;
+}
+.billing-discount-pill {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: #064E3B;
+  color: #6EE7B7;
+}
+.saas-plans-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  margin: 0 0 12px;
+  width: 100%;
+  box-sizing: border-box;
+}
+@media (min-width: 780px) {
+  .saas-plans-grid.cols-3 {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .saas-plans-grid.cols-2 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.saas-plan-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.saas-plan-head {
+  border-radius: 16px;
+  padding: 18px;
+  border: 1px solid #334155;
+  box-sizing: border-box;
+}
+.saas-plan-head.theme-free {
+  background: #182032;
+  border-color: #273449;
+}
+.saas-plan-head.theme-starter {
+  background: #1E293B;
+  border-color: #334155;
+}
+.saas-plan-head.theme-plus {
+  background: linear-gradient(145deg, #2563EB, #1E3A8A);
+  border: 2px solid #60A5FA;
+}
+.saas-plan-head.theme-business {
+  background: linear-gradient(145deg, #1E3A8A, #0F172A);
+  border: 1px solid #3B82F6;
+}
+.saas-plan-head.theme-fleet {
+  background: linear-gradient(145deg, #065F46, #1E1B4B);
+  border: 1px solid #10B981;
+}
+.saas-plan-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.saas-plan-title {
+  font-size: 20px;
+  font-weight: 800;
+  color: #FFFFFF;
+}
+.saas-plan-badge {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #FFFFFF;
+  white-space: nowrap;
+}
+.saas-plan-badge.is-popular {
+  background: #FFFFFF;
+  color: #1E3A8A;
+}
+.saas-plan-badge.is-discount {
+  background: #064E3B;
+  color: #6EE7B7;
+}
+.saas-plan-tagline {
+  font-size: 13px;
+  color: #CBD5E1;
+  margin: 6px 0 12px;
+  line-height: 1.35;
+}
+.saas-plan-price-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.saas-plan-price {
+  font-size: 28px;
+  font-weight: 800;
+  color: #FFFFFF;
+  line-height: 1.1;
+}
+.saas-plan-period {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #CBD5E1;
+}
+.saas-plan-subprice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 14px;
+  font-size: 13px;
+  color: #CBD5E1;
+}
+.saas-plan-strike {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+.saas-plan-cta {
+  width: 100%;
+  height: 42px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  color: #0F172A;
+  font-size: 13.5px;
+  font-weight: 800;
+  border: none;
+  cursor: pointer;
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+.saas-plan-cta.is-neutral {
+  background: rgba(255, 255, 255, 0.12);
+  color: #CBD5E1;
+  cursor: default;
+}
+.saas-plan-body {
+  background: #0F172A;
+  border: 1px solid #1E293B;
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin-top: 8px;
+  flex: 1;
+  box-sizing: border-box;
+}
+.saas-plan-quota {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #F1F5F9;
+  line-height: 1.38;
+}
+.saas-plan-quota-note {
+  font-size: 12px;
+  color: #94A3B8;
+  margin-top: 3px;
+  line-height: 1.35;
+}
+.saas-plan-divider {
+  height: 1px;
+  background: #1E293B;
+  margin: 11px 0 10px;
+}
+.saas-cmp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.saas-cmp-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.38;
+}
+.saas-cmp-item.is-yes {
+  color: #F1F5F9;
+}
+.saas-cmp-item.is-no {
+  color: #64748B;
+}
+.saas-cmp-icon {
+  font-weight: 800;
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+}
+.saas-cmp-item.is-yes .saas-cmp-icon {
+  color: #34D399;
+}
+.saas-cmp-item.is-no .saas-cmp-icon {
+  color: #64748B;
+}
+.license-compact-activation {
+  background: var(--input-bg, #0B0F17);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  box-sizing: border-box;
+}
+.license-activation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .license-after-pay-hint {
-  font-size: 12px;
+  font-size: 12.5px;
   color: #94A3B8;
   margin: 10px 0 0;
   padding-bottom: 6px;
-  line-height: 1.4;
+  line-height: 1.42;
+  text-align: center;
+}
+@media (max-width: 440px) {
+  .pill-switch-btn,
+  .billing-toggle-btn {
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+  .saas-plan-price {
+    font-size: 25px;
+  }
 }
 .license-reason-banner {
   background: rgba(245, 158, 11, 0.14);

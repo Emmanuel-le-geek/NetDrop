@@ -584,21 +584,46 @@
     </div>
   </div>
 
-  <!-- Modale : NetDrop Pro (Abonnement, Essai 7 j & Activation) -->
+  <!-- Modale : NetDrop Pro (Colonnes verticales comparatives, Essai 7 j & Activation) -->
   <div class="modal-backdrop hidden" id="license-modal">
     <div class="modal modal-scroll license-modal">
       <div class="card-header-row">
-        <h3 class="card-title">NetDrop Pro</h3>
+        <div class="license-head-titles">
+          <h3 class="card-title license-main-title">Nos offres</h3>
+          <div class="hint-text license-modal-subtitle">Transferts P2P, téléchargements HD/4K, navigateur anti-pub et GPS 3D trafic en direct.</div>
+        </div>
         <button class="icon-btn" id="btn-close-license" type="button" aria-label="Fermer">×</button>
       </div>
-      <div class="hint-text license-modal-subtitle">Transferts P2P illimités, téléchargements HD/4K, GPS 3D trafic en direct et gestion multi-appareils.</div>
 
       <div id="license-reason-banner" class="license-reason-banner hidden"></div>
+
+      <div class="license-controls-row">
+        <div class="license-pill-switch" role="tablist" aria-label="Catégorie d'offres">
+          <button id="btn-audience-personal" class="pill-switch-btn active" type="button" data-audience="personal">Particuliers</button>
+          <button id="btn-audience-business" class="pill-switch-btn" type="button" data-audience="business">Entreprises</button>
+        </div>
+        <div class="license-billing-toggle" role="tablist" aria-label="Période de facturation">
+          <button id="btn-billing-monthly" class="billing-toggle-btn active" type="button" data-cycle="monthly">Mensuel</button>
+          <button id="btn-billing-annual" class="billing-toggle-btn" type="button" data-cycle="annual">Annuel <span class="billing-discount-pill">-17 %</span></button>
+        </div>
+      </div>
+
+      <div id="license-offers-grid" class="saas-plans-grid"></div>
+
+      <div class="license-compact-activation">
+        <div class="license-activation-row">
+          <input type="text" id="input-license-key" class="input license-key-input" placeholder="ND-PRO-XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" />
+          <button id="btn-license-activate" class="btn btn-primary btn-sm" type="button" style="flex-shrink:0;">Activer</button>
+        </div>
+        <div class="feedback" id="license-feedback"></div>
+      </div>
 
       <div class="license-status-card">
         <div class="license-status-top">
           <span id="license-tier-badge" class="license-badge">Essai gratuit</span>
           <span id="license-offline-badge" class="license-offline-badge hidden">Mode hors ligne</span>
+          <button id="btn-license-refresh" class="btn btn-secondary btn-sm" type="button" style="margin-left:auto;">Actualiser</button>
+          <button id="btn-license-deactivate" class="btn btn-danger-outline btn-sm hidden" type="button">Désactiver</button>
         </div>
         <div id="license-status-detail" class="hint-text" style="margin:6px 0 0;"></div>
 
@@ -613,40 +638,14 @@
           </div>
           <div class="license-browser-note">Navigateur intégré et bloqueur de publicités : illimités.</div>
         </div>
-
-        <div class="license-status-actions">
-          <button id="btn-license-refresh" class="btn btn-secondary btn-sm" type="button">Actualiser le statut</button>
-          <button id="btn-license-deactivate" class="btn btn-danger-outline btn-sm hidden" type="button">Désactiver cet appareil</button>
-        </div>
       </div>
 
-      <div class="subsection-divider"></div>
-      <div class="field-label" style="margin-top:0;">Activer une clé NetDrop Pro</div>
-      <div class="input-with-btn">
-        <input type="text" id="input-license-key" class="input license-key-input" placeholder="ND-PRO-XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" spellcheck="false" />
-        <button id="btn-license-activate" class="btn btn-primary btn-sm" type="button" style="flex-shrink:0;">Activer</button>
-      </div>
-      <div class="feedback" id="license-feedback"></div>
-
-      <div class="subsection-divider"></div>
-      <div class="license-offers-toolbar">
-        <div class="field-label" style="margin:0;">Offres NetDrop Pro</div>
-        <div class="license-billing-toggle" role="tablist" aria-label="Période de facturation">
-          <button id="btn-billing-monthly" class="billing-toggle-btn active" type="button" data-cycle="monthly">Mensuel</button>
-          <button id="btn-billing-annual" class="billing-toggle-btn" type="button" data-cycle="annual">Annuel (-17 %)</button>
-        </div>
-      </div>
-      <div id="license-offers-grid" class="license-offers-grid"></div>
-      <div class="hint-text" style="margin:6px 0 8px;">Gabon : Airtel Money / Moov Money via WhatsApp • International &amp; hors Gabon : contactez-nous sur WhatsApp pour activer votre accès. Équivalences EUR indicatives (1 € = 655,957 XAF).</div>
-      <div class="license-pay-actions">
-        <button id="btn-license-whatsapp" class="btn btn-primary btn-block license-wa-btn" type="button">
-          <span class="license-wa-main">Commander NetDrop Pro</span>
-          <span class="license-wa-sub">Gabon : Airtel / Moov Money • International : WhatsApp</span>
-        </button>
+      <div class="license-pay-actions hidden">
+        <button id="btn-license-whatsapp" class="btn btn-primary btn-block license-wa-btn hidden" type="button"></button>
         <button id="btn-license-singpay" class="btn btn-secondary btn-block hidden" type="button">Payer avec SingPay</button>
         <button id="btn-license-lemon" class="btn btn-secondary btn-block hidden" type="button">Carte bancaire (Lemon Squeezy)</button>
       </div>
-      <div class="hint-text license-after-pay-hint">Après paiement, vous recevrez une clé ND-PRO-XXXX-XXXX-XXXX à coller ci-dessus.</div>
+      <div class="hint-text license-after-pay-hint">Gabon : Airtel Money / Moov Money via WhatsApp • International &amp; hors Gabon : activation via WhatsApp • Clé ND-PRO reçue immédiatement après paiement.</div>
     </div>
   </div>
 
