@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import tkinter as tk
 from collections import deque
 from pathlib import Path
@@ -22,6 +23,14 @@ from tkinter import filedialog, messagebox
 from typing import Any, Callable, Optional
 
 import customtkinter as ctk
+
+from video_downloader import (
+    CATEGORY_EXTENSIONS,
+    UNIVERSAL_CATEGORIES,
+    check_disk_space,
+    get_default_netdrop_downloads_dir,
+    guess_category_for_filename,
+)
 
 from ui_icons import (
     ACCENT,
@@ -52,15 +61,10 @@ from ui_icons import (
     style_scrollable_frame,
 )
 
-DEFAULT_CATEGORIES = ["Vidéos", "Musique", "Documents", "Compressés", "Autres"]
+DEFAULT_CATEGORIES = list(UNIVERSAL_CATEGORIES)
 ANALYZING_QUALITY_LABEL = "Analyse des qualités..."
 
-_CATEGORY_EXT_MAP = {
-    "Vidéos": {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".wmv"},
-    "Musique": {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".wma"},
-    "Documents": {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".epub"},
-    "Compressés": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".iso"},
-}
+_CATEGORY_EXT_MAP = CATEGORY_EXTENSIONS
 
 
 def format_bytes_fr(num_bytes: int) -> str:
@@ -88,23 +92,17 @@ def format_eta_fr(seconds: Optional[float]) -> str:
 
 
 def guess_category_for_file(filename_or_ext: str, is_audio: bool = False) -> str:
-    if is_audio:
-        return "Musique"
-    ext = os.path.splitext(str(filename_or_ext or ""))[1].lower()
-    if not ext and filename_or_ext and not filename_or_ext.startswith("."):
-        ext = f".{filename_or_ext.lower()}"
-    for cat, exts in _CATEGORY_EXT_MAP.items():
-        if ext in exts:
-            return cat
-    return "Autres"
+    return guess_category_for_filename(filename_or_ext, is_audio=is_audio)
 
 
 def icon_for_category(category: str) -> str:
     return {
+        "Compressés": "archive",
+        "Programmes": "download",
+        "Images disque": "hard_drive",
         "Vidéos": "video",
         "Musique": "music",
         "Documents": "file",
-        "Compressés": "archive",
     }.get(category, "folder")
 
 
@@ -319,7 +317,7 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         ctk.CTkLabel(left, text="Enregistrer sous :", font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_SECONDARY, anchor="w").grid(
             row=3, column=0, sticky="w", padx=(0, 10), pady=6
         )
-        target_dir = self._category_paths.get(initial_cat) or default_dir
+        target_dir = self._resolve_dir_for_category(initial_cat)
         init_name = _safe_filename_from_title(initial_title or "telechargement", first_ext, url=url, page_url=self._page_url)
         self.entry_save_as = ctk.CTkEntry(left, height=36, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY)
         self.entry_save_as.insert(0, str(Path(target_dir) / init_name))
@@ -559,15 +557,24 @@ class DownloadInfoDialog(ctk.CTkToplevel):
             if cat in self._categories:
                 self.var_category.set(cat)
                 self.lbl_type_icon.configure(image=get_accent_icon(icon_for_category(cat), 34, glow=True))
-            target_dir = self._category_paths.get(cat) or self._default_dir
+            target_dir = self._resolve_dir_for_category(cat)
             self.entry_save_as.delete(0, tk.END)
             self.entry_save_as.insert(0, str(Path(target_dir) / fname))
+
+    def _resolve_dir_for_category(self, category: str) -> str:
+        saved = str(self._category_paths.get(category) or "").strip()
+        if saved:
+            return saved
+        base = Path(self._default_dir) if self._default_dir else get_default_netdrop_downloads_dir()
+        if base.name.lower() == "netdrop" or not self._default_dir:
+            return str(base / category)
+        return str(base)
 
     def _on_category_changed(self, cat: str) -> None:
         self.lbl_type_icon.configure(image=get_accent_icon(icon_for_category(cat), 34, glow=True))
         current_path = self.entry_save_as.get().strip()
         filename = Path(current_path).name if current_path else "telechargement.mp4"
-        new_dir = self._category_paths.get(cat) or self._default_dir
+        new_dir = self._resolve_dir_for_category(cat)
         self.entry_save_as.delete(0, tk.END)
         self.entry_save_as.insert(0, str(Path(new_dir) / filename))
 
@@ -666,6 +673,12 @@ class DownloadInfoDialog(ctk.CTkToplevel):
         payload = self._collect_payload()
         if payload is None:
             return
+        total_b = int(payload.get("total_bytes") or 0)
+        if total_b > 0:
+            ok_space, _free_b, msg = check_disk_space(Path(payload["dest_dir"]), total_b)
+            if not ok_space:
+                messagebox.showwarning("Espace disque insuffisant", msg, parent=self)
+                return
         cb = self._on_start
         self.destroy()
         if cb is not None:

@@ -24,6 +24,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -50,6 +51,8 @@ from browser_adblock import (
 from video_downloader import (
     get_browser_cookies_txt_path,
     get_browser_profile_dir,
+    get_category_download_dir,
+    make_unique_path,
     write_netscape_cookies_file,
 )
 
@@ -488,6 +491,166 @@ def format_network_error_reason(web_error_status: Any) -> str:
     if status_name == "ErrorHttpInvalidServerResponse":
         return "Réponse serveur invalide (ErrorHttpInvalidServerResponse)"
     return f"Erreur réseau : {status_name or 'échec de chargement'}"
+
+
+DOWNLOADABLE_FILE_EXTENSIONS: frozenset[str] = frozenset({
+    ".rar", ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz",
+    ".exe", ".msi", ".apk", ".iso", ".pkg", ".dmg", ".pdf",
+    ".mp4", ".mkv", ".mov", ".webm", ".deb", ".rpm", ".bin", ".torrent",
+})
+
+DOWNLOAD_BINARY_MIME_TYPES: frozenset[str] = frozenset({
+    "application/octet-stream",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/x-msdownload",
+    "application/x-msi",
+    "application/vnd.android.package-archive",
+    "application/x-iso9660-image",
+    "application/x-apple-diskimage",
+    "application/pdf",
+    "application/force-download",
+    "application/download",
+})
+
+
+def is_downloadable_file_url(url: str) -> bool:
+    """Retourne True si l'URL pointe directement vers un fichier téléchargeable (.rar, .zip, .exe, .iso, etc.)."""
+    raw = str(url or "").strip()
+    if not raw or not re.match(r"^https?://", raw, re.IGNORECASE):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        path_unquoted = urllib.parse.unquote(parsed.path or "")
+        ext = os.path.splitext(path_unquoted)[1].lower()
+        if ext in DOWNLOADABLE_FILE_EXTENSIONS:
+            return True
+        for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            if key.lower() in ("filename", "file", "name", "download"):
+                q_ext = os.path.splitext(urllib.parse.unquote(val or ""))[1].lower()
+                if q_ext in DOWNLOADABLE_FILE_EXTENSIONS:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def is_download_response_headers(content_type: str = "", content_disposition: str = "") -> bool:
+    """Retourne True si les en-têtes HTTP signalent un téléchargement de fichier binaire ou une pièce jointe."""
+    cd = str(content_disposition or "").lower()
+    if "attachment" in cd:
+        return True
+    raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    return raw_ct in DOWNLOAD_BINARY_MIME_TYPES
+
+
+def extract_download_filename(
+    result_file_path: str = "",
+    content_disposition: str = "",
+    url: str = "",
+) -> str:
+    """Extrait le nom de fichier suggéré depuis ResultFilePath, Content-Disposition ou l'URL."""
+    rfp = str(result_file_path or "").strip()
+    if rfp:
+        try:
+            name = Path(rfp).name.strip()
+            if name and name not in (".", ".."):
+                return name
+        except Exception:
+            pass
+    cd = str(content_disposition or "")
+    if cd:
+        m_star = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)", cd)
+        if m_star:
+            try:
+                name = os.path.basename(urllib.parse.unquote(m_star.group(1).strip().strip('"'))).strip()
+                if name:
+                    return name
+            except Exception:
+                pass
+        m_std = re.search(r'filename\s*=\s*"?([^";]+)"?', cd, re.IGNORECASE)
+        if m_std:
+            try:
+                name = os.path.basename(m_std.group(1).strip().strip('"')).strip()
+                if name:
+                    return name
+            except Exception:
+                pass
+    raw_u = str(url or "").strip()
+    if raw_u:
+        try:
+            parsed = urllib.parse.urlparse(raw_u)
+            name = os.path.basename(urllib.parse.unquote(parsed.path or "")).strip()
+            if name:
+                return name
+        except Exception:
+            pass
+    return ""
+
+
+def should_ignore_download_navigation_error(
+    web_error_status: Any,
+    url: str = "",
+    *,
+    download_recent: bool = False,
+    last_download_url: str = "",
+    content_type: str = "",
+    content_disposition: str = "",
+) -> bool:
+    """Ignore ConnectionAborted / OperationCanceled déclenchés par un téléchargement direct de fichier."""
+    status_name = str(web_error_status or "").strip()
+    if status_name not in ("ConnectionAborted", "OperationCanceled"):
+        return False
+    if download_recent:
+        return True
+    u_clean = str(url or "").strip()
+    last_clean = str(last_download_url or "").strip()
+    if last_clean and u_clean and (u_clean == last_clean or u_clean.split("?", 1)[0] == last_clean.split("?", 1)[0]):
+        return True
+    if is_download_response_headers(content_type, content_disposition):
+        return True
+    if is_downloadable_file_url(u_clean):
+        return True
+    return False
+
+
+def build_download_started_html(filename: str, url: str = "") -> str:
+    """Page sobre affichée uniquement si un téléchargement direct a été ouvert dans le seul onglet vide."""
+    import html as _html
+    safe_name = _html.escape(str(filename or "Fichier"))
+    safe_url = _html.escape(str(url or ""), quote=True)
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Téléchargement lancé dans NetDrop</title>
+<style>
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0B0F17; color:#F1F5F9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }}
+  .card {{ max-width:480px; width:90%; background:#121826; border:1px solid #1E293B; border-radius:14px;
+           padding:28px; box-shadow:0 16px 40px rgba(0,0,0,0.45); }}
+  h1 {{ margin:0 0 10px; font-size:20px; font-weight:700; color:#F1F5F9; }}
+  .fname {{ font-size:14px; font-weight:600; color:#60A5FA; word-break:break-all; margin-bottom:10px; }}
+  p {{ margin:0; font-size:12px; line-height:1.5; color:#94A3B8; word-break:break-all; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Téléchargement lancé dans NetDrop</h1>
+    <div class="fname">{safe_name}</div>
+    <p>{safe_url}</p>
+  </div>
+</body>
+</html>"""
 
 
 def sanitize_webview_user_agent(raw_ua: str) -> str:
@@ -2282,6 +2445,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             "event": "open_new_tab",
                             "tab_id": tab["id"],
                             "url": target_uri,
+                            "referer": str(tab["tracker"].page_url or tab.get("last_loaded_url") or ""),
                             "private": bool(tab.get("private")),
                         })
                 except Exception:
@@ -2302,7 +2466,14 @@ def run_browser_worker(argv: list[str]) -> int:
                             args.Response = resp
                             _bump_blocked(tab, req_uri)
                             return
-                    if (not is_image_or_proxy_url(req_uri)) and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri)):
+                    is_dl_req = is_downloadable_file_url(req_uri) or (req_uri == tab.get("pending_nav_url"))
+                    res_ctx = ""
+                    try:
+                        res_ctx = str(getattr(args, "ResourceContext", "") or "")
+                    except Exception:
+                        res_ctx = ""
+                    is_media_req = (not is_image_or_proxy_url(req_uri)) and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri))
+                    if is_media_req or is_dl_req or res_ctx == "Document":
                         ref = ""
                         ua = ""
                         ck = ""
@@ -2318,8 +2489,12 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             pass
                         if ref or ua or ck:
-                            tab["req_meta"][req_uri] = (ref, ua, ck)
-                        if is_fbcdn_video_url(req_uri):
+                            rm = tab["req_meta"]
+                            rm[req_uri] = (ref, ua, ck)
+                            if len(rm) > 120:
+                                for old_k in list(rm.keys())[:-120]:
+                                    rm.pop(old_k, None)
+                        if is_media_req and is_fbcdn_video_url(req_uri):
                             rec = tab["tracker"].record(req_uri, referer=ref, user_agent=ua, cookie=ck)
                             if rec:
                                 _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": rec})
@@ -2425,10 +2600,15 @@ def run_browser_worker(argv: list[str]) -> int:
                                 return
                             nav_id = getattr(nav_args, "NavigationId", None)
                             is_local = (not u) or u.startswith(("data:", "about:"))
-                            if is_local and tab.get("error_url"):
+                            if is_local and (tab.get("error_url") or tab.get("download_status_shown")):
                                 return
                             if not is_local:
+                                prev_u = str(tab.get("last_loaded_url") or tab["tracker"].page_url or "")
+                                if prev_u.startswith(("http://", "https://")) and prev_u != u:
+                                    tab["prev_page_url"] = prev_u
                                 tab["error_url"] = ""
+                                tab["download_status_shown"] = False
+                                tab["auto_close_requested"] = False
                                 tab["pending_nav_url"] = u
                                 if nav_id is not None:
                                     nav_urls = tab["nav_urls"]
@@ -2470,6 +2650,39 @@ def run_browser_worker(argv: list[str]) -> int:
                                         )
                                     )
                                 )
+                                now_m = time.monotonic()
+                                dl_recent = (
+                                    now_m <= float(tab.get("download_in_progress_until") or 0.0)
+                                    or now_m <= float(tab.get("download_response_until") or 0.0)
+                                )
+                                resp_ct = ""
+                                resp_cd = ""
+                                resp_info = tab["recent_download_responses"].get(failed_url)
+                                if resp_info and now_m <= float(resp_info[0]):
+                                    resp_ct = str(resp_info[1] or "")
+                                    resp_cd = str(resp_info[2] or "")
+                                if should_ignore_download_navigation_error(
+                                    err_status,
+                                    failed_url,
+                                    download_recent=dl_recent,
+                                    last_download_url=str(tab.get("last_download_url") or ""),
+                                    content_type=resp_ct,
+                                    content_disposition=resp_cd,
+                                ):
+                                    logger.info(
+                                        "NavigationCompleted ignoré (téléchargement direct : tab=%s, status=%s, url=%s)",
+                                        tab["id"], err_status, failed_url,
+                                    )
+                                    tab["error_url"] = ""
+                                    last_ok = str(tab.get("last_loaded_url") or "")
+                                    if int(tab.get("committed_pages") or 0) > 0 and last_ok.startswith(("http://", "https://")):
+                                        tab["tracker"].page_url = last_ok
+                                        ok_title = str(getattr(cwv, "DocumentTitle", "") or "").strip() or _domain_fallback_title(last_ok)
+                                        if ok_title:
+                                            tab["tracker"].set_page_title(ok_title)
+                                        _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": last_ok, "title": tab["tracker"].page_title})
+                                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                                    return
                                 logger.info(
                                     "NavigationCompleted non-success (tab=%s, status=%s, http=%s, url=%s)",
                                     tab["id"], err_status, http_code, failed_url,
@@ -2501,6 +2714,8 @@ def run_browser_worker(argv: list[str]) -> int:
                             if not is_local:
                                 tab["error_url"] = ""
                                 tab["pending_nav_url"] = ""
+                                tab["committed_pages"] = int(tab.get("committed_pages") or 0) + 1
+                                tab["last_loaded_url"] = cur_src
                                 final_title = cur_title or _domain_fallback_title(cur_src)
                                 if final_title:
                                     tab["tracker"].set_page_title(final_title)
@@ -2517,6 +2732,11 @@ def run_browser_worker(argv: list[str]) -> int:
                             is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
                             raw_t = str(getattr(cwv, "DocumentTitle", "") or "").strip()
                             if is_local:
+                                if tab.get("download_status_shown"):
+                                    dl_u = str(tab.get("last_download_url") or "")
+                                    tab["tracker"].set_page_title("Téléchargement lancé dans NetDrop")
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": dl_u, "title": "Téléchargement lancé dans NetDrop"})
+                                    return
                                 if tab.get("error_url"):
                                     err_u = tab["error_url"]
                                     tab["tracker"].set_page_title(raw_t or "Page inaccessible")
@@ -2556,15 +2776,238 @@ def run_browser_worker(argv: list[str]) -> int:
                         try:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
-                            rfp = str(getattr(dl_args, "ResultFilePath", "") or "")
-                            logger.info("WebView2 DownloadStarting (tab=%s) : %s", tab["id"], rfp)
-                            if rfp:
-                                fname = Path(rfp).name
-                                dl_dir = Path.home() / "Downloads"
-                                dl_dir.mkdir(parents=True, exist_ok=True)
-                                dl_args.ResultFilePath = str(dl_dir / fname)
-                        except Exception as exc_dl:
-                            logger.debug("DownloadStarting : %s", exc_dl)
+                            op = getattr(dl_args, "DownloadOperation", None)
+                            dl_url = str(getattr(op, "Uri", "") or "").strip()
+                            if not dl_url:
+                                dl_url = str(
+                                    tab.get("pending_nav_url")
+                                    or getattr(cwv, "Source", "")
+                                    or tab["tracker"].page_url
+                                    or ""
+                                ).strip()
+                            rfp = str(getattr(dl_args, "ResultFilePath", "") or getattr(op, "ResultFilePath", "") or "")
+                            cd = str(getattr(op, "ContentDisposition", "") or "")
+                            mime = str(getattr(op, "MimeType", "") or "")
+                            try:
+                                total_bytes = int(getattr(op, "TotalBytesToReceive", 0) or 0)
+                            except Exception:
+                                total_bytes = 0
+                            can_resume = bool(getattr(op, "CanResume", False))
+                            suggested_name = extract_download_filename(rfp, cd, dl_url)
+
+                            # Enregistrer AVANT d'annuler ou rediriger le téléchargement natif WebView2
+                            tab["last_download_url"] = dl_url
+                            tab["last_download_filename"] = suggested_name
+                            tab["download_in_progress_until"] = time.monotonic() + 5.0
+                            tab["error_url"] = ""
+
+                            # blob: / data: (ex. MEGA, exports JS) -> laisser WebView2 télécharger vers Downloads\NetDrop\<Catégorie>
+                            if dl_url.lower().startswith(("blob:", "data:")):
+                                safe_name = suggested_name or "telechargement.bin"
+                                cat_dir = get_category_download_dir(safe_name)
+                                target_path = make_unique_path(cat_dir, safe_name)
+                                dl_args.ResultFilePath = str(target_path)
+                                dl_args.Cancel = False
+                                dl_args.Handled = True
+                                dl_id = f"wv_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+                                dl_started_at = time.monotonic()
+                                logger.info(
+                                    "WebView2 DownloadStarting blob/data -> %s (tab=%s, url=%s)",
+                                    target_path, tab["id"], dl_url[:80],
+                                )
+                                _emit_ipc({
+                                    "event": "native_download_progress",
+                                    "tab_id": tab["id"],
+                                    "payload": {
+                                        "type": "download_progress",
+                                        "download_id": dl_id,
+                                        "title": target_path.name,
+                                        "url": dl_url[:120],
+                                        "status": "downloading",
+                                        "progress": 0.0,
+                                        "downloaded_bytes": 0,
+                                        "total_bytes": total_bytes,
+                                        "speed_mbps": 0.0,
+                                        "eta_seconds": None,
+                                        "can_resume": False,
+                                        "segments": [],
+                                        "saved_path": str(target_path),
+                                        "error": "",
+                                        "mode": "native_blob",
+                                    },
+                                })
+                                if op is not None:
+                                    def _emit_native_state(_s2: Any = None, _a2: Any = None) -> None:
+                                        try:
+                                            br = int(getattr(op, "BytesReceived", 0) or 0)
+                                            tb = int(getattr(op, "TotalBytesToReceive", total_bytes) or total_bytes)
+                                            st_raw = str(getattr(op, "State", "") or "").lower()
+                                            elapsed = max(0.05, time.monotonic() - dl_started_at)
+                                            spd = (br / (1024.0 * 1024.0)) / elapsed
+                                            if "completed" in st_raw:
+                                                status_s = "completed"
+                                                prog = 1.0
+                                            elif "interrupted" in st_raw:
+                                                reason = str(getattr(op, "InterruptReason", "") or "")
+                                                status_s = "cancelled" if "cancel" in reason.lower() else "error"
+                                                prog = (br / tb) if tb > 0 else 0.0
+                                            else:
+                                                status_s = "downloading"
+                                                prog = min(0.99, br / tb) if tb > 0 else 0.0
+                                            _emit_ipc({
+                                                "event": "native_download_progress",
+                                                "tab_id": tab["id"],
+                                                "payload": {
+                                                    "type": "download_progress",
+                                                    "download_id": dl_id,
+                                                    "title": target_path.name,
+                                                    "url": dl_url[:120],
+                                                    "status": status_s,
+                                                    "progress": max(0.0, min(1.0, prog)),
+                                                    "downloaded_bytes": br,
+                                                    "total_bytes": max(tb, br) if status_s == "completed" else tb,
+                                                    "speed_mbps": spd,
+                                                    "eta_seconds": 0.0 if status_s == "completed" else None,
+                                                    "can_resume": False,
+                                                    "segments": [],
+                                                    "saved_path": str(target_path),
+                                                    "error": "" if status_s != "error" else str(getattr(op, "InterruptReason", "Échec du téléchargement")),
+                                                    "mode": "native_blob",
+                                                },
+                                            })
+                                            if status_s == "completed":
+                                                _emit_ipc({
+                                                    "event": "native_download_progress",
+                                                    "tab_id": tab["id"],
+                                                    "payload": {
+                                                        "type": "download_completed",
+                                                        "download_id": dl_id,
+                                                        "title": target_path.name,
+                                                        "saved_path": str(target_path),
+                                                    },
+                                                })
+                                        except Exception:
+                                            pass
+
+                                    try:
+                                        if hasattr(op, "BytesReceivedChanged"):
+                                            op.BytesReceivedChanged += _emit_native_state
+                                            tab["handlers"].append((op, "BytesReceivedChanged", _emit_native_state))
+                                        if hasattr(op, "StateChanged"):
+                                            op.StateChanged += _emit_native_state
+                                            tab["handlers"].append((op, "StateChanged", _emit_native_state))
+                                    except Exception:
+                                        pass
+                                return
+
+                            dl_args.Cancel = True
+                            dl_args.Handled = True
+
+                            meta = tab["req_meta"].get(dl_url) or ("", "", "")
+                            ref = str(
+                                meta[0]
+                                or tab.get("prev_page_url")
+                                or tab.get("last_loaded_url")
+                                or tab.get("opener_url")
+                                or ""
+                            ).strip()
+                            ua = str(meta[1] or tab.get("user_agent") or "").strip()
+                            ck = str(meta[2] or "").strip()
+                            headers: dict[str, str] = {}
+                            if ref:
+                                headers["Referer"] = ref
+                            if ua:
+                                headers["User-Agent"] = ua
+                            if ck:
+                                headers["Cookie"] = ck
+
+                            payload: dict[str, Any] = {
+                                "url": dl_url,
+                                "title": suggested_name or dl_url,
+                                "suggested_filename": suggested_name,
+                                "filesize": total_bytes,
+                                "can_resume": can_resume,
+                                "mime_type": mime,
+                                "content_disposition": cd,
+                                "referer": ref,
+                                "user_agent": ua,
+                                "page_url": ref or dl_url,
+                                "http_headers": headers,
+                                "source": "inapp_browser",
+                                "is_direct_download": True,
+                            }
+                            logger.info(
+                                "WebView2 DownloadStarting intercepté -> NetDrop (tab=%s, file=%s, size=%s, url=%s)",
+                                tab["id"], suggested_name, total_bytes, dl_url,
+                            )
+
+                            finalized = {"done": False}
+
+                            def _finalize_download_handoff(extra_cookie: str = "") -> None:
+                                if finalized["done"]:
+                                    return
+                                finalized["done"] = True
+                                if extra_cookie and not payload["http_headers"].get("Cookie"):
+                                    payload["http_headers"]["Cookie"] = extra_cookie
+                                _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                                if not tab.get("private"):
+                                    threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
+                                if int(tab.get("committed_pages") or 0) == 0 and not tab.get("closing") and not tab.get("disposed"):
+                                    with tabs_lock:
+                                        total_tabs = len(tabs)
+                                    if total_tabs > 1:
+                                        tab["auto_close_requested"] = True
+                                        _emit_ipc({
+                                            "event": "download_tab_auto_close",
+                                            "tab_id": tab["id"],
+                                            "opener_tab_id": str(tab.get("opener_tab_id") or ""),
+                                            "filename": suggested_name,
+                                            "url": dl_url,
+                                        })
+                                    else:
+                                        tab["download_status_shown"] = True
+                                        tab["tracker"].set_page_title("Téléchargement lancé dans NetDrop")
+                                        try:
+                                            cwv.NavigateToString(build_download_started_html(suggested_name, dl_url))
+                                        except Exception:
+                                            pass
+                                        _emit_ipc({
+                                            "event": "url_changed",
+                                            "tab_id": tab["id"],
+                                            "url": dl_url,
+                                            "title": "Téléchargement lancé dans NetDrop",
+                                        })
+
+                            cm = getattr(cwv, "CookieManager", None)
+                            if cm is not None and dl_url.startswith(("http://", "https://")) and not payload["http_headers"].get("Cookie"):
+                                try:
+                                    from System import Action  # type: ignore
+                                    from System.Threading.Tasks import Task  # type: ignore
+
+                                    t_ck = cm.GetCookiesAsync(dl_url)
+
+                                    def _on_cookies(_t: Any) -> None:
+                                        ck_str = ""
+                                        try:
+                                            if not t_ck.IsFaulted and t_ck.Result is not None:
+                                                pairs = []
+                                                for c_obj in t_ck.Result:
+                                                    cn = str(getattr(c_obj, "Name", "") or "").strip()
+                                                    cv = str(getattr(c_obj, "Value", "") or "")
+                                                    if cn:
+                                                        pairs.append(f"{cn}={cv}")
+                                                ck_str = "; ".join(pairs)
+                                        except Exception:
+                                            ck_str = ""
+                                        _finalize_download_handoff(ck_str)
+
+                                    t_ck.ContinueWith(Action[Task](_on_cookies), self_ec.syncContextTaskScheduler)
+                                    return
+                                except Exception as exc_ck:
+                                    logger.debug("GetCookiesAsync pour téléchargement direct : %s", exc_ck)
+                            _finalize_download_handoff("")
+                        except Exception:
+                            logger.error("Callback _on_download_starting erreur :\n%s", traceback.format_exc())
 
                     def _on_audio(_s: Any, _a: Any) -> None:
                         try:
@@ -2669,6 +3112,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                         "event": "open_new_tab",
                                         "tab_id": tab["id"],
                                         "url": u_new,
+                                        "referer": str(tab["tracker"].page_url or tab.get("last_loaded_url") or ""),
                                         "private": bool(tab.get("private")),
                                     })
                                 elif u_new:
@@ -2711,6 +3155,22 @@ def run_browser_worker(argv: list[str]) -> int:
                                 ct = ""
                             if is_image_or_proxy_url(req_uri) or (ct and is_allowed_media_content_type(ct, req_uri) is False):
                                 tab["tracker"].purge(req_uri)
+                            cd = ""
+                            try:
+                                if r_args.Response is not None and r_args.Response.Headers.Contains("Content-Disposition"):
+                                    cd = str(r_args.Response.Headers.GetHeader("Content-Disposition") or "")
+                            except Exception:
+                                cd = ""
+                            if is_download_response_headers(ct, cd) or is_downloadable_file_url(req_uri):
+                                now_m = time.monotonic()
+                                rdr = tab["recent_download_responses"]
+                                rdr[req_uri] = (now_m + 10.0, ct, cd)
+                                if len(rdr) > 30:
+                                    for old_k in list(rdr.keys())[:-30]:
+                                        rdr.pop(old_k, None)
+                                if is_download_response_headers(ct, cd) or req_uri == tab.get("pending_nav_url"):
+                                    tab["download_response_until"] = now_m + 5.0
+                            if is_image_or_proxy_url(req_uri) or (ct and is_allowed_media_content_type(ct, req_uri) is False):
                                 return
                             if not (MEDIA_CONTENT_TYPE_RE.search(ct) or is_fbcdn_video_url(req_uri, ct) or is_allowed_media_content_type(ct, req_uri) is True):
                                 return
@@ -2783,6 +3243,7 @@ def run_browser_worker(argv: list[str]) -> int:
             ec.EdgeChrome.load_html = _patched_load_html
             ec.EdgeChrome.load_url = _patched_load_url
             ec.EdgeChrome.on_new_window_request = _patched_new_window
+            ec.EdgeChrome.on_download_starting = lambda self_ec, sender, args: None
             ec.EdgeChrome.on_web_resource_request = _patched_web_resource_request
             ec.EdgeChrome.on_webview_ready = _patched_on_webview_ready
             if _orig_on_script_notify is not None:
@@ -2926,6 +3387,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     "event": "open_new_tab",
                     "tab_id": tab_id,
                     "url": u,
+                    "referer": str(tab["tracker"].page_url or tab.get("last_loaded_url") or ""),
                     "private": bool(tab.get("private")) if tab else False,
                 })
 
@@ -2951,6 +3413,18 @@ def run_browser_worker(argv: list[str]) -> int:
             "pending_nav_url": "",
             "nav_urls": {},
             "user_agent": "",
+            "committed_pages": 0,
+            "last_loaded_url": "",
+            "prev_page_url": "",
+            "opener_tab_id": "",
+            "opener_url": "",
+            "last_download_url": "",
+            "last_download_filename": "",
+            "download_in_progress_until": 0.0,
+            "download_response_until": 0.0,
+            "recent_download_responses": {},
+            "auto_close_requested": False,
+            "download_status_shown": False,
         }
         with tabs_lock:
             tabs[tab_id] = tab
@@ -3008,7 +3482,11 @@ def run_browser_worker(argv: list[str]) -> int:
                     pass
                 _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
                 if not cur_url or cur_url.startswith(("data:", "about:")):
-                    emit_url = str(tab.get("error_url") or "")
+                    if tab.get("download_status_shown"):
+                        emit_url = str(tab.get("last_download_url") or "")
+                        tab["tracker"].set_page_title("Téléchargement lancé dans NetDrop")
+                    else:
+                        emit_url = str(tab.get("error_url") or "")
                 else:
                     emit_url = cur_url
                 _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": emit_url, "title": tab["tracker"].page_title})
@@ -3059,7 +3537,13 @@ def run_browser_worker(argv: list[str]) -> int:
         win.events.shown += _on_shown
         return tab
 
-    def _create_tab(tab_id: str, url: str = "", private_tab: bool = False) -> Optional[dict[str, Any]]:
+    def _create_tab(
+        tab_id: str,
+        url: str = "",
+        private_tab: bool = False,
+        opener_tab_id: str = "",
+        opener_url: str = "",
+    ) -> Optional[dict[str, Any]]:
         api = _make_tab_api(tab_id)
         is_active = state["active_tab_id"] == tab_id
         kwargs: dict[str, Any] = {
@@ -3085,7 +3569,12 @@ def run_browser_worker(argv: list[str]) -> int:
             state["creating_private_tab"] = False
         if win is None:
             return None
-        return _wire_tab_window(tab_id, win, private_tab)
+        wired = _wire_tab_window(tab_id, win, private_tab)
+        wired["opener_tab_id"] = str(opener_tab_id or "")
+        wired["opener_url"] = str(opener_url or "")
+        if clean_url:
+            wired["pending_nav_url"] = normalize_browser_input(clean_url)
+        return wired
 
     # Fenêtre ancre cachée (garantit que fermer n'importe quel onglet ne stoppe pas le worker)
     if opts["self_test"]:
@@ -3204,7 +3693,13 @@ def run_browser_worker(argv: list[str]) -> int:
                     if cmd.get("activate", True):
                         state["active_tab_id"] = new_id
                     try:
-                        _create_tab(new_id, str(cmd.get("url") or ""), bool(cmd.get("private", False)))
+                        _create_tab(
+                            new_id,
+                            str(cmd.get("url") or ""),
+                            bool(cmd.get("private", False)),
+                            opener_tab_id=str(cmd.get("opener_tab_id") or ""),
+                            opener_url=str(cmd.get("opener_url") or ""),
+                        )
                         _apply_tab_visibility()
                     except Exception as exc_ct:
                         hr_msg = _format_hresult(exc_ct)
@@ -3492,6 +3987,11 @@ def run_browser_worker(argv: list[str]) -> int:
                         "title": str(tab["tracker"].page_title or ""),
                         "error_url": str(tab.get("error_url") or ""),
                         "user_agent": str(tab.get("user_agent") or ""),
+                        "committed_pages": int(tab.get("committed_pages") or 0),
+                        "last_download_url": str(tab.get("last_download_url") or ""),
+                        "last_download_filename": str(tab.get("last_download_filename") or ""),
+                        "auto_close_requested": bool(tab.get("auto_close_requested", False)),
+                        "download_status_shown": bool(tab.get("download_status_shown", False)),
                     })
                 elif action == "eval_js" and tab:
                     req_id = cmd.get("req_id")
@@ -3583,11 +4083,13 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         master: Any,
         on_download_request: Callable[[dict[str, Any]], None],
         on_open_downloads: Optional[Callable[[], None]] = None,
+        on_native_download_event: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
         _setup_browser_file_logger()
         self._on_download_request = on_download_request
         self._on_open_downloads = on_open_downloads
+        self._on_native_download_event = on_native_download_event
         self.data_store = BrowserDataStore()
         self.adblocker = AdBlocker(
             enabled=self.data_store.get_adblock_enabled(),
@@ -3694,8 +4196,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
         self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
         self.entry_url.bind("<Button-1>", self._on_url_click, add="+")
+        self.entry_url.bind("<Button-3>", self._show_url_context_menu, add="+")
         if hasattr(self.entry_url, "_entry"):
             self.entry_url._entry.bind("<Button-1>", self._on_url_click, add="+")
+            self.entry_url._entry.bind("<Button-3>", self._show_url_context_menu, add="+")
             self.entry_url._entry.bind("<Return>", lambda _e: self._submit_url_entry())
             self.entry_url._entry.bind("<Escape>", self._on_url_escape)
             self.entry_url._entry.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions), add="+")
@@ -4061,6 +4565,36 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.data_store.set_adblock_enabled(new_val)
         self._refresh_adblock_ui()
         self._send_all({"cmd": "set_adblock", "enabled": new_val, "whitelist": self.adblocker.get_whitelist()})
+
+    def _show_url_context_menu(self, event: Any) -> None:
+        menu = Menu(self, tearoff=0)
+        menu.add_command(
+            label="Télécharger ce lien directement (NetDrop)",
+            command=self._download_url_bar_directly,
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+
+    def _download_url_bar_directly(self) -> None:
+        raw = (self.entry_url.get() or "").strip()
+        if not raw:
+            t = self._tabs.get(self._active_tab_id) or {}
+            raw = str(t.get("url") or "").strip()
+        if not raw or not re.match(r"^https?://", raw, re.IGNORECASE):
+            return
+        if self._on_download_request is not None:
+            fname = extract_download_filename(url=raw)
+            self._on_download_request({
+                "url": raw,
+                "title": fname or raw,
+                "suggested_filename": fname if is_downloadable_file_url(raw) else "",
+                "page_url": raw,
+                "http_headers": {},
+                "source": "inapp_browser",
+                "is_direct_download": is_downloadable_file_url(raw),
+            })
 
     def _show_adblock_menu(self, event: Any) -> None:
         t = self._tabs.get(self._active_tab_id)
@@ -4490,7 +5024,23 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             target = str(msg.get("url") or "").strip()
             if target:
                 open_priv = bool(msg.get("private", tab.get("private") if tab else is_priv))
-                self.after(0, lambda u=target, p=open_priv: self.new_tab(u, private=p, bypass_debounce=True))
+                opener_url = str(msg.get("referer") or (tab.get("url") if tab else "") or "")
+                self.after(
+                    0,
+                    lambda u=target, p=open_priv, ot=tid, ou=opener_url: self.new_tab(
+                        u, private=p, bypass_debounce=True, opener_tab_id=ot, opener_url=ou
+                    ),
+                )
+        elif ev == "download_tab_auto_close":
+            if tab and len(self._tab_order) > 1:
+                opener_tid = str(msg.get("opener_tab_id") or tab.get("opener_tab_id") or "")
+                if opener_tid not in self._tabs or opener_tid == tid:
+                    idx = self._tab_order.index(tid) if tid in self._tab_order else -1
+                    if idx > 0:
+                        opener_tid = self._tab_order[idx - 1]
+                    else:
+                        opener_tid = next((x for x in self._tab_order if x != tid), "")
+                self.after(0, lambda x=tid, sw=opener_tid: self.close_tab(x, record_closed=False, switch_target=sw))
         elif ev == "stream_detected" and tab:
             st = msg.get("stream")
             if st:
@@ -4522,6 +5072,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             payload = dict(msg.get("payload") or {})
             if payload.get("url") and self._on_download_request is not None:
                 self._on_download_request(payload)
+        elif ev == "native_download_progress":
+            payload = dict(msg.get("payload") or {})
+            if payload and self._on_native_download_event is not None:
+                self._on_native_download_event(payload)
 
     def _release_new_tab_guard(self) -> None:
         self._tab_init_pending = False
@@ -4532,7 +5086,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 pass
             self._tab_init_timer = None
 
-    def new_tab(self, url: str = "", private: bool = False, bypass_debounce: bool = False) -> str:
+    def new_tab(
+        self,
+        url: str = "",
+        private: bool = False,
+        bypass_debounce: bool = False,
+        opener_tab_id: str = "",
+        opener_url: str = "",
+    ) -> str:
         now = time.monotonic()
         if not bypass_debounce:
             if (now - self._last_new_tab_ts) < 0.28:
@@ -4552,6 +5113,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         tid = f"tab_{self._tab_seq}_{int(time.time())}"
         target = normalize_browser_input(url) if (url or "").strip() else ""
         self._register_ui_tab(tid, url=target, title="Onglet privé" if private else "Nouvel onglet", private=private, activate=True)
+        if tid in self._tabs:
+            self._tabs[tid]["opener_tab_id"] = str(opener_tab_id or "")
+            self._tabs[tid]["opener_url"] = str(opener_url or "")
         # Onglet privé natif WebView2 (IsInPrivateModeEnabled=True) dans le MÊME processus worker
         if not self._started or self._proc is None or self._proc.poll() is not None:
             self._started = False
@@ -4559,7 +5123,15 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         else:
             self._send_to_proc(
                 self._proc,
-                {"cmd": "create_tab", "tab_id": tid, "url": target, "private": bool(private), "activate": True},
+                {
+                    "cmd": "create_tab",
+                    "tab_id": tid,
+                    "url": target,
+                    "private": bool(private),
+                    "activate": True,
+                    "opener_tab_id": str(opener_tab_id or ""),
+                    "opener_url": str(opener_url or ""),
+                },
             )
         if not target:
             self.after(20, lambda: self._focus_url_bar(select_all=False))
@@ -4576,14 +5148,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._effective_visible()})
         self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
 
-    def close_tab(self, tab_id: str) -> None:
+    def close_tab(self, tab_id: str, *, record_closed: bool = True, switch_target: str = "") -> None:
         t = self._tabs.get(tab_id)
         if t is None or t.get("closing"):
             return
         t["closing"] = True
         was_private = bool(t.get("private"))
         was_active = (self._active_tab_id == tab_id)
-        if t.get("url"):
+        if record_closed and t.get("url"):
             self._closed_tabs.append({"url": t["url"], "title": t["title"], "private": was_private})
         self._tabs.pop(tab_id, None)
         if tab_id in self._tab_order:
@@ -4593,7 +5165,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if not self._tab_order:
             self.new_tab("", bypass_debounce=True)
         elif was_active:
-            self.switch_tab(self._tab_order[-1])
+            next_tid = switch_target if (switch_target and switch_target in self._tab_order and not self._tabs.get(switch_target, {}).get("closing")) else self._tab_order[-1]
+            self.switch_tab(next_tid)
         else:
             self._render_tab_strip()
 

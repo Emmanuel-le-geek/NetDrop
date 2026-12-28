@@ -79,11 +79,13 @@ from browser_view import EmbeddedBrowserFrame
 from video_downloader import (
     BrowserBridgeServer,
     DownloadManager,
+    _is_likely_direct_binary,
     analyze_url,
     default_quality_options,
     download_ffmpeg_binary,
     ensure_permanent_ca_bundle,
     find_ffmpeg,
+    get_category_download_dir,
     get_ytdlp_version,
     update_ytdlp,
 )
@@ -137,7 +139,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.4"
+APP_VERSION = "2.11.5"
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
 SETUP_ASSET_NAME = "NetDrop_Setup.exe"
@@ -543,6 +545,11 @@ def load_config() -> dict[str, Any]:
             loaded["device_id"] = generate_device_id()
         if not isinstance(loaded.get("peers"), list):
             loaded["peers"] = []
+        cats = list(loaded.get("download_categories") or [])
+        for dc in DEFAULT_CATEGORIES:
+            if dc not in cats:
+                cats.append(dc)
+        loaded["download_categories"] = cats
         return loaded
     except Exception as exc:
         logger.warning("Erreur de lecture config.json: %s", exc)
@@ -1939,6 +1946,7 @@ class NetDropApp(_BaseWindow):
             self.tab_browser,
             on_download_request=self._on_inapp_browser_download,
             on_open_downloads=lambda: self.tabs.set("Télécharger"),
+            on_native_download_event=self._on_downloader_event,
         )
         self.browser_view.grid(row=0, column=0, sticky="nsew")
         self._bind_browser_shortcuts()
@@ -2000,6 +2008,12 @@ class NetDropApp(_BaseWindow):
             "http_headers": dict(payload.get("http_headers") or {}),
             "master_url": str(payload.get("master_url") or ""),
             "media_url": str(payload.get("media_url") or ""),
+            "page_url": str(payload.get("page_url") or ""),
+            "suggested_filename": str(payload.get("suggested_filename") or ""),
+            "filesize": int(payload.get("filesize") or 0),
+            "can_resume": bool(payload.get("can_resume", False)),
+            "mime_type": str(payload.get("mime_type") or ""),
+            "is_direct_download": bool(payload.get("is_direct_download", False)),
         })
 
     def _build_send_tab(self) -> None:
@@ -4304,7 +4318,7 @@ class NetDropApp(_BaseWindow):
                 "filename": str(analysis.get("direct_filename") or initial_title),
                 "total_bytes": fsize,
                 "supports_range": bool(analysis.get("supports_range")),
-                "content_type": "",
+                "content_type": str(analysis.get("content_type") or ""),
             }
 
         def _on_start_payload(payload: dict[str, Any]) -> None:
@@ -4535,8 +4549,15 @@ class NetDropApp(_BaseWindow):
         analysis = self._dl_analysis if (self._dl_analysis and self._dl_analysis.get("url") == url) else None
         chosen_label = self.var_dl_quality.get()
         quality = self._dl_quality_map.get(chosen_label) or default_quality_options()[0]
-        mode = str(analysis.get("mode") if analysis else "ytdlp")
+        is_direct_url = _is_likely_direct_binary(url)
+        mode = str(analysis.get("mode") if analysis else ("direct" if is_direct_url else "ytdlp"))
         title = str(analysis.get("title") if analysis else url)
+        eff_dest_dir = dest_dir
+        if mode == "direct" and Path(dest_dir).name.lower() == "netdrop":
+            try:
+                eff_dest_dir = str(get_category_download_dir(title if analysis else url, base_dir=Path(dest_dir)))
+            except Exception:
+                eff_dest_dir = dest_dir
         direct_info = None
         if analysis and mode == "direct":
             direct_info = {
@@ -4545,7 +4566,7 @@ class NetDropApp(_BaseWindow):
                 "filename": str(analysis.get("direct_filename") or title),
                 "total_bytes": int(analysis.get("filesize") or 0),
                 "supports_range": bool(analysis.get("supports_range")),
-                "content_type": "",
+                "content_type": str(analysis.get("content_type") or ""),
             }
 
         # Lancement depuis l'interface principale : progression intégrée dans l'onglet Télécharger
@@ -4565,7 +4586,7 @@ class NetDropApp(_BaseWindow):
         self.downloader.start_download(
             url=url,
             quality=q_obj,
-            dest_dir=dest_dir,
+            dest_dir=eff_dest_dir,
             title=title,
             mode=mode,
             direct_info=direct_info,
@@ -6627,15 +6648,44 @@ class NetDropApp(_BaseWindow):
             http_headers = dict(event.get("http_headers") or {})
             master_url = str(event.get("master_url") or "").strip()
             page_url = str(event.get("page_url") or "").strip()
+            suggested_filename = str(event.get("suggested_filename") or "").strip()
+            filesize = int(event.get("filesize") or 0)
+            can_resume = bool(event.get("can_resume", False))
+            mime_type = str(event.get("mime_type") or "").strip()
+            is_direct_download = bool(event.get("is_direct_download", False))
             if not url:
                 return
+            direct_analysis = None
+            if is_direct_download and suggested_filename:
+                ext = os.path.splitext(suggested_filename)[1].lstrip(".").lower() or "bin"
+                direct_analysis = {
+                    "ok": True,
+                    "mode": "direct",
+                    "url": url,
+                    "title": suggested_filename,
+                    "duration": None,
+                    "duration_str": "—",
+                    "uploader": "",
+                    "filesize": filesize,
+                    "direct_filename": suggested_filename,
+                    "supports_range": can_resume,
+                    "content_type": mime_type,
+                    "qualities": [{
+                        "id": "direct",
+                        "label": "Fichier direct (multi-connexions)" if can_resume else "Fichier direct",
+                        "format_spec": "direct",
+                        "is_audio": False,
+                        "ext": ext,
+                    }],
+                    "error": "",
+                }
             is_browser_source = source in ("browser_ext", "popup", "context_menu", "inapp_browser")
             if is_browser_source and self.config_data.get("show_download_popups", True):
                 # Ouvrir UNIQUEMENT la petite pop-up IDM indépendante, sans afficher la grande fenêtre principale
                 self._open_download_info_dialog(
                     url=url,
-                    initial_title=title,
-                    analysis=None,
+                    initial_title=suggested_filename or title,
+                    analysis=direct_analysis,
                     http_headers=http_headers,
                     master_url=master_url,
                     source=source,

@@ -16,6 +16,7 @@ from collections import deque
 import concurrent.futures
 import contextlib
 import hashlib
+import http.client
 import http.server
 import json
 import logging
@@ -45,12 +46,144 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+UNIVERSAL_CATEGORIES: tuple[str, ...] = (
+    "Compressés",
+    "Programmes",
+    "Images disque",
+    "Vidéos",
+    "Musique",
+    "Documents",
+    "Autres",
+)
+
+CATEGORY_EXTENSIONS: dict[str, set[str]] = {
+    "Compressés": {".rar", ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz"},
+    "Programmes": {".exe", ".msi", ".apk", ".dmg", ".pkg", ".deb", ".rpm"},
+    "Images disque": {".iso", ".bin", ".cue", ".img"},
+    "Vidéos": {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv", ".wmv"},
+    "Musique": {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".wma"},
+    "Documents": {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".epub", ".mobi"},
+}
+
 DIRECT_BINARY_EXTENSIONS = {
     ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz",
-    ".iso", ".img", ".exe", ".msi", ".dmg", ".pkg", ".apk", ".deb", ".rpm",
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
+    ".iso", ".img", ".cue", ".exe", ".msi", ".dmg", ".pkg", ".apk", ".deb", ".rpm",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv",
     ".bin", ".dat", ".torrent", ".epub", ".mobi",
+    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".avi",
 }
+
+DIRECT_DOWNLOAD_MIME_TYPES: frozenset[str] = frozenset({
+    "application/octet-stream",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/x-msdownload",
+    "application/x-msi",
+    "application/vnd.android.package-archive",
+    "application/x-iso9660-image",
+    "application/x-apple-diskimage",
+    "application/pdf",
+    "application/force-download",
+    "application/download",
+})
+
+_KNOWN_VIDEO_PLATFORM_RE = re.compile(
+    r"(?:^|\.)(?:youtube\.com|youtu\.be|tiktok\.com|facebook\.com|fb\.watch|"
+    r"instagram\.com|vimeo\.com|twitter\.com|x\.com|twitch\.tv|dailymotion\.com)$",
+    re.IGNORECASE,
+)
+
+
+def get_default_netdrop_downloads_dir() -> Path:
+    """Retourne le dossier racine par défaut (`~/Downloads/NetDrop`)."""
+    return Path.home() / "Downloads" / "NetDrop"
+
+
+def guess_category_for_filename(filename_or_ext: str, is_audio: bool = False) -> str:
+    """Détermine la catégorie universelle NetDrop d'après le nom ou l'extension de fichier."""
+    if is_audio:
+        return "Musique"
+    raw = str(filename_or_ext or "").strip()
+    if not raw:
+        return "Autres"
+    if raw.lower().startswith(("http://", "https://")):
+        try:
+            raw = urllib.parse.unquote(urllib.parse.urlparse(raw).path or "")
+        except Exception:
+            pass
+    ext = os.path.splitext(raw)[1].lower()
+    if not ext and "." not in raw and len(raw) <= 8:
+        ext = f".{raw.lower()}"
+    for cat, exts in CATEGORY_EXTENSIONS.items():
+        if ext in exts:
+            return cat
+    return "Autres"
+
+
+def get_category_download_dir(
+    filename_or_ext: str,
+    *,
+    base_dir: Optional[Path] = None,
+    category: str = "",
+    is_audio: bool = False,
+) -> Path:
+    """Retourne le sous-dossier de catégorie (`Downloads\\NetDrop\\<Catégorie>`)."""
+    root = Path(base_dir) if base_dir is not None else get_default_netdrop_downloads_dir()
+    cat = str(category or "").strip() or guess_category_for_filename(filename_or_ext, is_audio=is_audio)
+    dest = root / cat
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def is_direct_attachment_response(content_type: str = "", content_disposition: str = "") -> bool:
+    """Retourne True si Content-Disposition est attachment ou Content-Type est un binaire téléchargeable."""
+    cd = str(content_disposition or "").lower()
+    if "attachment" in cd:
+        return True
+    raw_ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    return raw_ct in DIRECT_DOWNLOAD_MIME_TYPES
+
+
+def is_known_video_platform_url(url: str) -> bool:
+    """Retourne True pour les plateformes vidéo de streaming (YouTube, TikTok, Facebook, etc.)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urllib.parse.urlparse(raw).hostname or "").strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return bool(_KNOWN_VIDEO_PLATFORM_RE.search(host))
+    except Exception:
+        return False
+
+
+def check_disk_space(dest_dir: Path, required_bytes: int) -> tuple[bool, int, str]:
+    """Vérifie l'espace disque libre avant un téléchargement. Retourne (ok, free_bytes, message)."""
+    req = max(0, int(required_bytes or 0))
+    target = Path(dest_dir)
+    probe_dir = target
+    try:
+        while not probe_dir.exists() and probe_dir != probe_dir.parent:
+            probe_dir = probe_dir.parent
+        usage = shutil.disk_usage(str(probe_dir))
+        free = int(usage.free)
+    except Exception:
+        return True, 0, ""
+    if req > 0 and free < req:
+        drive = str(probe_dir.anchor or probe_dir)
+        req_txt = f"{req / (1024**3):.2f} Go".replace(".", ",") if req >= 1024**3 else f"{req / (1024**2):.2f} Mo".replace(".", ",")
+        free_txt = f"{free / (1024**3):.2f} Go".replace(".", ",") if free >= 1024**3 else f"{free / (1024**2):.2f} Mo".replace(".", ",")
+        return False, free, f"Espace disque insuffisant sur {drive} : {req_txt} requis, {free_txt} disponible."
+    return True, free, ""
 
 MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_CONNECTIONS = 8
@@ -2308,19 +2441,22 @@ def _probe_direct_url(
                 accept_ranges = str(resp.headers.get("Accept-Ranges") or "").lower()
                 supports_range = "bytes" in accept_ranges
                 content_type = str(resp.headers.get("Content-Type") or "").lower()
+                content_disposition = str(resp.headers.get("Content-Disposition") or "")
+                is_attachment = "attachment" in content_disposition.lower()
                 raw_ct = content_type.split(";", 1)[0].strip()
-                if raw_ct.startswith(("image/", "text/html", "application/json")):
+                if (not is_attachment) and raw_ct.startswith(("image/", "text/html", "application/json")):
                     return {
                         "ok": False,
                         "is_image": raw_ct.startswith("image/"),
                         "status_code": int(getattr(resp, "status", 200) or 200),
                         "content_type": content_type,
-                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'une vidéo.",
+                        "content_disposition": content_disposition,
+                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'un fichier téléchargeable.",
                     }
                 filename = _filename_from_url_and_headers(resp.geturl() or cand_url, resp.headers)
                 if (content_type.startswith("video/mp4") or is_fbcdn_direct_url(cand_url, content_type)) and not filename.lower().endswith(".mp4"):
                     filename = f"{os.path.splitext(filename)[0] or 'video'}.mp4"
-                if total > 0:
+                if total > 0 or is_attachment:
                     return {
                         "ok": True,
                         "url": resp.geturl() or cand_url,
@@ -2328,6 +2464,7 @@ def _probe_direct_url(
                         "total_bytes": total,
                         "supports_range": supports_range,
                         "content_type": content_type,
+                        "content_disposition": content_disposition,
                     }
         except urllib.error.HTTPError as exc:
             last_status = int(getattr(exc, "code", 0) or 0)
@@ -2343,14 +2480,17 @@ def _probe_direct_url(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()) or 200)
                 content_type = str(resp.headers.get("Content-Type") or "").lower()
+                content_disposition = str(resp.headers.get("Content-Disposition") or "")
+                is_attachment = "attachment" in content_disposition.lower()
                 raw_ct = content_type.split(";", 1)[0].strip()
-                if raw_ct.startswith(("image/", "text/html", "application/json")):
+                if (not is_attachment) and raw_ct.startswith(("image/", "text/html", "application/json")):
                     return {
                         "ok": False,
                         "is_image": raw_ct.startswith("image/"),
                         "status_code": status,
                         "content_type": content_type,
-                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'une vidéo.",
+                        "content_disposition": content_disposition,
+                        "error": f"Le serveur a renvoyé {raw_ct} au lieu d'un fichier téléchargeable.",
                     }
                 content_range = str(resp.headers.get("Content-Range") or "")
                 total = 0
@@ -2373,6 +2513,7 @@ def _probe_direct_url(
                     "total_bytes": total,
                     "supports_range": supports_range,
                     "content_type": content_type,
+                    "content_disposition": content_disposition,
                 }
         except urllib.error.HTTPError as exc:
             last_status = int(getattr(exc, "code", 0) or 0)
@@ -2390,9 +2531,19 @@ def _probe_direct_url(
 def _is_likely_direct_binary(url: str) -> bool:
     if is_fbcdn_direct_url(url):
         return True
-    parsed = urllib.parse.urlparse(url)
-    ext = os.path.splitext(parsed.path)[1].lower()
-    return ext in DIRECT_BINARY_EXTENSIONS or ext in (".mp4", ".webm", ".mov", ".m4v", ".mkv")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        ext = os.path.splitext(urllib.parse.unquote(parsed.path or ""))[1].lower()
+        if ext in DIRECT_BINARY_EXTENSIONS or ext in (".mp4", ".webm", ".mov", ".m4v", ".mkv"):
+            return True
+        for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            if key.lower() in ("filename", "file", "name", "download"):
+                q_ext = os.path.splitext(urllib.parse.unquote(val or ""))[1].lower()
+                if q_ext in DIRECT_BINARY_EXTENSIONS:
+                    return True
+    except Exception:
+        return False
+    return False
 
 
 def _build_universal_format_spec(max_height: Optional[int] = None) -> str:
@@ -2639,6 +2790,7 @@ def analyze_url(
     title_hint: str = "",
     master_url: str = "",
     page_url: str = "",
+    force_direct: bool = False,
 ) -> dict[str, Any]:
     """Analyse une URL vidéo (HLS .m3u8 natif, yt-dlp) ou un lien direct de fichier HTTP."""
     clean_url = (url or "").strip()
@@ -2744,8 +2896,9 @@ def analyze_url(
                 "error": "",
             }
 
-    # Si extension binaire directe évidente ou flux direct fbcdn.net, sonder directement en HTTP
-    if _is_likely_direct_binary(clean_url):
+    # Si extension binaire directe évidente, force_direct ou flux direct fbcdn.net, sonder directement en HTTP
+    if force_direct or _is_likely_direct_binary(clean_url):
+        is_video_ext = os.path.splitext(urllib.parse.unquote(urllib.parse.urlparse(clean_url).path or ""))[1].lower() in (".mp4", ".webm", ".mov", ".m4v", ".mkv")
         probe = _probe_direct_url(clean_url, headers=http_headers)
         if probe.get("ok"):
             raw_fname = str(probe["filename"])
@@ -2762,12 +2915,14 @@ def analyze_url(
                 "mode": "direct",
                 "url": str(probe["url"]),
                 "title": fname,
+                "category": guess_category_for_filename(fname),
                 "duration": None,
                 "duration_str": "—",
                 "uploader": "",
                 "filesize": int(probe.get("total_bytes") or 0),
                 "direct_filename": fname,
                 "supports_range": bool(probe.get("supports_range")),
+                "content_type": ctype,
                 "qualities": [{
                     "id": "direct",
                     "label": "Fichier direct (multi-connexions)" if probe.get("supports_range") else "Fichier direct",
@@ -2777,7 +2932,14 @@ def analyze_url(
                 }],
                 "error": "",
             }
-        # Garde-fou : si le serveur répond 400/403 ou image/* sur un flux direct,
+        # Ne JAMAIS envoyer une archive / exécutable / ISO / document vers yt-dlp
+        if (force_direct or not is_video_ext) and not is_fbcdn_direct_url(clean_url):
+            return {
+                "ok": False,
+                "url": clean_url,
+                "error": str(probe.get("error") or "Fichier direct inaccessible."),
+            }
+        # Garde-fou : si le serveur répond 400/403 ou image/* sur un flux direct vidéo,
         # basculer vers le post Facebook canonique via yt-dlp ou retourner un message clair.
         status_code = int(probe.get("status_code") or 0)
         if probe.get("is_image") or status_code in (400, 403) or is_fbcdn_direct_url(clean_url):
@@ -2807,6 +2969,47 @@ def analyze_url(
                         "Ouvrez la vidéo en plein écran ou sur sa page dédiée puis relancez le téléchargement."
                     ),
                 }
+
+    # Avant d'appeler yt-dlp : HEAD rapide sur URLs hors plateformes vidéo connues
+    # afin de router tout attachment / application/octet-stream / binaire vers le moteur HTTP universel.
+    if (not is_known_video_platform_url(clean_url)) and (not is_hls_url(clean_url)) and (".mpd" not in clean_url.lower()):
+        try:
+            head_req = urllib.request.Request(clean_url, headers=_build_request_headers(http_headers), method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=4.0) as h_resp:
+                h_ct = str(h_resp.headers.get("Content-Type") or "")
+                h_cd = str(h_resp.headers.get("Content-Disposition") or "")
+                if is_direct_attachment_response(h_ct, h_cd):
+                    final_u = h_resp.geturl() or clean_url
+                    fname = _filename_from_url_and_headers(final_u, h_resp.headers)
+                    if title_hint and not os.path.splitext(fname)[1] and os.path.splitext(title_hint)[1]:
+                        fname = sanitize_filename(title_hint)
+                    total_h = int(h_resp.headers.get("Content-Length") or 0)
+                    sup_range = "bytes" in str(h_resp.headers.get("Accept-Ranges") or "").lower()
+                    ext = os.path.splitext(fname)[1].lstrip(".").lower() or "bin"
+                    return {
+                        "ok": True,
+                        "mode": "direct",
+                        "url": final_u,
+                        "title": fname,
+                        "category": guess_category_for_filename(fname),
+                        "duration": None,
+                        "duration_str": "—",
+                        "uploader": "",
+                        "filesize": total_h,
+                        "direct_filename": fname,
+                        "supports_range": sup_range,
+                        "content_type": h_ct,
+                        "qualities": [{
+                            "id": "direct",
+                            "label": "Fichier direct (multi-connexions)" if sup_range else "Fichier direct",
+                            "format_spec": "direct",
+                            "is_audio": False,
+                            "ext": ext,
+                        }],
+                        "error": "",
+                    }
+        except Exception:
+            pass
 
     ytdlp_error = ""
     eff_mode = (cookies_mode or "none").strip().lower()
@@ -5545,17 +5748,42 @@ class DownloadManager:
         total_bytes = int(probe.get("total_bytes") or 0)
         supports_range = bool(probe.get("supports_range"))
 
-        # Dossier temporaire déterministe pour permettre la reprise entre deux essais
-        key_hash = hashlib.sha1(f"{eff_url}|{dest_dir.resolve()}|{filename}".encode("utf-8")).hexdigest()[:12]
-        resume_dir = dest_dir / f".netdrop_dl_{key_hash}"
-        final_path = make_unique_path(dest_dir, filename)
+        if total_bytes > 0:
+            ok_space, _free_b, space_msg = check_disk_space(dest_dir, total_bytes)
+            if not ok_space:
+                raise RuntimeError(space_msg)
+
+        # Réutiliser exactement le même chemin final lors d'une reprise (pause -> reprendre)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            spec = self._specs.get(download_id)
+            prev_final = str((spec or {}).get("resolved_final_path") or "")
+        if prev_final:
+            final_path = Path(prev_final)
+        else:
+            final_path = make_unique_path(dest_dir, filename)
+            with self._lock:
+                if download_id in self._specs:
+                    self._specs[download_id]["resolved_final_path"] = str(final_path)
+
+        filename = final_path.name
+        ndpart_path = final_path.with_name(final_path.name + ".ndpart")
+        meta_path = final_path.with_name(final_path.name + ".ndpart.json")
+
+        def _cleanup_partial() -> None:
+            for p in (ndpart_path, meta_path):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
 
         if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES or (max_workers_override is not None and int(max_workers_override) <= 1):
             return self._download_single_stream(
                 download_id=download_id,
                 url=eff_url,
                 final_path=final_path,
-                resume_dir=resume_dir,
+                resume_dir=dest_dir,
                 title=filename,
                 total_bytes=total_bytes,
                 cancel_ev=cancel_ev,
@@ -5572,46 +5800,72 @@ class DownloadManager:
             end = (total_bytes - 1) if idx == num_workers - 1 else (start + seg_size - 1)
             segments.append((idx, start, end))
 
-        resume_dir.mkdir(parents=True, exist_ok=True)
-        meta_path = resume_dir / "meta.json"
-        if meta_path.is_file():
-            try:
-                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if int(old_meta.get("total_bytes") or -1) != total_bytes or int(old_meta.get("num_workers") or -1) != num_workers:
-                    shutil.rmtree(resume_dir, ignore_errors=True)
-                    resume_dir.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                shutil.rmtree(resume_dir, ignore_errors=True)
-                resume_dir.mkdir(parents=True, exist_ok=True)
-
-        meta_path.write_text(
-            json.dumps({"url": eff_url, "total_bytes": total_bytes, "num_workers": num_workers, "filename": filename}),
-            encoding="utf-8",
-        )
-
-        # Comptabiliser les octets déjà présents pour la reprise
         seg_done = [0] * num_workers
         seg_total = [end - start + 1 for _, start, end in segments]
         seg_status = ["Connexion…"] * num_workers
-        initial_done = 0
-        for idx, start, end in segments:
-            part_file = resume_dir / f"part.{idx}"
-            expected_len = end - start + 1
-            if part_file.is_file():
-                sz = part_file.stat().st_size
-                if sz > expected_len:
-                    part_file.unlink()
-                else:
-                    seg_done[idx] = sz
-                    initial_done += sz
-                    if sz >= expected_len:
-                        seg_status[idx] = "Terminé"
+        resumed_ok = False
 
+        if ndpart_path.is_file() and meta_path.is_file():
+            try:
+                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                saved_segs = old_meta.get("segments") or []
+                if (
+                    old_meta.get("mode") == "multi"
+                    and int(old_meta.get("total_bytes") or -1) == total_bytes
+                    and int(old_meta.get("num_workers") or -1) == num_workers
+                    and len(saved_segs) == num_workers
+                    and ndpart_path.stat().st_size == total_bytes
+                ):
+                    for idx, s_meta in enumerate(saved_segs):
+                        d = max(0, min(seg_total[idx], int(s_meta.get("done") or 0)))
+                        seg_done[idx] = d
+                        if d >= seg_total[idx]:
+                            seg_status[idx] = "Terminé"
+                    resumed_ok = True
+            except Exception:
+                resumed_ok = False
+
+        def _save_meta() -> None:
+            try:
+                meta_obj = {
+                    "mode": "multi",
+                    "url": eff_url,
+                    "total_bytes": total_bytes,
+                    "num_workers": num_workers,
+                    "filename": filename,
+                    "segments": [
+                        {"start": start, "end": end, "done": seg_done[idx]}
+                        for idx, start, end in segments
+                    ],
+                }
+                tmp_m = meta_path.with_name(meta_path.name + ".tmp")
+                tmp_m.write_text(json.dumps(meta_obj), encoding="utf-8")
+                os.replace(tmp_m, meta_path)
+            except OSError:
+                pass
+
+        if not resumed_ok:
+            # Pré-allouer .ndpart à la taille exacte (streaming direct sans copie finale ni RAM)
+            with open(ndpart_path, "wb") as pre_f:
+                pre_f.truncate(total_bytes)
+            _save_meta()
+
+        initial_done = sum(seg_done)
         downloaded_lock = threading.Lock()
         downloaded_bytes = initial_done
         last_emit = 0.0
+        last_meta_save = time.monotonic()
         started_at = time.monotonic()
+        fallback_single_ev = threading.Event()
         worker_errors: list[Exception] = []
+
+        def _interruptible_sleep(secs: float) -> bool:
+            end_t = time.monotonic() + secs
+            while time.monotonic() < end_t:
+                if cancel_ev.is_set() or pause_flag.is_set() or fallback_single_ev.is_set():
+                    return False
+                time.sleep(min(0.1, end_t - time.monotonic()))
+            return True
 
         def _snapshot_segments() -> list[dict[str, Any]]:
             return [
@@ -5625,7 +5879,7 @@ class DownloadManager:
             ]
 
         def _report(force: bool = False, status: str = "downloading") -> None:
-            nonlocal last_emit
+            nonlocal last_emit, last_meta_save
             now = time.monotonic()
             if not force and (now - last_emit) < PROGRESS_EMIT_INTERVAL:
                 return
@@ -5633,6 +5887,9 @@ class DownloadManager:
             with downloaded_lock:
                 done_now = downloaded_bytes
                 seg_snap = _snapshot_segments()
+                if force or (now - last_meta_save) >= 1.0:
+                    last_meta_save = now
+                    _save_meta()
             elapsed = max(0.001, now - started_at)
             session_bytes = max(0, done_now - initial_done)
             speed_bps = session_bytes / elapsed
@@ -5659,50 +5916,106 @@ class DownloadManager:
 
         def _fetch_segment(idx: int, start: int, end: int) -> None:
             nonlocal downloaded_bytes
-            part_file = resume_dir / f"part.{idx}"
             expected_len = end - start + 1
-            existing = part_file.stat().st_size if part_file.is_file() else 0
-            if existing >= expected_len:
+            max_retries = 4
+            for attempt in range(max_retries + 1):
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_flag.is_set():
+                    with downloaded_lock:
+                        seg_status[idx] = "En pause"
+                    raise _DownloadPaused()
+                if fallback_single_ev.is_set():
+                    return
                 with downloaded_lock:
-                    seg_status[idx] = "Terminé"
-                return
+                    existing = seg_done[idx]
+                if existing >= expected_len:
+                    with downloaded_lock:
+                        seg_status[idx] = "Terminé"
+                    return
 
-            req_start = start + existing
-            seg_hdrs = dict(req_hdrs)
-            seg_hdrs["Range"] = f"bytes={req_start}-{end}"
-            req = urllib.request.Request(
-                eff_url,
-                headers=seg_hdrs,
-                method="GET",
-            )
-            mode_open = "ab" if existing > 0 else "wb"
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                status_code = getattr(resp, "status", resp.getcode())
-                if status_code not in (200, 206):
-                    raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
-                if status_code == 200 and req_start > 0:
-                    raise RuntimeError("Le serveur a ignoré l'en-tête Range lors de la reprise.")
-                with downloaded_lock:
-                    seg_status[idx] = "Réception des données…"
-                with open(part_file, mode_open, buffering=DISK_WRITE_BUFFER_SIZE) as f:
-                    while True:
+                req_start = start + existing
+                seg_hdrs = dict(req_hdrs)
+                seg_hdrs["Range"] = f"bytes={req_start}-{end}"
+                req = urllib.request.Request(eff_url, headers=seg_hdrs, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        status_code = int(getattr(resp, "status", resp.getcode()) or 0)
+                        if status_code in (429, 503, 416) or (status_code == 200 and req_start > 0) or (status_code == 200 and num_workers > 1):
+                            logger.info(
+                                "Téléchargement multi-connexions HTTP %s sur %s -> bascule automatique 1 connexion continue.",
+                                status_code, eff_url,
+                            )
+                            fallback_single_ev.set()
+                            return
+                        if status_code not in (200, 206):
+                            raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
+                        with downloaded_lock:
+                            seg_status[idx] = "Réception des données…"
+                        with open(ndpart_path, "r+b", buffering=0) as f:
+                            f.seek(req_start)
+                            while True:
+                                if cancel_ev.is_set():
+                                    raise _DownloadCancelled()
+                                if pause_flag.is_set():
+                                    with downloaded_lock:
+                                        seg_status[idx] = "En pause"
+                                    raise _DownloadPaused()
+                                if fallback_single_ev.is_set():
+                                    return
+                                with downloaded_lock:
+                                    remaining_seg = expected_len - seg_done[idx]
+                                if remaining_seg <= 0:
+                                    break
+                                chunk = resp.read(min(HTTP_CHUNK_SIZE, remaining_seg))
+                                if not chunk:
+                                    break
+                                rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
+                                f.write(chunk)
+                                with downloaded_lock:
+                                    seg_done[idx] += len(chunk)
+                                    downloaded_bytes += len(chunk)
+                                _report(force=False)
+                        with downloaded_lock:
+                            done_after = seg_done[idx]
+                        if done_after >= expected_len:
+                            with downloaded_lock:
+                                seg_status[idx] = "Terminé"
+                            return
+                        raise http.client.IncompleteRead(b"", max(0, expected_len - done_after))
+                except (_DownloadCancelled, _DownloadPaused):
+                    raise
+                except urllib.error.HTTPError as he:
+                    if int(getattr(he, "code", 0) or 0) in (429, 503, 416):
+                        logger.info(
+                            "HTTP %s en multi-connexions sur %s -> bascule automatique 1 connexion continue.",
+                            he.code, eff_url,
+                        )
+                        fallback_single_ev.set()
+                        return
+                    if attempt >= max_retries:
+                        raise
+                    backoff = min(8.0, float(2 ** attempt))
+                    with downloaded_lock:
+                        seg_status[idx] = f"Reprise dans {int(backoff)}s…"
+                    if not _interruptible_sleep(backoff):
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
                         if pause_flag.is_set():
-                            with downloaded_lock:
-                                seg_status[idx] = "En pause"
                             raise _DownloadPaused()
-                        chunk = resp.read(HTTP_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
-                        f.write(chunk)
-                        with downloaded_lock:
-                            seg_done[idx] += len(chunk)
-                            downloaded_bytes += len(chunk)
-                        _report(force=False)
-                with downloaded_lock:
-                    seg_status[idx] = "Terminé"
+                        return
+                except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
+                    if attempt >= max_retries:
+                        raise
+                    backoff = min(8.0, float(2 ** attempt))
+                    with downloaded_lock:
+                        seg_status[idx] = f"Reprise dans {int(backoff)}s…"
+                    if not _interruptible_sleep(backoff):
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_flag.is_set():
+                            raise _DownloadPaused()
+                        return
 
         _report(force=True, status="downloading")
         try:
@@ -5713,36 +6026,47 @@ class DownloadManager:
                         fut.result()
                     except (_DownloadCancelled, _DownloadPaused) as ctrl_exc:
                         worker_errors.append(ctrl_exc)
-                        break
                     except Exception as exc:
                         worker_errors.append(exc)
-                        break
 
             if cancel_ev.is_set():
-                shutil.rmtree(resume_dir, ignore_errors=True)
+                _cleanup_partial()
                 raise _DownloadCancelled()
             if pause_flag.is_set():
-                # Conserver les segments dans resume_dir pour reprise immédiate
+                _save_meta()
                 raise _DownloadPaused()
+            if fallback_single_ev.is_set():
+                _cleanup_partial()
+                return self._download_single_stream(
+                    download_id=download_id,
+                    url=eff_url,
+                    final_path=final_path,
+                    resume_dir=dest_dir,
+                    title=filename,
+                    total_bytes=total_bytes,
+                    cancel_ev=cancel_ev,
+                    pause_ev=pause_flag,
+                    limiter=rate_lim,
+                    http_headers=http_headers,
+                )
             if worker_errors:
+                _save_meta()
                 raise worker_errors[0]
 
-            # Assemblage atomique dans le fichier final
-            _report(force=True, status="merging")
-            tmp_final = final_path.with_suffix(final_path.suffix + ".ndtmp")
-            with open(tmp_final, "wb") as out:
-                for idx, start, end in segments:
-                    part_file = resume_dir / f"part.{idx}"
-                    expected_len = end - start + 1
-                    if not part_file.is_file() or part_file.stat().st_size != expected_len:
-                        raise RuntimeError(f"Segment {idx} incomplet lors de l'assemblage.")
-                    with open(part_file, "rb") as src:
-                        shutil.copyfileobj(src, out, length=1024 * 1024)
-            os.replace(tmp_final, final_path)
-            shutil.rmtree(resume_dir, ignore_errors=True)
+            # Tous les segments sont écrits directement dans .ndpart -> renommage atomique sans copie !
+            for idx in range(num_workers):
+                if seg_done[idx] < seg_total[idx]:
+                    _save_meta()
+                    raise RuntimeError(f"Segment {idx + 1} incomplet ({seg_done[idx]}/{seg_total[idx]} o).")
+            os.replace(ndpart_path, final_path)
+            try:
+                if meta_path.is_file():
+                    meta_path.unlink()
+            except OSError:
+                pass
             return final_path
         except _DownloadCancelled:
-            shutil.rmtree(resume_dir, ignore_errors=True)
+            _cleanup_partial()
             raise
 
     def _download_single_stream(
@@ -5760,63 +6084,178 @@ class DownloadManager:
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
-        resume_dir.mkdir(parents=True, exist_ok=True)
-        part_file = resume_dir / "single.part"
-        req = urllib.request.Request(url, headers=_build_request_headers(http_headers), method="GET")
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        ndpart_path = final_path.with_name(final_path.name + ".ndpart")
+        meta_path = final_path.with_name(final_path.name + ".ndpart.json")
+        base_hdrs = _build_request_headers(http_headers)
+
+        def _cleanup_partial() -> None:
+            for p in (ndpart_path, meta_path):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+
         downloaded = 0
+        if ndpart_path.is_file() and meta_path.is_file():
+            try:
+                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if old_meta.get("mode") == "single" and old_meta.get("url") == url:
+                    downloaded = ndpart_path.stat().st_size
+            except Exception:
+                downloaded = 0
+
+        def _save_meta() -> None:
+            try:
+                tmp_m = meta_path.with_name(meta_path.name + ".tmp")
+                tmp_m.write_text(
+                    json.dumps({"mode": "single", "url": url, "total_bytes": total_bytes, "filename": title, "done": downloaded}),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_m, meta_path)
+            except OSError:
+                pass
+
+        def _interruptible_sleep(secs: float) -> bool:
+            end_t = time.monotonic() + secs
+            while time.monotonic() < end_t:
+                if cancel_ev.is_set() or pause_flag.is_set():
+                    return False
+                time.sleep(min(0.1, end_t - time.monotonic()))
+            return True
+
+        initial_done = downloaded
         started_at = time.monotonic()
         last_emit = 0.0
+        last_meta_save = time.monotonic()
+        can_resume = False
+        max_retries = 4
+
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                if total_bytes <= 0:
-                    total_bytes = int(resp.headers.get("Content-Length") or 0)
-                with open(part_file, "wb", buffering=DISK_WRITE_BUFFER_SIZE) as f:
-                    while True:
+            for attempt in range(max_retries + 1):
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_flag.is_set():
+                    _save_meta()
+                    raise _DownloadPaused()
+                hdrs = dict(base_hdrs)
+                if downloaded > 0:
+                    hdrs["Range"] = f"bytes={downloaded}-"
+                req = urllib.request.Request(url, headers=hdrs, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        status_code = int(getattr(resp, "status", resp.getcode()) or 200)
+                        if status_code == 206:
+                            can_resume = True
+                            mode_open = "ab"
+                            cr = str(resp.headers.get("Content-Range") or "")
+                            if total_bytes <= 0 and "/" in cr:
+                                t_str = cr.rsplit("/", 1)[-1].strip()
+                                if t_str.isdigit():
+                                    total_bytes = int(t_str)
+                        else:
+                            mode_open = "wb"
+                            if downloaded > 0:
+                                downloaded = 0
+                                initial_done = 0
+                            if total_bytes <= 0:
+                                total_bytes = int(resp.headers.get("Content-Length") or 0)
+                            if total_bytes > 0:
+                                ok_space, _free_b, space_msg = check_disk_space(final_path.parent, total_bytes)
+                                if not ok_space:
+                                    raise RuntimeError(space_msg)
+                            can_resume = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+
+                        _save_meta()
+                        with open(ndpart_path, mode_open, buffering=DISK_WRITE_BUFFER_SIZE) as f:
+                            while True:
+                                if cancel_ev.is_set():
+                                    raise _DownloadCancelled()
+                                if pause_flag.is_set():
+                                    _save_meta()
+                                    raise _DownloadPaused()
+                                chunk = resp.read(HTTP_CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if (now - last_meta_save) >= 1.0:
+                                    last_meta_save = now
+                                    _save_meta()
+                                if (now - last_emit) >= PROGRESS_EMIT_INTERVAL:
+                                    last_emit = now
+                                    elapsed = max(0.001, now - started_at)
+                                    speed_bps = max(0, downloaded - initial_done) / elapsed
+                                    remaining = max(0, total_bytes - downloaded) if total_bytes > 0 else 0
+                                    eta = (remaining / speed_bps) if (total_bytes > 0 and speed_bps > 1.0) else None
+                                    frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
+                                    self._emit({
+                                        "type": "download_progress",
+                                        "download_id": download_id,
+                                        "title": title,
+                                        "url": url,
+                                        "status": "downloading",
+                                        "progress": max(0.0, min(1.0, frac)),
+                                        "downloaded_bytes": downloaded,
+                                        "total_bytes": total_bytes,
+                                        "speed_mbps": speed_bps / (1024 * 1024),
+                                        "eta_seconds": eta,
+                                        "can_resume": can_resume,
+                                        "segments": [{
+                                            "id": 1,
+                                            "downloaded": downloaded,
+                                            "total": max(1, total_bytes or downloaded),
+                                            "status": "Réception des données…",
+                                        }],
+                                        "saved_path": "",
+                                        "error": "",
+                                        "mode": "direct_single",
+                                    })
+                        if total_bytes > 0 and downloaded < total_bytes:
+                            raise http.client.IncompleteRead(b"", total_bytes - downloaded)
+                        break
+                except (_DownloadCancelled, _DownloadPaused):
+                    raise
+                except urllib.error.HTTPError as he:
+                    code = int(getattr(he, "code", 0) or 0)
+                    if code not in (429, 500, 502, 503, 504) or attempt >= max_retries:
+                        raise
+                    retry_after = 0.0
+                    try:
+                        ra = str(he.headers.get("Retry-After") or "").strip() if he.headers else ""
+                        if ra.isdigit():
+                            retry_after = min(15.0, float(ra))
+                    except Exception:
+                        retry_after = 0.0
+                    backoff = retry_after if retry_after > 0 else min(8.0, float(2 ** attempt))
+                    _save_meta()
+                    if not _interruptible_sleep(backoff):
                         if cancel_ev.is_set():
                             raise _DownloadCancelled()
-                        if pause_flag.is_set():
-                            raise _DownloadPaused()
-                        chunk = resp.read(HTTP_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        now = time.monotonic()
-                        if (now - last_emit) >= PROGRESS_EMIT_INTERVAL:
-                            last_emit = now
-                            elapsed = max(0.001, now - started_at)
-                            speed_bps = downloaded / elapsed
-                            remaining = max(0, total_bytes - downloaded) if total_bytes > 0 else 0
-                            eta = (remaining / speed_bps) if (total_bytes > 0 and speed_bps > 1.0) else None
-                            frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
-                            self._emit({
-                                "type": "download_progress",
-                                "download_id": download_id,
-                                "title": title,
-                                "url": url,
-                                "status": "downloading",
-                                "progress": max(0.0, min(1.0, frac)),
-                                "downloaded_bytes": downloaded,
-                                "total_bytes": total_bytes,
-                                "speed_mbps": speed_bps / (1024 * 1024),
-                                "eta_seconds": eta,
-                                "can_resume": False,
-                                "segments": [{
-                                    "id": 1,
-                                    "downloaded": downloaded,
-                                    "total": max(1, total_bytes),
-                                    "status": "Réception des données…",
-                                }],
-                                "saved_path": "",
-                                "error": "",
-                                "mode": "direct_single",
-                            })
-            os.replace(part_file, final_path)
-            shutil.rmtree(resume_dir, ignore_errors=True)
+                        raise _DownloadPaused()
+                except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
+                    if attempt >= max_retries:
+                        _save_meta()
+                        raise
+                    backoff = min(8.0, float(2 ** attempt))
+                    _save_meta()
+                    if not _interruptible_sleep(backoff):
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        raise _DownloadPaused()
+
+            os.replace(ndpart_path, final_path)
+            try:
+                if meta_path.is_file():
+                    meta_path.unlink()
+            except OSError:
+                pass
             return final_path
         except _DownloadCancelled:
-            shutil.rmtree(resume_dir, ignore_errors=True)
+            _cleanup_partial()
             raise
 
 
