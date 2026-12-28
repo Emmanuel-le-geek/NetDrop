@@ -1991,6 +1991,7 @@ class NetDropApp(_BaseWindow):
             ("<Control-t>", "t", False),
             ("<Control-T>", "t", True),
             ("<Control-N>", "n", True),
+            ("<Control-P>", "p", True),
             ("<Control-w>", "w", False),
             ("<Control-W>", "w", False),
             ("<Control-Tab>", "tab", False),

@@ -75,6 +75,80 @@ def get_browser_log_path() -> Path:
     return base / "browser.log"
 
 
+def get_pinned_tabs_path() -> Path:
+    """Chemin permanent du fichier d'onglets épinglés (`%APPDATA%\\NetDrop\\pinned_tabs.json`)."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = (Path(appdata) / "NetDrop") if appdata else (Path.home() / ".netdrop")
+    else:
+        base = Path.home() / ".netdrop"
+    return base / "pinned_tabs.json"
+
+
+class PinnedTabsStore:
+    """Persistance atomique et tolérante à la corruption des onglets épinglés non privés."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self._path = Path(path) if path is not None else get_pinned_tabs_path()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def load(self) -> list[dict[str, str]]:
+        if not self._path.is_file():
+            return []
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("pinned_tabs.json corrompu ou illisible (%s), réinitialisation vide.", exc)
+            return []
+        if not isinstance(raw, list):
+            return []
+        result: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if item.get("private"):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url.lower().startswith(("http://", "https://")):
+                continue
+            tid = str(item.get("id") or "").strip() or f"pin_{len(result) + 1}_{uuid.uuid4().hex[:6]}"
+            if tid in seen_ids:
+                tid = f"{tid}_{uuid.uuid4().hex[:4]}"
+            seen_ids.add(tid)
+            title = str(item.get("title") or _domain_fallback_title(url) or url).strip()[:120]
+            result.append({"id": tid, "url": url, "title": title})
+        return result
+
+    def save(self, tabs_list: list[dict[str, Any]]) -> None:
+        clean: list[dict[str, str]] = []
+        for item in tabs_list:
+            if not isinstance(item, dict):
+                continue
+            if not item.get("pinned") or item.get("private"):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url.lower().startswith(("http://", "https://")):
+                continue
+            tid = str(item.get("id") or "").strip()
+            if not tid:
+                continue
+            title = str(item.get("title") or _domain_fallback_title(url) or url).strip()[:120]
+            clean.append({"id": tid, "url": url, "title": title})
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(f"{self._path.name}.tmp")
+            tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            logger.warning("Impossible d'enregistrer pinned_tabs.json : %s", exc)
+
+
 def _setup_browser_file_logger() -> Path:
     """Attache un FileHandler UTF-8 dédié au logger `netdrop.browser` sans doublons."""
     log_path = get_browser_log_path()
@@ -4084,6 +4158,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         on_download_request: Callable[[dict[str, Any]], None],
         on_open_downloads: Optional[Callable[[], None]] = None,
         on_native_download_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        pinned_tabs_path: Optional[Path] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
         _setup_browser_file_logger()
@@ -4091,6 +4166,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._on_open_downloads = on_open_downloads
         self._on_native_download_event = on_native_download_event
         self.data_store = BrowserDataStore()
+        self.pinned_store = PinnedTabsStore(path=pinned_tabs_path)
         self.adblocker = AdBlocker(
             enabled=self.data_store.get_adblock_enabled(),
             whitelist=self.data_store.get_whitelist(),
@@ -4211,12 +4287,20 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._outside_click_bind_id = None
             self._top_configure_bind_id = None
 
+        star_pin_frame = ctk.CTkFrame(nav, fg_color="transparent")
+        star_pin_frame.grid(row=0, column=6, padx=2)
         self.btn_star = ctk.CTkButton(
-            nav, text="", image=get_icon("star", 15, TEXT_SECONDARY),
-            width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
+            star_pin_frame, text="", image=get_icon("star", 15, TEXT_SECONDARY),
+            width=30, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
             command=self._toggle_bookmark,
         )
-        self.btn_star.grid(row=0, column=6, padx=2)
+        self.btn_star.pack(side="left", padx=(0, 1))
+        self.btn_pin = ctk.CTkButton(
+            star_pin_frame, text="", image=get_icon("pin", 14, TEXT_SECONDARY),
+            width=30, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
+            command=lambda: self.toggle_pin_tab(self._active_tab_id),
+        )
+        self.btn_pin.pack(side="left")
 
         # Compteur bouclier AdBlock : largeur STRICTEMENT fixe (76px)
         self.btn_adblock = ctk.CTkButton(
@@ -4341,18 +4425,127 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         )
         self.lbl_placeholder.place(relx=0.5, rely=0.5, anchor="center")
 
-        # Initialiser le premier onglet dans l'état UI
-        self._register_ui_tab("tab_1", url="", title="Nouvel onglet", private=False, activate=True)
+        # Restaurer les onglets épinglés persistants en chargement paresseux (lazy-load)
+        saved_pinned = self.pinned_store.load()
+        for item in saved_pinned:
+            self._register_ui_tab(
+                item["id"],
+                url=item["url"],
+                title=item["title"],
+                private=False,
+                activate=False,
+                pinned=True,
+                materialized=False,
+            )
+        # Ajouter un Nouvel onglet normal à droite (actif au démarrage -> onglets épinglés restent en lazy-load)
+        first_normal_id = "tab_1"
+        while first_normal_id in self._tabs:
+            self._tab_seq += 1
+            first_normal_id = f"tab_{self._tab_seq}"
+        self._register_ui_tab(
+            first_normal_id,
+            url="",
+            title="Nouvel onglet",
+            private=False,
+            activate=True,
+            pinned=False,
+            materialized=False,
+        )
         self._refresh_adblock_ui()
 
-    def _register_ui_tab(self, tab_id: str, url: str = "", title: str = "Nouvel onglet", private: bool = False, activate: bool = True) -> None:
+    def _sort_tab_order(self) -> None:
+        pinned_ids = [tid for tid in self._tab_order if self._tabs.get(tid, {}).get("pinned")]
+        normal_ids = [tid for tid in self._tab_order if not self._tabs.get(tid, {}).get("pinned")]
+        self._tab_order = pinned_ids + normal_ids
+
+    def _save_pinned_tabs(self) -> None:
+        ordered = [self._tabs[tid] for tid in self._tab_order if tid in self._tabs]
+        self.pinned_store.save(ordered)
+
+    def pin_tab(self, tab_id: str) -> bool:
+        t = self._tabs.get(tab_id)
+        if t is None or t.get("closing") or t.get("private"):
+            return False
+        if not str(t.get("url") or "").lower().startswith(("http://", "https://")):
+            return False
+        t["pinned"] = True
+        self._sort_tab_order()
+        self._save_pinned_tabs()
+        self._render_tab_strip()
+        self._sync_toolbar_to_active_tab()
+        return True
+
+    def unpin_tab(self, tab_id: str) -> bool:
+        t = self._tabs.get(tab_id)
+        if t is None or t.get("closing"):
+            return False
+        t["pinned"] = False
+        self._sort_tab_order()
+        self._save_pinned_tabs()
+        self._render_tab_strip()
+        self._sync_toolbar_to_active_tab()
+        return True
+
+    def toggle_pin_tab(self, tab_id: str) -> bool:
+        t = self._tabs.get(tab_id)
+        if t is None or t.get("private"):
+            return False
+        return self.unpin_tab(tab_id) if t.get("pinned") else self.pin_tab(tab_id)
+
+    def duplicate_tab(self, tab_id: str) -> str:
+        t = self._tabs.get(tab_id)
+        if t is None:
+            return ""
+        return self.new_tab(str(t.get("url") or ""), private=bool(t.get("private")), bypass_debounce=True)
+
+    def _show_tab_context_menu(self, event: Any, tab_id: str) -> None:
+        t = self._tabs.get(tab_id)
+        if t is None:
+            return
+        menu = Menu(self, tearoff=0)
+        is_priv = bool(t.get("private"))
+        is_pin = bool(t.get("pinned"))
+        can_pin = (not is_priv) and str(t.get("url") or "").lower().startswith(("http://", "https://"))
+        if is_pin:
+            menu.add_command(label="Désépingler l'onglet", command=lambda x=tab_id: self.unpin_tab(x))
+        else:
+            menu.add_command(
+                label="Épingler l'onglet",
+                state="normal" if can_pin else "disabled",
+                command=lambda x=tab_id: self.pin_tab(x),
+            )
+        menu.add_command(label="Dupliquer l'onglet", command=lambda x=tab_id: self.duplicate_tab(x))
+        menu.add_separator()
+        menu.add_command(
+            label="Fermer l'onglet",
+            state="disabled" if is_pin else "normal",
+            command=lambda x=tab_id: self.close_tab(x),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+
+    def _register_ui_tab(
+        self,
+        tab_id: str,
+        url: str = "",
+        title: str = "Nouvel onglet",
+        private: bool = False,
+        activate: bool = True,
+        pinned: bool = False,
+        materialized: bool = True,
+    ) -> None:
         self._tabs[tab_id] = {
             "id": tab_id, "url": url, "title": title, "private": private,
+            "pinned": bool(pinned and not private),
+            "materialized": bool(materialized),
             "loading": False, "blocked": 0, "stream": None,
             "playing_audio": False, "muted": False, "zoom": 1.0,
         }
         if tab_id not in self._tab_order:
             self._tab_order.append(tab_id)
+        self._sort_tab_order()
         if activate:
             self._active_tab_id = tab_id
         self._render_tab_strip()
@@ -4361,42 +4554,59 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def _render_tab_strip(self) -> None:
         for child in self.tab_buttons_frame.winfo_children():
             child.destroy()
+        self._sort_tab_order()
         for tid in self._tab_order:
             t = self._tabs.get(tid)
             if not t:
                 continue
             is_act = (tid == self._active_tab_id)
-            bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
-            border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
+            is_pin = bool(t.get("pinned"))
+            if is_pin:
+                bg = ACCENT_SUBTLE if is_act else "#152036"
+                border = ACCENT_LIGHT if is_act else "#28426B"
+                pill_w = 120
+            else:
+                bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
+                border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
+                pill_w = 184
             pill = ctk.CTkFrame(
                 self.tab_buttons_frame, fg_color=bg, corner_radius=9,
-                border_width=1, border_color=border, width=184, height=30,
+                border_width=1, border_color=border, width=pill_w, height=30,
             )
             pill.pack(side="left", padx=(0, 4), pady=1)
             pill.pack_propagate(False)
             pill.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+            pill.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
 
-            ico_name = "incognito" if t["private"] else "globe"
+            ico_name = "pin" if is_pin else ("incognito" if t["private"] else "globe")
+            ico_size = 12 if is_pin else 13
             lbl_icon = ctk.CTkLabel(
                 pill, text="",
-                image=get_accent_icon(ico_name, 13, glow=False) if is_act else get_icon(ico_name, 13, TEXT_SECONDARY),
+                image=get_accent_icon(ico_name, ico_size, glow=False) if (is_act or is_pin) else get_icon(ico_name, ico_size, TEXT_SECONDARY),
                 width=18,
             )
             lbl_icon.pack(side="left", padx=(7, 2))
             lbl_icon.bind("<Button-1>", lambda _e, x=tid: self.switch_tab(x))
             lbl_icon.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+            lbl_icon.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
 
             raw_t = (t["title"] or "Nouvel onglet").strip()
-            short_t = (raw_t[:17] + "…") if len(raw_t) > 18 else raw_t
+            if is_pin:
+                short_t = (raw_t[:10] + "…") if len(raw_t) > 11 else raw_t
+                btn_w = 78 if not (t["playing_audio"] or t["muted"]) else 58
+            else:
+                short_t = (raw_t[:17] + "…") if len(raw_t) > 18 else raw_t
+                btn_w = 106 if not (t["playing_audio"] or t["muted"]) else 84
             btn_t = ctk.CTkButton(
-                pill, text=short_t, width=106 if not (t["playing_audio"] or t["muted"]) else 84, height=24,
+                pill, text=short_t, width=btn_w, height=24,
                 fg_color="transparent", hover_color=HOVER_BG,
                 text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
                 font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold" if is_act else "normal"),
                 anchor="w", command=lambda x=tid: self.switch_tab(x),
             )
-            btn_t.pack(side="left", fill="x", expand=True)
+            btn_t.pack(side="left", fill="x", expand=True, padx=(0, 4 if is_pin else 0))
             btn_t.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+            btn_t.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
 
             if t["playing_audio"] or t["muted"]:
                 a_ico = "volume_x" if t["muted"] else "volume"
@@ -4407,11 +4617,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     command=lambda x=tid: self.toggle_mute_tab(x),
                 ).pack(side="left")
 
-            ctk.CTkButton(
-                pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=22, height=22, fg_color="transparent",
-                hover_color="#2B1418",
-                command=lambda x=tid: self.close_tab(x),
-            ).pack(side="right", padx=(0, 3))
+            if not is_pin:
+                ctk.CTkButton(
+                    pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=22, height=22, fg_color="transparent",
+                    hover_color="#2B1418",
+                    command=lambda x=tid: self.close_tab(x),
+                ).pack(side="right", padx=(0, 3))
 
     def _render_bookmarks_bar(self) -> None:
         for child in self.bookmarks_bar.winfo_children():
@@ -4516,6 +4727,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.btn_star.configure(image=get_accent_icon("star_filled", 15, glow=False), text="")
         else:
             self.btn_star.configure(image=get_icon("star", 15, TEXT_SECONDARY), text="")
+        # Bouton épingle (désactivé sur onglet privé)
+        if hasattr(self, "btn_pin"):
+            if t.get("private"):
+                self.btn_pin.configure(state="disabled", image=get_icon("pin", 14, TEXT_SECONDARY), fg_color="transparent")
+            elif t.get("pinned"):
+                self.btn_pin.configure(state="normal", image=get_accent_icon("pin", 14, glow=False), fg_color=ACCENT_SUBTLE)
+            else:
+                self.btn_pin.configure(state="normal", image=get_icon("pin", 14, TEXT_SECONDARY), fg_color="transparent")
         # Reload / Stop (jamais de texte, toujours icône vectorielle stable)
         self.btn_reload_stop.configure(image=get_icon("x" if t["loading"] else "refresh", 14, TEXT_PRIMARY), text="")
         # Zoom
@@ -4910,6 +5129,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if k == "n" and shift:
             self.new_tab("", private=True)
             return True
+        if k == "p" and shift:
+            self.toggle_pin_tab(self._active_tab_id)
+            return True
         if k == "alt_left":
             self._send_active({"cmd": "back"})
             return True
@@ -4998,10 +5220,19 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if self._started or self._destroyed:
             return
         self._started = True
+        act_id = self._active_tab_id or "tab_1"
+        act_t = self._tabs.get(act_id)
+        if act_t is not None:
+            act_t["materialized"] = True
+            eff_url = initial_url or str(act_t.get("url") or "")
+            eff_priv = bool(initial_private or act_t.get("private"))
+        else:
+            eff_url = initial_url
+            eff_priv = bool(initial_private)
         self._proc = self._spawn_worker_proc(
-            private=bool(initial_private),
-            initial_url=initial_url,
-            tab_id=self._active_tab_id or "tab_1",
+            private=eff_priv,
+            initial_url=eff_url,
+            tab_id=act_id,
         )
 
     def _send_to_proc(self, proc: Optional[subprocess.Popen[str]], payload: dict[str, Any]) -> None:
@@ -5086,6 +5317,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 tab["title"] = title
             if not tab["private"] and url.startswith(("http://", "https://")):
                 self.data_store.add_history(url, title or url)
+            if tab.get("pinned") and not tab.get("private") and url.startswith(("http://", "https://")):
+                self._save_pinned_tabs()
             self._render_tab_strip()
             if tid == self._active_tab_id:
                 self._hide_suggestions()
@@ -5244,12 +5477,30 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._active_tab_id = tab_id
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
+        if not t.get("materialized"):
+            t["materialized"] = True
+            if not self._started or self._proc is None or self._proc.poll() is not None:
+                self._started = False
+                self.ensure_started(initial_url=str(t.get("url") or ""), initial_private=bool(t.get("private")))
+            else:
+                self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._effective_visible()})
+                self._send_to_proc(
+                    self._proc,
+                    {
+                        "cmd": "create_tab",
+                        "tab_id": tab_id,
+                        "url": str(t.get("url") or ""),
+                        "private": bool(t.get("private")),
+                        "activate": True,
+                    },
+                )
+            return
         self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._effective_visible()})
         self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
 
     def close_tab(self, tab_id: str, *, record_closed: bool = True, switch_target: str = "") -> None:
         t = self._tabs.get(tab_id)
-        if t is None or t.get("closing"):
+        if t is None or t.get("closing") or t.get("pinned"):
             return
         t["closing"] = True
         was_private = bool(t.get("private"))
@@ -5289,6 +5540,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if t:
             t["url"] = target
             t["stream"] = None
+            if t.get("pinned") and not t.get("private"):
+                self._save_pinned_tabs()
             self._sync_toolbar_to_active_tab()
         if not self._started:
             self.ensure_started(initial_url=target)
@@ -5446,6 +5699,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def shutdown(self) -> None:
         if self._destroyed:
             return
+        try:
+            self._save_pinned_tabs()
+        except Exception:
+            pass
         self._destroyed = True
         self._stop_progress_anim()
         self._stop_hls_pulse()

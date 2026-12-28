@@ -812,7 +812,7 @@ DOCUMENT_START_SHIELD_JS = r"""
       } else if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "f5") {
         shortcutKey = "f5";
       } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        if (k === "t" || k === "w" || k === "l" || k === "r" || (k === "n" && shiftFlag)) {
+        if (k === "t" || k === "w" || k === "l" || k === "r" || (k === "n" && shiftFlag) || (k === "p" && shiftFlag)) {
           shortcutKey = k;
         }
       }
