@@ -609,7 +609,7 @@ console.log("JS_REBIND_OK");
 
 
 def test_7_license_dialog_layout_and_zero_gauges() -> None:
-    print("[Test 7] Mise en page 2 rangées (3+2), zéro chevauchement badges & jauges à 0 masquées...")
+    print("[Test 7] Mise en page 2×2 + toggle Mensuel/Annuel, zéro chevauchement badges & jauges à 0 masquées...")
     import customtkinter as ctk
     from license_dialog import LicenseDialog
     from ui_icons import BORDER
@@ -633,11 +633,16 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                 root.update_idletasks()
                 dlg.update()
 
-                # Vérifier les 2 rangées équilibrées (3 cartes en haut, 2 cartes en bas)
+                # Vérifier grille propre 2 × 2 (4 cartes : Essentiel, Plus / Bureau / Cyber, Flotte)
                 r1_cards = dlg._offers_row1.winfo_children()
                 r2_cards = dlg._offers_row2.winfo_children()
-                assert len(r1_cards) == 3, f"Rangée 1 attendue 3 cartes, reçu {len(r1_cards)}"
+                assert len(r1_cards) == 2, f"Rangée 1 attendue 2 cartes, reçu {len(r1_cards)}"
                 assert len(r2_cards) == 2, f"Rangée 2 attendue 2 cartes, reçu {len(r2_cards)}"
+                assert set(dlg._offer_data.keys()) == {"starter_monthly", "plus_monthly", "business_monthly", "fleet_monthly"}
+                assert "1 000 FCFA / mois" in "".join(
+                    w.cget("text") for w in r1_cards[0].winfo_children() if hasattr(w, "cget") and w.cget("text")
+                )
+                assert "/ mois" in dlg.btn_buy_whatsapp.cget("text")
 
                 # Vérifier largeurs égales 50/50 sur la rangée 2 ET alignement strict gauche/droite sur la rangée 1
                 w0 = r2_cards[0].winfo_width()
@@ -650,13 +655,32 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                 assert abs(r2_left - r1_left) <= 4, f"Bord gauche désaligné : r1={r1_left} vs r2={r2_left}"
                 assert abs(r2_right - r1_right) <= 4, f"Bord droit désaligné : r1={r1_right} vs r2={r2_right}"
 
-                # Vérifier absence totale de chevauchement entre badge et titre (ligne dédiée ou écart >= 16px)
-                for plan_id in ("plus_monthly", "enterprise_annual"):
-                    lbl_name = dlg._offer_title_labels[plan_id]
-                    lbl_badge = dlg._offer_badge_labels[plan_id]
-                    badge_bottom = lbl_badge.winfo_rooty() + lbl_badge.winfo_height()
-                    name_top = lbl_name.winfo_rooty()
-                    horiz_gap = lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width())
+                # Vérifier absence de chevauchement badge/titre en mode mensuel
+                lbl_name = dlg._offer_title_labels["plus_monthly"]
+                lbl_badge = dlg._offer_badge_labels["plus_monthly"]
+                assert (lbl_badge.winfo_rooty() + lbl_badge.winfo_height() <= lbl_name.winfo_rooty()) or (
+                    lbl_badge.winfo_rootx() - (lbl_name.winfo_rootx() + lbl_name.winfo_width()) >= 16
+                )
+
+                # Basculer sur Annuel (-17 %) et vérifier prix / an + absence de chevauchement
+                dlg._set_billing_cycle("annual")
+                dlg.update()
+                root.update_idletasks()
+                dlg.update()
+                assert set(dlg._offer_data.keys()) == {"starter_annual", "plus_annual", "enterprise_annual", "fleet_monthly"}
+                assert dlg._selected_plan == "plus_annual"
+                assert "25 000 FCFA / an" in dlg.btn_buy_whatsapp.cget("text")
+                r1_a = dlg._offers_row1.winfo_children()
+                r2_a = dlg._offers_row2.winfo_children()
+                assert "10 000 FCFA / an" in "".join(w.cget("text") for w in r1_a[0].winfo_children() if hasattr(w, "cget") and w.cget("text"))
+                assert "25 000 FCFA / an" in "".join(w.cget("text") for w in r1_a[1].winfo_children() if hasattr(w, "cget") and w.cget("text"))
+                assert "90 000 FCFA / an" in "".join(w.cget("text") for w in r2_a[0].winfo_children() if hasattr(w, "cget") and w.cget("text"))
+                for plan_id in ("starter_annual", "plus_annual", "enterprise_annual"):
+                    ln = dlg._offer_title_labels[plan_id]
+                    lb = dlg._offer_badge_labels[plan_id]
+                    badge_bottom = lb.winfo_rooty() + lb.winfo_height()
+                    name_top = ln.winfo_rooty()
+                    horiz_gap = lb.winfo_rootx() - (ln.winfo_rootx() + ln.winfo_width())
                     assert (badge_bottom <= name_top) or (horiz_gap >= 16), (
                         f"Chevauchement sur {plan_id} : badge_bottom={badge_bottom}, name_top={name_top}, horiz_gap={horiz_gap}"
                     )
@@ -668,6 +692,11 @@ def test_7_license_dialog_layout_and_zero_gauges() -> None:
                 dlg._on_close()
     finally:
         root.destroy()
+
+    # Vérifier le nouveau sous-titre sur PC et Android
+    expected_sub = "GPS 3D trafic en direct"
+    assert expected_sub in (ROOT / "license_dialog.py").read_text(encoding="utf-8")
+    assert expected_sub in (ROOT / "web-mobile" / "index.html").read_text(encoding="utf-8")
     print("  OK")
 
 

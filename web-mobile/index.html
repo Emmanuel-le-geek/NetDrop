@@ -591,6 +591,7 @@
         <h3 class="card-title">NetDrop Pro</h3>
         <button class="icon-btn" id="btn-close-license" type="button" aria-label="Fermer">×</button>
       </div>
+      <div class="hint-text license-modal-subtitle">Transferts P2P illimités, téléchargements HD/4K, GPS 3D trafic en direct et gestion multi-appareils.</div>
 
       <div id="license-reason-banner" class="license-reason-banner hidden"></div>
 
@@ -628,7 +629,13 @@
       <div class="feedback" id="license-feedback"></div>
 
       <div class="subsection-divider"></div>
-      <div class="field-label" style="margin-top:0;">Offres NetDrop Pro</div>
+      <div class="license-offers-toolbar">
+        <div class="field-label" style="margin:0;">Offres NetDrop Pro</div>
+        <div class="license-billing-toggle" role="tablist" aria-label="Période de facturation">
+          <button id="btn-billing-monthly" class="billing-toggle-btn active" type="button" data-cycle="monthly">Mensuel</button>
+          <button id="btn-billing-annual" class="billing-toggle-btn" type="button" data-cycle="annual">Annuel (-17 %)</button>
+        </div>
+      </div>
       <div id="license-offers-grid" class="license-offers-grid"></div>
       <div class="hint-text" style="margin:6px 0 8px;">Gabon : Airtel Money / Moov Money via WhatsApp • International &amp; hors Gabon : contactez-nous sur WhatsApp pour activer votre accès. Équivalences EUR indicatives (1 € = 655,957 XAF).</div>
       <div class="license-pay-actions">
@@ -639,6 +646,7 @@
         <button id="btn-license-singpay" class="btn btn-secondary btn-block hidden" type="button">Payer avec SingPay</button>
         <button id="btn-license-lemon" class="btn btn-secondary btn-block hidden" type="button">Carte bancaire (Lemon Squeezy)</button>
       </div>
+      <div class="hint-text license-after-pay-hint">Après paiement, vous recevrez une clé ND-PRO-XXXX-XXXX-XXXX à coller ci-dessus.</div>
     </div>
   </div>
 

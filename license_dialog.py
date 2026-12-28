@@ -81,6 +81,8 @@ class LicenseDialog(ctk.CTkToplevel):
         self._busy = False
         self._formatting_key = False
         self._selected_plan: str = "plus_monthly"
+        self._billing_cycle: str = "monthly"
+        self._raw_offers: list[dict[str, Any]] = []
         self._offer_cards: dict[str, ctk.CTkFrame] = {}
         self._offer_title_labels: dict[str, ctk.CTkLabel] = {}
         self._offer_badge_labels: dict[str, ctk.CTkLabel] = {}
@@ -155,7 +157,7 @@ class LicenseDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             header,
-            text="Transferts P2P illimités, téléchargements HD/4K multi-connexions et gestion multi-appareils.",
+            text="Transferts P2P illimités, téléchargements HD/4K, GPS 3D trafic en direct et gestion multi-appareils.",
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=TEXT_SECONDARY,
             anchor="w",
@@ -400,7 +402,7 @@ class LicenseDialog(ctk.CTkToplevel):
         )
         self.lbl_feedback.grid(row=3, column=0, columnspan=2, sticky="w", padx=16, pady=(2, 12))
 
-        # Section Catalogue des 5 offres
+        # Section Catalogue des 4 offres + toggle Mensuel / Annuel (-17 %)
         offers_card = ctk.CTkFrame(
             self.scroll,
             fg_color=CARD_BG,
@@ -408,23 +410,67 @@ class LicenseDialog(ctk.CTkToplevel):
             border_width=1,
             border_color=BORDER,
         )
-        offers_card.pack(fill="x", padx=20, pady=(0, 14))
+        offers_card.pack(fill="x", padx=20, pady=(0, 18))
+
+        offers_head = ctk.CTkFrame(offers_card, fg_color="transparent")
+        offers_head.pack(fill="x", padx=16, pady=(12, 10))
+        offers_head.grid_columnconfigure(0, weight=1)
+
+        offers_titles = ctk.CTkFrame(offers_head, fg_color="transparent")
+        offers_titles.grid(row=0, column=0, sticky="w")
 
         ctk.CTkLabel(
-            offers_card,
+            offers_titles,
             text="Choisir une offre NetDrop Pro",
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
-        ).pack(fill="x", padx=16, pady=(12, 2))
+        ).pack(fill="x")
 
         ctk.CTkLabel(
-            offers_card,
+            offers_titles,
             text="Sélectionnez une formule ci-dessous puis choisissez votre moyen de paiement.",
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=TEXT_SECONDARY,
             anchor="w",
-        ).pack(fill="x", padx=16, pady=(0, 10))
+        ).pack(fill="x", pady=(2, 0))
+
+        self.billing_toggle = ctk.CTkFrame(
+            offers_head,
+            fg_color=INPUT_BG,
+            corner_radius=9,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.billing_toggle.grid(row=0, column=1, sticky="e", padx=(12, 0))
+
+        self.btn_billing_monthly = ctk.CTkButton(
+            self.billing_toggle,
+            text="Mensuel",
+            width=82,
+            height=30,
+            corner_radius=7,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self._set_billing_cycle("monthly"),
+        )
+        self.btn_billing_monthly.pack(side="left", padx=2, pady=2)
+
+        self.btn_billing_annual = ctk.CTkButton(
+            self.billing_toggle,
+            text="Annuel (-17 %)",
+            width=112,
+            height=30,
+            corner_radius=7,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self._set_billing_cycle("annual"),
+        )
+        self.btn_billing_annual.pack(side="left", padx=(0, 2), pady=2)
 
         self.offers_grid = ctk.CTkFrame(offers_card, fg_color="transparent")
         self.offers_grid.pack(fill="x", padx=14, pady=(0, 10))
@@ -485,8 +531,13 @@ class LicenseDialog(ctk.CTkToplevel):
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=TEXT_MUTED,
             anchor="w",
+            justify="left",
+            wraplength=710,
         )
-        self.lbl_payment_hint.pack(fill="x", padx=16, pady=(0, 12))
+        self.lbl_payment_hint.pack(fill="x", padx=16, pady=(0, 16))
+
+        # Espace respirant en bas du scroll pour ne jamais couper le texte d'aide
+        ctk.CTkFrame(self.scroll, fg_color="transparent", height=18).pack(fill="x")
 
     def _on_key_release(self, event: Any) -> None:
         if self._formatting_key:
@@ -505,6 +556,143 @@ class LicenseDialog(ctk.CTkToplevel):
             finally:
                 self._formatting_key = False
 
+    def _update_billing_toggle_style(self) -> None:
+        is_annual = self._billing_cycle == "annual"
+        self.btn_billing_monthly.configure(
+            fg_color="transparent" if is_annual else ACCENT,
+            hover_color=HOVER_BG if is_annual else ACCENT_HOVER,
+            text_color=TEXT_SECONDARY if is_annual else TEXT_WHITE,
+        )
+        self.btn_billing_annual.configure(
+            fg_color=ACCENT if is_annual else "transparent",
+            hover_color=ACCENT_HOVER if is_annual else HOVER_BG,
+            text_color=TEXT_WHITE if is_annual else TEXT_SECONDARY,
+        )
+
+    def _set_billing_cycle(self, cycle: str) -> None:
+        target = "annual" if cycle == "annual" else "monthly"
+        if target == self._billing_cycle:
+            return
+        self._billing_cycle = target
+        plan_map = {
+            "monthly": {
+                "starter_annual": "starter_monthly",
+                "plus_annual": "plus_monthly",
+                "enterprise_annual": "business_monthly",
+            },
+            "annual": {
+                "starter_monthly": "starter_annual",
+                "plus_monthly": "plus_annual",
+                "business_monthly": "enterprise_annual",
+            },
+        }
+        self._selected_plan = plan_map[target].get(self._selected_plan, self._selected_plan)
+        self._update_billing_toggle_style()
+        self._rebuild_offers_grid(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
+        self._update_whatsapp_button()
+
+    def _build_display_offers(self, raw_offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not raw_offers:
+            raw_offers = [dict(o) for o in DEFAULT_OFFERS]
+        ent_offer = next((o for o in raw_offers if str(o.get("plan") or "") == "enterprise_annual"), {})
+        is_annual = self._billing_cycle == "annual"
+        display: list[dict[str, Any]] = []
+
+        for raw in raw_offers:
+            plan = str(raw.get("plan") or "")
+            if plan == "enterprise_annual":
+                continue
+            cur = str(raw.get("currency") or "FCFA")
+            max_dev = int(raw.get("max_devices") or 1)
+            dev_note = str(raw.get("device_note") or (f"{max_dev} appareil" if max_dev == 1 else f"Jusqu'à {max_dev} appareils"))
+            extra_note = str(raw.get("extra_device_note") or raw.get("traffic_note") or "").strip()
+
+            if is_annual and plan == "starter_monthly" and raw.get("annual_price"):
+                price = int(raw["annual_price"])
+                display.append({
+                    **raw,
+                    "plan": "starter_annual",
+                    "label": "Essentiel Annuel",
+                    "price": price,
+                    "currency": cur,
+                    "duration_days": 365,
+                    "period_unit": "/ an",
+                    "highlighted": False,
+                    "badge": "-17 %",
+                    "device_note": dev_note,
+                    "extra_note": extra_note,
+                })
+            elif is_annual and plan == "plus_monthly" and raw.get("annual_price"):
+                price = int(raw["annual_price"])
+                display.append({
+                    **raw,
+                    "plan": "plus_annual",
+                    "label": "Plus Annuel",
+                    "price": price,
+                    "currency": cur,
+                    "duration_days": 365,
+                    "period_unit": "/ an",
+                    "highlighted": True,
+                    "badge": "Populaire • -17 %",
+                    "device_note": dev_note,
+                    "extra_note": extra_note,
+                })
+            elif is_annual and plan == "business_monthly":
+                price = int(ent_offer.get("price") or raw.get("annual_price") or 90000)
+                ent_extra = str(ent_offer.get("extra_device_note") or "+5 000 FCFA/an par poste supplémentaire").strip()
+                display.append({
+                    **raw,
+                    "plan": "enterprise_annual",
+                    "label": "Bureau / Cyber Annuel",
+                    "price": price,
+                    "currency": cur,
+                    "duration_days": 365,
+                    "period_unit": "/ an",
+                    "highlighted": True,
+                    "badge": "Meilleure valeur",
+                    "device_note": str(ent_offer.get("device_note") or "15 postes inclus"),
+                    "extra_note": ent_extra,
+                })
+            elif plan == "fleet_monthly":
+                display.append({
+                    **raw,
+                    "plan": "fleet_monthly",
+                    "label": str(raw.get("label") or "Flotte"),
+                    "price": int(raw.get("price") or 0),
+                    "currency": cur,
+                    "duration_days": int(raw.get("duration_days") or 30),
+                    "period_unit": "/ mois",
+                    "is_fleet": True,
+                    "device_note": dev_note,
+                    "extra_note": extra_note,
+                })
+            else:
+                dur = raw.get("duration_days")
+                unit = "/ an" if dur == 365 else "/ mois"
+                display.append({
+                    **raw,
+                    "plan": plan,
+                    "label": str(raw.get("label") or plan),
+                    "price": int(raw.get("price") or 0),
+                    "currency": cur,
+                    "duration_days": dur,
+                    "period_unit": unit,
+                    "device_note": dev_note,
+                    "extra_note": extra_note,
+                })
+        return display
+
+    def _update_whatsapp_button(self) -> None:
+        offer = self._offer_data.get(self._selected_plan)
+        if not offer:
+            return
+        lbl = str(offer.get("label") or self._selected_plan)
+        pnum = int(offer.get("price") or 0)
+        price = _format_price_fcfa(pnum, str(offer.get("currency") or "FCFA"))
+        unit = str(offer.get("period_unit") or ("/ an" if offer.get("duration_days") == 365 else "/ mois"))
+        eur = format_eur_approx(pnum)
+        self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} {unit} • {eur}) — WhatsApp")
+
     def _rebuild_offers_grid(self, offers: list[dict[str, Any]]) -> None:
         for container in (self._offers_row1, self._offers_row2):
             for w in container.winfo_children():
@@ -514,18 +702,19 @@ class LicenseDialog(ctk.CTkToplevel):
         self._offer_badge_labels.clear()
         self._offer_data.clear()
 
-        if not offers:
-            offers = [dict(o) for o in DEFAULT_OFFERS]
+        self._raw_offers = [dict(o) for o in (offers or DEFAULT_OFFERS)]
+        display_offers = self._build_display_offers(self._raw_offers)
+        self._update_billing_toggle_style()
 
-        if not any(o.get("plan") == self._selected_plan for o in offers):
-            self._selected_plan = str(offers[0].get("plan") or "plus_monthly")
+        if not any(o.get("plan") == self._selected_plan for o in display_offers):
+            self._selected_plan = str(display_offers[0].get("plan") or "plus_monthly")
 
-        # 2 rangées équilibrées : 3 cartes en haut, 2 cartes pleine largeur (50/50) en bas
-        row1_offers = offers[:3]
-        row2_offers = offers[3:]
+        # Grille propre 2 × 2 (Essentiel, Plus / Bureau / Cyber, Flotte)
+        row1_offers = display_offers[:2]
+        row2_offers = display_offers[2:4]
 
-        for col in range(3):
-            self._offers_row1.grid_columnconfigure(col, weight=1 if col < len(row1_offers) else 0, uniform="offers_r1")
+        for col in range(max(1, len(row1_offers))):
+            self._offers_row1.grid_columnconfigure(col, weight=1, uniform="offers_r1")
         for col in range(max(1, len(row2_offers))):
             self._offers_row2.grid_columnconfigure(col, weight=1, uniform="offers_r2")
 
@@ -551,7 +740,7 @@ class LicenseDialog(ctk.CTkToplevel):
                     border_color=ACCENT if is_sel else (BORDER_HOVER if is_hl else BORDER),
                     cursor="hand2",
                     width=10,
-                    height=168,
+                    height=154,
                 )
                 card.grid(row=0, column=c, sticky="nsew", padx=5, pady=5)
                 card.pack_propagate(False)
@@ -565,7 +754,7 @@ class LicenseDialog(ctk.CTkToplevel):
                         text=badge,
                         font=ctk.CTkFont(family=FONT_FAMILY, size=9, weight="bold"),
                         text_color=CYAN if plan == "enterprise_annual" else TEXT_WHITE,
-                        fg_color=ACCENT if plan == "plus_monthly" else "#1E3A5F",
+                        fg_color=ACCENT if plan in ("plus_monthly", "plus_annual") else "#1E3A5F",
                         corner_radius=6,
                         padx=8,
                         pady=2,
@@ -589,14 +778,19 @@ class LicenseDialog(ctk.CTkToplevel):
 
                 price_num = int(offer.get("price") or 0)
                 cur = str(offer.get("currency") or "FCFA")
+                unit = str(offer.get("period_unit") or ("/ an" if offer.get("duration_days") == 365 else "/ mois"))
                 price_str = _format_price_fcfa(price_num, cur)
                 eur_str = format_eur_approx(price_num)
-                if plan == "fleet_monthly":
-                    price_display = f"dès {price_str}"
-                    sub_price = f"({eur_str} / véhicule / mois)"
+                if offer.get("is_fleet"):
+                    price_display = f"dès {price_str} {unit}"
+                    sub_price = (
+                        f"({eur_str} / véhicule / mois • mensuel)"
+                        if self._billing_cycle == "annual"
+                        else f"({eur_str} / véhicule / mois)"
+                    )
                 else:
-                    price_display = price_str
-                    sub_price = f"({eur_str})"
+                    price_display = f"{price_str} {unit}"
+                    sub_price = f"({eur_str} {unit})"
                 lbl_price = ctk.CTkLabel(
                     card,
                     text=price_display,
@@ -607,14 +801,11 @@ class LicenseDialog(ctk.CTkToplevel):
                 lbl_price.pack(fill="x", padx=12, pady=(2, 0))
 
                 dur = offer.get("duration_days")
-                max_dev = int(offer.get("max_devices") or 1)
-                dev_note = str(offer.get("device_note") or (f"{max_dev} appareil" if max_dev == 1 else f"Jusqu'à {max_dev} appareils"))
-                extra_note = str(offer.get("extra_device_note") or offer.get("traffic_note") or "").strip()
-                annual_p = offer.get("annual_price")
+                dev_note = str(offer.get("device_note") or "")
+                extra_note = str(offer.get("extra_note") or "").strip()
                 meta_lines = [sub_price]
-                if annual_p:
-                    meta_lines.append(f"Annuel : {_format_price_fcfa(int(annual_p), cur)} ({format_eur_approx(int(annual_p))})")
-                meta_lines.append(dev_note)
+                if dev_note:
+                    meta_lines.append(dev_note)
                 if extra_note:
                     meta_lines.append(extra_note)
                 elif dur is None:
@@ -626,7 +817,7 @@ class LicenseDialog(ctk.CTkToplevel):
                     text_color=TEXT_SECONDARY,
                     anchor="w",
                     justify="left",
-                    wraplength=310 if row_parent is self._offers_row2 else 210,
+                    wraplength=310,
                 )
                 lbl_meta.pack(fill="x", padx=12, pady=(0, 8))
 
@@ -642,15 +833,8 @@ class LicenseDialog(ctk.CTkToplevel):
 
     def _select_plan(self, plan: str) -> None:
         self._selected_plan = plan
-        offers = list(self._offer_data.values())
-        self._rebuild_offers_grid(offers)
-        offer = self._offer_data.get(plan)
-        if offer:
-            lbl = str(offer.get("label") or plan)
-            pnum = int(offer.get("price") or 0)
-            price = _format_price_fcfa(pnum, str(offer.get("currency") or "FCFA"))
-            eur = format_eur_approx(pnum)
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} / {eur}) — WhatsApp")
+        self._rebuild_offers_grid(self._raw_offers or [dict(o) for o in DEFAULT_OFFERS])
+        self._update_whatsapp_button()
 
     def refresh_view(self) -> None:
         status = self.license_manager.get_status()
@@ -729,13 +913,7 @@ class LicenseDialog(ctk.CTkToplevel):
             self.gauges_frame.pack(fill="x", padx=16, pady=(2, 6), before=self.lbl_status_id)
 
         self._rebuild_offers_grid(list(status.get("offers") or DEFAULT_OFFERS))
-        sel = self._offer_data.get(self._selected_plan)
-        if sel:
-            lbl = str(sel.get("label") or self._selected_plan)
-            pnum = int(sel.get("price") or 0)
-            price = _format_price_fcfa(pnum, str(sel.get("currency") or "FCFA"))
-            eur = format_eur_approx(pnum)
-            self.btn_buy_whatsapp.configure(text=f"Commander {lbl} ({price} / {eur}) — WhatsApp")
+        self._update_whatsapp_button()
 
         pm = status.get("payment_methods") or {}
         if pm.get("singpay"):
