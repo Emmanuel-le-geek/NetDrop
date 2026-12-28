@@ -2582,8 +2582,8 @@ class NetDropApp(_BaseWindow):
         )
         return f"https://wa.me/{ctx['whatsapp_digits']}?text={urllib.parse.quote(body)}"
 
-    def build_support_mailto_url(self) -> str:
-        """Construit un lien mailto pré-rempli vers netdropofficiel@gmail.com."""
+    def _get_support_email_parts(self) -> tuple[str, str]:
+        """Retourne l'objet et le corps pré-remplis pour le support par e-mail."""
         ctx = self.get_support_context()
         subject = f"[NetDrop Support] Demande d'assistance ({ctx['device_id']})"
         body = (
@@ -2594,11 +2594,151 @@ class NetDropApp(_BaseWindow):
             f"Offre actuelle : {ctx['tier_label']}\n\n"
             "Description : "
         )
+        return subject, body
+
+    def build_support_gmail_url(self) -> str:
+        """Construit un lien de rédaction Gmail web pré-rempli vers netdropofficiel@gmail.com."""
+        subject, body = self._get_support_email_parts()
+        return (
+            "https://mail.google.com/mail/?view=cm&fs=1"
+            f"&to={urllib.parse.quote(SUPPORT_EMAIL, safe='@')}"
+            f"&su={urllib.parse.quote(subject)}"
+            f"&body={urllib.parse.quote(body)}"
+        )
+
+    def build_support_outlook_url(self) -> str:
+        """Construit un lien de rédaction Outlook/Hotmail web pré-rempli vers netdropofficiel@gmail.com."""
+        subject, body = self._get_support_email_parts()
+        return (
+            "https://outlook.live.com/mail/0/deeplink/compose"
+            f"?to={urllib.parse.quote(SUPPORT_EMAIL, safe='@')}"
+            f"&subject={urllib.parse.quote(subject)}"
+            f"&body={urllib.parse.quote(body)}"
+        )
+
+    def build_support_mailto_url(self) -> str:
+        """Construit un lien mailto pré-rempli vers netdropofficiel@gmail.com."""
+        subject, body = self._get_support_email_parts()
         return (
             f"mailto:{SUPPORT_EMAIL}"
             f"?subject={urllib.parse.quote(subject)}"
             f"&body={urllib.parse.quote(body)}"
         )
+
+    def _open_support_email_chooser(self) -> ctk.CTkToplevel:
+        """Ouvre une petite fenêtre permettant de choisir Gmail web, Outlook web ou l'application mail du PC."""
+        prev = getattr(self, "_support_email_popup", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except Exception:
+                pass
+
+        dlg = ctk.CTkToplevel(self)
+        self._support_email_popup = dlg
+        dlg.title("Envoyer un e-mail")
+        dlg.geometry("390x250")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=CARD_BG)
+        dlg.transient(self)
+
+        try:
+            self.update_idletasks()
+            px = self.winfo_rootx() + max(0, (self.winfo_width() - 390) // 2)
+            py = self.winfo_rooty() + max(0, (self.winfo_height() - 250) // 2)
+            dlg.geometry(f"390x250+{px}+{py}")
+        except Exception:
+            pass
+
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(dlg)
+            except Exception:
+                pass
+
+        wrap = ctk.CTkFrame(dlg, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=20, pady=18)
+
+        ctk.CTkLabel(
+            wrap,
+            text="Choisir comment envoyer l'e-mail",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            text_color="#FFFFFF",
+            anchor="w",
+        ).pack(fill="x")
+
+        ctk.CTkLabel(
+            wrap,
+            text=f"Destinataire : {SUPPORT_EMAIL}",
+            font=ctk.CTkFont(family=MONO_FAMILY, size=11),
+            text_color="#93C5FD",
+            anchor="w",
+        ).pack(fill="x", pady=(2, 14))
+
+        def _launch(url_builder: Any) -> None:
+            url = url_builder()
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            webbrowser.open(url)
+
+        dlg.btn_gmail = ctk.CTkButton(
+            wrap,
+            text="Gmail (navigateur) — Recommandé",
+            image=get_icon("mail", 14, TEXT_WHITE),
+            compound="left",
+            height=38,
+            corner_radius=9,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color=TEXT_WHITE,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: _launch(self.build_support_gmail_url),
+        )
+        dlg.btn_gmail.pack(fill="x", pady=(0, 8))
+
+        dlg.btn_outlook = ctk.CTkButton(
+            wrap,
+            text="Outlook / Hotmail (navigateur)",
+            image=get_icon("globe", 14, TEXT_SECONDARY),
+            compound="left",
+            height=36,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: _launch(self.build_support_outlook_url),
+        )
+        dlg.btn_outlook.pack(fill="x", pady=(0, 8))
+
+        dlg.btn_mailto = ctk.CTkButton(
+            wrap,
+            text="Application mail du PC",
+            image=get_icon("external", 14, TEXT_SECONDARY),
+            compound="left",
+            height=36,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: _launch(self.build_support_mailto_url),
+        )
+        dlg.btn_mailto.pack(fill="x")
+
+        try:
+            dlg.lift()
+            dlg.focus_force()
+        except Exception:
+            pass
+        return dlg
 
     def _copy_to_clipboard_with_feedback(self, text: str, button: ctk.CTkButton, orig_text: str) -> None:
         try:
@@ -2797,7 +2937,7 @@ class NetDropApp(_BaseWindow):
             hover_color=ACCENT_HOVER,
             text_color=TEXT_WHITE,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-            command=lambda: webbrowser.open(self.build_support_mailto_url()),
+            command=self._open_support_email_chooser,
         )
         self.btn_support_email_send.pack(side="left", padx=(0, 8))
 

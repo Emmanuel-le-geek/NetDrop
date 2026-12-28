@@ -86,13 +86,42 @@ def test_2_pc_customer_service_tab_and_helpers() -> None:
                     assert "Offre actuelle :" in decoded
                     assert "Description : " in decoded
 
-                # 4) Bloc e-mail secours netdropofficiel@gmail.com
+                # 4) Bloc e-mail secours netdropofficiel@gmail.com (Gmail web, Outlook web, mailto:)
+                gmail_url = ui.build_support_gmail_url()
+                assert gmail_url.startswith("https://mail.google.com/mail/?view=cm&fs=1&to=netdropofficiel@gmail.com&su="), gmail_url
+                decoded_g = urllib.parse.unquote(gmail_url)
+                assert "[NetDrop Support] Demande d'assistance (ND-SUPP-1234)" in decoded_g
+                assert "ID appareil : ND-SUPP-1234" in decoded_g
+                assert f"Version : v{app.APP_VERSION}" in decoded_g
+                assert "Offre actuelle :" in decoded_g and "Description : " in decoded_g
+
+                outlook_url = ui.build_support_outlook_url()
+                assert outlook_url.startswith("https://outlook.live.com/mail/0/deeplink/compose?to=netdropofficiel@gmail.com&subject="), outlook_url
+                decoded_o = urllib.parse.unquote(outlook_url)
+                assert "[NetDrop Support] Demande d'assistance (ND-SUPP-1234)" in decoded_o
+                assert "ID appareil : ND-SUPP-1234" in decoded_o
+
                 mailto = ui.build_support_mailto_url()
                 assert mailto.startswith("mailto:netdropofficiel@gmail.com?subject="), mailto
                 decoded_m = urllib.parse.unquote(mailto)
                 assert "[NetDrop Support] Demande d'assistance (ND-SUPP-1234)" in decoded_m
                 assert "ID appareil : ND-SUPP-1234" in decoded_m
                 assert f"Version : v{app.APP_VERSION}" in decoded_m
+
+                # Popup sélecteur Gmail / Outlook / App mail du PC
+                opened_urls: list[str] = []
+                orig_wb_open = app.webbrowser.open
+                app.webbrowser.open = lambda u, *_a, **_kw: opened_urls.append(str(u)) or True  # type: ignore[assignment]
+                try:
+                    popup = ui._open_support_email_chooser()
+                    assert popup.winfo_exists()
+                    assert "Gmail (navigateur)" in popup.btn_gmail.cget("text")
+                    assert "Outlook / Hotmail (navigateur)" in popup.btn_outlook.cget("text")
+                    assert "Application mail du PC" in popup.btn_mailto.cget("text")
+                    popup.btn_gmail.invoke()
+                    assert len(opened_urls) == 1 and opened_urls[0].startswith("https://mail.google.com/mail/?view=cm&fs=1&to=netdropofficiel@gmail.com&su=")
+                finally:
+                    app.webbrowser.open = orig_wb_open  # type: ignore[assignment]
 
                 # 5) Dossier des logs accessible
                 log_dir = ui.get_logs_dir()
