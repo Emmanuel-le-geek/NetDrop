@@ -133,6 +133,33 @@ def _host_matches_domain(host: str, domain: str) -> bool:
     return h == d or h.endswith("." + d)
 
 
+CAPTCHA_CHALLENGE_HOST_RE = re.compile(
+    r"(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com)$",
+    re.IGNORECASE,
+)
+GOOGLE_HOST_RE = re.compile(r"(?:^|\.)google\.[a-z.]+$", re.IGNORECASE)
+GOOGLE_CAPTCHA_PATH_RE = re.compile(r"^/(?:sorry|recaptcha)(?:/|$|\?)", re.IGNORECASE)
+
+
+def is_captcha_or_challenge_url(url: str) -> bool:
+    """Retourne True pour les pages/scripts CAPTCHA et anti-bot (Google /sorry, reCAPTCHA, Cloudflare, hCaptcha)."""
+    raw = (url or "").strip()
+    if not raw or not re.match(r"^https?://", raw, re.IGNORECASE):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False
+        if CAPTCHA_CHALLENGE_HOST_RE.search(host):
+            return True
+        if GOOGLE_HOST_RE.search(host) and GOOGLE_CAPTCHA_PATH_RE.search(parsed.path or ""):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def get_browser_data_path() -> Path:
     if sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support" / "NetDrop"
@@ -222,6 +249,8 @@ class AdBlocker:
             return True
 
     def is_ad_domain(self, url: str) -> bool:
+        if is_captcha_or_challenge_url(url):
+            return False
         host = _extract_host(url)
         if not host:
             return False
@@ -243,6 +272,8 @@ class AdBlocker:
         if not url:
             return False
         if not self.is_enabled():
+            return False
+        if is_captcha_or_challenge_url(url) or (page_url and is_captcha_or_challenge_url(page_url)):
             return False
         if page_url and self.is_whitelisted(page_url):
             return False
@@ -273,6 +304,8 @@ class AdBlocker:
             return True
         if not (low.startswith("http://") or low.startswith("https://")):
             return True
+        if is_captcha_or_challenge_url(url):
+            return False
         if self.is_ad_domain(url):
             return True
         if self.is_ad_url(url, page_url):
@@ -487,6 +520,17 @@ DOCUMENT_START_SHIELD_JS = r"""
   var AD_HOST_RE = /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|popads\.net|popcash\.net|exoclick\.com|exosrv\.com|realsrv\.com|propellerads\.com|propellerclick\.com|adsterra\.com|highcpmgate\.com|highperformanceformat\.com|profitablegatecpm\.com|topcreativeformat\.com|juicyads\.com|trafficjunky\.net|clickadu\.com|hilltopads\.(?:net|com)|ad-?maven\.com|mgid\.com|taboola\.com|outbrain\.com|revcontent\.com|monetag\.com|alwingulla\.com|onclickalgo\.com|tsyndicate\.com|magsrv\.com|pemsrv\.com|adf\.ly|ouo\.io|shrinkme\.io)/i;
   var AD_QUERY_RE = /(?:[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|click_id)=/i;
   var EXT_SCHEME_RE = /^(?:intent|market|chrome|microsoft-edge|ms-windows-store):/i;
+  var CAPTCHA_HOST_RE = /(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com)$/i;
+
+  function isCaptchaPage() {
+    try {
+      var h = (location.hostname || "").toLowerCase();
+      var p = (location.pathname || "").toLowerCase();
+      if (CAPTCHA_HOST_RE.test(h)) return true;
+      if (/(?:^|\.)google\.[a-z.]+$/i.test(h) && /^\/(?:sorry|recaptcha)(?:\/|$|\?)/i.test(p)) return true;
+    } catch (_e) {}
+    return false;
+  }
 
   function isAdPopupUrl(u) {
     if (!u || typeof u !== "string") return true;
@@ -543,7 +587,7 @@ DOCUMENT_START_SHIELD_JS = r"""
   function applyAdblockCss() {
     try {
       var existing = document.getElementById(STYLE_ID);
-      if (!window.__netdropAdblock) {
+      if (!window.__netdropAdblock || isCaptchaPage()) {
         if (existing) existing.remove();
         return;
       }
@@ -614,7 +658,7 @@ DOCUMENT_START_SHIELD_JS = r"""
 
   // Détecte et neutralise UNIQUEMENT les vrais overlays publicitaires (jamais les <div> transparents des lecteurs vidéo)
   function neutralizeVideoOverlays() {
-    if (!window.__netdropAdblock) return;
+    if (!window.__netdropAdblock || isCaptchaPage()) return;
     try {
       var curHost = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
       var vids = document.querySelectorAll("video");

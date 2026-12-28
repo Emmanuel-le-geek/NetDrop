@@ -45,6 +45,7 @@ from browser_adblock import (
     DOCUMENT_START_SHIELD_JS,
     AdBlocker,
     BrowserDataStore,
+    is_captcha_or_challenge_url,
 )
 from video_downloader import (
     get_browser_cookies_txt_path,
@@ -417,6 +418,92 @@ def _domain_fallback_title(url: str) -> str:
     return base.replace("-", " ").title() if base else host
 
 
+CUSTOM_NETWORK_ERROR_STATUSES: frozenset[str] = frozenset({
+    "HostNameNotResolved",
+    "CannotConnect",
+    "ConnectionAborted",
+    "ConnectionReset",
+    "Disconnected",
+    "Timeout",
+    "ServerUnreachable",
+    "RedirectFailed",
+    "CertificateCommonNameIsIncorrect",
+    "CertificateExpired",
+    "CertificateIsInvalid",
+    "CertificateRevoked",
+    "ClientCertificateContainsErrors",
+    "ErrorHttpInvalidServerResponse",
+})
+
+IGNORED_WEB_ERROR_STATUSES: frozenset[str] = frozenset({
+    "",
+    "Unknown",
+    "OperationCanceled",
+    "ValidAuthenticationCredentialsRequired",
+    "ValidProxyAuthenticationRequired",
+})
+
+DEFAULT_CLEAN_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+)
+
+
+def should_show_custom_error_page(
+    web_error_status: Any,
+    http_status_code: Any = 0,
+    url: str = "",
+) -> bool:
+    """Retourne True uniquement pour les vraies erreurs réseau / DNS / SSL / connexion sans réponse HTTP serveur."""
+    url_str = str(url or "").strip()
+    if not url_str.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        http_code = int(http_status_code or 0)
+    except (TypeError, ValueError):
+        http_code = 0
+    if http_code >= 200:
+        return False
+    status_name = str(web_error_status or "").strip()
+    if status_name in IGNORED_WEB_ERROR_STATUSES:
+        return False
+    return status_name in CUSTOM_NETWORK_ERROR_STATUSES
+
+
+def format_network_error_reason(web_error_status: Any) -> str:
+    """Formate un message clair en français pour une vraie erreur réseau/DNS/SSL."""
+    status_name = str(web_error_status or "").strip()
+    if status_name == "HostNameNotResolved":
+        return "Adresse introuvable (HostNameNotResolved)"
+    if status_name in ("CannotConnect", "ServerUnreachable"):
+        return f"Impossible de joindre le serveur ({status_name})"
+    if status_name == "Disconnected":
+        return "Aucune connexion Internet (Disconnected)"
+    if status_name == "Timeout":
+        return "Délai de connexion dépassé (Timeout)"
+    if status_name in ("ConnectionReset", "ConnectionAborted"):
+        return f"Connexion interrompue ({status_name})"
+    if status_name.startswith("Certificate") or status_name == "ClientCertificateContainsErrors":
+        return f"Certificat de sécurité invalide ({status_name})"
+    if status_name == "ErrorHttpInvalidServerResponse":
+        return "Réponse serveur invalide (ErrorHttpInvalidServerResponse)"
+    return f"Erreur réseau : {status_name or 'échec de chargement'}"
+
+
+def sanitize_webview_user_agent(raw_ua: str) -> str:
+    """Retourne un User-Agent Chromium/Edge Windows propre sans marqueur d'automatisation ni chaîne tronquée."""
+    ua = re.sub(r"\s+", " ", str(raw_ua or "").strip())
+    if not ua or "Mozilla/5.0" not in ua or "Chrome/" not in ua:
+        return DEFAULT_CLEAN_USER_AGENT
+    cleaned = ua.replace("HeadlessChrome/", "Chrome/")
+    cleaned = re.sub(r";\s*wv(?=\))", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*(?:WebView2?|pywebview[^\s]*|NetDrop[^\s]*)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if "Mozilla/5.0" not in cleaned or "Chrome/" not in cleaned or "Safari/537.36" not in cleaned:
+        return DEFAULT_CLEAN_USER_AGENT
+    return cleaned
+
+
 def build_error_html(failed_url: str, reason: str = "") -> str:
     """Page d'erreur sombre intégrée avec bouton Réessayer (zéro emoji, zéro mention d'IA)."""
     import html as _html
@@ -451,7 +538,18 @@ def build_error_html(failed_url: str, reason: str = "") -> str:
   </div>
   <script>
     document.getElementById("retry-btn").addEventListener("click", function() {{
-      location.href = {safe_js_url};
+      var target = {safe_js_url};
+      try {{
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {{
+          window.chrome.webview.postMessage(JSON.stringify({{
+            __netdrop: true,
+            type: "retry_navigation",
+            url: target
+          }}));
+          return;
+        }}
+      }} catch (_e) {{}}
+      location.href = target;
     }});
   </script>
 </body>
@@ -1885,7 +1983,7 @@ def run_browser_worker(argv: list[str]) -> int:
 
                     env_opts = CoreWebView2EnvironmentOptions()
                     env_opts.AreBrowserExtensionsEnabled = bool(state["ubol_dir"])
-                    env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll"
+                    env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll --disable-blink-features=AutomationControlled"
 
                     logger.info(
                         "Création singleton CoreWebView2Environment (cache=%s, extensions=%s)",
@@ -2196,13 +2294,14 @@ def run_browser_worker(argv: list[str]) -> int:
                         return
                     req_uri = str(args.Request.Uri or "")
                     page_url = tab["tracker"].page_url
-                    if adblocker.is_ad_url(req_uri, page_url):
-                        resp = sender.Environment.CreateWebResourceResponse(
-                            None, 403, "Blocked", "Content-Type: text/plain"
-                        )
-                        args.Response = resp
-                        _bump_blocked(tab, req_uri)
-                        return
+                    if not (is_captcha_or_challenge_url(req_uri) or is_captcha_or_challenge_url(page_url)):
+                        if adblocker.is_ad_url(req_uri, page_url):
+                            resp = sender.Environment.CreateWebResourceResponse(
+                                None, 403, "Blocked", "Content-Type: text/plain"
+                            )
+                            args.Response = resp
+                            _bump_blocked(tab, req_uri)
+                            return
                     if (not is_image_or_proxy_url(req_uri)) and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri)):
                         ref = ""
                         ua = ""
@@ -2260,6 +2359,16 @@ def run_browser_worker(argv: list[str]) -> int:
                         _patched_load_url(self_ec, pending_url)
                     elif pending_html:
                         _patched_load_html(self_ec, pending_html, "")
+                    s_obj = getattr(cwv, "Settings", None)
+                    if s_obj is not None:
+                        try:
+                            raw_ua = str(getattr(s_obj, "UserAgent", "") or "")
+                            clean_ua = sanitize_webview_user_agent(raw_ua)
+                            if clean_ua and clean_ua != raw_ua:
+                                s_obj.UserAgent = clean_ua
+                            tab["user_agent"] = clean_ua or raw_ua
+                        except Exception as exc_ua:
+                            logger.debug("Settings UserAgent : %s", exc_ua)
                     is_priv_tab = bool(tab.get("private"))
                     if is_priv_tab:
                         in_priv_actual = False
@@ -2270,7 +2379,6 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             pass
                         try:
-                            s_obj = getattr(cwv, "Settings", None)
                             if s_obj is not None:
                                 if hasattr(s_obj, "IsGeneralAutofillEnabled"):
                                     s_obj.IsGeneralAutofillEnabled = False
@@ -2315,7 +2423,19 @@ def run_browser_worker(argv: list[str]) -> int:
                                 nav_args.Cancel = True
                                 _bump_blocked(tab, u)
                                 return
+                            nav_id = getattr(nav_args, "NavigationId", None)
                             is_local = (not u) or u.startswith(("data:", "about:"))
+                            if is_local and tab.get("error_url"):
+                                return
+                            if not is_local:
+                                tab["error_url"] = ""
+                                tab["pending_nav_url"] = u
+                                if nav_id is not None:
+                                    nav_urls = tab["nav_urls"]
+                                    nav_urls[nav_id] = u
+                                    if len(nav_urls) > 20:
+                                        for old_k in list(nav_urls.keys())[:-20]:
+                                            nav_urls.pop(old_k, None)
                             tab["tracker"].reset_for_page("" if is_local else u)
                             tab["blocked_count"] = 0
                             _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
@@ -2329,18 +2449,58 @@ def run_browser_worker(argv: list[str]) -> int:
                                 return
                             is_ok = bool(getattr(nav_args, "IsSuccess", True))
                             cur_src = str(getattr(cwv, "Source", "") or "")
+                            nav_id = getattr(nav_args, "NavigationId", None)
+                            tracked_url = tab["nav_urls"].pop(nav_id, "") if nav_id is not None else ""
                             if not is_ok:
                                 err_status = str(getattr(nav_args, "WebErrorStatus", "") or "")
-                                if err_status not in ("OperationCanceled", "ConnectionAborted") and cur_src.startswith(("http://", "https://")):
+                                try:
+                                    http_code = int(getattr(nav_args, "HttpStatusCode", 0) or 0)
+                                except Exception:
+                                    http_code = 0
+                                failed_url = (
+                                    tracked_url
+                                    if tracked_url.startswith(("http://", "https://"))
+                                    else (
+                                        cur_src
+                                        if cur_src.startswith(("http://", "https://"))
+                                        else (
+                                            str(tab.get("pending_nav_url") or "")
+                                            if str(tab.get("pending_nav_url") or "").startswith(("http://", "https://"))
+                                            else ""
+                                        )
+                                    )
+                                )
+                                logger.info(
+                                    "NavigationCompleted non-success (tab=%s, status=%s, http=%s, url=%s)",
+                                    tab["id"], err_status, http_code, failed_url,
+                                )
+                                if should_show_custom_error_page(err_status, http_code, failed_url):
+                                    tab["error_url"] = failed_url
+                                    tab["tracker"].page_url = failed_url
+                                    tab["tracker"].set_page_title("Page inaccessible")
                                     try:
-                                        cwv.NavigateToString(build_error_html(cur_src, f"Erreur réseau : {err_status or 'échec de chargement'}"))
+                                        cwv.NavigateToString(build_error_html(failed_url, format_network_error_reason(err_status)))
                                     except Exception:
                                         pass
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": failed_url, "title": "Page inaccessible"})
+                                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                                    return
+                                if err_status != "OperationCanceled":
+                                    tab["error_url"] = ""
+                                    display_url = cur_src if cur_src.startswith(("http://", "https://")) else failed_url
+                                    if display_url:
+                                        tab["tracker"].page_url = display_url
+                                        cur_title = str(getattr(cwv, "DocumentTitle", "") or "").strip() or _domain_fallback_title(display_url)
+                                        if cur_title:
+                                            tab["tracker"].set_page_title(cur_title)
+                                        _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": display_url, "title": tab["tracker"].page_title})
                                 _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                                 return
                             cur_title = str(getattr(cwv, "DocumentTitle", "") or "").strip()
                             is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
                             if not is_local:
+                                tab["error_url"] = ""
+                                tab["pending_nav_url"] = ""
                                 final_title = cur_title or _domain_fallback_title(cur_src)
                                 if final_title:
                                     tab["tracker"].set_page_title(final_title)
@@ -2357,6 +2517,11 @@ def run_browser_worker(argv: list[str]) -> int:
                             is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
                             raw_t = str(getattr(cwv, "DocumentTitle", "") or "").strip()
                             if is_local:
+                                if tab.get("error_url"):
+                                    err_u = tab["error_url"]
+                                    tab["tracker"].set_page_title(raw_t or "Page inaccessible")
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": err_u, "title": tab["tracker"].page_title})
+                                    return
                                 if raw_t:
                                     tab["tracker"].set_page_title(raw_t)
                                     _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": raw_t})
@@ -2479,11 +2644,22 @@ def run_browser_worker(argv: list[str]) -> int:
                                 if data.get("is_top") is False:
                                     return
                                 p_url = str(data.get("page_url") or "")
+                                if (not p_url or p_url.startswith(("data:", "about:"))) and tab.get("error_url"):
+                                    return
                                 if p_url and p_url != tab["tracker"].page_url:
                                     tab["tracker"].reset_for_page(p_url)
                                 if data.get("title"):
                                     tab["tracker"].set_page_title(str(data["title"]))
                                 _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": p_url, "title": tab["tracker"].page_title})
+                            elif mtype == "retry_navigation":
+                                retry_url = str(data.get("url") or tab.get("error_url") or tab["tracker"].page_url or "").strip()
+                                if retry_url.startswith(("http://", "https://")):
+                                    tab["error_url"] = ""
+                                    tab["pending_nav_url"] = retry_url
+                                    tab["tracker"].reset_for_page(retry_url)
+                                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": retry_url})
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": retry_url, "title": _domain_fallback_title(retry_url)})
+                                    tab["window"].load_url(retry_url)
                             elif mtype == "report_ad_blocked":
                                 _bump_blocked(tab, str(data.get("url") or ""))
                             elif mtype == "request_new_tab":
@@ -2771,6 +2947,10 @@ def run_browser_worker(argv: list[str]) -> int:
             "closing": False,
             "disposed": False,
             "handlers": [],
+            "error_url": "",
+            "pending_nav_url": "",
+            "nav_urls": {},
+            "user_agent": "",
         }
         with tabs_lock:
             tabs[tab_id] = tab
@@ -2827,7 +3007,10 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception:
                     pass
                 _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
-                emit_url = "" if (not cur_url or cur_url.startswith(("data:", "about:"))) else cur_url
+                if not cur_url or cur_url.startswith(("data:", "about:")):
+                    emit_url = str(tab.get("error_url") or "")
+                else:
+                    emit_url = cur_url
                 _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": emit_url, "title": tab["tracker"].page_title})
                 if sys.platform == "win32" and opts["parent_hwnd"]:
                     _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
@@ -3163,6 +3346,8 @@ def run_browser_worker(argv: list[str]) -> int:
                             pass
                 elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
+                    tab["error_url"] = ""
+                    tab["pending_nav_url"] = target
                     tab["tracker"].reset_for_page(target)
                     tab["req_meta"].clear()
                     tab["blocked_count"] = 0
@@ -3171,6 +3356,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": target})
                     tab["window"].load_url(target)
                 elif action == "home" and tab:
+                    tab["error_url"] = ""
+                    tab["pending_nav_url"] = ""
                     tab["tracker"].reset_for_page("")
                     tab["blocked_count"] = 0
                     tab["window"].load_html(build_home_html(private=tab["private"]))
@@ -3180,8 +3367,17 @@ def run_browser_worker(argv: list[str]) -> int:
                 elif action == "forward" and tab:
                     tab["window"].evaluate_js("history.forward()")
                 elif action == "reload" and tab:
-                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True})
-                    tab["window"].evaluate_js("location.reload()")
+                    err_u = str(tab.get("error_url") or "")
+                    if err_u.startswith(("http://", "https://")):
+                        tab["error_url"] = ""
+                        tab["pending_nav_url"] = err_u
+                        tab["tracker"].reset_for_page(err_u)
+                        _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": err_u})
+                        _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": err_u, "title": _domain_fallback_title(err_u)})
+                        tab["window"].load_url(err_u)
+                    else:
+                        _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True})
+                        tab["window"].evaluate_js("location.reload()")
                 elif action == "stop" and tab:
                     tab["window"].evaluate_js("window.stop()")
                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
@@ -3294,6 +3490,8 @@ def run_browser_worker(argv: list[str]) -> int:
                         "in_private_enabled": bool(tab.get("in_private_enabled", False)),
                         "url": str(tab["tracker"].page_url or ""),
                         "title": str(tab["tracker"].page_title or ""),
+                        "error_url": str(tab.get("error_url") or ""),
+                        "user_agent": str(tab.get("user_agent") or ""),
                     })
                 elif action == "eval_js" and tab:
                     req_id = cmd.get("req_id")
