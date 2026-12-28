@@ -4127,6 +4127,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._ubol_id = ""
         self._ubol_enabled = bool(self.adblocker.is_enabled())
         self._adblock_mode = "filter_lists"
+        self._link_refresh_session: Optional[dict[str, Any]] = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
@@ -4284,6 +4285,50 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.lbl_find_status = ctk.CTkLabel(self.find_bar, text="", font=ctk.CTkFont(size=10), text_color=TEXT_SECONDARY)
         self.lbl_find_status.pack(side="left", padx=6)
         ctk.CTkButton(self.find_bar, text="", image=get_icon("x", 13, TEXT_SECONDARY), width=26, height=26, fg_color="transparent", hover_color=HOVER_BG, command=self.hide_find_bar).pack(side="left", padx=(2, 6))
+
+        # Bandeau discret de capture de nouveau lien (Rafraîchir le lien façon IDM, masqué par défaut)
+        self.refresh_link_banner = ctk.CTkFrame(
+            self,
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=10,
+            border_width=1,
+            border_color=ORANGE,
+        )
+        self.lbl_refresh_banner = ctk.CTkLabel(
+            self.refresh_link_banner,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color="#FDE68A",
+            anchor="w",
+        )
+        self.lbl_refresh_banner.pack(side="left", fill="x", expand=True, padx=(12, 8), pady=6)
+        self.btn_refresh_manual = ctk.CTkButton(
+            self.refresh_link_banner,
+            text="Coller manuellement",
+            width=136,
+            height=26,
+            corner_radius=7,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._on_refresh_banner_manual,
+        )
+        self.btn_refresh_manual.pack(side="left", padx=(0, 6), pady=5)
+        ctk.CTkButton(
+            self.refresh_link_banner,
+            text="Annuler",
+            width=74,
+            height=26,
+            corner_radius=7,
+            fg_color="#2B1418",
+            hover_color=RED_HOVER,
+            border_width=1,
+            border_color="#4C1D24",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self.cancel_link_refresh_capture,
+        ).pack(side="left", padx=(0, 10), pady=5)
 
         # Ligne 4 : Zone hôte native WebView2
         self.host_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=0, bd=0)
@@ -4763,6 +4808,49 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def hide_find_bar(self) -> None:
         self.find_bar.grid_forget()
 
+    def start_link_refresh_capture(
+        self,
+        download_id: str,
+        filename: str,
+        referer_url: str,
+        on_captured: Callable[[str, dict[str, Any]], None],
+        on_manual: Optional[Callable[[str], None]] = None,
+        on_cancel: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._link_refresh_session = {
+            "download_id": download_id,
+            "filename": filename,
+            "referer_url": referer_url,
+            "on_captured": on_captured,
+            "on_manual": on_manual,
+            "on_cancel": on_cancel,
+        }
+        self.lbl_refresh_banner.configure(
+            text=f"En attente du nouveau lien pour {filename}… Cliquez sur Télécharger sur la page."
+        )
+        try:
+            self.find_bar.grid_forget()
+        except Exception:
+            pass
+        self.refresh_link_banner.grid(row=3, column=0, sticky="ew", padx=4, pady=(2, 2))
+        if referer_url and referer_url.lower().startswith(("http://", "https://")):
+            self.new_tab(referer_url, private=False, bypass_debounce=True)
+
+    def _on_refresh_banner_manual(self) -> None:
+        session = self._link_refresh_session
+        if session is not None and session.get("on_manual") is not None:
+            session["on_manual"](session["download_id"])
+
+    def cancel_link_refresh_capture(self) -> None:
+        session = self._link_refresh_session
+        self._link_refresh_session = None
+        try:
+            self.refresh_link_banner.grid_forget()
+        except Exception:
+            pass
+        if session is not None and session.get("on_cancel") is not None:
+            session["on_cancel"](session["download_id"])
+
     def _run_find(self, backwards: bool = False) -> None:
         q = self.entry_find.get()
         if q:
@@ -5070,6 +5158,17 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     pass
                 self._dl_fallback_job = None
             payload = dict(msg.get("payload") or {})
+            if self._link_refresh_session is not None and payload.get("url"):
+                session = self._link_refresh_session
+                self._link_refresh_session = None
+                try:
+                    self.refresh_link_banner.grid_forget()
+                except Exception:
+                    pass
+                cb = session.get("on_captured")
+                if cb is not None:
+                    cb(session["download_id"], payload)
+                return
             if payload.get("url") and self._on_download_request is not None:
                 self._on_download_request(payload)
         elif ev == "native_download_progress":

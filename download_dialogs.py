@@ -717,6 +717,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         on_open_file: Callable[[str], None],
         on_open_folder: Callable[[str], None],
         on_close: Callable[[str], None],
+        on_refresh_link: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(master)
         self.download_id = download_id
@@ -751,6 +752,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._on_open_file = on_open_file
         self._on_open_folder = on_open_folder
         self._on_close = on_close
+        self._on_refresh_link = on_refresh_link
 
         self.title(f"0% • {filename}")
         self.geometry("680x670")
@@ -860,6 +862,21 @@ class DownloadProgressDialog(ctk.CTkToplevel):
 
         self.right_btns = ctk.CTkFrame(ctrl_row, fg_color="transparent")
         self.right_btns.grid(row=0, column=2, sticky="e")
+
+        self.btn_refresh_link = ctk.CTkButton(
+            self.right_btns,
+            text="Rafraîchir le lien",
+            width=128,
+            height=32,
+            corner_radius=10,
+            fg_color="#78350F",
+            hover_color="#92400E",
+            border_width=1,
+            border_color=ORANGE,
+            text_color="#FDE68A",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_refresh_link(self.download_id) if self._on_refresh_link else None,
+        )
 
         self.btn_pause = ctk.CTkButton(
             self.right_btns,
@@ -1231,7 +1248,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._last_nonzero_speed_at = 0.0
             self._last_text_update = 0.0
 
-        if status in ("error", "cancelled", "paused"):
+        if status in ("error", "cancelled", "paused", "link_expired"):
             downloaded = raw_downloaded or seg_sum or self._last_downloaded_bytes
             total = raw_total or self._last_total_bytes
             progress = max(self._max_progress, raw_progress or self._last_progress)
@@ -1375,14 +1392,17 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._start_progress_anim()
         elif status == "downloading":
             self._is_paused = False
+            self.btn_refresh_link.pack_forget()
             self.btn_pause.configure(text="Pause")
             self.main_progress.configure(progress_color=GREEN)
             self.lbl_statut.configure(text="Réception des données…", text_color=CYAN)
             self._start_progress_anim()
         elif status == "merging":
+            self.btn_refresh_link.pack_forget()
             self.lbl_statut.configure(text="Fusion audio/vidéo (ffmpeg)…", text_color=ORANGE)
             self._start_progress_anim()
         elif status == "converting":
+            self.btn_refresh_link.pack_forget()
             self.lbl_statut.configure(text="Conversion H.264/AAC (ffmpeg)…", text_color=ORANGE)
             self._start_progress_anim()
         elif status == "paused":
@@ -1390,11 +1410,25 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._is_paused = True
             self.btn_pause.configure(text="Reprendre")
             self.lbl_statut.configure(text="En pause", text_color=ORANGE)
+            if self._on_refresh_link is not None:
+                self.btn_refresh_link.pack(side="left", padx=(0, 6), before=self.btn_pause)
+        elif status == "link_expired":
+            self._stop_progress_anim()
+            self._is_paused = True
+            self._is_finished = False
+            self.btn_pause.configure(text="Reprendre")
+            self.main_progress.configure(progress_color=ORANGE)
+            self.lbl_statut.configure(text="Lien expiré — cliquez sur Rafraîchir le lien", text_color=ORANGE)
+            self.lbl_speed.configure(text="0,00 Mo/s")
+            self.lbl_eta.configure(text="—")
+            if self._on_refresh_link is not None:
+                self.btn_refresh_link.pack(side="left", padx=(0, 6), before=self.btn_pause)
         elif status == "completed":
             self._stop_progress_anim()
             self._target_progress = 1.0
             self._display_progress = 1.0
             self._is_finished = True
+            self.btn_refresh_link.pack_forget()
             self.title(f"100% • {self.filename}")
             self.main_progress.configure(progress_color=GREEN)
             self.main_progress.set(1.0)
@@ -1408,7 +1442,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         elif status == "cancelled":
             self._stop_progress_anim()
             self._is_finished = True
+            self.btn_refresh_link.pack_forget()
             self.main_progress.configure(progress_color=GRAY)
+            self.lbl_status_cancelled = True
             self.lbl_statut.configure(text="Annulé", text_color=GRAY)
             self.lbl_speed.configure(text="0,00 Mo/s")
             self.lbl_eta.configure(text="—")

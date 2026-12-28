@@ -343,6 +343,20 @@ class _DownloadPaused(Exception):
     """Exception interne levée lorsqu'un utilisateur met un téléchargement en pause."""
 
 
+class _DownloadLinkExpired(Exception):
+    """Exception interne levée lorsqu'un lien de téléchargement a expiré (401/403/404/410 ou HTML inattendu)."""
+
+    def __init__(self, reason: str = "Lien expiré", http_status: int = 0) -> None:
+        super().__init__(reason)
+        self.reason = str(reason or "Lien expiré")
+        self.http_status = int(http_status or 0)
+
+
+def is_expired_link_http_status(code: int) -> bool:
+    """Retourne True pour les codes HTTP indiquant un lien temporaire expiré."""
+    return int(code or 0) in (401, 403, 404, 410)
+
+
 class _SharedRateLimiter:
     """Limiteur de débit dynamique partagé entre les threads de téléchargement (octets/s)."""
 
@@ -3310,6 +3324,8 @@ class DownloadManager:
                 self._rate_limiters[did] = limiter
             elif rate_limit_bps > 0:
                 limiter.set_rate(rate_limit_bps)
+            prev_spec = self._specs.get(did) or {}
+            prev_resolved = str(prev_spec.get("resolved_final_path") or "") if download_id is not None else ""
             self._specs[did] = {
                 "url": url.strip(),
                 "quality": chosen_quality,
@@ -3324,6 +3340,7 @@ class DownloadManager:
                 "http_headers": clean_headers,
                 "max_workers_override": int(max_workers_override) if max_workers_override else None,
                 "page_url": str(page_url or "").strip(),
+                "resolved_final_path": prev_resolved,
             }
 
         self._emit({
@@ -3401,6 +3418,159 @@ class DownloadManager:
             page_url=spec.get("page_url", ""),
         )
         return True
+
+    def get_download_context(self, download_id: str) -> Optional[dict[str, Any]]:
+        """Retourne le contexte complet d'un téléchargement (spec + métadonnées .ndpart.json)."""
+        with self._lock:
+            spec = dict(self._specs.get(download_id) or {})
+        if not spec:
+            return None
+        hdrs = dict(spec.get("http_headers") or {})
+        resolved = str(spec.get("resolved_final_path") or "")
+        ndpart_path = Path(resolved + ".ndpart") if resolved else None
+        meta_path = Path(resolved + ".ndpart.json") if resolved else None
+        meta: dict[str, Any] = {}
+        if meta_path is not None and meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = {}
+        total_size = int(
+            meta.get("total_size")
+            or meta.get("total_bytes")
+            or (spec.get("direct_info") or {}).get("total_bytes")
+            or 0
+        )
+        return {
+            "download_id": download_id,
+            "url": str(meta.get("url") or spec.get("url") or ""),
+            "referer": str(meta.get("referer") or hdrs.get("Referer") or spec.get("page_url") or ""),
+            "filename": str(meta.get("filename") or spec.get("custom_filename") or spec.get("title") or ""),
+            "total_size": total_size,
+            "user_agent": str(meta.get("user_agent") or hdrs.get("User-Agent") or ""),
+            "cookies": str(meta.get("cookies") or hdrs.get("Cookie") or ""),
+            "dest_dir": str(spec.get("dest_dir") or ""),
+            "resolved_final_path": resolved,
+            "ndpart_path": str(ndpart_path) if ndpart_path else "",
+            "meta_path": str(meta_path) if meta_path else "",
+            "mode": str(spec.get("mode") or "direct"),
+        }
+
+    def refresh_link(
+        self,
+        download_id: str,
+        new_url: str,
+        *,
+        http_headers: Optional[dict[str, Any]] = None,
+        force_restart_on_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        """Met à jour l'URL (+ en-têtes/cookies) d'un téléchargement partiel et relance la reprise."""
+        clean_new = str(new_url or "").strip()
+        if not clean_new.lower().startswith(("http://", "https://")):
+            return {"ok": False, "error": "Veuillez saisir une URL valide commençant par http:// ou https://"}
+
+        with self._lock:
+            spec_raw = self._specs.get(download_id)
+            if spec_raw is None:
+                return {"ok": False, "error": "Téléchargement introuvable dans la file de reprise."}
+            spec = dict(spec_raw)
+
+        merged_headers = _sanitize_http_headers(spec.get("http_headers"))
+        incoming_headers = _sanitize_http_headers(http_headers)
+        merged_headers.update(incoming_headers)
+
+        resolved = str(spec.get("resolved_final_path") or "")
+        ndpart_path = Path(resolved + ".ndpart") if resolved else None
+        meta_path = Path(resolved + ".ndpart.json") if resolved else None
+        meta: dict[str, Any] = {}
+        if meta_path is not None and meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = {}
+
+        expected_size = int(
+            meta.get("total_size")
+            or meta.get("total_bytes")
+            or (spec.get("direct_info") or {}).get("total_bytes")
+            or 0
+        )
+
+        probe = _probe_direct_url(clean_new, headers=merged_headers)
+        if not probe.get("ok"):
+            return {"ok": False, "error": str(probe.get("error") or "Impossible de vérifier le nouveau lien.")}
+
+        probe_url = str(probe.get("url") or clean_new)
+        new_size = int(probe.get("total_bytes") or 0)
+        supports_range = bool(probe.get("supports_range"))
+
+        if expected_size > 0 and new_size > 0 and new_size != expected_size:
+            if not force_restart_on_mismatch:
+                return {
+                    "ok": False,
+                    "size_mismatch": True,
+                    "expected_size": expected_size,
+                    "new_size": new_size,
+                    "supports_range": supports_range,
+                    "error": (
+                        f"La taille du nouveau fichier ({new_size} o) diffère du téléchargement "
+                        f"partiel ({expected_size} o)."
+                    ),
+                }
+            # L'utilisateur a accepté de repartir de 0
+            for p in (ndpart_path, meta_path):
+                if p is not None and p.is_file():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            with self._lock:
+                self._max_progress[download_id] = 0.0
+        elif meta_path is not None and meta_path.is_file():
+            # Mettre à jour le contexte .ndpart.json en conservant intégralement segments / done
+            try:
+                meta["url"] = probe_url
+                meta["referer"] = str(merged_headers.get("Referer") or meta.get("referer") or spec.get("page_url") or "")
+                meta["user_agent"] = str(merged_headers.get("User-Agent") or meta.get("user_agent") or "")
+                meta["cookies"] = str(merged_headers.get("Cookie") or meta.get("cookies") or "")
+                if new_size > 0:
+                    meta["total_size"] = new_size
+                    meta["total_bytes"] = new_size
+                tmp_m = meta_path.with_name(meta_path.name + ".tmp")
+                tmp_m.write_text(json.dumps(meta), encoding="utf-8")
+                os.replace(tmp_m, meta_path)
+            except OSError:
+                pass
+
+        eff_filename = str(spec.get("custom_filename") or spec.get("title") or probe.get("filename") or "telechargement.bin")
+        with self._lock:
+            if download_id in self._specs:
+                self._specs[download_id]["url"] = probe_url
+                self._specs[download_id]["http_headers"] = merged_headers
+                self._specs[download_id]["direct_info"] = {
+                    "ok": True,
+                    "url": probe_url,
+                    "filename": eff_filename,
+                    "total_bytes": new_size or expected_size,
+                    "supports_range": supports_range,
+                    "content_type": str(probe.get("content_type") or ""),
+                }
+                if force_restart_on_mismatch:
+                    self._specs[download_id]["resolved_final_path"] = ""
+
+        self.resume_download(download_id)
+        return {
+            "ok": True,
+            "resumed": not force_restart_on_mismatch,
+            "restarted": bool(force_restart_on_mismatch),
+            "url": probe_url,
+            "total_size": new_size or expected_size,
+            "supports_range": supports_range,
+        }
 
     def set_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
         bps = max(0, int(bytes_per_sec or 0))
@@ -3638,20 +3808,54 @@ class DownloadManager:
             })
             self._cleanup_task(download_id, keep_spec=False)
         except _DownloadPaused:
+            with self._lock:
+                snap = dict(self._last_progress_snap.get(download_id) or {})
+            dl_b = int(snap.get("downloaded_bytes") or 0)
+            tot_b = int(snap.get("total_bytes") or (direct_info or {}).get("total_bytes") or 0)
+            prog = float(snap.get("progress") or ((dl_b / tot_b) if tot_b > 0 else 0.0))
             self._emit({
                 "type": "download_progress",
                 "download_id": download_id,
                 "title": display_title,
                 "url": url,
                 "status": "paused",
-                "progress": 0.0,
-                "downloaded_bytes": 0,
-                "total_bytes": int((direct_info or {}).get("total_bytes") or 0),
+                "progress": max(0.0, min(0.99, prog)),
+                "downloaded_bytes": dl_b,
+                "total_bytes": tot_b,
                 "speed_mbps": 0.0,
                 "eta_seconds": None,
                 "can_resume": True,
+                "segments": list(snap.get("segments") or []),
                 "saved_path": "",
                 "error": "",
+                "mode": mode,
+            })
+            self._cleanup_task(download_id, keep_spec=True)
+        except _DownloadLinkExpired as exp_exc:
+            with self._lock:
+                snap = dict(self._last_progress_snap.get(download_id) or {})
+            dl_b = int(snap.get("downloaded_bytes") or 0)
+            tot_b = int(snap.get("total_bytes") or (direct_info or {}).get("total_bytes") or 0)
+            prog = float(snap.get("progress") or ((dl_b / tot_b) if tot_b > 0 else 0.0))
+            exp_msg = "Lien expiré — cliquez sur Rafraîchir le lien"
+            logger.info("Lien expiré détecté (%s, %s) -> conservation .ndpart pour reprise", download_id, exp_exc.reason)
+            self._emit({
+                "type": "download_progress",
+                "download_id": download_id,
+                "title": display_title,
+                "url": url,
+                "status": "link_expired",
+                "link_expired": True,
+                "progress": max(0.0, min(0.99, prog)),
+                "downloaded_bytes": dl_b,
+                "total_bytes": tot_b,
+                "speed_mbps": 0.0,
+                "eta_seconds": None,
+                "can_resume": True,
+                "segments": list(snap.get("segments") or []),
+                "saved_path": "",
+                "error": exp_msg,
+                "referer": str(clean_headers.get("Referer") or page_url or ""),
                 "mode": mode,
             })
             self._cleanup_task(download_id, keep_spec=True)
@@ -5830,6 +6034,10 @@ class DownloadManager:
                 meta_obj = {
                     "mode": "multi",
                     "url": eff_url,
+                    "referer": str(req_hdrs.get("Referer") or ""),
+                    "user_agent": str(req_hdrs.get("User-Agent") or ""),
+                    "cookies": str(req_hdrs.get("Cookie") or ""),
+                    "total_size": total_bytes,
                     "total_bytes": total_bytes,
                     "num_workers": num_workers,
                     "filename": filename,
@@ -5950,6 +6158,10 @@ class DownloadManager:
                             return
                         if status_code not in (200, 206):
                             raise RuntimeError(f"Réponse HTTP inattendue : {status_code}")
+                        resp_ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                        if resp_ct == "text/html" and final_path.suffix.lower() not in (".html", ".htm"):
+                            _save_meta()
+                            raise _DownloadLinkExpired("Réponse HTML inattendue (lien expiré)", http_status=status_code)
                         with downloaded_lock:
                             seg_status[idx] = "Réception des données…"
                         with open(ndpart_path, "r+b", buffering=0) as f:
@@ -5983,10 +6195,14 @@ class DownloadManager:
                                 seg_status[idx] = "Terminé"
                             return
                         raise http.client.IncompleteRead(b"", max(0, expected_len - done_after))
-                except (_DownloadCancelled, _DownloadPaused):
+                except (_DownloadCancelled, _DownloadPaused, _DownloadLinkExpired):
                     raise
                 except urllib.error.HTTPError as he:
-                    if int(getattr(he, "code", 0) or 0) in (429, 503, 416):
+                    he_code = int(getattr(he, "code", 0) or 0)
+                    if is_expired_link_http_status(he_code):
+                        _save_meta()
+                        raise _DownloadLinkExpired(f"HTTP {he_code}", http_status=he_code)
+                    if he_code in (429, 503, 416):
                         logger.info(
                             "HTTP %s en multi-connexions sur %s -> bascule automatique 1 connexion continue.",
                             he.code, eff_url,
@@ -6035,6 +6251,10 @@ class DownloadManager:
             if pause_flag.is_set():
                 _save_meta()
                 raise _DownloadPaused()
+            for we in worker_errors:
+                if isinstance(we, _DownloadLinkExpired):
+                    _save_meta()
+                    raise we
             if fallback_single_ev.is_set():
                 _cleanup_partial()
                 return self._download_single_stream(
@@ -6110,7 +6330,17 @@ class DownloadManager:
             try:
                 tmp_m = meta_path.with_name(meta_path.name + ".tmp")
                 tmp_m.write_text(
-                    json.dumps({"mode": "single", "url": url, "total_bytes": total_bytes, "filename": title, "done": downloaded}),
+                    json.dumps({
+                        "mode": "single",
+                        "url": url,
+                        "referer": str(base_hdrs.get("Referer") or ""),
+                        "user_agent": str(base_hdrs.get("User-Agent") or ""),
+                        "cookies": str(base_hdrs.get("Cookie") or ""),
+                        "total_size": total_bytes,
+                        "total_bytes": total_bytes,
+                        "filename": title,
+                        "done": downloaded,
+                    }),
                     encoding="utf-8",
                 )
                 os.replace(tmp_m, meta_path)
@@ -6146,6 +6376,10 @@ class DownloadManager:
                 try:
                     with urllib.request.urlopen(req, timeout=45) as resp:
                         status_code = int(getattr(resp, "status", resp.getcode()) or 200)
+                        resp_ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                        if resp_ct == "text/html" and final_path.suffix.lower() not in (".html", ".htm"):
+                            _save_meta()
+                            raise _DownloadLinkExpired("Réponse HTML inattendue (lien expiré)", http_status=status_code)
                         if status_code == 206:
                             can_resume = True
                             mode_open = "ab"
@@ -6217,10 +6451,13 @@ class DownloadManager:
                         if total_bytes > 0 and downloaded < total_bytes:
                             raise http.client.IncompleteRead(b"", total_bytes - downloaded)
                         break
-                except (_DownloadCancelled, _DownloadPaused):
+                except (_DownloadCancelled, _DownloadPaused, _DownloadLinkExpired):
                     raise
                 except urllib.error.HTTPError as he:
                     code = int(getattr(he, "code", 0) or 0)
+                    if is_expired_link_http_status(code):
+                        _save_meta()
+                        raise _DownloadLinkExpired(f"HTTP {code}", http_status=code)
                     if code not in (429, 500, 502, 503, 504) or attempt >= max_retries:
                         raise
                     retry_after = 0.0

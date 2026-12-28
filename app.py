@@ -897,6 +897,7 @@ class DownloadCard(ctk.CTkFrame):
         on_pause: Any = None,
         on_resume: Any = None,
         on_open_details: Any = None,
+        on_refresh_link: Any = None,
     ) -> None:
         super().__init__(
             master,
@@ -916,6 +917,7 @@ class DownloadCard(ctk.CTkFrame):
         self._on_pause = on_pause
         self._on_resume = on_resume
         self._on_open_details = on_open_details
+        self._on_refresh_link = on_refresh_link
         self._last_ui_update = 0.0
         self._last_status = ""
         self._target_progress = 0.0
@@ -1050,6 +1052,20 @@ class DownloadCard(ctk.CTkFrame):
         if self._on_open_details is not None:
             self.btn_details.pack(side="left", padx=(6, 0))
 
+        self.btn_refresh_link = ctk.CTkButton(
+            self.actions_frame,
+            text="Rafraîchir le lien",
+            width=114,
+            height=26,
+            fg_color="#78350F",
+            hover_color="#92400E",
+            border_width=1,
+            border_color=ORANGE,
+            text_color="#FDE68A",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_refresh_link(self.download_id) if self._on_refresh_link else None,
+        )
+
         self.btn_resume = ctk.CTkButton(
             self.actions_frame,
             text="Reprendre",
@@ -1074,6 +1090,7 @@ class DownloadCard(ctk.CTkFrame):
         self.btn_action.pack(side="left", padx=(6, 0))
 
     def _show_completed_buttons(self) -> None:
+        self.btn_refresh_link.pack_forget()
         self.btn_resume.pack_forget()
         self.btn_action.pack_forget()
         self.btn_open_file.pack(side="left", padx=(6, 0))
@@ -1215,9 +1232,21 @@ class DownloadCard(ctk.CTkFrame):
             self.lbl_status.configure(text="En pause", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text="Téléchargement en pause — reprenez quand vous voulez.")
+            if self._on_refresh_link is not None:
+                self.btn_refresh_link.pack(side="left", padx=(6, 0), before=self.btn_action)
+            self.btn_resume.configure(text="Reprendre")
+            self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
+        elif status == "link_expired":
+            self._stop_progress_anim()
+            self.lbl_status.configure(text="Lien expiré", text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.lbl_meta.configure(text="Lien expiré — cliquez sur Rafraîchir le lien")
+            if self._on_refresh_link is not None:
+                self.btn_refresh_link.pack(side="left", padx=(6, 0), before=self.btn_action)
             self.btn_resume.configure(text="Reprendre")
             self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
         elif status == "starting":
+            self.btn_refresh_link.pack_forget()
             self.btn_resume.pack_forget()
             self._smooth_speed = 0.0
             self.lbl_status.configure(text="Démarrage...", text_color=ORANGE)
@@ -4445,6 +4474,7 @@ class NetDropApp(_BaseWindow):
             on_open_file=open_file_default,
             on_open_folder=open_in_explorer,
             on_close=self._on_progress_dialog_closed,
+            on_refresh_link=self._dl_refresh_link,
         )
         self.progress_dialogs[download_id] = dlg
         if last_ev:
@@ -4465,6 +4495,175 @@ class NetDropApp(_BaseWindow):
 
     def _dl_resume(self, download_id: str) -> None:
         self.downloader.resume_download(download_id)
+
+    def _dl_refresh_link(self, download_id: str) -> None:
+        ctx = self.downloader.get_download_context(download_id)
+        if not ctx:
+            messagebox.showwarning("Rafraîchir le lien", "Contexte de reprise introuvable pour ce téléchargement.")
+            return
+        fname = str(ctx.get("filename") or "fichier")
+        referer_url = str(ctx.get("referer") or "")
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Rafraîchir le lien — NetDrop")
+        dlg.geometry("500x260")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=BG_DARK)
+        if hasattr(self, "browser_view"):
+            try:
+                self.browser_view.track_modal(dlg)
+            except Exception:
+                pass
+        dlg.grab_set()
+
+        card = ctk.CTkFrame(dlg, fg_color=CARD_BG, corner_radius=12, border_width=1, border_color=BORDER)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        ctk.CTkLabel(
+            card,
+            text=f"Rafraîchir le lien : {fname}",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            card,
+            text="Ouvrez la page d'origine pour capter automatiquement le nouveau lien, ou collez-le manuellement.",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=TEXT_SECONDARY,
+            wraplength=440,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 12))
+
+        entry_manual = ctk.CTkEntry(
+            card,
+            height=34,
+            corner_radius=10,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+            placeholder_text="https://... (coller le nouveau lien)",
+        )
+        entry_manual.pack(fill="x", padx=16, pady=(0, 12))
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 12))
+
+        def _do_auto() -> None:
+            dlg.destroy()
+            if not hasattr(self, "browser_view"):
+                self._dl_refresh_manual_prompt(download_id)
+                return
+            self.tabs.set("Navigateur")
+            self.browser_view.start_link_refresh_capture(
+                download_id=download_id,
+                filename=fname,
+                referer_url=referer_url,
+                on_captured=lambda d_id, pl: self._apply_refreshed_link(
+                    d_id,
+                    str(pl.get("url") or ""),
+                    http_headers=dict(pl.get("http_headers") or {}),
+                ),
+                on_manual=self._dl_refresh_manual_prompt,
+            )
+
+        def _do_manual() -> None:
+            val = entry_manual.get().strip()
+            if not val:
+                messagebox.showwarning("Lien requis", "Collez d'abord le nouveau lien HTTP/HTTPS.", parent=dlg)
+                return
+            dlg.destroy()
+            self._apply_refreshed_link(download_id, val)
+
+        ctk.CTkButton(
+            btn_row,
+            text="Ouvrir la page d'origine (auto)",
+            height=36,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=_do_auto,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            btn_row,
+            text="Coller un nouveau lien",
+            height=36,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=_do_manual,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            btn_row,
+            text="Annuler",
+            width=76,
+            height=36,
+            corner_radius=10,
+            fg_color="#2B1418",
+            hover_color=RED_HOVER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=dlg.destroy,
+        ).pack(side="right")
+
+    def _dl_refresh_manual_prompt(self, download_id: str) -> None:
+        in_dlg = ctk.CTkInputDialog(
+            text="Collez le nouveau lien de téléchargement (http:// ou https://) :",
+            title="Coller un nouveau lien",
+        )
+        new_u = (in_dlg.get_input() or "").strip()
+        if new_u:
+            if hasattr(self, "browser_view"):
+                self.browser_view.cancel_link_refresh_capture()
+            self._apply_refreshed_link(download_id, new_u)
+
+    def _apply_refreshed_link(
+        self,
+        download_id: str,
+        new_url: str,
+        http_headers: Optional[dict[str, str]] = None,
+        force_restart_on_mismatch: bool = False,
+    ) -> None:
+        def _worker() -> None:
+            res = self.downloader.refresh_link(
+                download_id,
+                new_url,
+                http_headers=http_headers,
+                force_restart_on_mismatch=force_restart_on_mismatch,
+            )
+
+            def _ui_done() -> None:
+                if res.get("ok"):
+                    return
+                if res.get("size_mismatch"):
+                    exp_s = format_bytes(int(res.get("expected_size") or 0))
+                    new_s = format_bytes(int(res.get("new_size") or 0))
+                    ok_restart = messagebox.askyesno(
+                        "Taille différente",
+                        f"La taille du nouveau lien ({new_s}) diffère du téléchargement partiel ({exp_s}).\n\n"
+                        "Voulez-vous redémarrer le téléchargement depuis 0 % ?",
+                    )
+                    if ok_restart:
+                        self._apply_refreshed_link(
+                            download_id,
+                            new_url,
+                            http_headers=http_headers,
+                            force_restart_on_mismatch=True,
+                        )
+                    return
+                messagebox.showwarning(
+                    "Rafraîchir le lien",
+                    str(res.get("error") or "Impossible de reprendre avec ce lien."),
+                )
+
+            if not self._quitting:
+                self.after(0, _ui_done)
+
+        threading.Thread(target=_worker, name="NetDropRefreshLink", daemon=True).start()
 
     def _dl_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
         self.downloader.set_rate_limit(download_id, bytes_per_sec)
@@ -6588,6 +6787,7 @@ class NetDropApp(_BaseWindow):
                     on_pause=self._dl_pause,
                     on_resume=self._dl_resume,
                     on_open_details=lambda d_id: self._open_progress_dialog(d_id),
+                    on_refresh_link=self._dl_refresh_link,
                 )
                 first_card = next(iter(self.download_cards.values()), None)
                 if first_card is not None and first_card.winfo_manager() == "pack":
