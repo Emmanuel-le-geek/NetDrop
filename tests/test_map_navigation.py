@@ -554,17 +554,17 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 120" in map_js
 
     import app
-    assert app.APP_VERSION == "2.11.0"
-    assert '#define AppVersion "2.11.0"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.11.3"
+    assert '#define AppVersion "2.11.3"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.11.0"' in gradle
+    assert '?: "2.11.3"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.11.0"
+    assert pkg["version"] == "2.11.3"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.11.0"
-    assert "v2.11.0" in html
-    assert 'APP_VERSION = "2.11.0"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (11 * 100) + 0 == 21100
+    assert ext_manifest["version"] == "2.11.3"
+    assert "v2.11.3" in html
+    assert 'APP_VERSION = "2.11.3"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (11 * 100) + 3 == 21103
     print("  OK")
 
 
@@ -1025,7 +1025,7 @@ setTimeout(() => {
   ctrl.ingestPosition({ latitude: 0.4150, longitude: 9.4610, accuracy: 6, speed: 10, heading: 90 });
   assert.strictEqual(el.gpsWeakBadge.classList.contains("hidden"), true, "Badge GPS faible doit se masquer");
 
-  // Simuler une déviation volontaire de ~60 m (0.41555 vs 0.4150) pendant 2 relevés consécutifs
+  // Simuler une déviation volontaire de ~60 m (0.41555 vs 0.4150) avec hystérésis >= 3 relevés et >= 3,5 s
   // avec OSRM en erreur réseau -> le tracé bleu DOIT rester affiché (rétention atomique)
   holdRerouteReject = true;
   nowMs += 1000;
@@ -1033,7 +1033,13 @@ setTimeout(() => {
   assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise, "1 seul relevé ne doit pas recalculer");
   nowMs += 1000;
   ctrl.ingestPosition({ latitude: 0.41555, longitude: 9.4613, accuracy: 6, speed: 10, heading: 90 });
-  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise + 1, "2 relevés hors-route doivent recalculer");
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise, "2 relevés / 1s ne doivent pas recalculer");
+  nowMs += 1500;
+  ctrl.ingestPosition({ latitude: 0.41555, longitude: 9.4614, accuracy: 6, speed: 10, heading: 90 });
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise, "2,5s hors-route ne suffisent pas");
+  nowMs += 1500;
+  ctrl.ingestPosition({ latitude: 0.41555, longitude: 9.4615, accuracy: 6, speed: 10, heading: 90 });
+  assert.strictEqual(ctrl.getStateSnapshot().rerouteCount, reroutesBeforeNoise + 1, "Déviation soutenue (>=3 relevés et >=3,5s) doit recalculer");
   assert.strictEqual(ctrl.getStateSnapshot().hasActiveRoute, true, "Ligne bleue disparue pendant le recalcul !");
 
   setTimeout(() => {
@@ -2280,6 +2286,135 @@ assert.strictEqual(freeTt.text, "Fluide");
     print("  OK -> Libreville/Port-Gentil/Franceville/Paris, zéro countrycodes=ga, badge Estimation & 409 fallback OK")
 
 
+def test_15_gue_gue_avorbam_field_fixes() -> None:
+    print("[Test 15] Correctifs terrain Gué-Gué -> Avorbam (ETA réel, bouchons, hystérésis, rond-point, toast)...")
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const mapMod = require("./web-mobile/map_nav.js");
+
+// (a) Vitesse réelle 8 km/h sur 1 km (> 25 s) -> ETA ~7-8 min (jamais 1 min) et badge Ralenti/Bouchon (jamais Fluide)
+const baseRoute = { provider: "tomtom", trafficDelay: 20, trafficLive: true, duration: 60, distance: 1000, coords: [[9.45, 0.41], [9.459, 0.41]] };
+const slowDyn = mapMod.computeDynamicEtaAndTraffic(baseRoute, 1000, 60, {
+  emaSpeedKmh: 8,
+  sustainedSlowSec: 40,
+  prevSmoothedDurS: null,
+  routeChanged: true,
+  isSimulation: false
+});
+assert.ok(slowDyn.durationS >= 420 && slowDyn.durationS <= 500, "ETA attendu ~450s, obtenu: " + slowDyn.durationS);
+assert.strictEqual(slowDyn.badge.text, "Ralenti");
+assert.strictEqual(slowDyn.badge.tone, "moderate");
+assert.strictEqual(slowDyn.congestionLevel, "moderate");
+
+// Vitesse 6 km/h durable -> Bouchon (rouge)
+const jamDyn = mapMod.computeDynamicEtaAndTraffic(baseRoute, 1000, 60, {
+  emaSpeedKmh: 6,
+  sustainedSlowSec: 60,
+  prevSmoothedDurS: null,
+  routeChanged: true,
+  isSimulation: false
+});
+assert.strictEqual(jamDyn.badge.text, "Bouchon");
+assert.strictEqual(jamDyn.badge.tone, "heavy");
+assert.strictEqual(jamDyn.congestionLevel, "heavy");
+
+// Lissage anti-sauts (5 min -> 14 min ne doit pas sauter d'un coup à 14 min)
+const smoothDyn = mapMod.computeDynamicEtaAndTraffic(baseRoute, 1000, 840, {
+  emaSpeedKmh: 30,
+  sustainedSlowSec: 0,
+  prevSmoothedDurS: 300,
+  routeChanged: false,
+  isSimulation: false
+});
+assert.ok(smoothDyn.durationS > 300 && smoothDyn.durationS < 360, "Lissage ETA attendu, obtenu: " + smoothDyn.durationS);
+
+// Aucune donnée trafic TomTom temps réel -> Estimation (jamais Fluide)
+const noLive = mapMod.formatTrafficBadgeInfo({ provider: "tomtom", trafficDelay: 0, trafficLive: false });
+assert.deepStrictEqual(noLive, { text: "Estimation", tone: "estimate" });
+
+// Coloration segments bouchons (TomTom moderate/heavy + signalement communautaire jam + congestion locale)
+const routeWithSeg = {
+  coords: [[9.45, 0.41], [9.452, 0.41], [9.455, 0.41], [9.459, 0.41]],
+  trafficSegments: [
+    { start_index: 0, end_index: 2, level: "moderate", color: "#F59E0B", coords: [[9.45, 0.41], [9.452, 0.41], [9.455, 0.41]] }
+  ]
+};
+const geom = mapMod.prepareRouteGeometry(routeWithSeg);
+const feats = mapMod.buildRouteTrafficOverlayFeatures(
+  routeWithSeg,
+  geom,
+  { segIdx: 0, alongDist: 0, projLng: 9.45, projLat: 0.41 },
+  [{ type: "jam", lat: 0.41, lng: 9.455 }],
+  "heavy"
+);
+assert.ok(feats.length >= 3, "Attendu segments TomTom + signalement jam + bouchon réel");
+assert.ok(feats.some((f) => f.properties.color === "#F59E0B"), "Couleur orange attendue");
+assert.ok(feats.some((f) => f.properties.color === "#EF4444"), "Couleur rouge attendue");
+
+// (b) Faux virage parasite sur même boulevard (Avenue Jean Claude Brouillet) avec cap <= 30°
+const straightCoords = [[9.450, 0.410], [9.452, 0.410], [9.454, 0.410], [9.456, 0.410]];
+const straightSteps = [
+  { distance: 200, name: "Avenue Jean Claude Brouillet", maneuver: { type: "depart", location: [9.450, 0.410] } },
+  { distance: 200, name: "Avenue Jean Claude Brouillet", maneuver: { type: "turn", modifier: "right", location: [9.452, 0.410] } },
+  { distance: 0, name: "Avenue Jean Claude Brouillet", maneuver: { type: "arrive", location: [9.456, 0.410] } }
+];
+const straightGeom = mapMod.prepareRouteGeometry({ coords: straightCoords, steps: straightSteps });
+assert.strictEqual(
+  mapMod.isParasiticSameStreetTurn(straightSteps[0], straightSteps[1], straightGeom, 1, "Avenue Jean Claude Brouillet"),
+  true
+);
+const resolvedAction = mapMod.resolveBannerStepAction(
+  straightSteps[0],
+  straightSteps[1],
+  120,
+  "Avenue Jean Claude Brouillet",
+  0,
+  straightGeom,
+  1
+);
+assert.strictEqual(resolvedAction, "Continuez tout droit sur Avenue Jean Claude Brouillet");
+assert.ok(!resolvedAction.toLowerCase().includes("tournez à droite"));
+
+// (c) Conservation du numéro de sortie de rond-point (3e sortie)
+const rbSteps = [
+  { distance: 40, name: "Rond-point", maneuver: { type: "roundabout", exit: 3, location: [9.450, 0.410] } },
+  { distance: 300, name: "Voie Avorbam", maneuver: { type: "exit roundabout", location: [9.451, 0.410] } }
+];
+mapMod.prepareRouteGeometry({ coords: [[9.450, 0.410], [9.451, 0.410], [9.454, 0.410]], steps: rbSteps });
+assert.strictEqual(rbSteps[1].maneuver.exit, 3, "Le numéro de sortie doit être propagé sur exit roundabout");
+assert.strictEqual(
+  mapMod.formatManeuverFr(rbSteps[1], "", 200),
+  "Au rond-point, prenez la 3e sortie sur Voie Avorbam"
+);
+const ttRb = mapMod.normalizeTomTomProxyRoute({
+  distance_m: 1200,
+  duration_s: 120,
+  traffic_delay_s: 10,
+  geometry: { coordinates: [[9.45, 0.41], [9.46, 0.41]] },
+  traffic_segments: [{ start_index: 0, end_index: 1, level: "slow", delay_s: 30 }],
+  instructions: [
+    { maneuver: "DEPART", street: "Bd", point: [9.45, 0.41], distance_m: 0 },
+    { maneuver: "ROUNDABOUT_RIGHT", message: "Au rond-point, prenez la 3e sortie", street: "Avorbam", point: [9.455, 0.41], distance_m: 400 },
+    { maneuver: "ARRIVE", street: "Avorbam", point: [9.46, 0.41], distance_m: 800 }
+  ]
+}, 0);
+assert.strictEqual(ttRb.steps[1].maneuver.exit, 3, "roundabout exit doit être extrait depuis le message TomTom");
+assert.strictEqual(ttRb.trafficSegments.length, 1, "Segment trafic niveau 'slow' doit être conservé");
+
+// (d) Positionnement toast en mode conduite plein écran (au-dessus de la carte ETA, jamais sur la pastille)
+const css = fs.readFileSync("./web-mobile/styles.css", "utf8");
+const m = css.match(/body\.map-nav-fullscreen\s+\.toast\s*\{([^}]*)\}/);
+assert.ok(m, "Règle CSS body.map-nav-fullscreen .toast introuvable");
+assert.ok(m[1].includes("top: auto;") && m[1].includes("bottom:"), "Le toast plein écran doit être ancré en bas au-dessus de la carte ETA");
+
+console.log("PASS_V2113_FIELD_FIXES");
+"""
+    out = _run_node(script)
+    assert "PASS_V2113_FIELD_FIXES" in out
+    print("  OK -> ETA vitesse réelle (8 km/h -> ~7,5 min), Ralenti/Bouchon, coloration segments, hystérésis, 3e sortie & toast bas")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -2295,7 +2430,8 @@ def main() -> None:
     test_12_auto_2d_overview_state_machine()
     test_13_v299_roundabout_overview_and_avorbam_sabliere()
     test_14_all_gabon_international_and_traffic_lock()
-    print("\nALL V2.10.0 GLOBAL GABON + INTERNATIONAL + ANTI-SHARING MAP TESTS PASSED!")
+    test_15_gue_gue_avorbam_field_fixes()
+    print("\nALL V2.11.3 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

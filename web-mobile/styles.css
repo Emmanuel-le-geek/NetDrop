@@ -2268,7 +2268,9 @@ body.map-nav-fullscreen .map-nav-banner {
 }
 
 body.map-nav-fullscreen .toast {
-  top: calc(92px + env(safe-area-inset-top));
+  top: auto;
+  bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  z-index: 65;
 }
 
 .map-nav-banner.is-arrived .map-nav-instruction {

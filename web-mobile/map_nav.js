@@ -37,10 +37,23 @@
   var INCIDENT_VOTE_DURATION_MS = 8000;
   var ALT_ROUTE_MIN_SAVINGS_S = 180;
   var TRAFFIC_LEVEL_COLORS = {
+    moderate: "#F59E0B",
+    slow: "#F59E0B",
     dense: "#F59E0B",
+    heavy: "#EF4444",
+    jam: "#EF4444",
     blocked: "#EF4444",
     closed: "#B91C1C"
   };
+
+  var REAL_SPEED_EMA_TAU_S = 45;
+  var SLOW_SPEED_THRESHOLD_KMH = 15;
+  var JAM_SPEED_THRESHOLD_KMH = 8;
+  var SUSTAINED_SLOW_MIN_SEC = 25;
+  var OFF_ROUTE_MIN_FIXES = 3;
+  var OFF_ROUTE_MIN_DURATION_MS = 3500;
+  var ETA_MAX_STEP_DELTA_S = 90;
+  var ETA_SMOOTH_ALPHA = 0.28;
 
   var SRC_ROUTES_ALT = "nd-routes-alt";
   var SRC_ROUTES_TRAVERSED = "nd-routes-traversed";
@@ -644,6 +657,10 @@
         var nextSt = steps[ps + 1];
         var nextType = nextSt && nextSt.maneuver ? String(nextSt.maneuver.type || "").toLowerCase() : "";
         if (nextType === "exit roundabout" || nextType === "exit rotary") {
+          // Propager le numéro de sortie vers l'étape exit roundabout si absent
+          if (pMan.exit != null && Number(pMan.exit) > 0 && nextSt.maneuver && !(Number(nextSt.maneuver.exit) > 0)) {
+            nextSt.maneuver.exit = Number(pMan.exit);
+          }
           var exitAlong = Math.min(totalDist, stepAlongDist[ps + 1]);
           var exitPt = samplePointAtDistance({ coords: coords, cumDist: cumDist, totalDist: totalDist }, Math.min(totalDist, exitAlong + 15));
           stepPassAlong.push(Math.min(totalDist, exitAlong + 6));
@@ -921,7 +938,44 @@
     return chosen;
   }
 
-  function formatManeuverFr(step, currentRoadContext, distMeters) {
+  function normalizeStreetCompareKey(name) {
+    var s = String(name || "").toLowerCase();
+    try {
+      s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    } catch (_e) {}
+    return s.replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function computeStepTurnAngleDeg(routeGeom, stepIdx) {
+    if (!routeGeom || !Array.isArray(routeGeom.coords) || routeGeom.coords.length < 3 || !Array.isArray(routeGeom.stepAlongDist)) {
+      return null;
+    }
+    var along = Number(routeGeom.stepAlongDist[stepIdx]);
+    if (!isFinite(along)) return null;
+    var pBefore = samplePointAtDistance(routeGeom, Math.max(0, along - 25));
+    var pAfter = samplePointAtDistance(routeGeom, Math.min(routeGeom.totalDist, along + 25));
+    if (!pBefore || !pAfter || !isFinite(pBefore.bearing) || !isFinite(pAfter.bearing)) return null;
+    return Math.abs(computeRelativeCarAngle(pAfter.bearing, pBefore.bearing));
+  }
+
+  function isParasiticSameStreetTurn(currentStep, upcomingStep, routeGeom, upcomingIdx, lastMainRoadName) {
+    if (!upcomingStep || !upcomingStep.maneuver) return false;
+    var uType = String(upcomingStep.maneuver.type || "").toLowerCase();
+    var uMod = String(upcomingStep.maneuver.modifier || "").toLowerCase();
+    if (uMod === "uturn" || uMod === "straight" || !uMod) return false;
+    if (uType !== "turn" && uType !== "new name" && uType !== "continue" && uType !== "fork") return false;
+    var curRoad = cleanStreetNameFr(currentStep && currentStep.name, lastMainRoadName);
+    var nextRoad = cleanStreetNameFr(upcomingStep.name, "");
+    if (!curRoad || !nextRoad) return false;
+    var kCur = normalizeStreetCompareKey(curRoad);
+    var kNext = normalizeStreetCompareKey(nextRoad);
+    if (!kCur || !kNext || kCur !== kNext) return false;
+    var turnDeg = computeStepTurnAngleDeg(routeGeom, upcomingIdx);
+    if (turnDeg === null) return true;
+    return turnDeg <= 30;
+  }
+
+  function formatManeuverFr(step, currentRoadContext, distMeters, fallbackExit) {
     if (!step || typeof step !== "object") return "Continuez sur l'itinéraire";
     var man = step.maneuver || {};
     var type = String(man.type || "").toLowerCase();
@@ -939,14 +993,18 @@
       return street ? "Démarrez sur " + street : "Démarrez sur l'itinéraire";
     }
     if (type === "roundabout" || type === "rotary") {
-      var exit = Number(man.exit || 0);
+      var exit = Number(man.exit || fallbackExit || 0);
       var exitTxt = exit > 0
         ? "prenez la " + exit + (exit === 1 ? "re" : "e") + " sortie"
         : "prenez la sortie";
       return "Au rond-point, " + exitTxt + onStreet;
     }
     if (type === "exit roundabout" || type === "exit rotary") {
-      return "Au rond-point, prenez la sortie" + onStreet;
+      var exitOut = Number(man.exit || fallbackExit || 0);
+      var exitOutTxt = exitOut > 0
+        ? "prenez la " + exitOut + (exitOut === 1 ? "re" : "e") + " sortie"
+        : "prenez la sortie";
+      return "Au rond-point, " + exitOutTxt + onStreet;
     }
     if (type === "fork") {
       return "Restez " + formatModifierFr(mod) + onStreet;
@@ -965,8 +1023,12 @@
     return street ? "Continuez sur " + street : "Continuez tout droit";
   }
 
-  function resolveBannerStepAction(currentStep, upcomingStep, distAlongToStep, lastMainRoadName) {
+  function resolveBannerStepAction(currentStep, upcomingStep, distAlongToStep, lastMainRoadName, fallbackExit, routeGeom, upcomingIdx) {
     var currentRoad = cleanStreetNameFr(currentStep && currentStep.name, lastMainRoadName);
+    if (isParasiticSameStreetTurn(currentStep, upcomingStep, routeGeom, upcomingIdx, lastMainRoadName)) {
+      var sameRoad = cleanStreetNameFr(upcomingStep && upcomingStep.name, currentRoad || lastMainRoadName);
+      return sameRoad ? "Continuez tout droit sur " + sameRoad : "Continuez tout droit";
+    }
     var man = (upcomingStep && upcomingStep.maneuver) || {};
     var uType = String(man.type || "").toLowerCase();
     var uMod = String(man.modifier || "").toLowerCase();
@@ -978,7 +1040,7 @@
     if (isStraightCont && isFinite(Number(distAlongToStep)) && Number(distAlongToStep) > 120 && currentRoad) {
       return "Continuez tout droit sur " + currentRoad;
     }
-    return formatManeuverFr(upcomingStep, currentRoad || lastMainRoadName, distAlongToStep);
+    return formatManeuverFr(upcomingStep, currentRoad || lastMainRoadName, distAlongToStep, fallbackExit);
   }
 
   function getManeuverIconSvg(type, modifier) {
@@ -1333,9 +1395,24 @@
     return open + '<path d="M5 17h14v-5l-2-5H7l-2 5v5z"/><circle cx="7.5" cy="17.5" r="1.4"/><circle cx="16.5" cy="17.5" r="1.4"/></svg>';
   }
 
-  function formatTrafficBadgeInfo(route) {
+  function formatTrafficBadgeInfo(route, liveState) {
     if (!route) return null;
-    if (route.provider !== "tomtom" || route.trafficDelay == null || !isFinite(Number(route.trafficDelay))) {
+    if (
+      liveState &&
+      !liveState.isSimulation &&
+      Number(liveState.sustainedSlowSec || 0) >= SUSTAINED_SLOW_MIN_SEC &&
+      liveState.emaSpeedKmh != null &&
+      isFinite(Number(liveState.emaSpeedKmh)) &&
+      Number(liveState.emaSpeedKmh) > 0 &&
+      Number(liveState.emaSpeedKmh) < SLOW_SPEED_THRESHOLD_KMH
+    ) {
+      var ema = Number(liveState.emaSpeedKmh);
+      if (ema < JAM_SPEED_THRESHOLD_KMH || (Number(liveState.sustainedSlowSec) >= 90 && ema < 10)) {
+        return { text: "Bouchon", tone: "heavy" };
+      }
+      return { text: "Ralenti", tone: "moderate" };
+    }
+    if (route.provider !== "tomtom" || route.trafficLive === false || route.trafficDelay == null || !isFinite(Number(route.trafficDelay))) {
       return { text: "Estimation", tone: "estimate" };
     }
     var delayS = Math.max(0, Number(route.trafficDelay));
@@ -1349,6 +1426,144 @@
     return { text: "Fluide", tone: "free" };
   }
 
+  function computeDynamicEtaAndTraffic(route, remDistM, baseRemDurS, liveState) {
+    var baseDur = Math.max(0, Number(baseRemDurS || 0));
+    var distM = Math.max(0, Number(remDistM || 0));
+    var st = liveState || {};
+    var congestionLevel = "";
+    var targetDur = baseDur;
+
+    if (
+      !st.isSimulation &&
+      distM > 60 &&
+      Number(st.sustainedSlowSec || 0) >= SUSTAINED_SLOW_MIN_SEC &&
+      st.emaSpeedKmh != null &&
+      isFinite(Number(st.emaSpeedKmh)) &&
+      Number(st.emaSpeedKmh) > 0 &&
+      Number(st.emaSpeedKmh) < SLOW_SPEED_THRESHOLD_KMH
+    ) {
+      var emaKmh = Number(st.emaSpeedKmh);
+      var effSpeedMs = Math.max(1.2, emaKmh / 3.6);
+      var congestedDist = Math.min(distM, 2500);
+      var freeTailDist = Math.max(0, distM - congestedDist);
+      var tailRatio = distM > 0 ? (freeTailDist / distM) : 0;
+      var blendedDur = (congestedDist / effSpeedMs) + (baseDur * tailRatio);
+      targetDur = Math.max(baseDur, blendedDur);
+      congestionLevel = (emaKmh < JAM_SPEED_THRESHOLD_KMH || (Number(st.sustainedSlowSec) >= 90 && emaKmh < 10))
+        ? "heavy"
+        : "moderate";
+    }
+
+    var finalDur = targetDur;
+    if (
+      !st.routeChanged &&
+      st.prevSmoothedDurS != null &&
+      isFinite(Number(st.prevSmoothedDurS)) &&
+      Number(st.prevSmoothedDurS) > 0 &&
+      distM > 60
+    ) {
+      var prev = Number(st.prevSmoothedDurS);
+      var rawDelta = targetDur - prev;
+      var clampedDelta = Math.max(-ETA_MAX_STEP_DELTA_S, Math.min(ETA_MAX_STEP_DELTA_S, rawDelta));
+      finalDur = Math.max(0, prev + clampedDelta * ETA_SMOOTH_ALPHA);
+    }
+
+    return {
+      durationS: finalDur,
+      badge: formatTrafficBadgeInfo(route, st),
+      congestionLevel: congestionLevel
+    };
+  }
+
+  function buildRouteTrafficOverlayFeatures(activeRt, activeRouteGeom, lastProj, communityReports, liveCongestionLevel) {
+    var features = [];
+    if (!activeRt || !Array.isArray(activeRt.coords) || activeRt.coords.length < 2) return features;
+    var curSegIdx = (lastProj && isFinite(lastProj.segIdx)) ? Number(lastProj.segIdx) : -1;
+    var curAlong = (lastProj && isFinite(lastProj.alongDist)) ? Number(lastProj.alongDist) : 0;
+
+    // 1. Segments trafic renvoyés par TomTom
+    var segs = Array.isArray(activeRt.trafficSegments) ? activeRt.trafficSegments : [];
+    for (var s = 0; s < segs.length; s++) {
+      var sg = segs[s];
+      if (!sg || !Array.isArray(sg.coords) || sg.coords.length < 2) continue;
+      var drawCoords = sg.coords;
+      if (curSegIdx >= 0 && sg.end_index <= curSegIdx) continue;
+      if (curSegIdx >= 0 && sg.start_index < curSegIdx) {
+        var sliced = activeRt.coords.slice(curSegIdx + 1, Math.min(activeRt.coords.length, sg.end_index + 1));
+        drawCoords = [[lastProj.projLng, lastProj.projLat]].concat(sliced);
+      }
+      if (drawCoords.length < 2) continue;
+      features.push({
+        type: "Feature",
+        properties: {
+          level: sg.level,
+          color: sg.color || TRAFFIC_LEVEL_COLORS[sg.level] || "#F59E0B"
+        },
+        geometry: { type: "LineString", coordinates: drawCoords }
+      });
+    }
+
+    // 2. Signalements communautaires (bouchon / accident / route fermée) sur l'itinéraire actif
+    if (activeRouteGeom && activeRouteGeom.totalDist > 0 && Array.isArray(communityReports)) {
+      for (var r = 0; r < communityReports.length; r++) {
+        var rep = communityReports[r];
+        if (!rep) continue;
+        var rType = String(rep.type || "").toLowerCase();
+        if (rType !== "jam" && rType !== "accident" && rType !== "closure") continue;
+        var rLat = Number(rep.lat);
+        var rLng = Number(rep.lng);
+        if (!isFinite(rLat) || !isFinite(rLng)) continue;
+        var rProj = projectOntoPolyline(rLat, rLng, activeRouteGeom, 0);
+        if (!rProj || rProj.perpDist > 60) continue;
+        if (rProj.alongDist + 125 < curAlong) continue;
+        var segStart = Math.max(curAlong, rProj.alongDist - 125);
+        var segEnd = Math.min(activeRouteGeom.totalDist, rProj.alongDist + 125);
+        var repCoords = [];
+        for (var d = segStart; d <= segEnd; d += 35) {
+          var sp = samplePointAtDistance(activeRouteGeom, d);
+          if (sp) repCoords.push([sp.lng, sp.lat]);
+        }
+        var endPt = samplePointAtDistance(activeRouteGeom, segEnd);
+        if (endPt) repCoords.push([endPt.lng, endPt.lat]);
+        if (repCoords.length >= 2) {
+          features.push({
+            type: "Feature",
+            properties: {
+              level: rType === "jam" ? "heavy" : "blocked",
+              color: rType === "closure" ? "#B91C1C" : (rType === "accident" ? "#EF4444" : "#F59E0B")
+            },
+            geometry: { type: "LineString", coordinates: repCoords }
+          });
+        }
+      }
+    }
+
+    // 3. Coloration locale en cas de bouchon/ralentissement constaté à vitesse réelle
+    if ((liveCongestionLevel === "moderate" || liveCongestionLevel === "heavy") && activeRouteGeom && activeRouteGeom.totalDist > 0) {
+      var lStart = curAlong;
+      var lEnd = Math.min(activeRouteGeom.totalDist, curAlong + 400);
+      var liveCoords = [];
+      for (var ld = lStart; ld <= lEnd; ld += 40) {
+        var lp = samplePointAtDistance(activeRouteGeom, ld);
+        if (lp) liveCoords.push([lp.lng, lp.lat]);
+      }
+      var lEndPt = samplePointAtDistance(activeRouteGeom, lEnd);
+      if (lEndPt) liveCoords.push([lEndPt.lng, lEndPt.lat]);
+      if (liveCoords.length >= 2) {
+        features.push({
+          type: "Feature",
+          properties: {
+            level: liveCongestionLevel,
+            color: liveCongestionLevel === "heavy" ? "#EF4444" : "#F59E0B"
+          },
+          geometry: { type: "LineString", coordinates: liveCoords }
+        });
+      }
+    }
+
+    return features;
+  }
+
   function normalizeTomTomProxyRoute(routeObj, idx) {
     if (!routeObj || typeof routeObj !== "object") return null;
     var coords = (routeObj.geometry && Array.isArray(routeObj.geometry.coordinates))
@@ -1360,7 +1575,7 @@
     var trafficSegments = rawSegs.map(function (seg) {
       if (!seg || typeof seg !== "object") return null;
       var level = String(seg.level || "dense").toLowerCase();
-      if (level !== "dense" && level !== "blocked" && level !== "closed") return null;
+      if (!TRAFFIC_LEVEL_COLORS[level]) return null;
       var sCoords = (seg.geometry && Array.isArray(seg.geometry.coordinates))
         ? seg.geometry.coordinates
         : coords.slice(Number(seg.start_index || 0), Number(seg.end_index || 0) + 1);
@@ -1382,8 +1597,10 @@
       var manRaw = String(ins.maneuver || "").toUpperCase();
       var type = "turn";
       var modifier = "straight";
+      var exitNum = Number(ins.roundabout_exit || ins.roundaboutExitNumber || ins.exit || 0);
       if (sIdx === 0 || manRaw.indexOf("DEPART") !== -1) type = "depart";
       else if (manRaw.indexOf("ARRIVE") !== -1) type = "arrive";
+      else if (manRaw.indexOf("ROUNDABOUT_EXIT") !== -1 || manRaw.indexOf("EXIT_ROUNDABOUT") !== -1) type = "exit roundabout";
       else if (manRaw.indexOf("ROUNDABOUT") !== -1) type = "roundabout";
       else if (manRaw.indexOf("UTURN") !== -1) modifier = "uturn";
       else if (manRaw.indexOf("SLIGHT_LEFT") !== -1) modifier = "slight left";
@@ -1392,16 +1609,22 @@
       else if (manRaw.indexOf("SHARP_RIGHT") !== -1) modifier = "sharp right";
       else if (manRaw.indexOf("LEFT") !== -1) modifier = "left";
       else if (manRaw.indexOf("RIGHT") !== -1) modifier = "right";
+      if (!exitNum && (type === "roundabout" || type === "exit roundabout") && ins.message) {
+        var mEx = String(ins.message).match(/(\d+)\s*(?:re|ère|ere|e|ème|eme|st|nd|rd|th)?\s*(?:sortie|exit)/i);
+        if (mEx) exitNum = Number(mEx[1] || 0);
+      }
+      var manObj = {
+        type: type,
+        modifier: modifier,
+        location: Array.isArray(ins.point) && ins.point.length >= 2 ? ins.point : undefined
+      };
+      if (exitNum > 0) manObj.exit = exitNum;
       return {
         distance: Number(ins.distance_m || 0),
         duration: Number(ins.travel_time_s || 0),
         name: String(ins.street || ""),
         rawMessage: String(ins.message || ""),
-        maneuver: {
-          type: type,
-          modifier: modifier,
-          location: Array.isArray(ins.point) && ins.point.length >= 2 ? ins.point : undefined
-        }
+        maneuver: manObj
       };
     }).filter(Boolean);
 
@@ -1415,6 +1638,7 @@
       duration: durS,
       freeFlowDuration: freeS,
       trafficDelay: delayS,
+      trafficLive: routeObj.traffic_live !== false,
       trafficSegments: trafficSegments,
       coords: coords,
       steps: steps,
@@ -2005,6 +2229,14 @@
     var minStepDistSeen = Infinity;
     var consecutiveOffRoute = 0;
     var consecutiveStepGrow = 0;
+    var offRouteSinceMs = 0;
+    var activeRoundaboutExit = 0;
+    var realSpeedEmaKmh = null;
+    var sustainedSlowSec = 0;
+    var lastSpeedSampleMs = 0;
+    var smoothedRemDurSec = null;
+    var etaRouteResetFlag = true;
+    var liveCongestionLevel = "";
     var lastSpokenKey = "";
     var lastRerouteMs = 0;
     var rerouting = false;
@@ -2146,6 +2378,9 @@
       }
       if (map.getLayer(LAYER_SLOW_CELLS)) {
         try { map.setLayoutProperty(LAYER_SLOW_CELLS, "visibility", vis); } catch (_e) {}
+      }
+      if (map.getLayer(LAYER_ROUTE_TRAFFIC_SEGMENTS)) {
+        try { map.setLayoutProperty(LAYER_ROUTE_TRAFFIC_SEGMENTS, "visibility", vis); } catch (_e) {}
       }
     }
 
@@ -2545,6 +2780,7 @@
         slowCells = data.slowCells || [];
         syncSlowCellsSource();
         syncIncidentMarkers();
+        syncRouteSources();
         if (routes.length > 0) evaluateAndShowAltBanner();
         return data;
       }).catch(function () {
@@ -3355,29 +3591,14 @@
 
       var segSrc = map.getSource(SRC_ROUTE_TRAFFIC_SEGMENTS);
       if (segSrc) {
-        var segFeatures = [];
         var activeRt = routes[activeRouteIndex];
-        var segs = (activeRt && Array.isArray(activeRt.trafficSegments)) ? activeRt.trafficSegments : [];
-        var curSegIdx = (navigationActive && lastProj && isFinite(lastProj.segIdx)) ? Number(lastProj.segIdx) : -1;
-        for (var s = 0; s < segs.length; s++) {
-          var sg = segs[s];
-          if (!sg || !Array.isArray(sg.coords) || sg.coords.length < 2) continue;
-          var drawCoords = sg.coords;
-          if (curSegIdx >= 0 && sg.end_index <= curSegIdx) continue;
-          if (curSegIdx >= 0 && sg.start_index < curSegIdx && Array.isArray(activeRt.coords)) {
-            var sliced = activeRt.coords.slice(curSegIdx + 1, Math.min(activeRt.coords.length, sg.end_index + 1));
-            drawCoords = [[lastProj.projLng, lastProj.projLat]].concat(sliced);
-          }
-          if (drawCoords.length < 2) continue;
-          segFeatures.push({
-            type: "Feature",
-            properties: {
-              level: sg.level,
-              color: sg.color || TRAFFIC_LEVEL_COLORS[sg.level] || "#F59E0B"
-            },
-            geometry: { type: "LineString", coordinates: drawCoords }
-          });
-        }
+        var segFeatures = buildRouteTrafficOverlayFeatures(
+          activeRt,
+          activeRouteGeom,
+          navigationActive ? lastProj : null,
+          communityReports,
+          navigationActive && !simulationActive ? liveCongestionLevel : ""
+        );
         segSrc.setData({ type: "FeatureCollection", features: segFeatures });
       }
     }
@@ -3627,6 +3848,10 @@
       minStepDistSeen = Infinity;
       consecutiveOffRoute = 0;
       consecutiveStepGrow = 0;
+      offRouteSinceMs = 0;
+      activeRoundaboutExit = 0;
+      smoothedRemDurSec = null;
+      etaRouteResetFlag = true;
       lastSpokenKey = "";
       hideTurnMarker();
       if (activeRouteGeom) loadTrafficLightsNonBlocking(activeRouteGeom);
@@ -3667,18 +3892,38 @@
       currentPos = fix;
       updateSpeedBadge(fix.speed);
 
+      // Suivi de la vitesse réelle lissée (EMA 45 s) & détection ralentissement durable (> 25 s à < 15 km/h)
+      if (!simulationActive && isReliableFix && isFinite(fix.speed) && fix.speed >= 0) {
+        var sampleNow = nowFn();
+        var dtSec = lastSpeedSampleMs > 0 ? Math.max(0.2, Math.min(15, (sampleNow - lastSpeedSampleMs) / 1000)) : 1;
+        lastSpeedSampleMs = sampleNow;
+        var spKmh = fix.speed * 3.6;
+        if (realSpeedEmaKmh === null) {
+          realSpeedEmaKmh = spKmh;
+        } else {
+          var alphaEma = 1 - Math.exp(-dtSec / REAL_SPEED_EMA_TAU_S);
+          realSpeedEmaKmh = realSpeedEmaKmh + alphaEma * (spKmh - realSpeedEmaKmh);
+        }
+        if (realSpeedEmaKmh > 0 && realSpeedEmaKmh < SLOW_SPEED_THRESHOLD_KMH) {
+          sustainedSlowSec += dtSec;
+        } else {
+          sustainedSlowSec = Math.max(0, sustainedSlowSec - dtSec * 1.5);
+        }
+      }
+
       var visualLat = lat;
       var visualLng = lng;
       var segTangent = null;
       var onRouteSnap = false;
       var isSharpCurve = false;
+      var effectiveSnapDist = Math.max(OFF_ROUTE_DIST_METERS, Math.min(50, (isFinite(acc) ? acc : 20) * 1.15));
       if (navigationActive && activeRouteGeom && activeRouteGeom.coords.length >= 2) {
         var projPreview = projectOntoPolyline(lat, lng, activeRouteGeom, progressAlongDist);
         if (projPreview && isFinite(projPreview.segBearing)) {
           segTangent = projPreview.segBearing;
           var rawTurnDelta = Math.abs(computeRelativeCarAngle(projPreview.segBearing, smoothedBearing));
           isSharpCurve = rawTurnDelta > 35;
-          if (projPreview.perpDist <= OFF_ROUTE_DIST_METERS) {
+          if (projPreview.perpDist <= effectiveSnapDist) {
             onRouteSnap = true;
             visualLat = projPreview.projLat;
             visualLng = projPreview.projLng;
@@ -4018,17 +4263,42 @@
 
     function estimateRemainingMetrics() {
       var active = routes[activeRouteIndex];
-      if (!active) return { dist: 0, dur: 0 };
+      if (!active) return { dist: 0, dur: 0, badge: null, congestionLevel: "" };
+      var liveState = {
+        emaSpeedKmh: realSpeedEmaKmh,
+        sustainedSlowSec: sustainedSlowSec,
+        prevSmoothedDurS: smoothedRemDurSec,
+        routeChanged: etaRouteResetFlag,
+        isSimulation: simulationActive
+      };
       if (!navigationActive || !activeRouteGeom || activeRouteGeom.totalDist <= 0) {
-        return { dist: active.distance, dur: active.duration };
+        return {
+          dist: active.distance,
+          dur: active.duration,
+          badge: formatTrafficBadgeInfo(active, liveState),
+          congestionLevel: ""
+        };
       }
       var remDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
       if (arrived || remDist <= 15) {
-        return { dist: 0, dur: 0 };
+        return {
+          dist: 0,
+          dur: 0,
+          badge: formatTrafficBadgeInfo(active, liveState),
+          congestionLevel: ""
+        };
       }
       var ratio = remDist / Math.max(1, activeRouteGeom.totalDist);
-      var remDur = Number(active.duration || 0) * ratio;
-      return { dist: remDist, dur: remDur };
+      var baseRemDur = Number(active.duration || 0) * ratio;
+      var dyn = computeDynamicEtaAndTraffic(active, remDist, baseRemDur, liveState);
+      smoothedRemDurSec = dyn.durationS;
+      etaRouteResetFlag = false;
+      return {
+        dist: remDist,
+        dur: dyn.durationS,
+        badge: dyn.badge,
+        congestionLevel: dyn.congestionLevel
+      };
     }
 
     function updateRoutePanel() {
@@ -4043,11 +4313,16 @@
       lastRemDist = metrics.dist;
       lastRemDur = metrics.dur;
       lastEtaStr = formatEtaClock(nowFn(), metrics.dur);
+      var prevLiveCong = liveCongestionLevel;
+      liveCongestionLevel = metrics.congestionLevel || "";
+      if (prevLiveCong !== liveCongestionLevel) {
+        syncRouteSources();
+      }
       if (el.routeDuration) el.routeDuration.textContent = formatDurationFr(metrics.dur);
       if (el.routeDistance) el.routeDistance.textContent = formatDistanceFr(metrics.dist);
       if (el.routeEta) el.routeEta.textContent = lastEtaStr;
       if (el.routeDestLabel) el.routeDestLabel.textContent = destination.name;
-      trafficBadgeInfo = formatTrafficBadgeInfo(active);
+      trafficBadgeInfo = metrics.badge || formatTrafficBadgeInfo(active);
       trafficDelaySec = (active.trafficDelay != null) ? Number(active.trafficDelay) : null;
       if (el.trafficBadge) {
         if (trafficBadgeInfo) {
@@ -4191,10 +4466,11 @@
       if (!activeRouteGeom) activeRouteGeom = prepareRouteGeometry(active);
 
       var isReliableFix = !isFinite(currentPos.accuracy) || currentPos.accuracy <= MAX_RELIABLE_ACCURACY_M;
+      var effectiveSnapDist = Math.max(OFF_ROUTE_DIST_METERS, Math.min(50, (isFinite(currentPos.accuracy) ? currentPos.accuracy : 20) * 1.15));
       var proj = projectOntoPolyline(currentPos.lat, currentPos.lng, activeRouteGeom, progressAlongDist);
       lastProj = proj;
 
-      if (proj.perpDist <= OFF_ROUTE_DIST_METERS && proj.alongDist >= progressAlongDist && (proj.alongDist - progressAlongDist) <= 450) {
+      if (proj.perpDist <= effectiveSnapDist && proj.alongDist >= progressAlongDist && (proj.alongDist - progressAlongDist) <= 450) {
         progressAlongDist = proj.alongDist;
         var split = splitPolylineAtProgress(activeRouteGeom.coords, proj.segIdx, proj.projLng, proj.projLat);
         traversedCoords = split.traversed;
@@ -4203,8 +4479,13 @@
       }
 
       if (isReliableFix && !simulationActive) {
-        if (proj.perpDist > OFF_ROUTE_DIST_METERS) consecutiveOffRoute += 1;
-        else consecutiveOffRoute = 0;
+        if (proj.perpDist > effectiveSnapDist) {
+          if (consecutiveOffRoute === 0 || offRouteSinceMs <= 0) offRouteSinceMs = nowFn();
+          consecutiveOffRoute += 1;
+        } else {
+          consecutiveOffRoute = 0;
+          offRouteSinceMs = 0;
+        }
       }
 
       var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
@@ -4233,7 +4514,7 @@
         hideTurnMarker();
         updateNavBanner(remTotalDist <= 15 ? "Vous êtes arrivé !" : "Suivez l'itinéraire tracé sur la carte", remTotalDist, { maneuver: { type: "turn", modifier: "straight" } });
         updateRoutePanel();
-        if (isReliableFix && !simulationActive && consecutiveOffRoute >= 2) triggerReroute();
+        if (isReliableFix && !simulationActive && consecutiveOffRoute >= OFF_ROUTE_MIN_FIXES && offRouteSinceMs > 0 && (nowFn() - offRouteSinceMs) >= OFF_ROUTE_MIN_DURATION_MS) triggerReroute();
         return;
       }
 
@@ -4282,7 +4563,12 @@
       // Unifier exactement la distance bandeau/panneau sur le dernier segment jusqu'à l'épingle
       var uType = String((upcoming.maneuver && upcoming.maneuver.type) || "").toLowerCase();
       var isUpcomingArrive = uType === "arrive";
-      var isUpcomingRoundabout = uType === "roundabout" || uType === "rotary";
+      var isUpcomingRoundabout = uType === "roundabout" || uType === "rotary" || uType === "exit roundabout" || uType === "exit rotary";
+      if (isUpcomingRoundabout && upcoming.maneuver && Number(upcoming.maneuver.exit) > 0) {
+        activeRoundaboutExit = Number(upcoming.maneuver.exit);
+      } else if (!isUpcomingRoundabout) {
+        activeRoundaboutExit = 0;
+      }
       if (isUpcomingArrive) {
         distAlongToStep = remTotalDist;
       }
@@ -4341,9 +4627,18 @@
       } else {
         syncTurnMarker(upcoming, displayStepDist);
       }
-      var conciseAction = resolveBannerStepAction(curStepObj, upcoming, displayStepDist, lastMainRoadName);
+      var conciseAction = resolveBannerStepAction(
+        curStepObj,
+        upcoming,
+        displayStepDist,
+        lastMainRoadName,
+        activeRoundaboutExit,
+        activeRouteGeom,
+        upcomingIdx
+      );
       var spokenInstruction = buildStepInstructionFr(upcoming, displayStepDist);
-      var bannerStepObj = (isUpcomingArrive && displayStepDist > 15)
+      var isParasiticTurn = isParasiticSameStreetTurn(curStepObj, upcoming, activeRouteGeom, upcomingIdx, lastMainRoadName);
+      var bannerStepObj = ((isUpcomingArrive && displayStepDist > 15) || isParasiticTurn)
         ? { maneuver: { type: "turn", modifier: "straight" } }
         : upcoming;
       updateNavBanner(conciseAction, displayStepDist, bannerStepObj);
@@ -4397,7 +4692,18 @@
         }
       }
 
-      if (isReliableFix && !simulationActive && (consecutiveOffRoute >= 2 || consecutiveStepGrow >= 2)) {
+      var offRouteSustained = (
+        consecutiveOffRoute >= OFF_ROUTE_MIN_FIXES &&
+        offRouteSinceMs > 0 &&
+        (nowFn() - offRouteSinceMs) >= OFF_ROUTE_MIN_DURATION_MS
+      );
+      var stepGrowSustained = (
+        consecutiveStepGrow >= OFF_ROUTE_MIN_FIXES &&
+        proj.perpDist > 25 &&
+        offRouteSinceMs > 0 &&
+        (nowFn() - offRouteSinceMs) >= OFF_ROUTE_MIN_DURATION_MS
+      );
+      if (isReliableFix && !simulationActive && (offRouteSustained || stepGrowSustained)) {
         triggerReroute();
       }
     }
@@ -4583,6 +4889,14 @@
       is3DMode = true;
       sync3dUi(true);
       syncSimButton();
+      realSpeedEmaKmh = null;
+      sustainedSlowSec = 0;
+      lastSpeedSampleMs = 0;
+      smoothedRemDurSec = null;
+      etaRouteResetFlag = true;
+      liveCongestionLevel = "";
+      activeRoundaboutExit = 0;
+      offRouteSinceMs = 0;
       startNavigation();
       updateWeakGpsBadge(5);
 
@@ -4665,6 +4979,14 @@
       }
       rerouteAbortCtrl = null;
       rerouting = false;
+      realSpeedEmaKmh = null;
+      sustainedSlowSec = 0;
+      lastSpeedSampleMs = 0;
+      smoothedRemDurSec = null;
+      etaRouteResetFlag = true;
+      liveCongestionLevel = "";
+      activeRoundaboutExit = 0;
+      offRouteSinceMs = 0;
       hideTurnMarker();
       if (wasSim) {
         restoreMarkerAfterSim();
@@ -5144,6 +5466,13 @@
     formatEtaClock: formatEtaClock,
     cleanStreetNameFr: cleanStreetNameFr,
     resolveBannerStepAction: resolveBannerStepAction,
+    isParasiticSameStreetTurn: isParasiticSameStreetTurn,
+    computeDynamicEtaAndTraffic: computeDynamicEtaAndTraffic,
+    buildRouteTrafficOverlayFeatures: buildRouteTrafficOverlayFeatures,
+    OFF_ROUTE_MIN_FIXES: OFF_ROUTE_MIN_FIXES,
+    OFF_ROUTE_MIN_DURATION_MS: OFF_ROUTE_MIN_DURATION_MS,
+    SLOW_SPEED_THRESHOLD_KMH: SLOW_SPEED_THRESHOLD_KMH,
+    SUSTAINED_SLOW_MIN_SEC: SUSTAINED_SLOW_MIN_SEC,
     findNearestLibrevillePlace: findNearestLibrevillePlace,
     isWithinLibrevilleZone: isWithinLibrevilleZone,
     reverseGeocodeLocation: reverseGeocodeLocation,
