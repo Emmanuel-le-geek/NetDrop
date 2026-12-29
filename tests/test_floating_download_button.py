@@ -103,10 +103,23 @@ class TestFloatingDownloadButtonDetector(unittest.TestCase):
         self.assertIn("set_native_float_overlay", src)
         self.assertIn("def _sync_floating_download_button(", src)
         self.assertIn("self._destroy_floating_download_button()", src)
-        self.assertIn("--native-float-overlay", src)
+        self.assertIn("Télécharger avec NetDrop", src)
+        self.assertIn("rgba(15, 20, 30, 0.86)", src)
+        self.assertIn("rgba(255, 255, 255, 0.22)", src)
+        self.assertIn("netdrop_download_video", src)
+        self.assertIn("#movie_player", src)
+        self.assertIn("document.fullscreenElement", src)
+        self.assertIn("--autoplay-policy=no-user-gesture-required", src)
+        self.assertIn("if (!IS_YOUTUBE)", src)
+        self.assertNotIn('fg_color="#2563EB", corner_radius=16', src)
+        self.assertIn('self._send_all({"cmd": "set_native_float_overlay", "enabled": False})', src)
         self.assertIn("window.__ndNativeFloatOverlay = ", src)
-        self.assertIn("y = max(hy + 8, hy + 68)", src)
         self.assertIn("def _on_host_focus_in(", src)
+
+        adblock_src = (ROOT / "browser_adblock.py").read_text(encoding="utf-8")
+        self.assertIn("function handleYouTubeAdIfShowing()", adblock_src)
+        self.assertIn("function kickstartYouTubeSpaPlayback()", adblock_src)
+        self.assertIn("ad-showing", adblock_src)
 
     def test_youtube_watch_plus_direct_stream_renders_exactly_one_button(self) -> None:
         yt_url = "https://www.youtube.com/watch?v=cHvK8MsQLcE"

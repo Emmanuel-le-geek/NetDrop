@@ -169,7 +169,7 @@ def is_youtube_essential_url(url: str) -> bool:
     if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
         try:
             path = (urllib.parse.urlparse(raw).path or "").lower()
-            if path.startswith("/youtubei/"):
+            if path.startswith(("/youtubei/", "/s/player/", "/api/stats/")):
                 return True
         except Exception:
             return False

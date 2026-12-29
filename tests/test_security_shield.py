@@ -133,15 +133,21 @@ class TestThreatShieldAndTrackers(unittest.TestCase):
     def test_youtube_media_and_thumbnail_cdns_always_allowed(self) -> None:
         yt_page = "https://www.youtube.com/watch?v=cHvK8MsQLcE"
         blocker = AdBlocker(enabled=True)
+        # Même si un filtre distant contenait /api/stats/ ou /player_ias, les URLs critiques SPA YouTube restent autorisées
+        blocker._path_tokens = blocker._path_tokens + ("/api/stats/", "/player_ias")
         with tempfile.TemporaryDirectory() as td:
             shield = SecurityThreatShield(cache_path=Path(td) / "threat_domains.json")
             shield.set_domains_for_testing(["i.ytimg.com", "rr1---sn.googlevideo.com", "yt3.ggpht.com"])
             essentials = (
                 "https://i.ytimg.com/vi/cHvK8MsQLcE/hqdefault.jpg",
                 "https://s.ytimg.com/yts/jsbin/player_ias-vfl/base.js",
+                "https://www.youtube.com/s/player/9a1b2c3d/player_ias.vflset/fr_FR/base.js",
                 "https://rr1---sn-4g5ednsy.googlevideo.com/videoplayback?expire=123",
                 "https://yt3.ggpht.com/ytc/avatar=s68-c-k-c0x00ffffff-no-rj",
                 "https://www.youtube.com/youtubei/v1/player?key=abc",
+                "https://www.youtube.com/youtubei/v1/next?key=abc",
+                "https://www.youtube.com/api/stats/playback?cpn=xyz",
+                "https://www.youtube.com/api/stats/qoe?cpn=xyz",
             )
             for u in essentials:
                 with self.subTest(url=u):

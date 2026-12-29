@@ -161,7 +161,7 @@ class TestTabStripRecursionAndOverlay(unittest.TestCase):
         self.assertIn("def _schedule_render_tab_strip(", src)
         self.assertIn("def _update_tab_widget_in_place(", src)
         self.assertIn("self._rendering_tab_strip = True", src)
-        self.assertIn("if self._reposition_floating_download_button():", src)
+        self.assertIn("def _sync_floating_download_button(self) -> None:\n        # Bouton désormais ancré en DOM", src)
         self.assertIn("is_valid_floating_overlay_rect(", src)
 
         # Aucun .update() ou .update_idletasks() dans _render_tab_strip, _reposition_floating_download_button, _handle_worker_event

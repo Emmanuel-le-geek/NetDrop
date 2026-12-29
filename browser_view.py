@@ -76,7 +76,8 @@ from security_shield import (
 # AsyncDns est désactivé pour utiliser le résolveur DNS système Windows et éviter les caches NXDOMAIN figés.
 WEBVIEW2_BROWSER_ARGUMENTS = (
     "--disable-features=ElasticOverscroll,AsyncDns "
-    "--disable-blink-features=AutomationControlled"
+    "--disable-blink-features=AutomationControlled "
+    "--autoplay-policy=no-user-gesture-required"
 )
 
 # Nettoyage ciblé de l'origine courante uniquement (Service Workers + Cache Storage).
@@ -1354,7 +1355,7 @@ def resolve_floating_button_state(
     has_direct_stream: bool = False,
     dismissed_url: str = "",
     visible: bool = True,
-    native_overlay: bool = True,
+    native_overlay: bool = False,
 ) -> dict[str, Any]:
     """Garantit un UNIQUE bouton flottant actif (0 ou 1, jamais 2), même avec URL YouTube + flux détecté."""
     clean_url = str(url or "").strip()
@@ -1785,10 +1786,12 @@ INJECTED_DETECTOR_JS = r"""
 
   var IS_TOP = false;
   try { IS_TOP = (window === window.top); } catch (_e) { IS_TOP = false; }
+  var IS_YOUTUBE = /(?:^|\.)(?:youtube\.com|youtu\.be)$/i.test((location.hostname || "").toLowerCase());
   var btnState = "idle";
   var btnResetTimer = null;
   var moTimer = null;
   var floatLabelEl = null;
+  var _ndAnchorHost = null;
 
   function showToast(msg, isError) {
     try {
@@ -1965,45 +1968,47 @@ INJECTED_DETECTOR_JS = r"""
     } catch (_e) {}
   }
 
-  try {
-    var origFetch = window.fetch;
-    if (origFetch) {
-      window.fetch = function(input, init) {
-        var reqUrl = (typeof input === "string") ? input : (input && input.url ? input.url : "");
-        if (reqUrl) reportStream(reqUrl, false);
-        var p = origFetch.apply(this, arguments);
-        if (reqUrl && /\.m3u8(?:[?#]|$)/i.test(reqUrl)) {
-          p.then(function(resp) {
-            try { resp.clone().text().then(function(t) { sniffTextForMaster(reqUrl, t); }).catch(function() {}); } catch (_e) {}
-          }).catch(function() {});
-        }
-        return p;
-      };
-    }
-  } catch (_e) {}
-
-  try {
-    var origOpen = XMLHttpRequest.prototype.open;
-    var origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function(method, url) {
-      this.__ndUrl = typeof url === "string" ? url : "";
-      if (this.__ndUrl) reportStream(this.__ndUrl, false);
-      return origOpen.apply(this, arguments);
-    };
-    XMLHttpRequest.prototype.send = function() {
-      var self = this;
-      if (self.__ndUrl && /\.m3u8(?:[?#]|$)/i.test(self.__ndUrl)) {
-        self.addEventListener("load", function() {
-          try {
-            if (self.responseType === "" || self.responseType === "text") {
-              sniffTextForMaster(self.__ndUrl, self.responseText || "");
-            }
-          } catch (_e) {}
-        });
+  if (!IS_YOUTUBE) {
+    try {
+      var origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = function(input, init) {
+          var reqUrl = (typeof input === "string") ? input : (input && input.url ? input.url : "");
+          if (reqUrl) reportStream(reqUrl, false);
+          var p = origFetch.apply(this, arguments);
+          if (reqUrl && /\.m3u8(?:[?#]|$)/i.test(reqUrl)) {
+            p.then(function(resp) {
+              try { resp.clone().text().then(function(t) { sniffTextForMaster(reqUrl, t); }).catch(function() {}); } catch (_e) {}
+            }).catch(function() {});
+          }
+          return p;
+        };
       }
-      return origSend.apply(this, arguments);
-    };
-  } catch (_e) {}
+    } catch (_e) {}
+
+    try {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        this.__ndUrl = typeof url === "string" ? url : "";
+        if (this.__ndUrl) reportStream(this.__ndUrl, false);
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        var self = this;
+        if (self.__ndUrl && /\.m3u8(?:[?#]|$)/i.test(self.__ndUrl)) {
+          self.addEventListener("load", function() {
+            try {
+              if (self.responseType === "" || self.responseType === "text") {
+                sniffTextForMaster(self.__ndUrl, self.responseText || "");
+              }
+            } catch (_e) {}
+          });
+        }
+        return origSend.apply(this, arguments);
+      };
+    } catch (_e) {}
+  }
 
   function isKnownVideoPage() {
     var h = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
@@ -2038,6 +2043,85 @@ INJECTED_DETECTOR_JS = r"""
     return best;
   }
 
+  function removeDuplicateButtons(keepNode) {
+    try {
+      var nodes = document.querySelectorAll("#" + BTN_ID + ', [data-netdrop-ui="1"]');
+      for (var i = 0; i < nodes.length; i++) {
+        if (keepNode && nodes[i] === keepNode) continue;
+        if (nodes[i] && nodes[i].parentNode) {
+          nodes[i].parentNode.removeChild(nodes[i]);
+        }
+      }
+    } catch (_e) {}
+  }
+
+  function isFullscreenActive() {
+    try {
+      return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isRectUsable(r) {
+    return Boolean(
+      r && r.width >= 200 && r.height >= 120 &&
+      r.bottom > 20 && r.top < window.innerHeight - 20 &&
+      r.right > 20 && r.left < window.innerWidth - 20
+    );
+  }
+
+  function findPlayerAnchor(vid) {
+    if (IS_YOUTUBE) {
+      var p = (location.pathname || "").toLowerCase();
+      var selectors = /^\/shorts(?:\/|$)/.test(p)
+        ? ["ytd-reel-video-renderer[is-active] #player-container", "#shorts-player", "#movie_player", "ytd-player"]
+        : ["#movie_player", "ytd-player", "#shorts-player"];
+      for (var i = 0; i < selectors.length; i++) {
+        var el = document.querySelector(selectors[i]);
+        if (!el) continue;
+        var er = el.getBoundingClientRect();
+        if (isRectUsable(er)) {
+          return { container: el, video: vid || el.querySelector("video"), useAbsolute: true };
+        }
+      }
+    }
+    if (vid && document.contains(vid)) {
+      var vr = vid.getBoundingClientRect();
+      if (isRectUsable(vr)) {
+        var parent = vid.parentElement;
+        while (parent && parent !== document.body && parent !== document.documentElement) {
+          var pr = parent.getBoundingClientRect();
+          if (
+            pr.width >= vr.width * 0.85 && pr.width <= vr.width + 80 &&
+            pr.height >= vr.height * 0.85 && pr.height <= vr.height + 80
+          ) {
+            var pos = "";
+            try { pos = window.getComputedStyle(parent).position; } catch (_e) {}
+            if (pos && pos !== "static") {
+              return { container: parent, video: vid, useAbsolute: true };
+            }
+          }
+          parent = parent.parentElement;
+        }
+        var direct = vid.parentElement;
+        if (direct && direct !== document.body && direct !== document.documentElement) {
+          var dr = direct.getBoundingClientRect();
+          if (dr.width <= vr.width + 60 && dr.height <= vr.height + 60) {
+            try {
+              if (window.getComputedStyle(direct).position === "static") {
+                direct.style.position = "relative";
+              }
+            } catch (_e) {}
+            return { container: direct, video: vid, useAbsolute: true };
+          }
+        }
+        return { container: document.body || document.documentElement, video: vid, useAbsolute: false };
+      }
+    }
+    return null;
+  }
+
   function setButtonState(nextState) {
     btnState = nextState;
     var root = document.getElementById(BTN_ID);
@@ -2047,16 +2131,16 @@ INJECTED_DETECTOR_JS = r"""
       btnResetTimer = null;
     }
     if (nextState === "opening") {
-      root.style.opacity = "0.95";
-      root.style.background = "linear-gradient(180deg, rgba(37,99,235,0.98) 0%, rgba(29,78,216,0.98) 100%)";
-      if (floatLabelEl) floatLabelEl.textContent = "Ouverture…";
+      root.style.borderColor = "#22C55E";
+      root.style.background = "rgba(5, 46, 22, 0.94)";
+      if (floatLabelEl) floatLabelEl.textContent = "Envoyé ✓";
       btnResetTimer = setTimeout(function() {
         setButtonState("idle");
-      }, 2500);
+      }, 2400);
     } else {
-      root.style.opacity = "1";
-      root.style.background = "linear-gradient(180deg, rgba(59,130,246,0.98) 0%, rgba(37,99,235,0.98) 100%)";
-      if (floatLabelEl) floatLabelEl.textContent = "Télécharger";
+      root.style.borderColor = "rgba(255, 255, 255, 0.22)";
+      root.style.background = "rgba(15, 20, 30, 0.86)";
+      if (floatLabelEl) floatLabelEl.textContent = "Télécharger avec NetDrop";
     }
   }
 
@@ -2099,66 +2183,83 @@ INJECTED_DETECTOR_JS = r"""
       setButtonState("idle");
       sendToNative("report_page", { page_url: location.href, title: document.title || "", is_top: IS_TOP });
     }
-    if (dismissed) { hideButton(); return; }
+    if (dismissed || isFullscreenActive() || window.__ndNativeFloatOverlay === true) {
+      hideButton();
+      return;
+    }
 
     var isSupportedPage = isSupportedVideoPageUrl(location.href);
     var vid = findMainVideo();
     var hasStream = detectedUrls.size > 0;
-    if (window.__ndNativeFloatOverlay === true) {
+    if (!isSupportedPage && !hasStream && !(vid && !IS_YOUTUBE)) {
       hideButton();
       return;
     }
-    if (!isSupportedPage && !hasStream && !(vid && !/^(?:www\.|m\.|music\.)?youtube\.com$/i.test(location.hostname))) {
+
+    var anchor = findPlayerAnchor(vid);
+    if (!anchor || !anchor.container) {
       hideButton();
       return;
     }
 
     var root = document.getElementById(BTN_ID);
-    if (!root) {
+    if (root) {
+      removeDuplicateButtons(root);
+    } else {
+      removeDuplicateButtons(null);
       root = document.createElement("div");
       root.id = BTN_ID;
+      root.setAttribute("data-netdrop-ui", "1");
       root.setAttribute("role", "button");
       root.setAttribute("tabindex", "0");
       root.draggable = false;
       root.addEventListener("dragstart", function(ev) { ev.preventDefault(); ev.stopPropagation(); });
       root.style.cssText = [
-        "position:fixed", "right:14px", "top:68px", "max-width:180px",
-        "white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis",
-        "box-sizing:border-box", "z-index:2147483647",
-        "pointer-events:auto", "opacity:1",
+        "position:absolute", "top:12px", "right:12px", "z-index:2147483647",
         "display:inline-flex", "align-items:center", "gap:6px",
-        "padding:7px 10px 7px 12px", "border-radius:999px",
-        "background:linear-gradient(180deg, rgba(59,130,246,0.98) 0%, rgba(37,99,235,0.98) 100%)",
-        "border:1px solid rgba(147,197,253,0.85)",
-        "box-shadow:0 8px 24px rgba(0,0,0,0.5), 0 0 14px rgba(59,130,246,0.4), inset 0 1px 0 rgba(255,255,255,0.3)",
-        "color:#FFFFFF", "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
-        "font-size:12px", "font-weight:700", "user-select:none", "cursor:pointer",
-        "transition:transform 0.14s ease"
+        "padding:5px 6px 5px 10px",
+        "background:rgba(15, 20, 30, 0.86)",
+        "color:#F8FAFC",
+        "border:1px solid rgba(255, 255, 255, 0.22)",
+        "border-radius:999px",
+        "box-shadow:0 6px 18px rgba(0, 0, 0, 0.45)",
+        "backdrop-filter:blur(6px)", "-webkit-backdrop-filter:blur(6px)",
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+        "font-size:12px", "font-weight:600", "line-height:1",
+        "white-space:nowrap", "box-sizing:border-box",
+        "pointer-events:auto", "user-select:none", "cursor:pointer",
+        "transition:opacity 0.16s ease, transform 0.16s ease, border-color 0.16s ease"
       ].join(";");
+      root.addEventListener("mouseenter", function() {
+        if (btnState !== "opening") root.style.borderColor = "#38BDF8";
+      });
+      root.addEventListener("mouseleave", function() {
+        if (btnState !== "opening") root.style.borderColor = "rgba(255, 255, 255, 0.22)";
+      });
 
       var dlSpan = document.createElement("span");
       var SVG_NS = "http://www.w3.org/2000/svg";
       var dlSvg = document.createElementNS(SVG_NS, "svg");
-      dlSvg.setAttribute("width", "13");
-      dlSvg.setAttribute("height", "13");
+      dlSvg.setAttribute("width", "14");
+      dlSvg.setAttribute("height", "14");
       dlSvg.setAttribute("viewBox", "0 0 24 24");
       dlSvg.setAttribute("fill", "none");
       dlSvg.setAttribute("stroke", "currentColor");
       dlSvg.setAttribute("stroke-width", "2.4");
       dlSvg.setAttribute("stroke-linecap", "round");
       dlSvg.setAttribute("stroke-linejoin", "round");
-      dlSvg.style.cssText = "flex-shrink:0;vertical-align:-2px;margin-right:5px;";
-      ["M12 3v12", "m7 10 5 5 5-5", "M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"].forEach(function(dStr) {
+      dlSvg.style.cssText = "flex-shrink:0;";
+      ["M12 3v12", "m7 10 5 5 5-5", "M5 21h14"].forEach(function(dStr) {
         var pEl = document.createElementNS(SVG_NS, "path");
         pEl.setAttribute("d", dStr);
         dlSvg.appendChild(pEl);
       });
       dlSpan.appendChild(dlSvg);
       floatLabelEl = document.createElement("span");
-      floatLabelEl.textContent = "Télécharger";
-      floatLabelEl.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+      floatLabelEl.textContent = "Télécharger avec NetDrop";
+      floatLabelEl.style.cssText = "white-space:nowrap;";
       dlSpan.appendChild(floatLabelEl);
-      dlSpan.style.cssText = "display:inline-flex;align-items:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
+      dlSpan.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:2px 4px 2px 0;white-space:nowrap;";
 
       dlSpan.addEventListener("click", function(ev) {
         ev.preventDefault();
@@ -2168,14 +2269,14 @@ INJECTED_DETECTOR_JS = r"""
         setTimeout(function() { try { root.style.transform = ""; } catch (_e) {} }, 140);
         setButtonState("opening");
         var curVid = findMainVideo();
-        var rawSrc = (curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
+        var rawSrc = (!isKnownVideoPage() && curVid && (curVid.currentSrc || curVid.src) && /^https?:\/\//i.test(curVid.currentSrc || curVid.src)) ? (curVid.currentSrc || curVid.src) : "";
         var directSrc = (rawSrc && !isImageOrProxyUrl(rawSrc)) ? rawSrc : "";
         var fbInfo = extractFacebookPostInfo(curVid);
         var effectiveTitle = document.title || "";
         if (fbInfo.postTitle && (!effectiveTitle || /^(?:facebook|r[eé]sultats de la recherche)/i.test(effectiveTitle))) {
           effectiveTitle = fbInfo.postTitle;
         }
-        var ok = sendToNative("request_download", {
+        var ok = sendToNative("netdrop_download_video", {
           url: directSrc || fbInfo.postUrl || location.href,
           title: effectiveTitle,
           page_url: location.href,
@@ -2189,10 +2290,24 @@ INJECTED_DETECTOR_JS = r"""
         }
       });
 
-      var closeBtn = document.createElement("span");
+      var closeBtn = document.createElement("button");
+      closeBtn.type = "button";
       closeBtn.textContent = "×";
-      closeBtn.title = "Masquer";
-      closeBtn.style.cssText = "flex-shrink:0;padding:0 3px;color:rgba(255,255,255,0.85);font-size:15px;line-height:1;";
+      closeBtn.title = "Masquer ce bouton sur cette page";
+      closeBtn.style.cssText = [
+        "display:inline-flex", "align-items:center", "justify-content:center",
+        "width:18px", "height:18px", "border-radius:50%", "border:none",
+        "background:rgba(148, 163, 184, 0.18)", "color:#CBD5E1",
+        "font-size:12px", "line-height:1", "cursor:pointer", "padding:0", "flex-shrink:0"
+      ].join(";");
+      closeBtn.addEventListener("mouseenter", function() {
+        closeBtn.style.background = "rgba(239, 68, 68, 0.85)";
+        closeBtn.style.color = "#FFFFFF";
+      });
+      closeBtn.addEventListener("mouseleave", function() {
+        closeBtn.style.background = "rgba(148, 163, 184, 0.18)";
+        closeBtn.style.color = "#CBD5E1";
+      });
       closeBtn.addEventListener("click", function(ev) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -2202,16 +2317,29 @@ INJECTED_DETECTOR_JS = r"""
 
       root.appendChild(dlSpan);
       root.appendChild(closeBtn);
-      (document.body || document.documentElement).appendChild(root);
     }
 
-    // Strictement borné et visible en place (jamais détruit/recréé en boucle)
+    if (root.parentElement !== anchor.container || _ndAnchorHost !== anchor.container) {
+      anchor.container.appendChild(root);
+      _ndAnchorHost = anchor.container;
+    }
+
     root.style.display = "inline-flex";
-    root.style.top = "68px";
-    root.style.right = "14px";
-    root.style.left = "auto";
-    root.style.maxWidth = "180px";
     root.style.pointerEvents = "auto";
+    if (anchor.useAbsolute) {
+      root.style.position = "absolute";
+      root.style.top = "12px";
+      root.style.right = "12px";
+      root.style.left = "auto";
+    } else if (anchor.video) {
+      var r = anchor.video.getBoundingClientRect();
+      var topPx = Math.max(8, Math.min(window.innerHeight - 40, Math.round(r.top + 12)));
+      var rightPx = Math.max(8, Math.round(window.innerWidth - r.right + 12));
+      root.style.position = "fixed";
+      root.style.top = topPx + "px";
+      root.style.right = rightPx + "px";
+      root.style.left = "auto";
+    }
   }
 
   var lastClickEmit = 0;
@@ -2277,8 +2405,11 @@ INJECTED_DETECTOR_JS = r"""
       window.Notification = _NDNotif;
     }
   } catch (_e) {}
+  window.addEventListener("scroll", scheduleEnsure, { passive: true });
   window.addEventListener("resize", scheduleEnsure, { passive: true });
-  setInterval(ensureButton, 1600);
+  document.addEventListener("fullscreenchange", scheduleEnsure);
+  document.addEventListener("webkitfullscreenchange", scheduleEnsure);
+  setInterval(ensureButton, 1400);
   try { new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
   try { ensureButton(); } catch (_e) {}
   setTimeout(ensureButton, 450);
@@ -3502,6 +3633,13 @@ def run_browser_worker(argv: list[str]) -> int:
                                 tab["user_agent"] = raw_ua
                         except Exception as exc_ua:
                             logger.debug("Settings UserAgent : %s", exc_ua)
+                    try:
+                        prof = getattr(cwv, "Profile", None)
+                        if prof is not None and hasattr(prof, "PreferredTrackingPreventionLevel"):
+                            from Microsoft.Web.WebView2.Core import CoreWebView2TrackingPreventionLevel  # type: ignore
+                            prof.PreferredTrackingPreventionLevel = getattr(CoreWebView2TrackingPreventionLevel, "None")
+                    except Exception as exc_tp:
+                        logger.debug("PreferredTrackingPreventionLevel : %s", exc_tp)
                     is_priv_tab = bool(tab.get("private"))
                     if is_priv_tab:
                         in_priv_actual = False
@@ -3529,13 +3667,6 @@ def run_browser_worker(argv: list[str]) -> int:
                                 cwv.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
                         except Exception:
                             pass
-                        try:
-                            prof = getattr(cwv, "Profile", None)
-                            if prof is not None and hasattr(prof, "PreferredTrackingPreventionLevel"):
-                                from Microsoft.Web.WebView2.Core import CoreWebView2TrackingPreventionLevel  # type: ignore
-                                prof.PreferredTrackingPreventionLevel = getattr(CoreWebView2TrackingPreventionLevel, "None")
-                        except Exception as exc_tp:
-                            logger.debug("PreferredTrackingPreventionLevel : %s", exc_tp)
                         _ensure_ubol_loaded(cwv, self_ec)
                     try:
                         shield_js = (
@@ -4181,16 +4312,18 @@ def run_browser_worker(argv: list[str]) -> int:
                                         raw_msg = parsed if isinstance(parsed, str) else raw_json
                                 except Exception:
                                     return
-                            if not raw_msg or '"__netdrop"' not in raw_msg:
+                            if not raw_msg or ('"__netdrop"' not in raw_msg and '"netdrop_download_video"' not in raw_msg):
                                 return
                             try:
                                 data = json.loads(raw_msg)
                             except Exception:
                                 return
-                            if not isinstance(data, dict) or not data.get("__netdrop"):
+                            if not isinstance(data, dict):
                                 return
                             mtype = str(data.get("type") or "")
-                            if mtype == "request_download":
+                            if not data.get("__netdrop") and mtype != "netdrop_download_video":
+                                return
+                            if mtype in ("request_download", "netdrop_download_video"):
                                 t_title = str(data.get("title") or "") or tab["tracker"].page_title
                                 t_page = tab["tracker"].page_url or str(data.get("page_url") or "")
                                 payload = tab["tracker"].resolve_download_payload(
@@ -7303,85 +7436,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._on_download_request(payload)
 
     def _sync_floating_download_button(self) -> None:
-        if self._destroyed or not self._effective_visible():
-            self._hide_floating_download_button()
-            return
-        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
-            self._hide_floating_download_button()
-            return
-        try:
-            top = self.winfo_toplevel()
-            if str(top.state()) == "iconic" or not bool(top.winfo_viewable()):
-                self._hide_floating_download_button()
-                return
-        except Exception:
-            self._hide_floating_download_button()
-            return
-        if not self._is_host_window_foreground():
-            self._hide_floating_download_button()
-            return
-        t = self._tabs.get(self._active_tab_id)
-        if not t:
-            self._hide_floating_download_button()
-            return
-        url = str(t.get("url") or "").strip()
-        has_stream = bool(t.get("stream"))
-        btn_state = resolve_floating_button_state(
-            url,
-            has_direct_stream=has_stream,
-            dismissed_url=str(t.get("float_dismissed_url") or ""),
-            visible=True,
-            native_overlay=True,
-        )
-        if not btn_state["show_native"]:
-            self._hide_floating_download_button()
-            return
-        self._float_dl_url = btn_state["target_url"]
-        try:
-            if self._float_dl_win is None or not self._float_dl_win.winfo_exists():
-                win = tk.Toplevel(top)
-                win.withdraw()
-                win.overrideredirect(True)
-                try:
-                    win.transient(top)
-                except Exception:
-                    pass
-                win.configure(bg=BG_DARK, bd=0, highlightthickness=0)
-                pill = ctk.CTkFrame(
-                    win, fg_color="#2563EB", corner_radius=16,
-                    border_width=1, border_color="#93C5FD", width=160, height=32,
-                )
-                pill.pack(fill="both", expand=True)
-                pill.pack_propagate(False)
-                btn_dl = ctk.CTkButton(
-                    pill, text="Télécharger", image=get_icon("download", 13, "#FFFFFF"),
-                    compound="left", width=118, height=28, corner_radius=14,
-                    fg_color="transparent", hover_color="#1D4ED8", text_color="#FFFFFF",
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
-                    command=self._on_floating_download_clicked,
-                )
-                btn_dl.pack(side="left", padx=(5, 0), pady=2)
-                btn_x = ctk.CTkButton(
-                    pill, text="×", width=28, height=26, corner_radius=13,
-                    fg_color="transparent", hover_color="#1E40AF", text_color="#DBEAFE",
-                    font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
-                    command=self._dismiss_floating_download_button,
-                )
-                btn_x.pack(side="right", padx=(0, 3), pady=2)
-                self._float_dl_win = win
-                self._float_dl_btn = btn_dl
-            if self._reposition_floating_download_button():
-                self._float_dl_win.deiconify()
-                self._float_dl_win.lift()
-            else:
-                self._float_dl_win.withdraw()
-                if self._float_dl_retry_job is None and not self._destroyed:
-                    self._float_dl_retry_job = self.after(
-                        80,
-                        lambda: (setattr(self, "_float_dl_retry_job", None), self._sync_floating_download_button()),
-                    )
-        except Exception:
-            pass
+        # Bouton désormais ancré en DOM à l'intérieur du lecteur vidéo (aucune fenêtre Tkinter flottante bleue)
+        self._destroy_floating_download_button()
 
     def _on_host_focus_in(self, _event: Any = None) -> None:
         if not self._destroyed:
@@ -8274,7 +8330,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             cmd = [sys.executable, "--browser-worker"]
         else:
             cmd = [sys.executable, str(Path(__file__).resolve().parent / "app.py"), "--browser-worker"]
-        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height), "--tab-id", tab_id, "--native-float-overlay"])
+        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height), "--tab-id", tab_id])
         if private:
             cmd.append("--private")
         if initial_url:
@@ -8386,7 +8442,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
             self._sync_active_webview_bounds(schedule_catchup=True)
-            self._send_all({"cmd": "set_native_float_overlay", "enabled": True})
+            self._send_all({"cmd": "set_native_float_overlay", "enabled": False})
             self._send_all({"cmd": "set_visible", "visible": self._effective_visible()})
             self._sync_floating_download_button()
         elif ev == "webview_ready":

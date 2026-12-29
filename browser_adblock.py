@@ -178,7 +178,7 @@ def is_youtube_media_safe_url(url: str) -> bool:
     if norm in ("youtube.com", "m.youtube.com", "music.youtube.com"):
         try:
             path = (urllib.parse.urlparse(INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()).path or "").lower()
-            if path.startswith("/youtubei/"):
+            if path.startswith(("/youtubei/", "/s/player/", "/api/stats/")):
                 return True
         except Exception:
             return False
@@ -773,6 +773,14 @@ DOCUMENT_START_SHIELD_JS = r"""
     return false;
   }
 
+  function isYouTubePage() {
+    try {
+      var h = (location.hostname || "").toLowerCase();
+      return /(?:^|\.)(?:youtube\.com|youtu\.be)$/i.test(h);
+    } catch (_e) {}
+    return false;
+  }
+
   function postShortcutMessage(shortcutKey, shiftFlag) {
     try {
       var payload = JSON.stringify({
@@ -959,9 +967,9 @@ DOCUMENT_START_SHIELD_JS = r"""
       if (existing) return;
       var st = document.createElement("style");
       st.id = STYLE_ID;
-      st.textContent = [
+      var rules = [
         "ins.adsbygoogle, [id^='google_ads_'], [id*='popunder'], [class*='popunder'],",
-        ".ad-banner, .adsbox, .ad-container, .ad-overlay, .exo-ad, [data-zone-id],",
+        ".ad-banner, .adsbox, .exo-ad, [data-zone-id],",
         "iframe[src*='doubleclick.net'], iframe[src*='googlesyndication'], iframe[src*='exoclick'],",
         "iframe[src*='adsterra'], iframe[src*='popads'], iframe[src*='propellerads'],",
         "a[href*='popads.net'], a[href*='exoclick.com'], a[href*='adsterra.com'], a[href*='clickadu.com'] {",
@@ -970,7 +978,11 @@ DOCUMENT_START_SHIELD_JS = r"""
         "div[data-nd-overlay='1'], a[data-nd-overlay='1'] {",
         "  pointer-events: none !important; display: none !important;",
         "}"
-      ].join("\n");
+      ];
+      if (!isYouTubePage()) {
+        rules.unshift(".ad-container, .ad-overlay { display: none !important; visibility: hidden !important; pointer-events: none !important; }");
+      }
+      st.textContent = rules.join("\n");
       (document.head || document.documentElement).appendChild(st);
     } catch (_e) {}
   }
@@ -1168,6 +1180,66 @@ DOCUMENT_START_SHIELD_JS = r"""
   // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+Shift+N, Ctrl+W, Ctrl+L, Ctrl+R, Ctrl+Shift+R, F5, Ctrl+F5, Alt+Left/Right) vers l'hôte NetDrop
   bindGlobalShortcutRelay();
 
+  // Gestion douce des pubs pré-roll YouTube (zéro interception fetch/XHR, zéro suppression #movie_player)
+  var _ytAdPrevMuted = null;
+  function handleYouTubeAdIfShowing() {
+    if (!isYouTubePage()) return;
+    try {
+      var player = document.querySelector("#movie_player");
+      if (!player) return;
+      var adActive = player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting");
+      var v = player.querySelector("video");
+      if (!window.__netdropAdblock) {
+        if (_ytAdPrevMuted !== null && v) {
+          v.muted = _ytAdPrevMuted;
+          _ytAdPrevMuted = null;
+        }
+        return;
+      }
+      if (adActive) {
+        if (v) {
+          if (_ytAdPrevMuted === null) _ytAdPrevMuted = Boolean(v.muted);
+          if (!v.muted) v.muted = true;
+        }
+        var skipBtn = player.querySelector(".ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button");
+        if (skipBtn && typeof skipBtn.click === "function") {
+          skipBtn.click();
+        } else if (v && isFinite(v.duration) && v.duration > 0 && v.currentTime < v.duration - 0.1) {
+          v.currentTime = v.duration;
+        }
+      } else if (_ytAdPrevMuted !== null) {
+        if (v) v.muted = _ytAdPrevMuted;
+        _ytAdPrevMuted = null;
+      }
+    } catch (_e) {}
+  }
+
+  function kickstartYouTubeSpaPlayback() {
+    if (!isYouTubePage()) return;
+    try {
+      var p = (location.pathname || "").toLowerCase();
+      if (!/^\/(?:watch|shorts)(?:\/|$)/.test(p)) return;
+      var player = document.querySelector("#movie_player");
+      if (!player) return;
+      if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")) return;
+      var v = player.querySelector("video");
+      if (v && v.paused && v.currentTime === 0 && v.readyState >= 2) {
+        var res = v.play();
+        if (res && typeof res.catch === "function") {
+          res.catch(function() {});
+        }
+      }
+    } catch (_e) {}
+  }
+
+  if (isYouTubePage()) {
+    window.addEventListener("yt-navigate-finish", function() {
+      setTimeout(kickstartYouTubeSpaPlayback, 350);
+      setTimeout(kickstartYouTubeSpaPlayback, 900);
+    });
+    setInterval(handleYouTubeAdIfShowing, 450);
+  }
+
   applyPageLock();
   applyAdblockCss();
   if (document.readyState === "loading") {
@@ -1175,9 +1247,11 @@ DOCUMENT_START_SHIELD_JS = r"""
       applyPageLock();
       applyAdblockCss();
       neutralizeVideoOverlays();
+      handleYouTubeAdIfShowing();
     });
   } else {
     neutralizeVideoOverlays();
+    handleYouTubeAdIfShowing();
   }
   setInterval(neutralizeVideoOverlays, 1500);
 })();
