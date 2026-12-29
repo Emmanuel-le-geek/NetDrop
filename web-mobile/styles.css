@@ -367,6 +367,47 @@ html, body {
   color: var(--accent);
 }
 
+.map-loc-modal {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 10, 18, 0.72);
+  backdrop-filter: blur(4px);
+}
+.map-loc-modal.hidden {
+  display: none;
+}
+.map-loc-modal-card {
+  width: 100%;
+  max-width: 340px;
+  background: #121826;
+  border: 1px solid #263248;
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
+}
+.map-loc-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #F8FAFC;
+  margin-bottom: 8px;
+}
+.map-loc-modal-text {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #CBD5E1;
+  margin: 0 0 18px;
+}
+.map-loc-modal-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
 .badge-android-app {
   display: inline-block;
   margin-left: 6px;

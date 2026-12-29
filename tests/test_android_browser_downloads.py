@@ -133,7 +133,7 @@ def test_2_browser_plugin_universal_downloader() -> None:
         assert dom in java, f"Domaine pub manquant : {dom}"
     assert "DOWNLOAD_FILE_EXT_RE" in java
     assert re.search(
-        r"shouldOverrideUrlLoading\(WebView view, WebResourceRequest request\)\s*\{[\s\S]{0,900}return false;",
+        r"shouldOverrideUrlLoading\(WebView view, WebResourceRequest request\)\s*\{[\s\S]{0,4000}return false;",
         java,
     ), "shouldOverrideUrlLoading doit laisser suivre HTTP/HTTPS"
 

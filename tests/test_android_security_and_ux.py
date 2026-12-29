@@ -136,5 +136,74 @@ class TestAndroidSecurityShield(unittest.TestCase):
         self.assertNotIn("📱", app_js)
 
 
+class TestAndroidTikTokShareAndLocationPrompt(unittest.TestCase):
+    def test_tiktok_app_scheme_interception_and_clean_ua(self) -> None:
+        src = (JAVA_DIR / "NetDropBrowserPlugin.java").read_text(encoding="utf-8")
+        self.assertEqual(_check_balanced_braces(src), 0)
+        self.assertIn("private static String cleanChromeAndroidUserAgent(", src)
+        self.assertIn("ws.setUserAgentString(cleanedUa);", src)
+        self.assertIn("private static String resolveAppSchemeFallback(", src)
+        self.assertIn('s.browser_fallback_url=', src)
+        self.assertIn('uri.getQueryParameter("params_url")', src)
+        self.assertIn("private static boolean isTikTokOrSafeMediaHost(", src)
+        for dom in ("tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "byteoversea.com"):
+            self.assertIn(f'"{dom}"', src)
+        self.assertIn("ws.setMediaPlaybackRequiresUserGesture(false);", src)
+
+    def test_share_to_netdrop_manifest_java_and_js(self) -> None:
+        manifest_src = (ANDROID_MAIN / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn('android:name="android.intent.action.SEND"', manifest_src)
+        self.assertIn('android:name="android.intent.action.SEND_MULTIPLE"', manifest_src)
+        self.assertIn('android:mimeType="*/*"', manifest_src)
+
+        main_src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertEqual(_check_balanced_braces(main_src), 0)
+        self.assertIn("Intent.ACTION_SEND_MULTIPLE", main_src)
+        self.assertIn("OpenableColumns.DISPLAY_NAME", main_src)
+        self.assertIn("shared_incoming", main_src)
+        self.assertIn("NetDropStoragePlugin.handleSharedIncomingFiles(imported);", main_src)
+
+        storage_src = (JAVA_DIR / "NetDropStoragePlugin.java").read_text(encoding="utf-8")
+        self.assertEqual(_check_balanced_braces(storage_src), 0)
+        self.assertIn("public static void handleSharedIncomingFiles(", storage_src)
+        self.assertIn("public void consumePendingSharedFiles(", storage_src)
+        self.assertIn("public void readSharedFileChunk(", storage_src)
+        self.assertIn("getCanonicalFile()", storage_src)
+        self.assertIn("sharedFilesReceived", storage_src)
+
+        app_js = (WEB_MOBILE / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function createNativeSharedFileHandle(", app_js)
+        self.assertIn("function ingestSharedNativeFiles(", app_js)
+        self.assertIn('switchToTab("tab-send")', app_js)
+        self.assertIn("fichier(s) prêt(s) à envoyer via NetDrop", app_js)
+        self.assertIn("consumePendingSharedFiles", app_js)
+
+    def test_first_open_map_location_prompt_and_gps_plugin(self) -> None:
+        gps_src = (JAVA_DIR / "NetDropGpsPlugin.java").read_text(encoding="utf-8")
+        self.assertEqual(_check_balanced_braces(gps_src), 0)
+        self.assertIn('alias = "location"', gps_src)
+        self.assertIn("public void checkLocationStatus(", gps_src)
+        self.assertIn("public void requestLocationPermission(", gps_src)
+        self.assertIn("public void openLocationSettings(", gps_src)
+        self.assertIn("Settings.ACTION_LOCATION_SOURCE_SETTINGS", gps_src)
+        self.assertNotIn("com.google.android.gms", gps_src)
+
+        html = (WEB_MOBILE / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="map-location-modal"', html)
+        self.assertIn("Activer la localisation ?", html)
+        self.assertIn(
+            "Autorisez NetDrop à accéder à votre position pour afficher votre emplacement en direct et calculer vos trajets sur la carte.",
+            html,
+        )
+        self.assertIn('id="btn-map-loc-refuse"', html)
+        self.assertIn('id="btn-map-loc-ok"', html)
+
+        map_js = (WEB_MOBILE / "map_nav.js").read_text(encoding="utf-8")
+        self.assertIn('"location_prompt_dismissed"', map_js)
+        self.assertIn("checkLocationPermissionGranted()", map_js)
+        self.assertIn("handleLocationModalOk()", map_js)
+        self.assertIn("showLocationModal(true)", map_js)
+
+
 if __name__ == "__main__":
     unittest.main()

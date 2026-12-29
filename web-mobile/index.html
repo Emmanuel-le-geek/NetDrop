@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.11.15</span>
+        <span class="brand-version-badge" id="lbl-version">v2.11.16</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -413,6 +413,17 @@
               <button id="btn-map-start-nav" class="btn btn-primary map-start-btn" type="button">Démarrer</button>
             </div>
           </div>
+
+          <div id="map-location-modal" class="map-loc-modal hidden" role="dialog" aria-modal="true" aria-labelledby="map-loc-modal-title">
+            <div class="map-loc-modal-card">
+              <div class="map-loc-modal-title" id="map-loc-modal-title">Activer la localisation ?</div>
+              <p class="map-loc-modal-text">Autorisez NetDrop à accéder à votre position pour afficher votre emplacement en direct et calculer vos trajets sur la carte.</p>
+              <div class="map-loc-modal-actions">
+                <button id="btn-map-loc-refuse" class="btn btn-secondary" type="button">Refuser</button>
+                <button id="btn-map-loc-ok" class="btn btn-primary" type="button">OK</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -515,7 +526,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.11.15</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.11.16</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 

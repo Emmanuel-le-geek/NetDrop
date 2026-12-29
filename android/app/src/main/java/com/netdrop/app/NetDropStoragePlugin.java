@@ -53,6 +53,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
@@ -491,6 +492,7 @@ public class NetDropStoragePlugin extends Plugin {
         }
     }
     private static volatile String pendingSharedUrl = null;
+    private static final List<JSObject> pendingSharedFiles = Collections.synchronizedList(new ArrayList<>());
     private static volatile NetDropStoragePlugin activeInstance = null;
 
     @Override
@@ -537,6 +539,92 @@ public class NetDropStoragePlugin extends Plugin {
                 inst.notifyListeners("sharedUrlReceived", data, true);
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    public static void handleSharedIncomingFiles(List<JSObject> files) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        JSArray arr = new JSArray();
+        synchronized (pendingSharedFiles) {
+            for (JSObject obj : files) {
+                if (obj != null) {
+                    pendingSharedFiles.add(obj);
+                    arr.put(obj);
+                }
+            }
+        }
+        NetDropStoragePlugin inst = activeInstance;
+        if (inst != null && arr.length() > 0) {
+            JSObject data = new JSObject();
+            data.put("files", arr);
+            try {
+                inst.notifyListeners("sharedFilesReceived", data, true);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingSharedFiles(PluginCall call) {
+        JSArray arr = new JSArray();
+        synchronized (pendingSharedFiles) {
+            for (JSObject obj : pendingSharedFiles) {
+                arr.put(obj);
+            }
+            pendingSharedFiles.clear();
+        }
+        JSObject res = new JSObject();
+        res.put("files", arr);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void readSharedFileChunk(PluginCall call) {
+        String rawPath = call.getString("path", "");
+        long offset = Math.max(0L, call.getLong("offset", 0L));
+        int requestedLen = Math.max(0, Math.min(1024 * 1024, call.getInt("length", 262144)));
+        if (rawPath == null || rawPath.trim().isEmpty()) {
+            call.reject("Chemin de fichier partagé manquant.");
+            return;
+        }
+        try {
+            File incomingRoot = new File(getContext().getCacheDir(), "shared_incoming").getCanonicalFile();
+            File target = new File(rawPath).getCanonicalFile();
+            String rootPrefix = incomingRoot.getPath() + File.separator;
+            if (!target.getPath().startsWith(rootPrefix) || !target.isFile()) {
+                call.reject("Accès fichier partagé refusé.");
+                return;
+            }
+            long fileLen = target.length();
+            if (offset >= fileLen || requestedLen == 0) {
+                JSObject empty = new JSObject();
+                empty.put("base64", "");
+                empty.put("bytesRead", 0);
+                call.resolve(empty);
+                return;
+            }
+            int toRead = (int) Math.min((long) requestedLen, fileLen - offset);
+            byte[] buf = new byte[toRead];
+            int totalRead = 0;
+            try (RandomAccessFile raf = new RandomAccessFile(target, "r")) {
+                raf.seek(offset);
+                while (totalRead < toRead) {
+                    int n = raf.read(buf, totalRead, toRead - totalRead);
+                    if (n < 0) break;
+                    totalRead += n;
+                }
+            }
+            String b64 = totalRead == buf.length
+                ? Base64.encodeToString(buf, Base64.NO_WRAP)
+                : Base64.encodeToString(buf, 0, totalRead, Base64.NO_WRAP);
+            JSObject res = new JSObject();
+            res.put("base64", b64);
+            res.put("bytesRead", totalRead);
+            call.resolve(res);
+        } catch (Exception exc) {
+            call.reject("Lecture du fichier partagé impossible: " + exc.getMessage());
         }
     }
 

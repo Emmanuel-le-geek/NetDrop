@@ -454,6 +454,72 @@ public class NetDropBrowserPlugin extends Plugin {
         return false;
     }
 
+    private static String cleanChromeAndroidUserAgent(String rawUa) {
+        if (rawUa == null) return "";
+        String ua = rawUa.replaceAll(";\\s*wv\\b", "");
+        ua = ua.replaceAll("\\bVersion/\\d+(?:\\.\\d+)*\\s*", "");
+        ua = ua.replaceAll("\\s{2,}", " ").trim();
+        return ua;
+    }
+
+    private static boolean isTikTokOrSafeMediaHost(String url) {
+        String host = extractHost(url);
+        if (host.isEmpty()) return false;
+        String[] safeHosts = new String[]{
+            "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "byteoversea.com"
+        };
+        for (String sh : safeHosts) {
+            if (host.equals(sh) || host.endsWith("." + sh)) return true;
+        }
+        return false;
+    }
+
+    private static String resolveAppSchemeFallback(String url) {
+        if (url == null) return "";
+        String raw = url.trim();
+        String low = raw.toLowerCase(Locale.ROOT);
+        if (low.isEmpty() || low.startsWith("http://") || low.startsWith("https://")
+            || low.startsWith("about:") || low.startsWith("javascript:")
+            || low.startsWith("data:") || low.startsWith("blob:")
+            || low.startsWith("netdrop-security://")) {
+            return null; // Schéma géré normalement
+        }
+        // Extraire S.browser_fallback_url=...; (intent://)
+        int fbIdx = low.indexOf("s.browser_fallback_url=");
+        if (fbIdx >= 0) {
+            int valStart = fbIdx + "s.browser_fallback_url=".length();
+            int valEnd = raw.indexOf(';', valStart);
+            String enc = valEnd >= 0 ? raw.substring(valStart, valEnd) : raw.substring(valStart);
+            try {
+                String dec = URLDecoder.decode(enc, StandardCharsets.UTF_8.name());
+                if (dec.startsWith("http://") || dec.startsWith("https://")) {
+                    return dec;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        // Extraire params_url=... (snssdk*://, tiktok://, musically://)
+        try {
+            Uri uri = Uri.parse(raw);
+            String paramsUrl = uri.getQueryParameter("params_url");
+            if (!TextUtils.isEmpty(paramsUrl)) {
+                String dec = URLDecoder.decode(paramsUrl, StandardCharsets.UTF_8.name());
+                if (dec.startsWith("http://") || dec.startsWith("https://")) {
+                    return dec;
+                }
+            }
+            String fallbackParam = uri.getQueryParameter("browser_fallback_url");
+            if (!TextUtils.isEmpty(fallbackParam)) {
+                String dec = URLDecoder.decode(fallbackParam, StandardCharsets.UTF_8.name());
+                if (dec.startsWith("http://") || dec.startsWith("https://")) {
+                    return dec;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return ""; // Bloquer silencieusement sans quitter la WebView
+    }
+
     private static boolean isBlockedScheme(String url) {
         if (url == null) {
             return false;
@@ -502,7 +568,7 @@ public class NetDropBrowserPlugin extends Plugin {
         if (!adblockEnabled || reqUrl == null || reqUrl.isEmpty()) {
             return false;
         }
-        if (isWhitelisted(pageUrl)) {
+        if (isWhitelisted(pageUrl) || isTikTokOrSafeMediaHost(reqUrl) || isTikTokOrSafeMediaHost(pageUrl)) {
             return false;
         }
         if (isAdDomain(reqUrl)) {
@@ -527,6 +593,9 @@ public class NetDropBrowserPlugin extends Plugin {
         }
         if (!low.startsWith("http://") && !low.startsWith("https://")) {
             return true;
+        }
+        if (isTikTokOrSafeMediaHost(low)) {
+            return false;
         }
         if (isAdDomain(low) || isPopupAdDomain(low) || isAdUrl(low, pageUrl)) {
             return true;
@@ -1041,7 +1110,13 @@ public class NetDropBrowserPlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ws.setSafeBrowsingEnabled(true);
         }
-        defaultUserAgent = ws.getUserAgentString();
+        String cleanedUa = cleanChromeAndroidUserAgent(ws.getUserAgentString());
+        if (!TextUtils.isEmpty(cleanedUa)) {
+            ws.setUserAgentString(cleanedUa);
+            defaultUserAgent = cleanedUa;
+        } else {
+            defaultUserAgent = ws.getUserAgentString();
+        }
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(!isPrivate);
@@ -1148,6 +1223,14 @@ public class NetDropBrowserPlugin extends Plugin {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                         String u = req != null && req.getUrl() != null ? req.getUrl().toString() : "";
+                        String appFallback = resolveAppSchemeFallback(u);
+                        if (appFallback != null) {
+                            if (!appFallback.isEmpty()) {
+                                handlePopupUrl(tab, appFallback);
+                            }
+                            try { v.destroy(); } catch (Exception ignored) {}
+                            return true;
+                        }
                         handlePopupUrl(tab, u);
                         try { v.destroy(); } catch (Exception ignored) {}
                         return true;
@@ -1155,6 +1238,14 @@ public class NetDropBrowserPlugin extends Plugin {
 
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, String u) {
+                        String appFallback = resolveAppSchemeFallback(u);
+                        if (appFallback != null) {
+                            if (!appFallback.isEmpty()) {
+                                handlePopupUrl(tab, appFallback);
+                            }
+                            try { v.destroy(); } catch (Exception ignored) {}
+                            return true;
+                        }
                         handlePopupUrl(tab, u);
                         try { v.destroy(); } catch (Exception ignored) {}
                         return true;
@@ -1196,6 +1287,13 @@ public class NetDropBrowserPlugin extends Plugin {
                             view.loadUrl(target);
                         }
                     } catch (Exception ignored) {}
+                    return true;
+                }
+                String appFallback = resolveAppSchemeFallback(u);
+                if (appFallback != null) {
+                    if (!appFallback.isEmpty()) {
+                        view.loadUrl(appFallback);
+                    }
                     return true;
                 }
                 if (isBlockedScheme(u) || isAdUrl(u, tab.url)) {

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.11.15";
+  var APP_VERSION = "2.11.16";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2359,6 +2359,93 @@
     return { pct: pct, meta: parts.join(" • ") };
   }
 
+  function base64ToUint8Array(b64) {
+    var bin = atob(String(b64 || ""));
+    var len = bin.length;
+    var bytes = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function createNativeSharedFileHandle(meta) {
+    var nativePath = String((meta && meta.path) || "");
+    var totalSize = Math.max(0, Number((meta && meta.size) || 0));
+    var fileName = String((meta && meta.name) || "fichier_partage");
+    var mimeType = String((meta && meta.mimeType) || "application/octet-stream");
+    function readRangeBuffer(start, end) {
+      var s = Math.max(0, Math.floor(Number(start || 0)));
+      var e = Math.max(s, Math.min(totalSize, Math.floor(Number(end == null ? totalSize : end))));
+      var length = Math.max(0, e - s);
+      var nativePlugin =
+        window.Capacitor &&
+        window.Capacitor.Plugins &&
+        window.Capacitor.Plugins.NetDropStorage;
+      if (!nativePlugin || typeof nativePlugin.readSharedFileChunk !== "function") {
+        return Promise.reject(new Error("Lecture de fichier partagé indisponible."));
+      }
+      if (length === 0) return Promise.resolve(new ArrayBuffer(0));
+      var out = new Uint8Array(length);
+      var pos = 0;
+      var step = 262144;
+      function nextChunk() {
+        if (pos >= length) return Promise.resolve(out.buffer);
+        var reqLen = Math.min(step, length - pos);
+        return nativePlugin.readSharedFileChunk({
+          path: nativePath,
+          offset: s + pos,
+          length: reqLen
+        }).then(function (res) {
+          var bytes = base64ToUint8Array((res && res.base64) || "");
+          if (!bytes.length) return out.buffer;
+          var copyLen = Math.min(bytes.length, length - pos);
+          out.set(bytes.subarray(0, copyLen), pos);
+          pos += copyLen;
+          return nextChunk();
+        });
+      }
+      return nextChunk();
+    }
+    return {
+      name: fileName,
+      size: totalSize,
+      type: mimeType,
+      lastModified: Date.now(),
+      __nativeSharedPath: nativePath,
+      slice: function (start, end) {
+        var s = Math.max(0, Math.floor(Number(start || 0)));
+        var e = Math.max(s, Math.min(totalSize, Math.floor(Number(end == null ? totalSize : end))));
+        return {
+          size: e - s,
+          type: mimeType,
+          arrayBuffer: function () { return readRangeBuffer(s, e); }
+        };
+      },
+      arrayBuffer: function () { return readRangeBuffer(0, totalSize); }
+    };
+  }
+
+  function ingestSharedNativeFiles(files) {
+    if (!Array.isArray(files) || !files.length) return;
+    var addedCount = 0;
+    files.forEach(function (meta) {
+      if (!meta || !meta.path) return;
+      var exists = selectedFiles.some(function (x) {
+        return x.__nativeSharedPath && x.__nativeSharedPath === meta.path;
+      });
+      if (!exists) {
+        selectedFiles.push(createNativeSharedFileHandle(meta));
+        addedCount += 1;
+      }
+    });
+    if (addedCount > 0) {
+      renderSelectedFiles();
+      switchToTab("tab-send");
+      showToast(addedCount + " fichier(s) prêt(s) à envoyer via NetDrop");
+    }
+  }
+
   function setupShareAndDirectDownloadListeners() {
     var nativePlugin =
       window.Capacitor &&
@@ -2371,6 +2458,9 @@
     if (typeof nativePlugin.addListener === "function") {
       nativePlugin.addListener("sharedUrlReceived", function (ev) {
         if (ev && ev.url) applySharedUrl(ev.url);
+      });
+      nativePlugin.addListener("sharedFilesReceived", function (ev) {
+        if (ev && Array.isArray(ev.files)) ingestSharedNativeFiles(ev.files);
       });
       nativePlugin.addListener("directDownloadProgress", function (ev) {
         if (!ev || !ev.downloadId) return;
@@ -2397,6 +2487,13 @@
       nativePlugin.getPendingSharedUrl()
         .then(function (res) {
           if (res && res.url) applySharedUrl(res.url);
+        })
+        .catch(function () {});
+    }
+    if (typeof nativePlugin.consumePendingSharedFiles === "function") {
+      nativePlugin.consumePendingSharedFiles()
+        .then(function (res) {
+          if (res && Array.isArray(res.files)) ingestSharedNativeFiles(res.files);
         })
         .catch(function () {});
     }
@@ -4093,7 +4190,10 @@
             routeDuration: document.getElementById("map-route-duration"),
             routeEta: document.getElementById("map-route-eta"),
             routeDistance: document.getElementById("map-route-distance"),
-            btnStartNav: document.getElementById("btn-map-start-nav")
+            btnStartNav: document.getElementById("btn-map-start-nav"),
+            locationModal: document.getElementById("map-location-modal"),
+            btnLocRefuse: document.getElementById("btn-map-loc-refuse"),
+            btnLocOk: document.getElementById("btn-map-loc-ok")
           },
           getLicenseStatus: function () { return licenseManager.getStatus(); },
           getAuthToken: function () { return licenseManager && licenseManager.getAuthToken ? licenseManager.getAuthToken() : ""; },

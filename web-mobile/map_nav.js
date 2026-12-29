@@ -4048,6 +4048,89 @@
       }
     }
 
+    var LOCATION_PROMPT_DISMISSED_KEY = "location_prompt_dismissed";
+
+    function isLocationPromptDismissed() {
+      try {
+        return root.localStorage && root.localStorage.getItem(LOCATION_PROMPT_DISMISSED_KEY) === "true";
+      } catch (_e) {
+        return false;
+      }
+    }
+
+    function setLocationPromptDismissed(val) {
+      try {
+        if (!root.localStorage) return;
+        if (val) root.localStorage.setItem(LOCATION_PROMPT_DISMISSED_KEY, "true");
+        else root.localStorage.removeItem(LOCATION_PROMPT_DISMISSED_KEY);
+      } catch (_e) {}
+    }
+
+    function showLocationModal(visible) {
+      if (!el.locationModal) return;
+      el.locationModal.classList.toggle("hidden", !visible);
+    }
+
+    function checkLocationPermissionGranted() {
+      var nativeGps = getNativeGpsPlugin();
+      if (nativeGps && typeof nativeGps.checkLocationStatus === "function") {
+        return nativeGps.checkLocationStatus()
+          .then(function (res) {
+            return {
+              granted: Boolean(res && res.permissionGranted),
+              locationEnabled: Boolean(res && res.locationEnabled)
+            };
+          })
+          .catch(function () { return { granted: false, locationEnabled: true }; });
+      }
+      var capGeo = getCapacitorGeolocation();
+      if (capGeo && typeof capGeo.checkPermissions === "function") {
+        return capGeo.checkPermissions()
+          .then(function (perm) {
+            var ok = Boolean(perm && (perm.location === "granted" || perm.coarseLocation === "granted"));
+            return { granted: ok, locationEnabled: true };
+          })
+          .catch(function () { return { granted: false, locationEnabled: true }; });
+      }
+      return Promise.resolve({ granted: true, locationEnabled: true });
+    }
+
+    function handleLocationModalOk() {
+      showLocationModal(false);
+      var nativeGps = getNativeGpsPlugin();
+      var reqPromise;
+      if (nativeGps && typeof nativeGps.requestLocationPermission === "function") {
+        reqPromise = nativeGps.requestLocationPermission();
+      } else {
+        var capGeo = getCapacitorGeolocation();
+        reqPromise = (capGeo && typeof capGeo.requestPermissions === "function")
+          ? capGeo.requestPermissions().then(function (p) {
+              return {
+                granted: Boolean(p && (p.location === "granted" || p.coarseLocation === "granted")),
+                locationEnabled: true
+              };
+            })
+          : Promise.resolve({ granted: true, locationEnabled: true });
+      }
+      reqPromise
+        .then(function (res) {
+          if (!res || !res.granted) {
+            onToast("Autorisation de localisation refusée.");
+            return;
+          }
+          setLocationPromptDismissed(false);
+          if (res.locationEnabled === false && nativeGps && typeof nativeGps.openLocationSettings === "function") {
+            onToast("Activez le GPS pour centrer la carte sur votre position.");
+            nativeGps.openLocationSettings().catch(function () {});
+          }
+          locateUser(true);
+          if (!simulationActive) startWatch();
+        })
+        .catch(function () {
+          onToast("Impossible de demander la localisation.");
+        });
+    }
+
     function getNativeGpsPlugin() {
       var cap = root && root.Capacitor;
       return cap && cap.Plugins && cap.Plugins.NetDropGps ? cap.Plugins.NetDropGps : null;
@@ -5270,14 +5353,31 @@
       if (el.btnSearchClear) {
         el.btnSearchClear.addEventListener("click", clearDestination);
       }
+      if (el.btnLocRefuse) {
+        el.btnLocRefuse.addEventListener("click", function () {
+          setLocationPromptDismissed(true);
+          showLocationModal(false);
+        });
+      }
+      if (el.btnLocOk) {
+        el.btnLocOk.addEventListener("click", function () {
+          handleLocationModalOk();
+        });
+      }
       if (el.btnLocate) {
         el.btnLocate.addEventListener("click", function () {
           if (navigationActive) {
             setKeepScreenAwake(true, wakeLockRef);
             returnToFollow3D("recenter");
-          } else {
-            locateUser(true);
+            return;
           }
+          checkLocationPermissionGranted().then(function (st) {
+            if (!st.granted) {
+              showLocationModal(true);
+            } else {
+              locateUser(true);
+            }
+          });
         });
       }
       if (el.btnToggle3d) {
@@ -5408,8 +5508,14 @@
       }
       if (ensureMapInitialized()) {
         setTimeout(resizeMap, 90);
-        if (!currentPos && !simulationActive) locateUser(true);
-        if (!simulationActive) startWatch();
+        checkLocationPermissionGranted().then(function (permSt) {
+          if (permSt.granted) {
+            if (!currentPos && !simulationActive) locateUser(true);
+            if (!simulationActive) startWatch();
+          } else if (!isLocationPromptDismissed()) {
+            showLocationModal(true);
+          }
+        });
       }
     }
 

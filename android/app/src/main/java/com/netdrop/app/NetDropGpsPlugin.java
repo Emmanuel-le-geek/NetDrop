@@ -3,6 +3,7 @@ package com.netdrop.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
@@ -10,19 +11,33 @@ import android.location.LocationManager;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 /**
  * Plugin GPS natif 1 Hz basé sur LocationManager.
  * Évite la mise en lot de 10-15 s introduite par @capacitor/geolocation
  * (LocationRequest.Builder(10000) + setMaxUpdateDelayMillis(timeout)).
  */
-@CapacitorPlugin(name = "NetDropGps")
+@CapacitorPlugin(
+    name = "NetDropGps",
+    permissions = {
+        @Permission(
+            alias = "location",
+            strings = {
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            }
+        )
+    }
+)
 public class NetDropGpsPlugin extends Plugin {
 
     private LocationManager locationManager;
@@ -79,6 +94,71 @@ public class NetDropGpsPlugin extends Plugin {
             } catch (Exception ignored) {
             }
             networkListener = null;
+        }
+    }
+
+    private boolean isAnyLocationProviderEnabled() {
+        if (locationManager == null) {
+            locationManager = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+        }
+        if (locationManager == null) return false;
+        boolean gps = false;
+        boolean net = false;
+        try { gps = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER); } catch (Exception ignored) {}
+        try { net = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER); } catch (Exception ignored) {}
+        return gps || net;
+    }
+
+    @PluginMethod
+    public void checkLocationStatus(PluginCall call) {
+        if (locationManager == null) {
+            locationManager = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+        }
+        boolean gps = false;
+        boolean net = false;
+        if (locationManager != null) {
+            try { gps = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER); } catch (Exception ignored) {}
+            try { net = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER); } catch (Exception ignored) {}
+        }
+        JSObject res = new JSObject();
+        res.put("permissionGranted", hasLocationPermission());
+        res.put("gpsEnabled", gps);
+        res.put("networkEnabled", net);
+        res.put("locationEnabled", gps || net);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestLocationPermission(PluginCall call) {
+        if (hasLocationPermission()) {
+            JSObject res = new JSObject();
+            res.put("granted", true);
+            res.put("locationEnabled", isAnyLocationProviderEnabled());
+            call.resolve(res);
+            return;
+        }
+        requestPermissionForAlias("location", call, "locationPermsCallback");
+    }
+
+    @PermissionCallback
+    private void locationPermsCallback(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("granted", hasLocationPermission());
+        res.put("locationEnabled", isAnyLocationProviderEnabled());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openLocationSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Exception exc) {
+            call.reject("Impossible d'ouvrir les paramètres de localisation.");
         }
     }
 
