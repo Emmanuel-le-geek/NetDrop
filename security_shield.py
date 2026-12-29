@@ -50,8 +50,10 @@ SAFE_WHITELIST_DOMAINS: tuple[str, ...] = (
     "cdninstagram.com",
     "google.com",
     "youtube.com",
+    "youtu.be",
     "googlevideo.com",
     "ytimg.com",
+    "ggpht.com",
     "tiktok.com",
     "tiktokcdn.com",
     "tiktokcdn-us.com",
@@ -144,6 +146,33 @@ def _host_matches_any(host: str, domains: tuple[str, ...] | frozenset[str]) -> b
         cand = ".".join(parts[i:])
         if cand in domains:
             return True
+    return False
+
+
+YOUTUBE_ESSENTIAL_DOMAINS: tuple[str, ...] = (
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+)
+
+
+def is_youtube_essential_url(url: str) -> bool:
+    """Retourne True pour les flux vidéo, miniatures, avatars et API lecteur indispensables à YouTube."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    host = _extract_hostname(raw)
+    if not host:
+        return False
+    if _host_matches_any(host, YOUTUBE_ESSENTIAL_DOMAINS):
+        return True
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+        try:
+            path = (urllib.parse.urlparse(raw).path or "").lower()
+            if path.startswith("/youtubei/"):
+                return True
+        except Exception:
+            return False
     return False
 
 
@@ -363,10 +392,13 @@ def is_tracker_request(req_url: str, page_url: str = "") -> bool:
     req_host = _extract_hostname(req_url)
     if not req_host:
         return False
+    if is_youtube_essential_url(req_url):
+        return False
     if is_safe_whitelisted_url(req_host):
         return False
     page_host = _extract_hostname(page_url)
-    if page_host and is_safe_whitelisted_url(page_host):
+    # Sur WhatsApp et pages de défi/CAPTCHA, on ne bloque rien ; sur YouTube, les traqueurs tiers externes restent bloqués.
+    if page_host and page_host not in ("youtube.com", "m.youtube.com", "music.youtube.com") and is_safe_whitelisted_url(page_host):
         return False
     if page_host and (req_host == page_host or req_host.endswith("." + page_host) or page_host.endswith("." + req_host)):
         return False
@@ -460,7 +492,7 @@ class SecurityThreatShield:
         host = _extract_hostname(url)
         if not host:
             return False, ""
-        if is_safe_whitelisted_url(host):
+        if is_youtube_essential_url(url) or is_safe_whitelisted_url(host):
             return False, ""
         with self._lock:
             if host in self._session_bypass:

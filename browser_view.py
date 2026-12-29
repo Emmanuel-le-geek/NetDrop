@@ -68,6 +68,7 @@ from security_shield import (
     build_threat_warning_html,
     is_safe_whitelisted_url,
     is_tracker_request,
+    is_youtube_essential_url,
     strip_tracking_params,
 )
 
@@ -1150,6 +1151,28 @@ def should_show_floating_download_button(url: str, has_direct_stream: bool = Fal
     return bool(has_direct_stream) or is_supported_video_page_url(url)
 
 
+def resolve_floating_button_state(
+    url: str,
+    has_direct_stream: bool = False,
+    dismissed_url: str = "",
+    visible: bool = True,
+    native_overlay: bool = True,
+) -> dict[str, Any]:
+    """Garantit un UNIQUE bouton flottant actif (0 ou 1, jamais 2), même avec URL YouTube + flux détecté."""
+    clean_url = str(url or "").strip()
+    eligible = bool(visible) and should_show_floating_download_button(clean_url, has_direct_stream=has_direct_stream)
+    if eligible and dismissed_url and str(dismissed_url).strip() == clean_url:
+        eligible = False
+    show_native = bool(eligible and native_overlay)
+    show_dom = bool(eligible and not native_overlay)
+    return {
+        "show_native": show_native,
+        "show_dom": show_dom,
+        "active_count": int(show_native) + int(show_dom),
+        "target_url": clean_url if eligible else "",
+    }
+
+
 def build_home_html(private: bool = False) -> str:
     """Page d'accueil sombre style Chrome (inclut YouTube, Facebook, TikTok, Google, Anime-Sama)."""
     cards = []
@@ -1883,7 +1906,7 @@ INJECTED_DETECTOR_JS = r"""
     var isSupportedPage = isSupportedVideoPageUrl(location.href);
     var vid = findMainVideo();
     var hasStream = detectedUrls.size > 0;
-    if (window.__ndNativeFloatOverlay === true && (isSupportedPage || hasStream)) {
+    if (window.__ndNativeFloatOverlay === true) {
       hideButton();
       return;
     }
@@ -2064,6 +2087,7 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
         "self_test": False,
         "private": False,
         "tab_id": "tab_1",
+        "native_float_overlay": False,
     }
     i = 0
     while i < len(argv):
@@ -2096,6 +2120,8 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
             out["self_test"] = True
         elif a == "--private":
             out["private"] = True
+        elif a == "--native-float-overlay":
+            out["native_float_overlay"] = True
         i += 1
     return out
 
@@ -2431,6 +2457,7 @@ def run_browser_worker(argv: list[str]) -> int:
     tabs_lock = threading.Lock()
     state: dict[str, Any] = {
         "active_tab_id": str(opts.get("tab_id") or "tab_1"),
+        "native_float_overlay": bool(opts.get("native_float_overlay", False)),
         "visible": True,
         "width": int(opts["width"]),
         "height": int(opts["height"]),
@@ -3105,7 +3132,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     except Exception:
                         req_ref = ""
                     if not (
-                        is_captcha_or_challenge_url(req_uri)
+                        is_youtube_essential_url(req_uri)
+                        or is_captcha_or_challenge_url(req_uri)
                         or is_captcha_or_challenge_url(page_url)
                         or is_builtin_safe_url(req_uri)
                         or is_builtin_safe_url(page_url)
@@ -3256,6 +3284,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     try:
                         shield_js = (
                             f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
+                            f"window.__ndNativeFloatOverlay = {'true' if state.get('native_float_overlay', False) else 'false'};\n"
                             + DOCUMENT_START_SHIELD_JS
                             + "\n"
                             + INJECTED_DETECTOR_JS
@@ -4955,6 +4984,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         try:
                             t_ov["window"].evaluate_js(
                                 f"window.__ndNativeFloatOverlay = {'true' if en_ov else 'false'};"
+                                + ("var _ndfb=document.getElementById('netdrop-inapp-float-btn');if(_ndfb)_ndfb.style.display='none';" if en_ov else "")
                             )
                         except Exception:
                             pass
@@ -5461,12 +5491,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._top_unmap_bind_id = top_w.bind("<Unmap>", self._on_host_unmap, add="+")
             self._top_map_bind_id = top_w.bind("<Map>", self._on_host_map, add="+")
             self._top_focusout_bind_id = top_w.bind("<FocusOut>", self._on_host_focus_out, add="+")
+            self._top_focusin_bind_id = top_w.bind("<FocusIn>", self._on_host_focus_in, add="+")
         except Exception:
             self._outside_click_bind_id = None
             self._top_configure_bind_id = None
             self._top_unmap_bind_id = None
             self._top_map_bind_id = None
             self._top_focusout_bind_id = None
+            self._top_focusin_bind_id = None
 
         star_pin_frame = ctk.CTkFrame(nav, fg_color="transparent")
         star_pin_frame.grid(row=0, column=6, padx=2)
@@ -6611,9 +6643,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             if hw < 160 or hh < 80:
                 win.withdraw()
                 return
-            bw, bh = 152, 34
+            bw, bh = 160, 32
             x = max(hx + 8, hx + hw - bw - 18)
-            y = max(hy + 8, hy + 14)
+            y = max(hy + 8, hy + 68)
             win.geometry(f"{bw}x{bh}+{x}+{y}")
         except Exception:
             pass
@@ -6656,19 +6688,26 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         except Exception:
             self._hide_floating_download_button()
             return
+        if not self._is_host_window_foreground():
+            self._hide_floating_download_button()
+            return
         t = self._tabs.get(self._active_tab_id)
         if not t:
             self._hide_floating_download_button()
             return
         url = str(t.get("url") or "").strip()
         has_stream = bool(t.get("stream"))
-        if not should_show_floating_download_button(url, has_direct_stream=has_stream):
+        btn_state = resolve_floating_button_state(
+            url,
+            has_direct_stream=has_stream,
+            dismissed_url=str(t.get("float_dismissed_url") or ""),
+            visible=True,
+            native_overlay=True,
+        )
+        if not btn_state["show_native"]:
             self._hide_floating_download_button()
             return
-        if str(t.get("float_dismissed_url") or "") == url:
-            self._hide_floating_download_button()
-            return
-        self._float_dl_url = url
+        self._float_dl_url = btn_state["target_url"]
         try:
             if self._float_dl_win is None or not self._float_dl_win.winfo_exists():
                 win = ctk.CTkToplevel(top)
@@ -6679,21 +6718,21 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     pass
                 win.configure(fg_color="#2563EB")
                 pill = ctk.CTkFrame(
-                    win, fg_color="#2563EB", corner_radius=17,
-                    border_width=1, border_color="#93C5FD", width=152, height=34,
+                    win, fg_color="#2563EB", corner_radius=16,
+                    border_width=1, border_color="#93C5FD", width=160, height=32,
                 )
                 pill.pack(fill="both", expand=True)
                 pill.pack_propagate(False)
                 btn_dl = ctk.CTkButton(
                     pill, text="Télécharger", image=get_icon("download", 13, "#FFFFFF"),
-                    compound="left", width=116, height=30, corner_radius=15,
+                    compound="left", width=118, height=28, corner_radius=14,
                     fg_color="transparent", hover_color="#1D4ED8", text_color="#FFFFFF",
                     font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
                     command=self._on_floating_download_clicked,
                 )
-                btn_dl.pack(side="left", padx=(4, 0), pady=2)
+                btn_dl.pack(side="left", padx=(5, 0), pady=2)
                 btn_x = ctk.CTkButton(
-                    pill, text="×", width=26, height=26, corner_radius=13,
+                    pill, text="×", width=28, height=26, corner_radius=13,
                     fg_color="transparent", hover_color="#1E40AF", text_color="#DBEAFE",
                     font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
                     command=self._dismiss_floating_download_button,
@@ -6707,15 +6746,17 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         except Exception:
             pass
 
+    def _on_host_focus_in(self, _event: Any = None) -> None:
+        if not self._destroyed:
+            self.after(60, self._sync_floating_download_button)
+
     def _on_host_focus_out(self, _event: Any = None) -> None:
-        if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
-            return
-        if self._dl_bubble_dragging:
-            return
         def _check_focus() -> None:
-            if self._destroyed or self._dl_bubble_dragging:
+            if self._destroyed:
                 return
-            if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
+            if not self._is_host_window_foreground():
+                self._hide_floating_download_button()
+            if self._dl_bubble_dragging or self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
                 return
             try:
                 focused = self.winfo_toplevel().focus_displayof()
@@ -7584,7 +7625,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             cmd = [sys.executable, "--browser-worker"]
         else:
             cmd = [sys.executable, str(Path(__file__).resolve().parent / "app.py"), "--browser-worker"]
-        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height), "--tab-id", tab_id])
+        cmd.extend(["--parent-hwnd", str(parent_hwnd), "--width", str(width), "--height", str(height), "--tab-id", tab_id, "--native-float-overlay"])
         if private:
             cmd.append("--private")
         if initial_url:
@@ -8233,6 +8274,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             ("_top_unmap_bind_id", "<Unmap>"),
             ("_top_map_bind_id", "<Map>"),
             ("_top_focusout_bind_id", "<FocusOut>"),
+            ("_top_focusin_bind_id", "<FocusIn>"),
         ):
             bid = getattr(self, battr, None)
             if bid:

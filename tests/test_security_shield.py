@@ -18,10 +18,12 @@ from security_shield import (
     is_risky_download_path,
     is_safe_whitelisted_url,
     is_tracker_request,
+    is_youtube_essential_url,
     read_mark_of_the_web,
     sanitize_host_url_for_motw,
     strip_tracking_params,
 )
+from browser_adblock import AdBlocker, is_youtube_media_safe_url
 
 
 class TestMarkOfTheWeb(unittest.TestCase):
@@ -127,6 +129,32 @@ class TestThreatShieldAndTrackers(unittest.TestCase):
         self.assertFalse(is_tracker_request("https://challenges.cloudflare.com/api.js", "https://shop.example.org/"))
         self.assertFalse(is_tracker_request("https://static.whatsapp.net/rsrc.php", "https://web.whatsapp.com/"))
         self.assertFalse(is_tracker_request("https://analytics.google.com/collect", "https://web.whatsapp.com/"))
+
+    def test_youtube_media_and_thumbnail_cdns_always_allowed(self) -> None:
+        yt_page = "https://www.youtube.com/watch?v=cHvK8MsQLcE"
+        blocker = AdBlocker(enabled=True)
+        with tempfile.TemporaryDirectory() as td:
+            shield = SecurityThreatShield(cache_path=Path(td) / "threat_domains.json")
+            shield.set_domains_for_testing(["i.ytimg.com", "rr1---sn.googlevideo.com", "yt3.ggpht.com"])
+            essentials = (
+                "https://i.ytimg.com/vi/cHvK8MsQLcE/hqdefault.jpg",
+                "https://s.ytimg.com/yts/jsbin/player_ias-vfl/base.js",
+                "https://rr1---sn-4g5ednsy.googlevideo.com/videoplayback?expire=123",
+                "https://yt3.ggpht.com/ytc/avatar=s68-c-k-c0x00ffffff-no-rj",
+                "https://www.youtube.com/youtubei/v1/player?key=abc",
+            )
+            for u in essentials:
+                with self.subTest(url=u):
+                    self.assertTrue(is_youtube_essential_url(u))
+                    self.assertTrue(is_youtube_media_safe_url(u))
+                    self.assertFalse(is_tracker_request(u, yt_page))
+                    self.assertFalse(blocker.is_ad_url(u, yt_page))
+                    bad, _ = shield.is_threat_url(u)
+                    self.assertFalse(bad)
+
+            # Les vrais domaines publicitaires/traqueurs externes restent bloqués sur YouTube
+            self.assertTrue(blocker.is_ad_url("https://googleads.g.doubleclick.net/pagead/ads", yt_page))
+            self.assertTrue(is_tracker_request("https://www.google-analytics.com/g/collect", yt_page))
 
     def test_packaging_includes_security_shield(self) -> None:
         spec = (ROOT / "NetDrop.spec").read_text(encoding="utf-8")

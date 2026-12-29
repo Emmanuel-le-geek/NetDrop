@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 from browser_view import (
     EmbeddedBrowserFrame,
     is_supported_video_page_url,
+    resolve_floating_button_state,
     should_show_floating_download_button,
 )
 
@@ -102,6 +103,29 @@ class TestFloatingDownloadButtonDetector(unittest.TestCase):
         self.assertIn("set_native_float_overlay", src)
         self.assertIn("def _sync_floating_download_button(", src)
         self.assertIn("self._destroy_floating_download_button()", src)
+        self.assertIn("--native-float-overlay", src)
+        self.assertIn("window.__ndNativeFloatOverlay = ", src)
+        self.assertIn("y = max(hy + 8, hy + 68)", src)
+        self.assertIn("def _on_host_focus_in(", src)
+
+    def test_youtube_watch_plus_direct_stream_renders_exactly_one_button(self) -> None:
+        yt_url = "https://www.youtube.com/watch?v=cHvK8MsQLcE"
+        st_native = resolve_floating_button_state(yt_url, has_direct_stream=True, native_overlay=True)
+        self.assertTrue(st_native["show_native"])
+        self.assertFalse(st_native["show_dom"])
+        self.assertEqual(st_native["active_count"], 1)
+        self.assertEqual(st_native["target_url"], yt_url)
+
+        st_dom = resolve_floating_button_state(yt_url, has_direct_stream=True, native_overlay=False)
+        self.assertFalse(st_dom["show_native"])
+        self.assertTrue(st_dom["show_dom"])
+        self.assertEqual(st_dom["active_count"], 1)
+
+        st_dismissed = resolve_floating_button_state(yt_url, has_direct_stream=True, dismissed_url=yt_url, native_overlay=True)
+        self.assertEqual(st_dismissed["active_count"], 0)
+
+        st_hidden = resolve_floating_button_state(yt_url, has_direct_stream=True, visible=False, native_overlay=True)
+        self.assertEqual(st_hidden["active_count"], 0)
 
 
 if __name__ == "__main__":

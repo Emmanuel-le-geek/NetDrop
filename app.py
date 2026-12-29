@@ -152,7 +152,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.17"
+APP_VERSION = "2.11.18"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"

@@ -160,6 +160,30 @@ WHATSAPP_META_CDN_DOMAINS: tuple[str, ...] = (
     "cdninstagram.com",
 )
 
+YOUTUBE_MEDIA_SAFE_DOMAINS: tuple[str, ...] = (
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+)
+
+
+def is_youtube_media_safe_url(url: str) -> bool:
+    """Autorise toujours les flux vidéo, miniatures, avatars et API lecteur youtubei de YouTube."""
+    host = _extract_url_host_any_scheme(url)
+    if not host:
+        return False
+    if _host_matches_any(host, YOUTUBE_MEDIA_SAFE_DOMAINS):
+        return True
+    norm = host[4:] if host.startswith("www.") else host
+    if norm in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+        try:
+            path = (urllib.parse.urlparse(INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()).path or "").lower()
+            if path.startswith("/youtubei/"):
+                return True
+        except Exception:
+            return False
+    return False
+
 INVISIBLE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200d\ufeff]")
 
 
@@ -391,6 +415,8 @@ class AdBlocker:
         if is_captcha_or_challenge_url(url) or (page_url and is_captcha_or_challenge_url(page_url)):
             return False
         if is_builtin_safe_url(url) or (page_url and is_builtin_safe_url(page_url)):
+            return False
+        if is_youtube_media_safe_url(url):
             return False
         if is_whatsapp_allowed_resource(url, page_url):
             return False
