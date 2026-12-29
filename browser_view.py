@@ -905,7 +905,7 @@ def build_home_html(private: bool = False) -> str:
     display: inline-block; margin-bottom: 26px; padding: 7px 14px; border-radius: 999px;
     background: rgba(139, 92, 246, 0.16); border: 1px solid #8b5cf6; color: #ddd6fe; font-size: 12.5px;
   }}
-  form {{ display: flex; gap: 10px; max-width: 600px; margin: 0 auto 34px; }}
+  form {{ display: flex; gap: 10px; width: 100%; max-width: 600px; margin: 0 auto 34px; }}
   input {{
     flex: 1; padding: 13px 16px; border-radius: 12px;
     border: 1px solid #263653; background: #111a2e; color: #f8fafc; font-size: 14px; outline: none;
@@ -1744,6 +1744,31 @@ def _parse_worker_args(argv: list[str]) -> dict[str, Any]:
     return out
 
 
+def enable_win32_dpi_awareness() -> str:
+    """Alignement Per-Monitor DPI v2 du sous-processus worker sur le processus parent CustomTkinter."""
+    if sys.platform != "win32":
+        return "not_windows"
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        res = ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        if res:
+            return "per_monitor_v2"
+    except Exception:
+        pass
+    try:
+        hr = ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        if hr in (0, -2147024891):  # S_OK or E_ACCESSDENIED (déjà défini)
+            return "per_monitor_shcore"
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.user32.SetProcessDPIAware():
+            return "system_aware"
+    except Exception:
+        pass
+    return "unchanged"
+
+
 def _win32_get_client_size(parent_hwnd: int, fallback_w: int, fallback_h: int) -> tuple[int, int]:
     if sys.platform == "win32" and parent_hwnd:
         try:
@@ -1846,9 +1871,14 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
                     if tab.get("closing") or tab.get("disposed") or getattr(form, "IsDisposed", False):
                         return
                     cw, ch = _win32_get_client_size(parent_hwnd, w, h) if parent_hwnd else (w, h)
+                    try:
+                        form.AutoScaleMode = getattr(WinForms.AutoScaleMode, "None")
+                    except Exception:
+                        pass
                     form.Location = Point(0, 0)
                     form.Size = Size(cw, ch)
                     form.ClientSize = Size(cw, ch)
+                    bw, bh = cw, ch
                     wv = tab.get("wv_ctrl")
                     if wv is not None and not getattr(wv, "IsDisposed", False):
                         wv.Dock = WinForms.DockStyle.Fill
@@ -1859,10 +1889,21 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
                             ctrl = getattr(wv, "Controller", None)
                             if ctrl is not None:
                                 ctrl.Bounds = Rectangle(0, 0, cw, ch)
+                                b_rect = getattr(ctrl, "Bounds", None)
+                                if b_rect is not None:
+                                    bw = int(b_rect.Width)
+                                    bh = int(b_rect.Height)
                                 if hasattr(ctrl, "NotifyParentWindowPositionChanged"):
                                     ctrl.NotifyParentWindowPositionChanged()
                         except Exception:
                             pass
+                    sig = (cw, ch, bw, bh)
+                    if tab.get("_last_logged_bounds") != sig:
+                        tab["_last_logged_bounds"] = sig
+                        logger.info(
+                            "WebView2 bounds sync tab=%s: GetClientRect=(%d,%d) controller.Bounds=(%d,%d)",
+                            tab.get("id", "?"), cw, ch, bw, bh,
+                        )
                 except Exception:
                     logger.error("Callback _apply_bounds erreur :\n%s", traceback.format_exc())
 
@@ -2007,6 +2048,9 @@ def run_browser_worker(argv: list[str]) -> int:
     except Exception:
         pass
     _setup_browser_file_logger()
+    dpi_mode = enable_win32_dpi_awareness()
+    if sys.platform == "win32":
+        logger.info("Worker DPI awareness : %s", dpi_mode)
     opts = _parse_worker_args(argv)
     import webview
 
@@ -2077,7 +2121,7 @@ def run_browser_worker(argv: list[str]) -> int:
         state["height"] = h
         _win32_lock_child_bounds(tab, opts["parent_hwnd"], w, h)
         if schedule_catchup:
-            for delay_s in (0.04, 0.18):
+            for delay_s in (0.05, 0.20):
                 def _late(t_ref: dict[str, Any] = tab) -> None:
                     if state["quitting"] or t_ref.get("closing") or t_ref.get("disposed"):
                         return
@@ -2285,6 +2329,10 @@ def run_browser_worker(argv: list[str]) -> int:
                     self_ec.pywebview_window = window
                     self_ec.user_data_folder = cache_dir
                     self_ec.form = form
+                    try:
+                        form.AutoScaleMode = getattr(WinForms.AutoScaleMode, "None")
+                    except Exception:
+                        pass
                     self_ec.js_results = {}
                     self_ec.js_result_semaphore = Semaphore(0)
                     self_ec.syncContextTaskScheduler = TaskScheduler.FromCurrentSynchronizationContext()
@@ -6878,7 +6926,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._send_all({"cmd": "sync_bounds", "width": w, "height": h})
         if schedule_catchup:
             self._cancel_bounds_catchups()
-            for delay_ms in (40, 180):
+            for delay_ms in (50, 200):
                 try:
                     jid = self.after(delay_ms, lambda: self._sync_active_webview_bounds(schedule_catchup=False))
                     self._bounds_catchup_jobs.append(jid)
@@ -6895,8 +6943,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 pass
         if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
             self.reposition_download_bubble()
-        # Debounce 50 ms pour éviter tout tremblement WebView2 lors du redimensionnement
-        self._resize_after_id = self.after(50, self._flush_host_resize)
+        # Debounce 20 ms pour suivre instantanément le passage en mode maximisé / resize sans tremblement
+        self._resize_after_id = self.after(20, self._flush_host_resize)
 
     def _flush_host_resize(self) -> None:
         self._resize_after_id = None

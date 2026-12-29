@@ -24,17 +24,26 @@ def test_1_home_html_fullscreen_centered() -> None:
 
 
 def test_2_bounds_sync_wiring() -> None:
-    print("[Test 2] Synchronisation bornes WebView2 (_sync_active_webview_bounds, sync_bounds, 40/180 ms)...")
+    print("[Test 2] Synchronisation bornes WebView2 (DPI awareness, AutoScaleMode.None, GetClientRect, 50/200 ms)...")
     src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+    assert "def enable_win32_dpi_awareness(" in src
+    assert "SetProcessDpiAwarenessContext" in src
+    assert 'form.AutoScaleMode = getattr(WinForms.AutoScaleMode, "None")' in src
     assert "def _sync_active_webview_bounds(" in src
     assert "def _sync_worker_tab_bounds(" in src
     assert 'elif action == "sync_bounds":' in src
-    assert 'for delay_ms in (40, 180):' in src
-    assert 'for delay_s in (0.04, 0.18):' in src
+    assert "for delay_ms in (50, 200):" in src
+    assert "for delay_s in (0.05, 0.20):" in src
+    assert "self.after(20, self._flush_host_resize)" in src
+    assert "WebView2 bounds sync tab=" in src
     assert '"event": "webview_ready"' in src
     assert "NotifyParentWindowPositionChanged" in src
     assert "GetClientRect" in src
     assert 'self._sync_active_webview_bounds(schedule_catchup=True)' in src
+    html = browser_view.build_home_html(private=False)
+    assert "width: 100%; max-width: 600px;" in html
+    # enable_win32_dpi_awareness() doit s'exécuter avant import webview
+    assert src.find("dpi_mode = enable_win32_dpi_awareness()") < src.find("import webview\n")
     print("  OK")
 
 
