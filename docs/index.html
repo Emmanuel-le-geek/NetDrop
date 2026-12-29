@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetDrop — Transférez, téléchargez et naviguez. Plus vite, sans limite.</title>
+  <meta name="description" content="Téléchargez NetDrop pour Windows, Android et macOS. Transfert direct P2P PC-mobile, partage iPhone via QR Code, téléchargeur ultra-rapide, navigateur sécurisé et carte 3D." />
+  <meta name="theme-color" content="#0A0F1C" />
+
+  <!-- Partage social (WhatsApp, Facebook, TikTok, X) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="fr_FR" />
+  <meta property="og:site_name" content="NetDrop" />
+  <meta property="og:title" content="NetDrop — Transférez, téléchargez et naviguez sans limite" />
+  <meta property="og:description" content="Partage P2P direct (PC, Android et iPhone sans application), téléchargeur multi-connexions et torrents, navigateur sécurisé et carte 3D mobile." />
+  <meta property="og:image" content="assets/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="NetDrop — Transférez, téléchargez et naviguez" />
+  <meta name="twitter:description" content="Disponible gratuitement sur Windows 10/11, Android et macOS. Essai complet 7 jours inclus." />
+  <meta name="twitter:image" content="assets/og-card.png" />
+
+  <link rel="icon" type="image/x-icon" href="assets/netdrop.ico" />
+  <link rel="icon" type="image/png" href="assets/netdrop.png" />
+  <link rel="apple-touch-icon" href="assets/netdrop.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Arrière-plan lumineux subtil -->
+  <div class="bg-glow bg-glow-top" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-side" aria-hidden="true"></div>
+
+  <!-- Barre de navigation fixe -->
+  <header class="navbar" id="navbar">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="NetDrop Accueil">
+        <img src="assets/netdrop.png" alt="Logo NetDrop" class="brand-logo" width="32" height="32" />
+        <span class="brand-name">NetDrop</span>
+        <span class="brand-version" id="nav-version-badge">v2.11.23</span>
+      </a>
+
+      <nav class="nav-links" id="nav-links" aria-label="Navigation principale">
+        <a href="#fonctionnalites">Fonctionnalités</a>
+        <a href="#tarifs">Tarifs</a>
+        <a href="#telecharger">Télécharger</a>
+        <a href="#support">Support</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-primary btn-sm" id="nav-cta-dl" href="#telecharger">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>
+          <span>Télécharger</span>
+        </a>
+        <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Ouvrir le menu" aria-expanded="false">
+          <span></span><span></span><span></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Section Hero (style moderne sombre à carte flottante gauche + aperçu droite) -->
+    <section class="hero">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="preview-stage" id="preview-stage">
+          <!-- Si docs/assets/preview-pc.png est présent, il s'affiche automatiquement -->
+          <img
+            id="hero-preview-img"
+            src="assets/preview-pc.png"
+            alt="Capture réelle de l'application NetDrop sur PC"
+            class="preview-real-img is-hidden"
+            loading="eager"
+          />
+
+          <!-- Maquette visuelle propre en fallback si preview-pc.png n'est pas encore ajoutée -->
+          <div class="preview-mockup" id="hero-preview-mockup">
+            <div class="mock-titlebar">
+              <div class="mock-dots"><i></i><i></i><i></i></div>
+              <div class="mock-win-title">NetDrop — Transfert P2P &amp; Téléchargements</div>
+              <div class="mock-status"><span class="dot-online"></span> En ligne</div>
+            </div>
+            <div class="mock-body">
+              <aside class="mock-sidebar">
+                <div class="mock-side-brand">
+                  <img src="assets/netdrop.png" alt="" width="20" height="20" />
+                  <span>NetDrop</span>
+                </div>
+                <div class="mock-side-item is-active">Envoyer</div>
+                <div class="mock-side-item">Télécharger</div>
+                <div class="mock-side-item">Navigateur</div>
+                <div class="mock-side-item">Support</div>
+                <div class="mock-side-item mock-side-foot">Paramètres</div>
+              </aside>
+              <div class="mock-content">
+                <div class="mock-card mock-card-highlight">
+                  <div class="mock-row">
+                    <strong>Transfert direct • Galaxy S24</strong>
+                    <span class="mock-pill-blue">Local • 68 %</span>
+                  </div>
+                  <div class="mock-bar"><span style="width: 68%"></span></div>
+                  <div class="mock-meta">1,24 Go / 1,82 Go • 42,6 Mo/s • Sans cloud</div>
+                </div>
+                <div class="mock-card">
+                  <div class="mock-row">
+                    <strong>Archive_Projet_2026.zip</strong>
+                    <span class="mock-pill-green">Vérifié ✓</span>
+                  </div>
+                  <div class="mock-bar"><span class="bar-green" style="width: 100%"></span></div>
+                  <div class="mock-meta">Multi-connexions • 8 segments • Reprise prête</div>
+                </div>
+                <div class="mock-card">
+                  <div class="mock-row">
+                    <strong>Video_Presentation_4K.mp4</strong>
+                    <span class="mock-pill-cyan">En cours • 41 %</span>
+                  </div>
+                  <div class="mock-bar"><span class="bar-cyan" style="width: 41%"></span></div>
+                  <div class="mock-meta">Protection active • Anti-pub &amp; anti-phishing ON</div>
+                </div>
+                <div class="mock-mini-grid">
+                  <div class="mock-mini"><span>P2P Direct</span><strong>PC ↔ Mobile</strong></div>
+                  <div class="mock-mini"><span>iPhone QR</span><strong>Sans appli</strong></div>
+                  <div class="mock-mini"><span>Carte 3D</span><strong>Trafic direct</strong></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-caption">
+            <span class="caption-dot"></span>
+            Captures réelles de l'application
+          </div>
+        </div>
+      </div>
+
+      <div class="container hero-container">
+        <div class="hero-card reveal">
+          <div class="hero-eyebrow">
+            <img src="assets/netdrop.png" alt="" class="eyebrow-logo" width="22" height="22" />
+            <span>NetDrop</span>
+            <span class="version-pill" id="release-version-badge">v2.11.23</span>
+          </div>
+
+          <h1>Transférez, téléchargez et naviguez.<br /><span class="text-gradient">Plus vite, sans limite.</span></h1>
+
+          <p class="hero-subtitle">
+            L'application tout-en-un pour envoyer vos fichiers en direct entre PC, Android et iPhone, accélérer vos téléchargements et naviguer à l'abri des publicités.
+          </p>
+
+          <div class="hero-cta-group">
+            <a
+              class="btn btn-primary btn-lg hero-primary-btn"
+              id="hero-primary-dl"
+              href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop_Setup.exe"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>
+              <span class="btn-label-stack">
+                <strong id="hero-primary-label">Télécharger pour Windows</strong>
+                <small id="hero-primary-meta">NetDrop_Setup.exe • Dernière version</small>
+              </span>
+            </a>
+          </div>
+
+          <div class="hero-secondary-links" aria-label="Autres plateformes">
+            <span>Aussi disponible :</span>
+            <a id="link-win-secondary" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop_Setup.exe">Windows</a>
+            <span class="sep">•</span>
+            <a id="link-and-secondary" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop.apk">Android (.apk)</a>
+            <span class="sep">•</span>
+            <a id="link-mac-secondary" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop-macOS-arm64.dmg">macOS</a>
+          </div>
+
+          <div class="compat-badges" aria-label="Compatibilité">
+            <span class="compat-badge">Windows 10 / 11</span>
+            <span class="compat-badge">Android</span>
+            <span class="compat-badge">macOS</span>
+            <span class="compat-badge compat-badge-accent">iPhone (sans appli via QR)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section Fonctionnalités -->
+    <section class="section" id="fonctionnalites">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">Tout-en-un</span>
+          <h2>Quatre outils essentiels réunis dans une seule interface</h2>
+          <p>Pensé pour être rapide, fluide et simple au quotidien — sur ordinateur comme sur smartphone, même sur réseau mobile.</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card reveal">
+            <div class="feature-icon icon-blue">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+            </div>
+            <h3>Transfert P2P Direct</h3>
+            <p>Échangez vos photos, vidéos et gros dossiers entre PC et Android sans limite cloud. Partagez aussi avec un iPhone sans application via QR Code ou point d'accès local.</p>
+          </article>
+
+          <article class="feature-card reveal">
+            <div class="feature-icon icon-cyan">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            </div>
+            <h3>Téléchargeur Ultra-Rapide &amp; Torrents</h3>
+            <p>Accélération multi-connexions, reprise automatique après coupure, rafraîchissement de lien expiré, capture de vidéos et gestion complète des fichiers <code>.torrent</code> et <code>magnet</code>.</p>
+          </article>
+
+          <article class="feature-card reveal">
+            <div class="feature-icon icon-green">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 4v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z"/><path d="m9 12 2 2 4-4"/></svg>
+            </div>
+            <h3>Navigateur Sécurisé Intégré</h3>
+            <p>Bloqueur de publicités et de traqueurs, protection contre les sites de phishing, gestion simple des permissions par site et vérification automatique des fichiers téléchargés.</p>
+          </article>
+
+          <article class="feature-card reveal">
+            <div class="feature-icon icon-indigo">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l-6 3V6l6-3 6 3 6-3v15l-6 3-6-3zM9 3v15M15 6v15"/></svg>
+            </div>
+            <h3>Carte &amp; Trafic 3D</h3>
+            <p>Sur Android, profitez d'une vue de navigation fluide en 3D, du guidage vocal, des alertes communautaires et d'une estimation de trajets en temps réel.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section Télécharger & Guide rapide -->
+    <section class="section section-alt" id="telecharger">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">Téléchargement officiel</span>
+          <h2>Dernière version <span class="text-gradient" id="dl-section-version">v2.11.23</span></h2>
+          <p id="release-date-label">Liens officiels mis à jour automatiquement depuis les publications NetDrop.</p>
+        </div>
+
+        <div class="dl-grid">
+          <article class="dl-card reveal" data-os-card="windows">
+            <div class="dl-card-top">
+              <span class="dl-badge">Windows 10 / 11</span>
+              <span class="dl-size" id="size-win">—</span>
+            </div>
+            <h3>NetDrop pour Windows</h3>
+            <p>Installateur officiel complet avec raccourci bureau et mises à jour automatiques.</p>
+            <a class="btn btn-primary btn-block" id="dl-win-btn" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop_Setup.exe">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>
+              <span>Télécharger NetDrop_Setup.exe</span>
+            </a>
+          </article>
+
+          <article class="dl-card reveal" data-os-card="android">
+            <div class="dl-card-top">
+              <span class="dl-badge dl-badge-green">Android 8+</span>
+              <span class="dl-size" id="size-and">—</span>
+            </div>
+            <h3>NetDrop pour Android</h3>
+            <p>Transferts directs, téléchargeur mobile, navigateur protégé et navigation 3D intégrée.</p>
+            <a class="btn btn-primary btn-block" id="dl-and-btn" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop.apk">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>
+              <span>Télécharger NetDrop.apk</span>
+            </a>
+          </article>
+
+          <article class="dl-card reveal" data-os-card="macos">
+            <div class="dl-card-top">
+              <span class="dl-badge dl-badge-indigo">macOS</span>
+              <span class="dl-size" id="size-mac">—</span>
+            </div>
+            <h3>NetDrop pour macOS</h3>
+            <p>Choisissez l'image adaptée à votre Mac (Apple Silicon M1/M2/M3/M4 ou Intel).</p>
+            <div class="dl-mac-actions">
+              <a class="btn btn-secondary btn-block" id="dl-mac-arm-btn" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop-macOS-arm64.dmg">
+                <span>Apple Silicon (.dmg)</span>
+                <small id="size-mac-arm"></small>
+              </a>
+              <a class="btn btn-ghost btn-block" id="dl-mac-intel-btn" href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest/download/NetDrop-macOS-x86_64.dmg">
+                <span>Intel x86_64 (.dmg)</span>
+                <small id="size-mac-intel"></small>
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <!-- Guide rapide rassurant -->
+        <div class="guide-box reveal">
+          <div class="guide-head">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/></svg>
+            <h3>Guide d'installation rapide</h3>
+          </div>
+          <div class="guide-grid">
+            <div class="guide-step">
+              <strong>1. Sur Windows (<code>NetDrop_Setup.exe</code>)</strong>
+              <p>Ouvrez le fichier téléchargé et suivez l'assistant d'installation. Si Windows SmartScreen affiche un avertissement de nouvel éditeur, cliquez sur <em>Informations complémentaires</em> puis <em>Exécuter quand même</em>.</p>
+            </div>
+            <div class="guide-step">
+              <strong>2. Sur Android (<code>NetDrop.apk</code>)</strong>
+              <p>Appuyez sur le fichier <code>NetDrop.apk</code> après le téléchargement. Autorisez l'installation depuis votre navigateur si demandé, puis lancez NetDrop.</p>
+            </div>
+            <div class="guide-step">
+              <strong>3. Sur iPhone (sans application)</strong>
+              <p>Ouvrez NetDrop sur votre PC ou Android, touchez <em>Partage iPhone</em> puis scannez simplement le QR Code avec l'appareil photo de votre iPhone.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section Tarifs (FCFA) -->
+    <section class="section" id="tarifs">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">Tarifs transparents</span>
+          <h2>Des offres claires en FCFA, adaptées à chaque usage</h2>
+          <p>Commencez gratuitement sans carte bancaire et passez à la formule supérieure quand vous en avez besoin.</p>
+        </div>
+
+        <div class="trial-banner reveal">
+          <strong>Essai gratuit 7 jours inclus</strong>
+          <span class="sep">•</span>
+          <span>Paiement par Airtel Money, Moov Money et carte internationale.</span>
+        </div>
+
+        <div class="pricing-grid">
+          <!-- Gratuit -->
+          <article class="price-card reveal">
+            <div class="price-head">
+              <h3>Gratuit</h3>
+              <p class="price-desc">Pour découvrir NetDrop au quotidien.</p>
+            </div>
+            <div class="price-value">0 <span>FCFA</span></div>
+            <ul class="price-features">
+              <li>Navigateur &amp; anti-pub illimités</li>
+              <li>5 transferts P2P / jour jusqu'à 500 Mo</li>
+              <li>3 téléchargements vidéo / jour jusqu'en 720p</li>
+            </ul>
+            <a class="btn btn-secondary btn-block" href="#telecharger">Télécharger gratuitement</a>
+          </article>
+
+          <!-- Essentiel -->
+          <article class="price-card reveal">
+            <div class="price-head">
+              <h3>Essentiel</h3>
+              <p class="price-desc">L'usage personnel sans limite.</p>
+            </div>
+            <div class="price-value">1 000 <span>FCFA / mois</span></div>
+            <ul class="price-features">
+              <li>2 appareils connectés</li>
+              <li>Transferts P2P illimités</li>
+              <li>Téléchargements HD / 4K &amp; torrents</li>
+            </ul>
+            <a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20NetDrop%2C%20je%20souhaite%20commander%20l%27offre%20Essentiel%20(1%20000%20FCFA%20%2F%20mois).">Commander Essentiel</a>
+          </article>
+
+          <!-- Plus (Populaire) -->
+          <article class="price-card price-card-popular reveal">
+            <div class="popular-badge">Populaire</div>
+            <div class="price-head">
+              <h3>Plus</h3>
+              <p class="price-desc">Idéal pour tous vos appareils et la route.</p>
+            </div>
+            <div class="price-value">2 000 <span>FCFA / mois</span></div>
+            <ul class="price-features">
+              <li>5 appareils connectés</li>
+              <li>Transferts P2P &amp; partage iPhone illimités</li>
+              <li>Téléchargements HD / 4K &amp; Carte 3D trafic</li>
+            </ul>
+            <a class="btn btn-primary btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20NetDrop%2C%20je%20souhaite%20commander%20l%27offre%20Plus%20(2%20000%20FCFA%20%2F%20mois).">Commander Plus</a>
+          </article>
+
+          <!-- Business -->
+          <article class="price-card reveal">
+            <div class="price-head">
+              <h3>Business</h3>
+              <p class="price-desc">Équipes, boutiques et cybers.</p>
+            </div>
+            <div class="price-value">10 000 <span>FCFA / mois</span></div>
+            <ul class="price-features">
+              <li>90 appareils inclus</li>
+              <li>Partage réseau local haute vitesse</li>
+              <li>Support prioritaire dédié</li>
+            </ul>
+            <a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20NetDrop%2C%20je%20souhaite%20commander%20l%27offre%20Business%20(10%20000%20FCFA%20%2F%20mois).">Commander Business</a>
+          </article>
+
+          <!-- Entreprise Annuel -->
+          <article class="price-card reveal">
+            <div class="price-head">
+              <h3>Entreprise Annuel</h3>
+              <p class="price-desc">Déploiement large organisation.</p>
+            </div>
+            <div class="price-value">90 000 <span>FCFA / an</span></div>
+            <ul class="price-features">
+              <li>300 appareils inclus</li>
+              <li>Tarif annuel avantageux</li>
+              <li>Accompagnement &amp; support prioritaire</li>
+            </ul>
+            <a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20NetDrop%2C%20je%20souhaite%20commander%20l%27offre%20Entreprise%20Annuel%20(90%20000%20FCFA%20%2F%20an).">Commander Entreprise</a>
+          </article>
+
+          <!-- À vie -->
+          <article class="price-card reveal">
+            <div class="price-head">
+              <h3>À vie</h3>
+              <p class="price-desc">Paiement unique, sans abonnement.</p>
+            </div>
+            <div class="price-value">180 000 <span>FCFA</span></div>
+            <ul class="price-features">
+              <li>300 appareils inclus</li>
+              <li>Licence permanente sans renouvellement</li>
+              <li>Mises à jour majeures &amp; support prioritaire</li>
+            </ul>
+            <a class="btn btn-secondary btn-block" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20NetDrop%2C%20je%20souhaite%20commander%20l%27offre%20%C3%80%20vie%20(180%20000%20FCFA).">Commander À vie</a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Pied de page & Support -->
+  <footer class="footer" id="support">
+    <div class="container">
+      <div class="support-card reveal">
+        <div>
+          <h2>Besoin d'aide ou d'une licence&nbsp;?</h2>
+          <p>Notre équipe vous répond rapidement par e-mail ou sur WhatsApp.</p>
+        </div>
+        <div class="support-actions">
+          <a class="btn btn-primary" href="mailto:netdropofficiel@gmail.com">
+            <span>netdropofficiel@gmail.com</span>
+          </a>
+          <a class="btn btn-secondary" target="_blank" rel="noopener noreferrer" href="https://wa.me/24177764630?text=Bonjour%20le%20support%20NetDrop%2C%20j%27ai%20besoin%20d%27aide.">
+            <span>WhatsApp Support</span>
+          </a>
+          <a class="btn btn-ghost" target="_blank" rel="noopener noreferrer" href="https://www.tiktok.com/@netdropofficiel">
+            <span>TikTok</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <div class="footer-brand">
+          <img src="assets/netdrop.png" alt="Logo NetDrop" width="24" height="24" />
+          <span><strong>NetDrop</strong> — Transfert P2P, téléchargements &amp; navigation protégée.</span>
+        </div>
+        <div class="footer-links">
+          <a href="#fonctionnalites">Fonctionnalités</a>
+          <a href="#telecharger">Télécharger</a>
+          <a href="#tarifs">Tarifs</a>
+          <a href="https://github.com/Emmanuel-le-geek/NetDrop/releases/latest" target="_blank" rel="noopener noreferrer">Notes de version</a>
+        </div>
+        <div class="footer-copy">© <span id="copy-year">2026</span> NetDrop. Tous droits réservés.</div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="script.js" defer></script>
+</body>
+</html>
