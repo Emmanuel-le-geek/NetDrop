@@ -150,7 +150,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.13"
+APP_VERSION = "2.11.14"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -1200,7 +1200,9 @@ class DownloadCard(ctk.CTkFrame):
             self.progress.set(val)
         else:
             diff = self._target_progress - self._display_progress
-            if diff > 0:
+            if diff < 0:
+                self._display_progress = self._target_progress
+            elif diff > 0:
                 if abs(diff) < 0.002:
                     self._display_progress = self._target_progress
                 else:
@@ -1230,7 +1232,19 @@ class DownloadCard(ctk.CTkFrame):
         raw_progress = max(0.0, min(1.0, float(event.get("progress") or 0.0)))
         downloaded = int(event.get("downloaded_bytes") or 0)
         total = int(event.get("total_bytes") or 0)
-        if status == "queued" or (status == "cancelled"):
+        mode = str(event.get("mode") or self.mode)
+        self.mode = mode
+        is_torrent = (mode == "torrent")
+        if is_torrent:
+            # Source de vérité absolue pour les torrents : (done_bytes / total_bytes)
+            if status == "completed" and total > 0:
+                progress = 1.0
+            elif total > 0:
+                progress = max(0.0, min(1.0, max(0, min(downloaded, total)) / float(total)))
+            else:
+                progress = 0.0
+            self._max_progress = progress
+        elif status == "queued" or (status == "cancelled"):
             self._max_progress = 0.0
             self._max_percent = 0
             self._last_total_bytes = 0
@@ -1267,21 +1281,26 @@ class DownloadCard(ctk.CTkFrame):
         eta = event.get("eta_seconds")
         error = str(event.get("error") or "")
         saved = str(event.get("saved_path") or "")
-        mode = str(event.get("mode") or self.mode)
-        self.mode = mode
         if saved:
             self.saved_path = saved
 
         self._target_progress = progress
-        raw_pct = int(round(progress * 100))
-        if status in ("downloading", "merging", "converting"):
-            pct = min(99, max(self._max_percent, raw_pct))
+        pct_float = max(0.0, min(100.0, progress * 100.0))
+        if is_torrent:
+            pct = 100 if (status == "completed" and total > 0) else (0 if total <= 0 else int(pct_float if pct_float >= 10 else round(pct_float)))
             self._max_percent = pct
-        elif status == "completed":
-            pct = 100
-            self._max_percent = 100
+            pct_str = "100%" if (status == "completed" and total > 0) else ("0%" if total <= 0 else (f"{pct_float:.1f}%".replace(".", ",") if pct_float < 10.0 else f"{int(pct_float)}%"))
         else:
-            pct = min(99, raw_pct)
+            raw_pct = int(round(pct_float))
+            if status in ("downloading", "merging", "converting"):
+                pct = min(99, max(self._max_percent, raw_pct))
+                self._max_percent = pct
+            elif status == "completed":
+                pct = 100
+                self._max_percent = 100
+            else:
+                pct = min(99, raw_pct)
+            pct_str = f"{pct}%"
         mode_tag = "Multi-connexions • " if mode in ("direct_multi", "hls") else ""
 
         if status == "queued":
@@ -1343,13 +1362,13 @@ class DownloadCard(ctk.CTkFrame):
                     seeds = int(event.get("num_seeds") or 0)
                     peers = int(event.get("num_peers") or 0)
                     self.lbl_meta.configure(
-                        text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                        text=f"{pct_str}  •  {format_bytes(downloaded)} / {total_txt}  •  "
                         f"↓ {speed:.2f} Mo/s  •  ↑ {ul_kbps:.0f} Ko/s  •  "
                         f"{seeds} sources • {peers} pairs  •  Restant : {format_eta(eta)}"
                     )
                 else:
                     self.lbl_meta.configure(
-                        text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                        text=f"{pct_str}  •  {format_bytes(downloaded)} / {total_txt}  •  "
                         f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
                     )
             self._start_progress_anim()
@@ -1776,11 +1795,12 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
         )
-        self.torrent_engine = TorrentEngine(
-            on_event=self._on_downloader_event,
-            stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
-        )
-        self.after(1500, self._restore_saved_torrents_async)
+        if not hasattr(self, "torrent_engine"):
+            self.torrent_engine = TorrentEngine(
+                on_event=self._on_downloader_event,
+                stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+            )
+            self.after(1500, self._restore_saved_torrents_async)
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
         bridge_ok = self.browser_bridge.start()
         self._refresh_bridge_status_ui(bridge_ok)
@@ -4478,11 +4498,12 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
         )
-        self.torrent_engine = TorrentEngine(
-            on_event=self._on_downloader_event,
-            stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
-        )
-        self.after(1500, self._restore_saved_torrents_async)
+        if not hasattr(self, "torrent_engine"):
+            self.torrent_engine = TorrentEngine(
+                on_event=self._on_downloader_event,
+                stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+            )
+            self.after(1500, self._restore_saved_torrents_async)
 
     def _dl_show_cookies_help(self) -> None:
         messagebox.showinfo(
@@ -4557,12 +4578,25 @@ class NetDropApp(_BaseWindow):
         target_dir = dest_dir or str(get_default_torrents_dir())
         try:
             if is_magnet_url(val):
-                self.torrent_engine.start_magnet(val, dest_dir=target_dir)
-                self.tabs.set("Télécharger")
+                did = self.torrent_engine.start_magnet(val, dest_dir=target_dir)
+                if self.config_data.get("show_download_popups", True):
+                    from torrent_engine import parse_magnet_metadata as _pmm
+                    m_info = _pmm(val)
+                    self._open_progress_dialog(did, url=val, filename=str(m_info.get("name") or "Téléchargement Torrent"))
+                else:
+                    self.tabs.set("Télécharger")
                 return True
             if Path(val).is_file() and val.lower().endswith(".torrent"):
-                self.torrent_engine.start_torrent_file(val, dest_dir=target_dir)
-                self.tabs.set("Télécharger")
+                did = self.torrent_engine.start_torrent_file(val, dest_dir=target_dir)
+                if self.config_data.get("show_download_popups", True):
+                    from torrent_engine import parse_torrent_file as _ptf
+                    try:
+                        t_name = str(_ptf(val).get("name") or Path(val).stem)
+                    except Exception:
+                        t_name = Path(val).stem
+                    self._open_progress_dialog(did, url=val, filename=t_name)
+                else:
+                    self.tabs.set("Télécharger")
                 return True
         except Exception as exc:
             logger.warning("Impossible de démarrer le torrent (%s) : %s", val, exc)
@@ -4783,6 +4817,9 @@ class NetDropApp(_BaseWindow):
         eff_url = url or str(last_ev.get("url") or "")
         eff_name = filename or str(last_ev.get("title") or "Téléchargement")
         peers = [p for p in self.config_data.get("peers", []) if isinstance(p, dict) and p.get("id")]
+        is_tor = (str(last_ev.get("mode") or "") == "torrent") or (
+            hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id)
+        )
         dlg = DownloadProgressDialog(
             master=self,
             download_id=download_id,
@@ -4797,6 +4834,10 @@ class NetDropApp(_BaseWindow):
             on_open_folder=open_in_explorer,
             on_close=self._on_progress_dialog_closed,
             on_refresh_link=self._dl_refresh_link,
+            mode="torrent" if is_tor else str(last_ev.get("mode") or ""),
+            on_upload_rate_limit=self._dl_upload_rate_limit,
+            on_stop_seeding_change=self._dl_torrent_stop_seeding,
+            initial_stop_seeding=bool(self.config_data.get("torrent_stop_seeding", True)),
         )
         self.progress_dialogs[download_id] = dlg
         if last_ev:
@@ -4994,7 +5035,18 @@ class NetDropApp(_BaseWindow):
         threading.Thread(target=_worker, name="NetDropRefreshLink", daemon=True).start()
 
     def _dl_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.set_download_limit(download_id, bytes_per_sec)
+            return
         self.downloader.set_rate_limit(download_id, bytes_per_sec)
+
+    def _dl_upload_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.set_upload_limit(download_id, bytes_per_sec)
+
+    def _dl_torrent_stop_seeding(self, download_id: str, enabled: bool) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.set_torrent_stop_seeding(download_id, enabled)
 
     def _on_downloader_event(self, event: dict[str, Any]) -> None:
         """Route immédiatement les événements de téléchargement vers le thread principal Tk."""
@@ -7213,17 +7265,27 @@ class NetDropApp(_BaseWindow):
             should_notify = comp_opts.get("notify", self.config_data.get("notifications_enabled", True))
             if should_notify:
                 self._notify(title="NetDrop — Téléchargement terminé", message=f"{t_name} ({sz}) est prêt.")
-            if saved_path and Path(saved_path).is_file():
-                if comp_opts.get("open_file"):
+            if saved_path and Path(saved_path).exists():
+                if comp_opts.get("open_file") and Path(saved_path).is_file():
                     open_file_default(saved_path)
                 if comp_opts.get("open_folder"):
                     open_in_explorer(saved_path)
-                if comp_opts.get("send_to_peer") and comp_opts.get("target_peer_id"):
+                if comp_opts.get("send_to_peer") and comp_opts.get("target_peer_id") and Path(saved_path).is_file():
                     tp_id = str(comp_opts["target_peer_id"])
                     try:
                         self.engine.send_paths([saved_path], [tp_id])
                     except Exception as exc:
                         logger.warning("Envoi auto après téléchargement échoué: %s", exc)
+            if comp_opts.get("shutdown_pc") and sys.platform == "win32":
+                try:
+                    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.Popen(
+                        ["shutdown", "/s", "/t", "60", "/c", "NetDrop : téléchargement terminé, arrêt du PC dans 60 s."],
+                        creationflags=cflags,
+                    )
+                    self._notify(title="NetDrop — Arrêt planifié", message="Le PC s'éteindra dans 60 secondes.")
+                except Exception as exc:
+                    logger.warning("Arrêt PC planifié impossible : %s", exc)
             sendback = self._remote_dl_sendback.pop(did, None)
             if sendback and saved_path and Path(saved_path).is_file():
                 pid = sendback["peer_id"]

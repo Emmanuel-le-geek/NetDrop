@@ -58,9 +58,178 @@ DEFAULT_MAX_ALLOWED_IN_REQUEST_QUEUE = 2000
 DEFAULT_RECV_SOCKET_BUFFER_SIZE = 2 * 1024 * 1024
 DEFAULT_SEND_BUFFER_WATERMARK = 2 * 1024 * 1024
 DEFAULT_CACHE_SIZE_BLOCKS = 4096  # 64 Mo en blocs de 16 Ko
-DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS = 150 * 1024  # 150 Ko/s pour préserver les ACK TCP du download
+DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS = 300 * 1024  # 300 Ko/s (tit-for-tat optimal sans saturer les ACK)
 POLL_INTERVAL_SECONDS = 0.5
 RESUME_SAVE_INTERVAL_SECONDS = 10.0
+STAGNATION_SPEED_BPS = 15 * 1024
+STAGNATION_THRESHOLD_SECONDS = 15.0
+STAGNATION_REANNOUNCE_COOLDOWN_SECONDS = 20.0
+_LOG_HANDLER_ATTACHED = False
+
+
+def get_torrent_log_path() -> Path:
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "NetDrop" / "logs"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        base = (Path(appdata) / "NetDrop" / "logs") if appdata else (Path.home() / ".netdrop" / "logs")
+    else:
+        base = Path.home() / ".netdrop" / "logs"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "torrent.log"
+
+
+def _ensure_torrent_file_logger() -> None:
+    global _LOG_HANDLER_ATTACHED
+    if _LOG_HANDLER_ATTACHED:
+        return
+    try:
+        fh = logging.FileHandler(str(get_torrent_log_path()), encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(fh)
+        logger.setLevel(logging.INFO)
+        _LOG_HANDLER_ATTACHED = True
+    except Exception:
+        pass
+
+
+def compute_exact_progress(
+    done_bytes: int,
+    total_bytes: int,
+    *,
+    completed: bool = False,
+) -> tuple[float, float]:
+    """Calcule strictement la progression (0..1) et le pourcentage (0..100) sur les octets réels."""
+    tot = max(0, int(total_bytes or 0))
+    done = max(0, int(done_bytes or 0))
+    if completed and tot > 0:
+        return 1.0, 100.0
+    if tot <= 0:
+        return 0.0, 0.0
+    clamped = min(done, tot)
+    frac = max(0.0, min(1.0, clamped / float(tot)))
+    return frac, max(0.0, min(100.0, frac * 100.0))
+
+
+def _format_speed_fr_compact(bps: int) -> str:
+    val = max(0.0, float(bps or 0))
+    if val >= 1024.0 * 1024.0:
+        return f"{val / (1024.0 * 1024.0):.2f} Mo/s".replace(".", ",")
+    return f"{val / 1024.0:.0f} Ko/s"
+
+
+def project_pieces_to_segments(pieces: Any, num_blocks: int = 24) -> list[dict[str, Any]]:
+    """Projette status.pieces (liste booléenne) ou un bitfield hexadécimal sur 8 à 32 blocs visuels."""
+    bits: list[bool] = []
+    if isinstance(pieces, str):
+        raw_hex = pieces.strip()
+        if not raw_hex:
+            return []
+        try:
+            raw_bytes = bytes.fromhex(raw_hex)
+        except ValueError:
+            return []
+        for b in raw_bytes:
+            for shift in range(7, -1, -1):
+                bits.append(bool((b >> shift) & 1))
+    elif pieces is not None:
+        try:
+            bits = [bool(x) for x in pieces]
+        except Exception:
+            return []
+    total_pieces = len(bits)
+    if total_pieces <= 0:
+        return []
+    clamped_blocks = max(8, min(32, int(num_blocks or 24)))
+    count = min(clamped_blocks, total_pieces)
+    out: list[dict[str, Any]] = []
+    for idx in range(count):
+        start = (idx * total_pieces) // count
+        end = ((idx + 1) * total_pieces) // count
+        if end <= start:
+            end = min(total_pieces, start + 1)
+        span = max(1, end - start)
+        done = sum(1 for flag in bits[start:end] if flag)
+        out.append({
+            "id": idx + 1,
+            "start": start,
+            "end": end - 1,
+            "downloaded": done,
+            "total": span,
+            "fraction": max(0.0, min(1.0, done / float(span))),
+        })
+    return out
+
+
+def format_top_torrent_peers(
+    peers_info: Any,
+    *,
+    max_rows: int = 16,
+    min_rows: int = 8,
+) -> tuple[list[dict[str, Any]], float]:
+    """Formate les 8 à 16 pairs actifs les plus rapides pour le tableau pop-up style IDM."""
+    if not peers_info:
+        return [], 0.0
+    normalized: list[dict[str, Any]] = []
+    for p in peers_info:
+        try:
+            if isinstance(p, dict):
+                down_bps = int(p.get("down_speed") or p.get("payload_down_speed") or 0)
+                total_dl = int(p.get("total_download") or p.get("downloaded") or 0)
+                flags = int(p.get("flags") or 0)
+                conn_type = int(p.get("connection_type") or 0)
+                is_webseed = bool(p.get("is_webseed") or conn_type in (1, 2))
+                is_connecting = bool(p.get("connecting") or p.get("handshake") or (flags & 0x04) or (flags & 0x08))
+            else:
+                down_bps = int(getattr(p, "payload_down_speed", 0) or getattr(p, "down_speed", 0) or 0)
+                total_dl = int(getattr(p, "total_download", 0) or 0)
+                flags = int(getattr(p, "flags", 0) or 0)
+                conn_type = int(getattr(p, "connection_type", 0) or 0)
+                http_seed_flag = getattr(p, "http_seed", None)
+                web_seed_flag = getattr(p, "web_seed", None)
+                is_webseed = bool(
+                    conn_type in (1, 2)
+                    or (http_seed_flag is not None and bool(flags & int(http_seed_flag)))
+                    or (web_seed_flag is not None and bool(flags & int(web_seed_flag)))
+                )
+                connecting_flag = getattr(p, "connecting", 0)
+                handshake_flag = getattr(p, "handshake", 0)
+                is_connecting = bool(
+                    (connecting_flag and bool(flags & int(connecting_flag)))
+                    or (handshake_flag and bool(flags & int(handshake_flag)))
+                )
+            normalized.append({
+                "down_bps": max(0, down_bps),
+                "total_dl": max(0, total_dl),
+                "is_webseed": is_webseed,
+                "is_connecting": is_connecting,
+            })
+        except Exception:
+            continue
+    if not normalized:
+        return [], 0.0
+    normalized.sort(key=lambda item: (item["down_bps"], item["total_dl"]), reverse=True)
+    max_peer_kbps = normalized[0]["down_bps"] / 1024.0
+    active_count = sum(1 for item in normalized if item["down_bps"] > 0)
+    limit = max(min(len(normalized), min_rows), min(active_count, max_rows))
+    limit = max(1, min(max_rows, limit))
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(normalized[:limit], start=1):
+        tag = " [WebSeed]" if item["is_webseed"] else ""
+        if item["down_bps"] > 0:
+            info = f"Réception des données… ({_format_speed_fr_compact(item['down_bps'])}){tag}"
+        elif item["is_connecting"]:
+            info = f"Connexion au pair…{tag}"
+        else:
+            info = f"En attente de données…{tag}"
+        rows.append({
+            "id": idx,
+            "downloaded": item["total_dl"],
+            "total": max(1, item["total_dl"]),
+            "down_speed_bps": item["down_bps"],
+            "status": info,
+        })
+    return rows, max_peer_kbps
 
 
 def build_high_perf_session_settings(lt: Any, upload_limit_bps: int = DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS) -> dict[str, Any]:
@@ -75,7 +244,7 @@ def build_high_perf_session_settings(lt: Any, upload_limit_bps: int = DEFAULT_DO
         "announce_to_all_trackers": True,
         "announce_to_all_tiers": True,
         "enable_incoming_utp": True,
-        "enable_outgoing_utp": True,
+        "enable_outgoing_utp": False,  # préfère TCP sortant (évite le bridage uTP sur forte latence)
         "enable_incoming_tcp": True,
         "enable_outgoing_tcp": True,
         "in_enc_policy": lt.enc_policy.enabled,
@@ -84,16 +253,26 @@ def build_high_perf_session_settings(lt: Any, upload_limit_bps: int = DEFAULT_DO
         "dht_bootstrap_nodes": ",".join(DHT_BOOTSTRAP_NODES),
         "connections_limit": DEFAULT_SESSION_CONNECTIONS_LIMIT,
         "connection_speed": DEFAULT_CONNECTION_SPEED,
+        "unchoke_slots_limit": 15,
+        "peer_connect_timeout": 7,
+        "request_timeout": 10,
+        "ignore_limits_on_local_network": True,
+        "peer_turnover": 10,
+        "peer_turnover_cutoff": 50,
+        "peer_turnover_interval": 30,
         "max_out_request_queue": DEFAULT_MAX_OUT_REQUEST_QUEUE,
         "max_allowed_in_request_queue": DEFAULT_MAX_ALLOWED_IN_REQUEST_QUEUE,
         "mixed_mode_algorithm": 0,  # prefer_tcp : évite l'étranglement uTP face aux pairs TCP
         "recv_socket_buffer_size": DEFAULT_RECV_SOCKET_BUFFER_SIZE,
         "send_buffer_watermark": DEFAULT_SEND_BUFFER_WATERMARK,
+        "urlseed_pipeline_size": 5,
+        "urlseed_max_request_bytes": 16 * 1024 * 1024,
+        "max_http_recv_buffer_size": 4 * 1024 * 1024,
         "allow_multiple_connections_per_ip": True,
         "rate_limit_ip_overhead": False,
         "upload_rate_limit": max(0, int(upload_limit_bps)),
         "download_rate_limit": 0,
-        "active_downloads": 8,
+        "active_downloads": 5,
         "active_seeds": 4,
         "active_limit": 12,
         "alert_mask": (
@@ -319,9 +498,24 @@ class TorrentEngine:
         with self._lock:
             if self._session is not None:
                 return self._session
+            _ensure_torrent_file_logger()
             lt = _import_lt()
             settings = build_high_perf_session_settings(lt, self._upload_limit_bps)
             self._session = lt.session(settings)
+            try:
+                logger.info(
+                    "Session BitTorrent prête : backend=libtorrent %s, port=%s, dht=%s, enc=enabled(both), "
+                    "dl_limit=%s, ul_limit=%s, out_utp=%s, unchoke_slots=%s",
+                    getattr(lt, "__version__", "?"),
+                    self._session.listen_port(),
+                    self._session.is_dht_running(),
+                    settings.get("download_rate_limit"),
+                    settings.get("upload_rate_limit"),
+                    settings.get("enable_outgoing_utp"),
+                    settings.get("unchoke_slots_limit"),
+                )
+            except Exception:
+                pass
             self._stop_ev.clear()
             self._poll_thread = threading.Thread(
                 target=self._poll_loop,
@@ -498,9 +692,24 @@ class TorrentEngine:
 
         h = sess.add_torrent(params)
         self._inject_public_trackers(h, params)
+        # Ajouter les WebSeeds (ws=) présents dans les liens magnet:?
+        if is_magnet_url(url):
+            try:
+                qs = urllib.parse.parse_qs(str(url)[8:], keep_blank_values=False)
+                existing_ws = set(h.url_seeds()) if hasattr(h, "url_seeds") else set()
+                for raw_ws in qs.get("ws") or []:
+                    ws_url = urllib.parse.unquote_plus(raw_ws).strip()
+                    if ws_url.lower().startswith(("http://", "https://")) and ws_url not in existing_ws:
+                        h.add_url_seed(ws_url)
+                        existing_ws.add(ws_url)
+            except Exception:
+                pass
         try:
             h.set_max_connections(DEFAULT_MAX_CONNECTIONS_PER_TORRENT)
             h.set_max_uploads(DEFAULT_MAX_UPLOADS_PER_TORRENT)
+            h.set_download_limit(0)
+            if self._upload_limit_bps > 0:
+                h.set_upload_limit(self._upload_limit_bps)
         except Exception:
             pass
         if not paused:
@@ -712,6 +921,43 @@ class TorrentEngine:
         })
         return True
 
+    def set_download_limit(self, download_id: str, bytes_per_sec: int) -> bool:
+        with self._lock:
+            rec = self._items.get(download_id)
+            if not rec or rec.get("cancelled"):
+                return False
+            h = rec.get("handle")
+        try:
+            if h is not None and h.is_valid():
+                h.set_download_limit(max(0, int(bytes_per_sec)))
+                return True
+        except Exception:
+            pass
+        return False
+
+    def set_upload_limit(self, download_id: str, bytes_per_sec: int) -> bool:
+        with self._lock:
+            rec = self._items.get(download_id)
+            if not rec or rec.get("cancelled"):
+                return False
+            h = rec.get("handle")
+        try:
+            if h is not None and h.is_valid():
+                h.set_upload_limit(max(0, int(bytes_per_sec)))
+                return True
+        except Exception:
+            pass
+        return False
+
+    def set_torrent_stop_seeding(self, download_id: str, enabled: bool) -> bool:
+        with self._lock:
+            rec = self._items.get(download_id)
+            if not rec:
+                return False
+            rec["stop_seeding"] = bool(enabled)
+        self._save_state()
+        return True
+
     def resume(self, download_id: str) -> bool:
         with self._lock:
             rec = self._items.get(download_id)
@@ -840,15 +1086,27 @@ class TorrentEngine:
                     if ih:
                         rec["info_hash"] = ih
 
-                    prog = max(0.0, min(1.0, float(getattr(st, "progress", 0.0) or 0.0)))
-                    total_b = int(getattr(st, "total_wanted", 0) or getattr(st, "total", 0) or 0)
-                    done_b = int(getattr(st, "total_wanted_done", 0) or getattr(st, "total_done", 0) or 0)
+                    has_meta = bool(getattr(st, "has_metadata", False))
+                    total_b = int(getattr(st, "total_wanted", 0) or 0)
+                    done_b = int(getattr(st, "total_wanted_done", 0) or 0)
+                    if total_b <= 0 and has_meta:
+                        total_b = int(getattr(st, "total", 0) or 0)
+                        done_b = int(getattr(st, "total_done", 0) or 0)
                     dl_bps = int(getattr(st, "download_rate", 0) or 0)
                     ul_bps = int(getattr(st, "upload_rate", 0) or 0)
                     seeds = int(getattr(st, "num_seeds", 0) or 0)
                     peers = int(getattr(st, "num_peers", 0) or 0)
+                    is_finished = bool(
+                        has_meta
+                        and (
+                            getattr(st, "is_finished", False)
+                            or getattr(st, "is_seeding", False)
+                            or (total_b > 0 and done_b >= total_b)
+                        )
+                    )
+                    prog, pct_val = compute_exact_progress(done_b, total_b, completed=is_finished)
                     rem_b = max(0, total_b - done_b)
-                    eta = (rem_b / float(dl_bps)) if dl_bps > 1 else None
+                    eta = (rem_b / float(dl_bps)) if (total_b > 0 and dl_bps > 1) else None
                     saved_path, is_multi = self._resolve_saved_path(rec, st)
                     rec["saved_path"] = saved_path
                     rec["is_multifile"] = is_multi
@@ -856,7 +1114,38 @@ class TorrentEngine:
                     rec["last_done"] = done_b
                     rec["last_total"] = total_b
 
-                    is_finished = bool(getattr(st, "is_finished", False) or getattr(st, "is_seeding", False) or (total_b > 0 and done_b >= total_b))
+                    # Renouvellement réactif si la vitesse stagne (< 15 Ko/s pendant > 15 s) avec des pairs disponibles
+                    now_m = time.monotonic()
+                    if (not rec.get("paused")) and (not is_finished) and has_meta and dl_bps < STAGNATION_SPEED_BPS:
+                        st_since = float(rec.get("stagnant_since") or now_m)
+                        rec["stagnant_since"] = st_since
+                        last_ra = float(rec.get("last_stagnant_reannounce") or 0.0)
+                        if (now_m - st_since) >= STAGNATION_THRESHOLD_SECONDS and (now_m - last_ra) >= STAGNATION_REANNOUNCE_COOLDOWN_SECONDS:
+                            rec["last_stagnant_reannounce"] = now_m
+                            self._trigger_fast_announce(h)
+                    else:
+                        rec["stagnant_since"] = 0.0
+
+                    bar_segments = project_pieces_to_segments(getattr(st, "pieces", ()), num_blocks=24) if has_meta else []
+                    peer_rows: list[dict[str, Any]] = []
+                    max_peer_kbps = 0.0
+                    try:
+                        peer_rows, max_peer_kbps = format_top_torrent_peers(h.get_peer_info(), max_rows=16, min_rows=8)
+                    except Exception:
+                        peer_rows, max_peer_kbps = [], 0.0
+                    try:
+                        ws_count = len(h.url_seeds()) if hasattr(h, "url_seeds") else 0
+                    except Exception:
+                        ws_count = 0
+                    with self._lock:
+                        sess_ref = self._session
+                    try:
+                        listen_port = int(sess_ref.listen_port()) if sess_ref is not None else 0
+                        dht_active = bool(sess_ref.is_dht_running()) if sess_ref is not None else False
+                    except Exception:
+                        listen_port = 0
+                        dht_active = False
+
                     err_msg = ""
                     try:
                         if st.errc and st.errc.value() != 0:
@@ -870,10 +1159,16 @@ class TorrentEngine:
                         status_s = "completed"
                     elif rec.get("paused"):
                         status_s = "paused"
-                    elif not getattr(st, "has_metadata", True):
+                    elif not has_meta:
                         status_s = "starting"
                     else:
                         status_s = "downloading"
+
+                    status_detail = (
+                        "Recherche de sources…"
+                        if (status_s == "starting" or (status_s == "downloading" and peers == 0 and dl_bps == 0))
+                        else "Réception des données…"
+                    )
 
                     if is_finished and not rec.get("completed"):
                         rec["completed"] = True
@@ -891,16 +1186,24 @@ class TorrentEngine:
                             "title": rec["title"],
                             "url": rec.get("url") or "",
                             "status": "completed",
+                            "status_detail": "Terminé",
                             "progress": 1.0,
+                            "progress_percent": 100.0,
                             "downloaded_bytes": max(done_b, total_b),
                             "total_bytes": max(total_b, done_b),
                             "speed_mbps": 0.0,
                             "upload_kbps": ul_bps / 1024.0,
                             "num_seeds": seeds,
                             "num_peers": peers,
+                            "max_peer_kbps": max_peer_kbps,
+                            "webseeds_count": ws_count,
+                            "listen_port": listen_port,
+                            "dht_active": dht_active,
+                            "encryption_status": "Actif (mixte)",
                             "eta_seconds": 0.0,
                             "can_resume": False,
-                            "segments": [],
+                            "bar_segments": bar_segments,
+                            "segments": peer_rows,
                             "saved_path": saved_path,
                             "is_multifile": is_multi,
                             "error": "",
@@ -922,16 +1225,24 @@ class TorrentEngine:
                             "title": rec["title"],
                             "url": rec.get("url") or "",
                             "status": status_s,
+                            "status_detail": status_detail,
                             "progress": prog,
+                            "progress_percent": pct_val,
                             "downloaded_bytes": done_b,
                             "total_bytes": total_b,
                             "speed_mbps": dl_bps / (1024.0 * 1024.0),
                             "upload_kbps": ul_bps / 1024.0,
                             "num_seeds": seeds,
                             "num_peers": peers,
+                            "max_peer_kbps": max_peer_kbps,
+                            "webseeds_count": ws_count,
+                            "listen_port": listen_port,
+                            "dht_active": dht_active,
+                            "encryption_status": "Actif (mixte)",
                             "eta_seconds": eta,
                             "can_resume": True,
-                            "segments": [],
+                            "bar_segments": bar_segments,
+                            "segments": peer_rows,
                             "saved_path": saved_path if is_finished else "",
                             "is_multifile": is_multi,
                             "error": err_msg,

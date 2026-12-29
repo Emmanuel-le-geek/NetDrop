@@ -719,11 +719,16 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         on_open_folder: Callable[[str], None],
         on_close: Callable[[str], None],
         on_refresh_link: Optional[Callable[[str], None]] = None,
+        mode: str = "",
+        on_upload_rate_limit: Optional[Callable[[str, int], None]] = None,
+        on_stop_seeding_change: Optional[Callable[[str, bool], None]] = None,
+        initial_stop_seeding: bool = True,
     ) -> None:
         super().__init__(master)
         self.download_id = download_id
         self.url = url
         self.filename = filename
+        self.mode = str(mode or "")
         self.saved_path = ""
         self._is_paused = False
         self._is_finished = False
@@ -745,6 +750,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._anim_after_id: Optional[str] = None
         self._anim_active = False
         self._pulse_phase = 0.0
+        self._close_scheduled = False
 
         self._on_pause = on_pause
         self._on_resume = on_resume
@@ -754,6 +760,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self._on_open_folder = on_open_folder
         self._on_close = on_close
         self._on_refresh_link = on_refresh_link
+        self._on_upload_rate_limit = on_upload_rate_limit
+        self._on_stop_seeding_change = on_stop_seeding_change
+        self._initial_stop_seeding = bool(initial_stop_seeding)
 
         self.title(f"0% • {filename}")
         self.geometry("680x670")
@@ -803,8 +812,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         info_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 8))
         info_card.grid_columnconfigure(1, weight=1)
 
+        short_url = (self.url[:76] + "…") if len(self.url) > 77 else self.url
         labels = [
-            ("URL :", "lbl_url", self.url, TEXT_SECONDARY),
+            ("URL / Source :", "lbl_url", short_url, TEXT_SECONDARY),
             ("Statut :", "lbl_statut", "Démarrage…", CYAN),
             ("Taille totale :", "lbl_total", "Inconnue", TEXT_PRIMARY),
             ("Téléchargé :", "lbl_downloaded", "0 o (0%)", TEXT_PRIMARY),
@@ -830,6 +840,30 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             )
             lbl.grid(row=row_idx, column=1, sticky="ew", padx=(0, 12), pady=2)
             setattr(self, attr, lbl)
+
+        self._peers_caption = ctk.CTkLabel(
+            info_card,
+            text="Sources / Pairs :",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            width=120,
+        )
+        self.lbl_peers = ctk.CTkLabel(info_card, text="0 source • 0 pair", font=ctk.CTkFont(size=11), text_color=CYAN, anchor="w")
+        self._diag_caption = ctk.CTkLabel(
+            info_card,
+            text="Réseau :",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            width=120,
+        )
+        self.lbl_diag = ctk.CTkLabel(info_card, text="—", font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="w")
+        if self.mode == "torrent":
+            self._peers_caption.grid(row=7, column=0, sticky="w", padx=(12, 6), pady=2)
+            self.lbl_peers.grid(row=7, column=1, sticky="ew", padx=(0, 12), pady=2)
+            self._diag_caption.grid(row=8, column=0, sticky="w", padx=(12, 6), pady=(2, 4))
+            self.lbl_diag.grid(row=8, column=1, sticky="ew", padx=(0, 12), pady=(2, 4))
 
         # Grande barre de progression verte
         self.main_progress = ctk.CTkProgressBar(
@@ -960,7 +994,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             highlightbackground=BORDER,
         )
         self.seg_canvas.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 6))
-        self.seg_canvas.bind("<Configure>", lambda _e: self._draw_segments(getattr(self, "_last_segments", [])))
+        self.seg_canvas.bind("<Configure>", lambda _e: self._draw_segments(getattr(self, "_last_bar_segments", getattr(self, "_last_segments", []))))
 
         table_wrap = ctk.CTkFrame(self.details_frame, fg_color=INPUT_BG, corner_radius=8, border_width=1, border_color=BORDER)
         table_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
@@ -1029,6 +1063,55 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.lbl_limit_status = ctk.CTkLabel(card, text="Limiteur désactivé (vitesse maximale).", font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY)
         self.lbl_limit_status.pack(anchor="w", padx=16, pady=(0, 16))
 
+        # Section upload (visible et active pour les torrents)
+        self.ul_limit_card = ctk.CTkFrame(self.tab_limiter, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
+        self.var_ul_limit_enabled = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            self.ul_limit_card,
+            text="Limiter la vitesse d'envoi (upload)",
+            variable=self.var_ul_limit_enabled,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            command=self._apply_upload_limit,
+        ).pack(anchor="w", padx=16, pady=(16, 10))
+        ul_row = ctk.CTkFrame(self.ul_limit_card, fg_color="transparent")
+        ul_row.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkLabel(ul_row, text="Envoi maximal :", font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY).pack(side="left", padx=(0, 8))
+        self.entry_ul_limit_val = ctk.CTkEntry(ul_row, width=100, height=34, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER)
+        self.entry_ul_limit_val.insert(0, "300")
+        self.entry_ul_limit_val.pack(side="left", padx=(0, 6))
+        self.var_ul_limit_unit = tk.StringVar(value="Ko/s")
+        ctk.CTkOptionMenu(
+            ul_row,
+            values=["Ko/s", "Mo/s"],
+            variable=self.var_ul_limit_unit,
+            width=84,
+            height=32,
+            fg_color=CARD_ALT,
+            button_color=ACCENT,
+            command=lambda _v: self._apply_upload_limit(),
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkButton(
+            ul_row,
+            text="Appliquer",
+            width=96,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._apply_upload_limit,
+        ).pack(side="left")
+        self.lbl_ul_limit_status = ctk.CTkLabel(
+            self.ul_limit_card,
+            text="Envoi plafonné à 300 Ko/s (recommandé pour préserver la vitesse de téléchargement).",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+        )
+        self.lbl_ul_limit_status.pack(anchor="w", padx=16, pady=(0, 16))
+        if self.mode == "torrent":
+            self.ul_limit_card.pack(fill="x", padx=8, pady=(0, 12))
+
     def _build_completion_tab(self, peers: list[dict[str, Any]]) -> None:
         card = ctk.CTkFrame(self.tab_complete, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER)
         card.pack(fill="x", padx=8, pady=12)
@@ -1037,9 +1120,22 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         self.var_open_folder = tk.BooleanVar(value=False)
         self.var_send_peer = tk.BooleanVar(value=False)
         self.var_notify_done = tk.BooleanVar(value=True)
+        self.var_close_window = tk.BooleanVar(value=False)
+        self.var_stop_seeding = tk.BooleanVar(value=self._initial_stop_seeding)
+        self.var_shutdown_pc = tk.BooleanVar(value=False)
 
-        ctk.CTkCheckBox(card, text="Ouvrir le fichier à la fin", variable=self.var_open_file, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(16, 8))
+        ctk.CTkCheckBox(card, text="Fermer cette fenêtre à la fin", variable=self.var_close_window, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(16, 8))
+        ctk.CTkCheckBox(card, text="Ouvrir le fichier à la fin", variable=self.var_open_file, fg_color=ACCENT).pack(anchor="w", padx=16, pady=8)
         ctk.CTkCheckBox(card, text="Ouvrir le dossier à la fin", variable=self.var_open_folder, fg_color=ACCENT).pack(anchor="w", padx=16, pady=8)
+        self.chk_stop_seeding = ctk.CTkCheckBox(
+            card,
+            text="Arrêter le partage une fois terminé",
+            variable=self.var_stop_seeding,
+            fg_color=ACCENT,
+            command=lambda: self._on_stop_seeding_change(self.download_id, bool(self.var_stop_seeding.get())) if self._on_stop_seeding_change else None,
+        )
+        if self.mode == "torrent":
+            self.chk_stop_seeding.pack(anchor="w", padx=16, pady=8)
 
         peer_row = ctk.CTkFrame(card, fg_color="transparent")
         peer_row.pack(fill="x", padx=16, pady=8)
@@ -1073,7 +1169,8 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             button_color=ACCENT,
         ).pack(side="left")
 
-        ctk.CTkCheckBox(card, text="Afficher la notification de fin", variable=self.var_notify_done, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(8, 16))
+        ctk.CTkCheckBox(card, text="Afficher la notification de fin", variable=self.var_notify_done, fg_color=ACCENT).pack(anchor="w", padx=16, pady=8)
+        ctk.CTkCheckBox(card, text="Éteindre le PC à la fin", variable=self.var_shutdown_pc, fg_color=ACCENT).pack(anchor="w", padx=16, pady=(8, 16))
 
     def get_completion_options(self) -> dict[str, Any]:
         target_id = self._peer_label_map.get(self.var_target_peer.get(), "")
@@ -1083,7 +1180,30 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             "send_to_peer": bool(self.var_send_peer.get()) and bool(target_id),
             "target_peer_id": target_id,
             "notify": bool(self.var_notify_done.get()),
+            "close_window": bool(self.var_close_window.get()),
+            "stop_seeding": bool(self.var_stop_seeding.get()),
+            "shutdown_pc": bool(self.var_shutdown_pc.get()),
         }
+
+    def _apply_upload_limit(self) -> None:
+        if self._on_upload_rate_limit is None:
+            return
+        if not self.var_ul_limit_enabled.get():
+            self._on_upload_rate_limit(self.download_id, 0)
+            self.lbl_ul_limit_status.configure(text="Limite d'envoi désactivée.", text_color=TEXT_SECONDARY)
+            return
+        raw = self.entry_ul_limit_val.get().strip().replace(",", ".")
+        try:
+            val = float(raw)
+            if val <= 0:
+                raise ValueError
+        except ValueError:
+            self.lbl_ul_limit_status.configure(text="Veuillez entrer un nombre positif.", text_color=ORANGE)
+            return
+        unit = self.var_ul_limit_unit.get()
+        bps = int(val * (1024 * 1024 if unit == "Mo/s" else 1024))
+        self._on_upload_rate_limit(self.download_id, bps)
+        self.lbl_ul_limit_status.configure(text=f"Envoi limité à : {val:g} {unit}", text_color=GREEN)
 
     def _apply_rate_limit(self) -> None:
         if not self.var_limit_enabled.get():
@@ -1134,6 +1254,21 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         w = max(20, c.winfo_width())
         h = max(16, c.winfo_height())
         if not segments:
+            return
+        has_fraction = all("fraction" in s for s in segments)
+        if has_fraction:
+            count = len(segments)
+            slot_w = w / float(count)
+            for idx, seg in enumerate(segments):
+                x0 = idx * slot_w
+                x1 = (idx + 1) * slot_w
+                frac = max(0.0, min(1.0, float(seg.get("fraction") or 0.0)))
+                if frac > 0.0:
+                    fill_x = x0 + (x1 - x0) * frac
+                    color = GREEN if frac >= 0.99 else ACCENT
+                    c.create_rectangle(x0, 0, fill_x, h, fill=color, outline="")
+                if idx > 0:
+                    c.create_line(x0, 0, x0, h, fill="#1E293B", width=1)
             return
         has_bounds = all("start" in s and "end" in s for s in segments)
         if has_bounds:
@@ -1219,7 +1354,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.main_progress.set(val)
         else:
             diff = self._target_progress - self._display_progress
-            if diff > 0:
+            if diff < 0:
+                self._display_progress = self._target_progress
+            elif diff > 0:
                 if abs(diff) < 0.002:
                     self._display_progress = self._target_progress
                 else:
@@ -1249,9 +1386,23 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.filename = title
 
         # Source de vérité unique partagée entre le résumé du haut, la barre et le tableau du bas
+        ev_mode = str(event.get("mode") or self.mode or "")
+        is_torrent = (ev_mode == "torrent")
+        if ev_mode == "torrent" and self.mode != "torrent":
+            self.mode = "torrent"
+            try:
+                self._peers_caption.grid(row=7, column=0, sticky="w", padx=(12, 6), pady=2)
+                self.lbl_peers.grid(row=7, column=1, sticky="ew", padx=(0, 12), pady=2)
+                self._diag_caption.grid(row=8, column=0, sticky="w", padx=(12, 6), pady=(2, 4))
+                self.lbl_diag.grid(row=8, column=1, sticky="ew", padx=(0, 12), pady=(2, 4))
+                self.ul_limit_card.pack(fill="x", padx=8, pady=(0, 12))
+                self.chk_stop_seeding.pack(anchor="w", padx=16, pady=8)
+            except Exception:
+                pass
+
         segments = list(event.get("segments") or [])
-        seg_sum = sum(int(s.get("downloaded") or 0) for s in segments) if segments else 0
-        seg_tot = sum(int(s.get("total") or 0) for s in segments) if segments else 0
+        bar_segments = list(event.get("bar_segments") or [])
+        seg_sum = (sum(int(s.get("downloaded") or 0) for s in segments) if (segments and not is_torrent) else 0)
 
         raw_downloaded = int(event.get("downloaded_bytes") or 0)
         raw_total = int(event.get("total_bytes") or 0)
@@ -1266,7 +1417,18 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._last_nonzero_speed_at = 0.0
             self._last_text_update = 0.0
 
-        if status in ("error", "cancelled", "paused", "link_expired"):
+        if is_torrent:
+            # Vérité absolue pour les torrents : strictement (downloaded_bytes / total_bytes)
+            downloaded = raw_downloaded
+            total = raw_total
+            if status == "completed" and total > 0:
+                progress = 1.0
+            elif total > 0:
+                progress = max(0.0, min(1.0, max(0, min(downloaded, total)) / float(total)))
+            else:
+                progress = 0.0
+            self._max_progress = progress
+        elif status in ("error", "cancelled", "paused", "link_expired"):
             downloaded = raw_downloaded or seg_sum or self._last_downloaded_bytes
             total = raw_total or self._last_total_bytes
             progress = max(self._max_progress, raw_progress or self._last_progress)
@@ -1289,7 +1451,7 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 progress = 1.0
                 self._max_progress = 1.0
             elif status in ("downloading", "merging", "converting"):
-                if str(event.get("mode") or "") == "hls" and raw_progress > 0.0:
+                if ev_mode == "hls" and raw_progress > 0.0:
                     eff_prog = min(0.99, raw_progress)
                 elif total > 0:
                     eff_prog = min(0.99, max(raw_progress, min(0.99, downloaded / total)))
@@ -1305,15 +1467,22 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self._last_total_bytes = total
         self._last_progress = progress
 
-        raw_pct = int(round(progress * 100))
-        if status in ("downloading", "merging", "converting"):
-            pct = min(99, max(self._max_percent, raw_pct))
+        pct_float = max(0.0, min(100.0, progress * 100.0))
+        if is_torrent:
+            pct = 100 if (status == "completed" and total > 0) else (0 if total <= 0 else int(pct_float if pct_float >= 10 else round(pct_float)))
             self._max_percent = pct
-        elif status == "completed":
-            pct = 100
-            self._max_percent = 100
+            pct_str = "100%" if (status == "completed" and total > 0) else ("0%" if total <= 0 else (f"{pct_float:.1f}%".replace(".", ",") if pct_float < 10.0 else f"{int(pct_float)}%"))
         else:
-            pct = min(99, max(self._max_percent, raw_pct))
+            raw_pct = int(round(pct_float))
+            if status in ("downloading", "merging", "converting"):
+                pct = min(99, max(self._max_percent, raw_pct))
+                self._max_percent = pct
+            elif status == "completed":
+                pct = 100
+                self._max_percent = 100
+            else:
+                pct = min(99, max(self._max_percent, raw_pct))
+            pct_str = f"{pct}%"
 
         raw_speed = float(event.get("speed_mbps") or 0.0)
         if raw_speed > 0.0:
@@ -1344,15 +1513,30 @@ class DownloadProgressDialog(ctk.CTkToplevel):
         elif status == "cancelled":
             self.title(f"Annulé • {self.filename}")
         else:
-            self.title(f"{pct}% • {self.filename}")
+            self.title(f"{pct_str} • {self.filename}")
 
         self.lbl_total.configure(text=format_bytes_fr(total) if total > 0 else "Inconnue")
         if total > 0:
-            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct}%)")
+            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} ({pct_str})")
         elif downloaded > 0:
-            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)}")
+            self.lbl_downloaded.configure(text=f"{format_bytes_fr(downloaded)} (0%)")
         else:
             self.lbl_downloaded.configure(text="0 o (0%)")
+        if is_torrent:
+            seeds = int(event.get("num_seeds") or 0)
+            peers_n = int(event.get("num_peers") or 0)
+            max_pk = float(event.get("max_peer_kbps") or 0.0)
+            ul_k = float(event.get("upload_kbps") or 0.0)
+            l_port = int(event.get("listen_port") or 0)
+            dht_on = bool(event.get("dht_active", False))
+            enc_st = str(event.get("encryption_status") or "Actif")
+            ws_cnt = int(event.get("webseeds_count") or 0)
+            max_txt = f" • Max pair : {max_pk:.0f} Ko/s" if max_pk > 0 else ""
+            self.lbl_peers.configure(text=f"{seeds} sources • {peers_n} pairs{max_txt}")
+            ws_txt = f" • WebSeeds : {ws_cnt}" if ws_cnt > 0 else ""
+            self.lbl_diag.configure(
+                text=f"Port {l_port or 'auto'} • DHT {'actif' if dht_on else 'inactif'} • Chiffrement {enc_st} • ↑ {ul_k:.0f} Ko/s{ws_txt}"
+            )
         # Rafraîchir les libellés vitesse / ETA toutes les 500 ms pendant le téléchargement
         if status != "downloading" or self._last_text_update == 0.0 or (now - self._last_text_update) >= 0.5:
             self._last_text_update = now
@@ -1398,22 +1582,33 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 "total": max(1, total or downloaded),
                 "status": seg_st,
             }]
+        if bar_segments:
+            self._last_bar_segments = bar_segments
+            self._draw_segments(bar_segments)
+        elif segments:
+            self._last_bar_segments = segments
+            self._draw_segments(segments)
         if segments:
             self._last_segments = segments
-            self._draw_segments(segments)
             self._update_segment_rows(segments, info_color=seg_info_color)
 
         if status == "starting":
             self._smooth_speed = 0.0
             self.main_progress.configure(progress_color=GREEN)
-            self.lbl_statut.configure(text="Connexion…", text_color=ORANGE)
+            self.lbl_statut.configure(
+                text=str(event.get("status_detail") or "Recherche de sources…" if is_torrent else "Connexion…"),
+                text_color=ORANGE,
+            )
             self._start_progress_anim()
         elif status == "downloading":
             self._is_paused = False
             self.btn_refresh_link.pack_forget()
             self.btn_pause.configure(text="Pause")
             self.main_progress.configure(progress_color=GREEN)
-            self.lbl_statut.configure(text="Réception des données…", text_color=CYAN)
+            self.lbl_statut.configure(
+                text=str(event.get("status_detail") or "Réception des données…"),
+                text_color=CYAN,
+            )
             self._start_progress_anim()
         elif status == "merging":
             self.btn_refresh_link.pack_forget()
@@ -1457,6 +1652,9 @@ class DownloadProgressDialog(ctk.CTkToplevel):
                 self.btn_open_done.pack(side="left", padx=(0, 6))
                 self.btn_folder_done.pack(side="left", padx=(0, 6))
             self.btn_close_done.pack(side="left")
+            if bool(self.var_close_window.get()) and not self._close_scheduled:
+                self._close_scheduled = True
+                self.after(600, self._handle_window_close)
         elif status == "cancelled":
             self._stop_progress_anim()
             self._is_finished = True

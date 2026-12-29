@@ -186,7 +186,17 @@ def test_5_high_perf_tuning_and_public_trackers() -> None:
             assert gs["send_buffer_watermark"] == 2 * 1024 * 1024
             assert gs["allow_multiple_connections_per_ip"] is True
             assert gs["rate_limit_ip_overhead"] is False
-            assert gs["upload_rate_limit"] == 150 * 1024
+            assert gs["upload_rate_limit"] == 300 * 1024
+            assert gs["download_rate_limit"] == 0
+            assert gs["enable_outgoing_utp"] is False
+            assert gs["enable_incoming_utp"] is True
+            assert gs["unchoke_slots_limit"] == 15
+            assert gs["active_downloads"] == 5
+            assert gs["peer_connect_timeout"] == 7
+            assert gs["request_timeout"] == 10
+            assert gs["ignore_limits_on_local_network"] is True
+            assert gs["in_enc_policy"] == lt.enc_policy.enabled
+            assert gs["out_enc_policy"] == lt.enc_policy.enabled
             if "cache_size" in lt.default_settings():
                 assert gs["cache_size"] == 4096
 
@@ -203,14 +213,26 @@ def test_5_high_perf_tuning_and_public_trackers() -> None:
             assert len(urls_pub) == len(set(urls_pub)), "Doublons de trackers détectés"
             eng.cancel(did_pub)
 
-            # 2) magnet:? -> trackers publics ajoutés en plus du tracker d'origine
-            mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=FastRepack&tr=http%3A%2F%2F127.0.0.1%3A7070%2Fannounce"
+            # 2) magnet:? -> trackers publics + WebSeed (ws=) ajoutés
+            mag = (
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=FastRepack"
+                "&tr=http%3A%2F%2F127.0.0.1%3A7070%2Fannounce"
+                "&ws=https%3A%2F%2Fexample.com%2Ffastrepack.bin"
+            )
             did_mag = eng.start_magnet(mag, dest_dir=tmp_dest, paused=True)
             h_mag = eng._items[did_mag]["handle"]
             urls_mag = [t["url"] for t in h_mag.trackers()]
             assert "http://127.0.0.1:7070/announce" in urls_mag
             for tr in te.PUBLIC_TRACKERS:
                 assert tr in urls_mag, f"Tracker public manquant dans magnet: {tr}"
+            assert "https://example.com/fastrepack.bin" in h_mag.url_seeds()
+            assert eng.set_download_limit(did_mag, 2 * 1024 * 1024) is True
+            assert h_mag.download_limit() == 2 * 1024 * 1024
+            assert eng.set_upload_limit(did_mag, 250 * 1024) is True
+            assert h_mag.upload_limit() == 250 * 1024
+            assert eng.set_download_limit(did_mag, 0) is True
+            assert h_mag.download_limit() == 0
+            assert eng.set_torrent_stop_seeding(did_mag, False) is True
             eng.cancel(did_mag)
 
             # 3) .torrent privé -> aucun tracker public injecté
@@ -243,12 +265,75 @@ def test_5_high_perf_tuning_and_public_trackers() -> None:
     print("  OK")
 
 
+def test_6_exact_progress_segments_and_top_peers_popup() -> None:
+    print("[Test 6] Pourcentage exact (122,98 Mo / 6,33 Go -> ~1,9%), projection bitfield & top 8 pairs...")
+    # (a) Calcul strict du pourcentage
+    done_b = int(122.98 * 1024 * 1024)
+    total_b = int(6.33 * 1024 * 1024 * 1024)
+    frac, pct = te.compute_exact_progress(done_b, total_b)
+    assert 0.018 < frac < 0.020, f"Fraction invalide: {frac}"
+    assert 1.8 < pct < 2.0, f"Pourcentage invalide (attendu ~1.9%): {pct}"
+    assert te.compute_exact_progress(0, 0) == (0.0, 0.0)
+    assert te.compute_exact_progress(500, 0) == (0.0, 0.0)
+    assert te.compute_exact_progress(1000, 1000, completed=True) == (1.0, 100.0)
+    assert te.compute_exact_progress(9999, 1000) == (1.0, 100.0)
+
+    # (b) Projection de status.pieces (liste booléenne) et bitfield hexadécimal
+    assert te.project_pieces_to_segments([]) == []
+    assert te.project_pieces_to_segments("") == []
+    pieces = [True] * 25 + [False] * 50 + [True] * 25
+    segs = te.project_pieces_to_segments(pieces, num_blocks=24)
+    assert 8 <= len(segs) <= 32
+    assert segs[0]["fraction"] == 1.0
+    assert segs[12]["fraction"] == 0.0
+    assert segs[-1]["fraction"] == 1.0
+    segs_hex = te.project_pieces_to_segments("ff00f0", num_blocks=8)
+    assert len(segs_hex) == 8
+    assert segs_hex[0]["fraction"] == 1.0
+    assert segs_hex[3]["fraction"] == 0.0
+
+    # (c) Formatage des top 8 pairs (tri décroissant + WebSeed)
+    fake_peers = [
+        {"down_speed": i * 25 * 1024, "total_download": i * 2 * 1024 * 1024, "is_webseed": (i == 11)}
+        for i in range(12)
+    ]
+    rows, max_kbps = te.format_top_torrent_peers(fake_peers, max_rows=16, min_rows=8)
+    assert len(rows) == 11  # 11 pairs actifs > 0 Ko/s
+    assert rows[0]["id"] == 1
+    assert rows[0]["down_speed_bps"] == 11 * 25 * 1024
+    assert "[WebSeed]" in rows[0]["status"]
+    assert "Ko/s" in rows[0]["status"]
+    assert max_kbps == 11 * 25
+    assert rows[0]["down_speed_bps"] > rows[1]["down_speed_bps"]
+
+    # (d) Câblage pop-up IDM unifiée dans download_dialogs.py et app.py
+    dd_src = (ROOT / "download_dialogs.py").read_text(encoding="utf-8")
+    assert "on_upload_rate_limit" in dd_src
+    assert "on_stop_seeding_change" in dd_src
+    assert "bar_segments" in dd_src
+    assert "Sources / Pairs :" in dd_src
+    assert "Fermer cette fenêtre à la fin" in dd_src
+    assert "Éteindre le PC à la fin" in dd_src
+    assert "Arrêter le partage une fois terminé" in dd_src
+    assert "libtorrent" not in dd_src.lower()
+
+    app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "self._open_progress_dialog(did" in app_src
+    assert "self._dl_upload_rate_limit" in app_src
+    assert "self._dl_torrent_stop_seeding" in app_src
+    assert "self.torrent_engine.set_download_limit" in app_src
+    assert "self.torrent_engine.set_upload_limit" in app_src
+    assert "shutdown_pc" in app_src
+    print("  OK")
+
+
 def main() -> None:
     test_1_helpers_and_parsing()
     test_2_engine_lifecycle_pause_resume_cancel()
     test_3_webview2_magnet_and_torrent_interception()
     test_4_ui_wiring_and_no_internal_leaks()
     test_5_high_perf_tuning_and_public_trackers()
+    test_6_exact_progress_segments_and_top_peers_popup()
     print("\nALL BITTORRENT & MAGNET ENGINE TESTS PASSED!")
 
 
