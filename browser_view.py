@@ -63,6 +63,11 @@ from video_downloader import (
     make_unique_path,
     write_netscape_cookies_file,
 )
+from torrent_engine import (
+    is_magnet_url,
+    is_torrent_url,
+    parse_magnet_metadata,
+)
 
 logger = logging.getLogger("netdrop.browser")
 
@@ -456,6 +461,8 @@ def normalize_browser_input(raw: str) -> str:
     text = (raw or "").strip()
     if not text:
         return "https://www.google.com"
+    if text.lower().startswith("magnet:"):
+        return text
     if re.match(r"^(?:https?|file)://", text, re.IGNORECASE):
         return text
     if text.lower().startswith("about:"):
@@ -2572,6 +2579,25 @@ def run_browser_worker(argv: list[str]) -> int:
                         return
                     target_uri = str(args.get_Uri() or "")
                     page_url = tab["tracker"].page_url
+                    if is_magnet_url(target_uri):
+                        tab["last_download_url"] = target_uri
+                        tab["download_in_progress_until"] = time.monotonic() + 6.0
+                        tab["error_url"] = ""
+                        mag = parse_magnet_metadata(target_uri)
+                        logger.info("WebView2 NewWindow magnet intercepté -> NetDrop (%s)", mag.get("name"))
+                        _emit_ipc({
+                            "event": "download_request",
+                            "tab_id": tab["id"],
+                            "payload": {
+                                "url": target_uri,
+                                "title": str(mag.get("name") or "Téléchargement Torrent"),
+                                "page_url": page_url,
+                                "source": "inapp_browser",
+                                "is_torrent": True,
+                                "is_magnet": True,
+                            },
+                        })
+                        return
                     if adblocker.should_block_popup(target_uri, page_url):
                         _bump_blocked(tab, target_uri)
                         return
@@ -2751,6 +2777,38 @@ def run_browser_worker(argv: list[str]) -> int:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
                             u = str(getattr(nav_args, "Uri", "") or "")
+                            if is_magnet_url(u):
+                                nav_args.Cancel = True
+                                tab["last_download_url"] = u
+                                tab["download_in_progress_until"] = time.monotonic() + 6.0
+                                tab["error_url"] = ""
+                                mag = parse_magnet_metadata(u)
+                                logger.info("WebView2 NavigationStarting magnet intercepté -> NetDrop (%s)", mag.get("name"))
+                                _emit_ipc({
+                                    "event": "download_request",
+                                    "tab_id": tab["id"],
+                                    "payload": {
+                                        "url": u,
+                                        "title": str(mag.get("name") or "Téléchargement Torrent"),
+                                        "page_url": str(tab.get("last_loaded_url") or tab["tracker"].page_url or ""),
+                                        "source": "inapp_browser",
+                                        "is_torrent": True,
+                                        "is_magnet": True,
+                                    },
+                                })
+                                if int(tab.get("committed_pages") or 0) == 0 and not tab.get("closing") and not tab.get("disposed"):
+                                    with tabs_lock:
+                                        total_tabs = len(tabs)
+                                    if total_tabs > 1:
+                                        tab["auto_close_requested"] = True
+                                        _emit_ipc({
+                                            "event": "download_tab_auto_close",
+                                            "tab_id": tab["id"],
+                                            "opener_tab_id": str(tab.get("opener_tab_id") or ""),
+                                            "filename": str(mag.get("name") or ""),
+                                            "url": u,
+                                        })
+                                return
                             if AdBlocker.is_blocked_external_scheme(u):
                                 nav_args.Cancel = True
                                 _bump_blocked(tab, u)
@@ -2845,6 +2903,9 @@ def run_browser_worker(argv: list[str]) -> int:
                                     tab["id"], err_status, http_code, failed_url,
                                 )
                                 if should_show_custom_error_page(err_status, http_code, failed_url):
+                                    if tab.get("error_url") == failed_url:
+                                        _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                                        return
                                     tab["error_url"] = failed_url
                                     tab["tracker"].page_url = failed_url
                                     tab["tracker"].set_page_title("Page inaccessible")
@@ -3079,6 +3140,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             if ck:
                                 headers["Cookie"] = ck
 
+                            is_tor_dl = is_torrent_url(dl_url, mime, cd) or suggested_name.lower().endswith(".torrent")
                             payload: dict[str, Any] = {
                                 "url": dl_url,
                                 "title": suggested_name or dl_url,
@@ -3092,11 +3154,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                 "page_url": ref or dl_url,
                                 "http_headers": headers,
                                 "source": "inapp_browser",
-                                "is_direct_download": True,
+                                "is_direct_download": not is_tor_dl,
+                                "is_torrent": bool(is_tor_dl),
                             }
                             logger.info(
-                                "WebView2 DownloadStarting intercepté -> NetDrop (tab=%s, file=%s, size=%s, url=%s)",
-                                tab["id"], suggested_name, total_bytes, dl_url,
+                                "WebView2 DownloadStarting intercepté -> NetDrop (tab=%s, file=%s, size=%s, torrent=%s, url=%s)",
+                                tab["id"], suggested_name, total_bytes, is_tor_dl, dl_url,
                             )
 
                             finalized = {"done": False}
@@ -3107,7 +3170,26 @@ def run_browser_worker(argv: list[str]) -> int:
                                 finalized["done"] = True
                                 if extra_cookie and not payload["http_headers"].get("Cookie"):
                                     payload["http_headers"]["Cookie"] = extra_cookie
-                                _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                                if is_tor_dl and dl_url.lower().startswith(("http://", "https://")):
+                                    def _fetch_tor() -> None:
+                                        import tempfile
+                                        import urllib.request
+                                        try:
+                                            tdir = Path(tempfile.gettempdir()) / "netdrop_torrents"
+                                            tdir.mkdir(parents=True, exist_ok=True)
+                                            req = urllib.request.Request(dl_url, headers=dict(payload["http_headers"]))
+                                            with urllib.request.urlopen(req, timeout=20) as r:
+                                                data = r.read(10 * 1024 * 1024)
+                                            safe_tname = suggested_name if suggested_name.lower().endswith(".torrent") else f"nd_{uuid.uuid4().hex[:8]}.torrent"
+                                            tor_path = tdir / safe_tname
+                                            tor_path.write_bytes(data)
+                                            payload["torrent_file_path"] = str(tor_path)
+                                        except Exception as exc_tor:
+                                            logger.warning("Téléchargement .torrent distant échoué (%s) : %s", dl_url, exc_tor)
+                                        _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
+                                    threading.Thread(target=_fetch_tor, daemon=True).start()
+                                else:
+                                    _emit_ipc({"event": "download_request", "tab_id": tab["id"], "payload": payload})
                                 if not tab.get("private"):
                                     threading.Thread(target=lambda: _export_cookies_all(tab["window"], force=True), daemon=True).start()
                                 if int(tab.get("committed_pages") or 0) == 0 and not tab.get("closing") and not tab.get("disposed"):
@@ -4002,6 +4084,25 @@ def run_browser_worker(argv: list[str]) -> int:
                             pass
                 elif action == "navigate" and tab:
                     target = normalize_browser_input(str(cmd.get("url") or ""))
+                    if is_magnet_url(target):
+                        tab["last_download_url"] = target
+                        tab["download_in_progress_until"] = time.monotonic() + 6.0
+                        tab["error_url"] = ""
+                        mag = parse_magnet_metadata(target)
+                        logger.info("WebView2 navigate magnet intercepté -> NetDrop (%s)", mag.get("name"))
+                        _emit_ipc({
+                            "event": "download_request",
+                            "tab_id": tab["id"],
+                            "payload": {
+                                "url": target,
+                                "title": str(mag.get("name") or "Téléchargement Torrent"),
+                                "page_url": str(tab.get("last_loaded_url") or ""),
+                                "source": "inapp_browser",
+                                "is_torrent": True,
+                                "is_magnet": True,
+                            },
+                        })
+                        continue
                     tab["error_url"] = ""
                     tab["pending_nav_url"] = target
                     tab["tracker"].reset_for_page(target)
@@ -5396,7 +5497,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._render_download_bubble_items()
 
     def _open_file_action(self, path: str) -> None:
-        if not path or not is_file_available(path):
+        if not path or not os.path.exists(path):
+            return
+        if os.path.isdir(path):
+            self._open_folder_action(path)
             return
         if self._on_open_file is not None:
             self._on_open_file(path)
@@ -5407,13 +5511,16 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 pass
 
     def _open_folder_action(self, path: str) -> None:
-        if not path or not is_file_available(path):
+        if not path or not os.path.exists(path):
             return
         if self._on_open_folder is not None:
             self._on_open_folder(path)
         elif sys.platform == "win32":
             try:
-                subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+                if os.path.isdir(path):
+                    os.startfile(path)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
             except Exception:
                 pass
 
@@ -5530,7 +5637,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             saved_path = str(rec.get("saved_path") or "")
             status = str(rec.get("status") or "")
             is_done = (status == "completed")
-            exists = is_file_available(saved_path) if is_done else False
+            is_dir_item = bool(is_done and saved_path and os.path.isdir(saved_path))
+            exists = (os.path.exists(saved_path) if is_done else False)
+            can_drag = bool(is_done and saved_path and os.path.isfile(saved_path))
 
             row = ctk.CTkFrame(outer, fg_color=CARD_ALT, corner_radius=9, border_width=1, border_color=BORDER)
             row.pack(fill="x", padx=10, pady=(0, 6))
@@ -5594,7 +5703,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
             btn_open.pack(side="right")
 
-            if is_done and exists and attach_file_drag_source is not None:
+            if is_done and can_drag and attach_file_drag_source is not None:
                 def _on_miss(ls: Any = lbl_st, bo: Any = btn_open, bd: Any = btn_dir) -> None:
                     try:
                         ls.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
@@ -6069,6 +6178,18 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
     def navigate(self, raw_url: str) -> None:
         self._hide_suggestions()
+        if is_magnet_url(raw_url):
+            mag_url = raw_url.strip()
+            mag = parse_magnet_metadata(mag_url)
+            if self._on_download_request is not None:
+                self._on_download_request({
+                    "url": mag_url,
+                    "title": str(mag.get("name") or "Téléchargement Torrent"),
+                    "source": "inapp_browser",
+                    "is_torrent": True,
+                    "is_magnet": True,
+                })
+            return
         target = normalize_browser_input(raw_url)
         t = self._tabs.get(self._active_tab_id)
         if t:

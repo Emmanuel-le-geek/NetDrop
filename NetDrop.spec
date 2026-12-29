@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('assets', 'assets'), ('browser-extension', 'browser-extension')]
 binaries = []
-hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'ubol_manager', 'filter_lists', 'ui_icons', 'license_manager', 'license_dialog', 'win_drag_drop', 'ifaddr', 'dns', 'dns.resolver', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'cryptography.hazmat.primitives.asymmetric.ec', 'cryptography.hazmat.primitives.asymmetric.rsa', 'websockets.asyncio.server', 'websockets.asyncio.client']
+hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'ubol_manager', 'filter_lists', 'ui_icons', 'license_manager', 'license_dialog', 'win_drag_drop', 'torrent_engine', 'libtorrent', 'ifaddr', 'dns', 'dns.resolver', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'cryptography.hazmat.primitives.asymmetric.ec', 'cryptography.hazmat.primitives.asymmetric.rsa', 'websockets.asyncio.server', 'websockets.asyncio.client']
 datas += collect_data_files('customtkinter')
 datas += collect_data_files('certifi')
 binaries += collect_dynamic_libs('av')
@@ -24,6 +24,8 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('yt_dlp')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('webview')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('libtorrent')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 

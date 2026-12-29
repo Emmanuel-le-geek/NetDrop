@@ -81,6 +81,12 @@ from win_drag_drop import (
     attach_file_drag_source,
     is_file_available,
 )
+from torrent_engine import (
+    TorrentEngine,
+    get_default_torrents_dir,
+    is_magnet_url,
+    is_torrent_url,
+)
 from video_downloader import (
     BrowserBridgeServer,
     DownloadManager,
@@ -144,7 +150,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.10"
+APP_VERSION = "2.11.11"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -534,6 +540,7 @@ def load_config() -> dict[str, Any]:
         "download_categories": list(DEFAULT_CATEGORIES),
         "category_paths": {},
         "direct_download_connections": "auto",
+        "torrent_stop_seeding": True,
         "last_engine_update_check": 0.0,
         "peers": [],
     }
@@ -1083,6 +1090,19 @@ class DownloadCard(ctk.CTkFrame):
             command=lambda: self._on_refresh_link(self.download_id) if self._on_refresh_link else None,
         )
 
+        self.btn_pause = ctk.CTkButton(
+            self.actions_frame,
+            text="Pause",
+            width=66,
+            height=26,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._on_pause(self.download_id) if self._on_pause else None,
+        )
+
         self.btn_resume = ctk.CTkButton(
             self.actions_frame,
             text="Reprendre",
@@ -1118,14 +1138,19 @@ class DownloadCard(ctk.CTkFrame):
 
     def _show_completed_buttons(self) -> None:
         self.btn_refresh_link.pack_forget()
+        self.btn_pause.pack_forget()
         self.btn_resume.pack_forget()
         self.btn_action.pack_forget()
-        exists = is_file_available(self.saved_path)
-        self.btn_open_file.configure(state="normal" if exists else "disabled")
+        exists = bool(self.saved_path and os.path.exists(self.saved_path))
+        is_dir = bool(exists and os.path.isdir(self.saved_path))
+        self.btn_open_file.configure(state="normal" if (exists and not is_dir) else "disabled")
         self.btn_open_dir.configure(state="normal" if exists else "disabled")
-        self.btn_send_pc.configure(state="normal" if exists else "disabled")
-        self.btn_send_phone.configure(state="normal" if exists else "disabled")
-        self.btn_open_file.pack(side="left", padx=(6, 0))
+        self.btn_send_pc.configure(state="normal" if (exists and not is_dir) else "disabled")
+        self.btn_send_phone.configure(state="normal" if (exists and not is_dir) else "disabled")
+        if not is_dir:
+            self.btn_open_file.pack(side="left", padx=(6, 0))
+        else:
+            self.btn_open_file.pack_forget()
         self.btn_open_dir.pack(side="left", padx=(6, 0))
         self.btn_send_pc.pack(side="left", padx=(6, 0))
         self.btn_send_phone.pack(side="left", padx=(6, 0))
@@ -1139,7 +1164,7 @@ class DownloadCard(ctk.CTkFrame):
         self.btn_action.pack(side="left", padx=(6, 0))
         if not exists:
             self.lbl_status.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
-        else:
+        elif not is_dir:
             attach_file_drag_source(
                 [self, self.lbl_title, self.lbl_meta, self.lbl_status],
                 path_getter=lambda: self.saved_path,
@@ -1270,6 +1295,7 @@ class DownloadCard(ctk.CTkFrame):
             self.btn_resume.pack(side="left", padx=(6, 0), before=self.btn_action)
         elif status == "paused":
             self._stop_progress_anim()
+            self.btn_pause.pack_forget()
             self.lbl_status.configure(text="En pause", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text="Téléchargement en pause — reprenez quand vous voulez.")
@@ -1289,6 +1315,10 @@ class DownloadCard(ctk.CTkFrame):
         elif status == "starting":
             self.btn_refresh_link.pack_forget()
             self.btn_resume.pack_forget()
+            if mode == "torrent" and self._on_pause is not None:
+                self.btn_pause.pack(side="left", padx=(6, 0), before=self.btn_action)
+            else:
+                self.btn_pause.pack_forget()
             self._smooth_speed = 0.0
             self.lbl_status.configure(text="Démarrage...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
@@ -1296,15 +1326,32 @@ class DownloadCard(ctk.CTkFrame):
             self._start_progress_anim()
         elif status == "downloading":
             self.btn_resume.pack_forget()
-            self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
+            if mode == "torrent" and self._on_pause is not None:
+                self.btn_pause.pack(side="left", padx=(6, 0), before=self.btn_action)
+            else:
+                self.btn_pause.pack_forget()
+            if mode == "torrent":
+                self.lbl_status.configure(text="Torrent • Téléchargement", text_color=CYAN)
+            else:
+                self.lbl_status.configure(text=f"{mode_tag}Téléchargement", text_color=CYAN)
             self.progress.configure(progress_color=ACCENT)
             if self._last_text_update == 0.0 or (now - self._last_text_update) >= 0.5:
                 self._last_text_update = now
                 total_txt = format_bytes(total) if total > 0 else "—"
-                self.lbl_meta.configure(
-                    text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
-                    f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
-                )
+                if mode == "torrent":
+                    ul_kbps = float(event.get("upload_kbps") or 0.0)
+                    seeds = int(event.get("num_seeds") or 0)
+                    peers = int(event.get("num_peers") or 0)
+                    self.lbl_meta.configure(
+                        text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                        f"↓ {speed:.2f} Mo/s  •  ↑ {ul_kbps:.0f} Ko/s  •  "
+                        f"{seeds} sources • {peers} pairs  •  Restant : {format_eta(eta)}"
+                    )
+                else:
+                    self.lbl_meta.configure(
+                        text=f"{pct}%  •  {format_bytes(downloaded)} / {total_txt}  •  "
+                        f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
+                    )
             self._start_progress_anim()
         elif status == "merging":
             self.lbl_status.configure(text="Finalisation / Fusion...", text_color=ORANGE)
@@ -1328,6 +1375,7 @@ class DownloadCard(ctk.CTkFrame):
                 self._show_completed_buttons()
         elif status == "cancelled":
             self._stop_progress_anim()
+            self.btn_pause.pack_forget()
             self.lbl_status.configure(text="Annulé", text_color=GRAY)
             self.progress.configure(progress_color=GRAY)
             self.lbl_meta.configure(text="Téléchargement annulé par l'utilisateur.")
@@ -1340,6 +1388,7 @@ class DownloadCard(ctk.CTkFrame):
             )
         elif status == "error":
             self._stop_progress_anim()
+            self.btn_pause.pack_forget()
             self.lbl_status.configure(text="Erreur", text_color=RED)
             self.progress.configure(progress_color=RED)
             self.lbl_meta.configure(text=error or "Erreur lors du téléchargement.")
@@ -1727,6 +1776,11 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
         )
+        self.torrent_engine = TorrentEngine(
+            on_event=self._on_downloader_event,
+            stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+        )
+        self.after(1500, self._restore_saved_torrents_async)
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
         bridge_ok = self.browser_bridge.start()
         self._refresh_bridge_status_ui(bridge_ok)
@@ -2089,6 +2143,9 @@ class NetDropApp(_BaseWindow):
             "can_resume": bool(payload.get("can_resume", False)),
             "mime_type": str(payload.get("mime_type") or ""),
             "is_direct_download": bool(payload.get("is_direct_download", False)),
+            "is_torrent": bool(payload.get("is_torrent", False)),
+            "is_magnet": bool(payload.get("is_magnet", False)),
+            "torrent_file_path": str(payload.get("torrent_file_path") or ""),
         })
 
     def _build_send_tab(self) -> None:
@@ -3653,6 +3710,22 @@ class NetDropApp(_BaseWindow):
         )
         self.btn_check_video_engine.grid(row=3, column=1, sticky="e", padx=18, pady=(0, 14))
 
+        self.var_torrent_stop_seeding = tk.BooleanVar(
+            value=bool(self.config_data.get("torrent_stop_seeding", True))
+        )
+        self.chk_torrent_stop_seeding = ctk.CTkCheckBox(
+            dl_settings_card,
+            text="Arrêter le partage BitTorrent une fois terminé",
+            variable=self.var_torrent_stop_seeding,
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            border_color=BORDER,
+            command=self._on_torrent_stop_seeding_toggled,
+        )
+        self.chk_torrent_stop_seeding.grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 14))
+
         # Carte Réseau, Pare-feu & Anti-blocage P2P
         net_card = ctk.CTkFrame(
             self.settings_scroll,
@@ -4061,7 +4134,7 @@ class NetDropApp(_BaseWindow):
 
         self.entry_dl_url = ctk.CTkEntry(
             input_row,
-            placeholder_text="Collez un lien YouTube, TikTok, Instagram, Facebook, X, Vimeo ou lien direct MP4/fichier...",
+            placeholder_text="Collez un lien YouTube, TikTok, direct, magnet:? ou ouvrez un .torrent...",
             height=38,
             fg_color="#0f172a",
             border_color=BORDER,
@@ -4073,7 +4146,7 @@ class NetDropApp(_BaseWindow):
         ctk.CTkButton(
             input_row,
             text="Coller",
-            width=82,
+            width=74,
             height=38,
             fg_color=CARD_ALT,
             hover_color="#25344f",
@@ -4081,19 +4154,32 @@ class NetDropApp(_BaseWindow):
             border_color=BORDER,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._dl_paste_url,
-        ).grid(row=0, column=1, padx=(0, 8))
+        ).grid(row=0, column=1, padx=(0, 6))
+
+        ctk.CTkButton(
+            input_row,
+            text="Ouvrir .torrent",
+            width=116,
+            height=38,
+            fg_color=CARD_ALT,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._dl_open_torrent_file,
+        ).grid(row=0, column=2, padx=(0, 6))
 
         self.btn_dl_analyze = ctk.CTkButton(
             input_row,
             text="Analyser",
-            width=110,
+            width=102,
             height=38,
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._dl_analyze_clicked,
         )
-        self.btn_dl_analyze.grid(row=0, column=2)
+        self.btn_dl_analyze.grid(row=0, column=3)
 
         # Carte résultat & options de téléchargement
         opts_card = ctk.CTkFrame(
@@ -4249,6 +4335,15 @@ class NetDropApp(_BaseWindow):
         self.lbl_no_downloads.grid(row=0, column=0, pady=28)
         set_scrollbar_visible(self.downloads_scroll, False)
 
+        # Accepter le glisser-déposer direct de fichiers .torrent dans l'onglet Télécharger
+        if self.dnd_enabled and DND_FILES is not None:
+            for dnd_w in (url_card, list_card, self.downloads_scroll):
+                try:
+                    dnd_w.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                    dnd_w.dnd_bind("<<Drop>>", self._on_dl_drop_torrent)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
     def _should_run_silent_engine_check(self) -> bool:
         try:
             last_ts = float(self.config_data.get("last_engine_update_check") or 0.0)
@@ -4380,6 +4475,11 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
         )
+        self.torrent_engine = TorrentEngine(
+            on_event=self._on_downloader_event,
+            stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+        )
+        self.after(1500, self._restore_saved_torrents_async)
 
     def _dl_show_cookies_help(self) -> None:
         messagebox.showinfo(
@@ -4410,12 +4510,73 @@ class NetDropApp(_BaseWindow):
         self.config_data["category_paths"] = cat_paths
         save_config(self.config_data)
 
+    def _restore_saved_torrents_async(self) -> None:
+        if self._quitting or not hasattr(self, "torrent_engine"):
+            return
+        threading.Thread(
+            target=lambda: self.torrent_engine.restore_saved_torrents(),
+            name="NetDropTorrentRestore",
+            daemon=True,
+        ).start()
+
+    def _on_torrent_stop_seeding_toggled(self) -> None:
+        val = bool(self.var_torrent_stop_seeding.get())
+        self.config_data["torrent_stop_seeding"] = val
+        if hasattr(self, "torrent_engine"):
+            self.torrent_engine.set_stop_seeding_on_complete(val)
+        save_config(self.config_data)
+
+    def _dl_open_torrent_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Ouvrir un fichier .torrent — NetDrop",
+            filetypes=[("Fichiers Torrent", "*.torrent"), ("Tous les fichiers", "*.*")],
+        )
+        if path:
+            self._start_torrent_input(path)
+
+    def _on_dl_drop_torrent(self, event: Any) -> None:
+        raw = str(getattr(event, "data", "") or "").strip()
+        if not raw:
+            return
+        try:
+            paths = list(self.tk.splitlist(raw))
+        except Exception:
+            paths = [raw]
+        for p in paths:
+            s = str(p).strip().strip('"')
+            if s.lower().endswith(".torrent") and Path(s).is_file():
+                self._start_torrent_input(s)
+
+    def _start_torrent_input(self, value: str, dest_dir: str = "") -> bool:
+        val = str(value or "").strip()
+        if not val or not hasattr(self, "torrent_engine"):
+            return False
+        target_dir = dest_dir or str(get_default_torrents_dir())
+        try:
+            if is_magnet_url(val):
+                self.torrent_engine.start_magnet(val, dest_dir=target_dir)
+                self.tabs.set("Télécharger")
+                return True
+            if Path(val).is_file() and val.lower().endswith(".torrent"):
+                self.torrent_engine.start_torrent_file(val, dest_dir=target_dir)
+                self.tabs.set("Télécharger")
+                return True
+        except Exception as exc:
+            logger.warning("Impossible de démarrer le torrent (%s) : %s", val, exc)
+            messagebox.showwarning("Torrent", f"Impossible de démarrer ce téléchargement :\n{exc}")
+            return True
+        return False
+
     def _dl_analyze_clicked(self) -> None:
         if self._dl_analyzing:
             return
         url = self.entry_dl_url.get().strip()
         if not url:
-            messagebox.showwarning("Lien requis", "Collez un lien vidéo ou un lien direct de fichier.")
+            messagebox.showwarning("Lien requis", "Collez un lien vidéo, magnet:? ou fichier direct.")
+            return
+        if is_magnet_url(url) or (url.lower().endswith(".torrent") and Path(url).is_file()):
+            self._start_torrent_input(url)
+            self.entry_dl_url.delete(0, tk.END)
             return
         self._dl_analyzing = True
         self._dl_analysis = None
@@ -4649,9 +4810,15 @@ class NetDropApp(_BaseWindow):
         self.progress_dialogs.pop(download_id, None)
 
     def _dl_pause(self, download_id: str) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.pause(download_id)
+            return
         self.downloader.pause_download(download_id)
 
     def _dl_resume(self, download_id: str) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.resume(download_id)
+            return
         self.downloader.resume_download(download_id)
 
     def _dl_refresh_link(self, download_id: str) -> None:
@@ -4896,7 +5063,11 @@ class NetDropApp(_BaseWindow):
     def _dl_start_clicked(self) -> None:
         url = self.entry_dl_url.get().strip()
         if not url:
-            messagebox.showwarning("Lien requis", "Collez un lien vidéo ou un lien direct de fichier.")
+            messagebox.showwarning("Lien requis", "Collez un lien vidéo, magnet:? ou fichier direct.")
+            return
+        if is_magnet_url(url) or (url.lower().endswith(".torrent") and Path(url).is_file()):
+            self._start_torrent_input(url)
+            self.entry_dl_url.delete(0, tk.END)
             return
         dest_dir = self.entry_dl_dest.get().strip() or str(self.config_data.get("receive_dir") or "")
         if not dest_dir:
@@ -4954,6 +5125,9 @@ class NetDropApp(_BaseWindow):
         self._refresh_license_ui()
 
     def _dl_cancel(self, download_id: str) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.cancel(download_id)
+            return
         self.downloader.cancel_download(download_id)
 
     def _dl_dismiss_card(self, download_id: str) -> None:
@@ -7073,8 +7247,18 @@ class NetDropApp(_BaseWindow):
             can_resume = bool(event.get("can_resume", False))
             mime_type = str(event.get("mime_type") or "").strip()
             is_direct_download = bool(event.get("is_direct_download", False))
-            if not url:
+            is_torrent = bool(event.get("is_torrent", False))
+            is_magnet = bool(event.get("is_magnet", False))
+            tor_file_path = str(event.get("torrent_file_path") or "").strip()
+            if not url and not tor_file_path:
                 return
+            if is_magnet or is_torrent or is_magnet_url(url) or is_torrent_url(url, mime_type):
+                if tor_file_path and Path(tor_file_path).is_file():
+                    self._start_torrent_input(tor_file_path)
+                    return
+                if is_magnet_url(url):
+                    self._start_torrent_input(url)
+                    return
             direct_analysis = None
             if is_direct_download and suggested_filename:
                 ext = os.path.splitext(suggested_filename)[1].lstrip(".").lower() or "bin"
@@ -8357,6 +8541,11 @@ class NetDropApp(_BaseWindow):
         except Exception:
             pass
         try:
+            if hasattr(self, "torrent_engine"):
+                self.torrent_engine.shutdown()
+        except Exception:
+            pass
+        try:
             if hasattr(self, "browser_view"):
                 self.browser_view.shutdown()
         except Exception:
@@ -8481,6 +8670,11 @@ class NetDropApp(_BaseWindow):
             pass
         try:
             self.downloader.shutdown()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "torrent_engine"):
+                self.torrent_engine.shutdown()
         except Exception:
             pass
         try:
