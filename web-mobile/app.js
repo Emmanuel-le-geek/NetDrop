@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.11.7";
+  var APP_VERSION = "2.11.8";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -1817,6 +1817,186 @@
       if (!pairedDropPeer) return;
       closeIphoneDropModal();
       sendFilesDirectToPeer(pairedDropPeer.id, pairedDropPeer.name);
+    });
+  }
+
+  // --- Mode Hors-ligne (Zéro data) via plugin natif Capacitor OfflineDrop ---
+  var offlineIncomingMap = new Map();
+  var offlineListenersBound = false;
+
+  function getOfflineDropPlugin() {
+    return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.OfflineDrop) || null;
+  }
+
+  function renderOfflineUrl(res) {
+    if (!res) return;
+    currentDropOfflineUrl = String(res.url || "");
+    var hasIp = Boolean(res.hasIp && currentDropOfflineUrl);
+    if (dropOfflineError) dropOfflineError.classList.toggle("hidden", hasIp);
+    if (dropOfflineQrWrap) dropOfflineQrWrap.classList.toggle("hidden", !hasIp);
+    if (hasIp) {
+      if (dropOfflineUrl) dropOfflineUrl.textContent = currentDropOfflineUrl;
+      if (dropOfflineQr && window.NetDropQR) {
+        try {
+          dropOfflineQr.innerHTML = window.NetDropQR.toSvg(currentDropOfflineUrl, 210);
+        } catch (_e) {
+          dropOfflineQr.textContent = "QR indisponible";
+        }
+      }
+    }
+  }
+
+  function renderOfflineSharedFiles(files) {
+    if (!dropOfflineSharedList) return;
+    var arr = Array.isArray(files) ? files : [];
+    if (!arr.length) {
+      dropOfflineSharedList.innerHTML = '<div class="empty-state" style="padding:6px 0;">Aucun fichier partagé pour l\'instant.</div>';
+      return;
+    }
+    dropOfflineSharedList.innerHTML = "";
+    var plugin = getOfflineDropPlugin();
+    arr.forEach(function (f) {
+      var row = document.createElement("div");
+      row.className = "drop-offline-row";
+      row.innerHTML =
+        '<span class="name">' + escapeHtml(f.name || f.id) + "</span>" +
+        '<span class="brand-sub" style="flex-shrink:0;">' + escapeHtml(formatBytes(f.size || 0)) + "</span>" +
+        '<button type="button" class="btn btn-secondary btn-sm" style="padding:4px 8px;">×</button>';
+      row.querySelector("button").addEventListener("click", function () {
+        if (!plugin) return;
+        plugin.removeSharedFile({ id: String(f.id) }).then(function (r) {
+          renderOfflineSharedFiles(r && r.files);
+        }).catch(function () {});
+      });
+      dropOfflineSharedList.appendChild(row);
+    });
+  }
+
+  function renderOfflineIncoming() {
+    if (!dropOfflineIncomingList) return;
+    dropOfflineIncomingList.innerHTML = "";
+    offlineIncomingMap.forEach(function (item) {
+      var pct = item.total > 0 ? Math.min(100, (item.received * 100) / item.total) : 0;
+      var row = document.createElement("div");
+      row.className = "drop-offline-row";
+      row.style.flexDirection = "column";
+      row.style.alignItems = "stretch";
+      row.innerHTML =
+        '<div style="display:flex;justify-content:space-between;gap:8px;">' +
+          '<span class="name">' + escapeHtml(item.name) + "</span>" +
+          '<span class="brand-sub" style="flex-shrink:0;">' + escapeHtml(item.status) + "</span>" +
+        "</div>" +
+        '<div class="progress-track"><div class="progress-fill" style="width:' + pct.toFixed(0) + '%"></div></div>';
+      dropOfflineIncomingList.appendChild(row);
+    });
+  }
+
+  function bindOfflineListeners(plugin) {
+    if (offlineListenersBound || !plugin || typeof plugin.addListener !== "function") return;
+    offlineListenersBound = true;
+    plugin.addListener("uploadProgress", function (ev) {
+      if (!ev || !ev.transferId) return;
+      offlineIncomingMap.set(ev.transferId, {
+        name: String(ev.name || "fichier"),
+        received: Number(ev.receivedBytes || 0),
+        total: Number(ev.totalBytes || 0),
+        status: Number(ev.speedMbps || 0).toFixed(1) + " Mo/s"
+      });
+      renderOfflineIncoming();
+    });
+    plugin.addListener("uploadComplete", function (ev) {
+      if (!ev) return;
+      offlineIncomingMap.set(ev.transferId || String(Date.now()), {
+        name: String(ev.name || "fichier"),
+        received: Number(ev.totalBytes || 0),
+        total: Number(ev.totalBytes || 0),
+        status: "Reçu"
+      });
+      renderOfflineIncoming();
+      if (typeof receivedItems !== "undefined" && Array.isArray(receivedItems)) {
+        receivedItems.unshift({
+          name: String(ev.name || "fichier"),
+          size: Number(ev.totalBytes || 0),
+          saved_path: String(ev.savedPath || "Downloads/NetDrop/" + (ev.name || "fichier")),
+          ts: Date.now()
+        });
+        if (typeof renderReceived === "function") renderReceived();
+      }
+      showToast("Reçu (hors-ligne) : " + (ev.name || "fichier"));
+    });
+    plugin.addListener("uploadCancelled", function (ev) {
+      if (!ev || !ev.transferId) return;
+      offlineIncomingMap.set(ev.transferId, {
+        name: String(ev.name || "fichier"),
+        received: 0,
+        total: 1,
+        status: "Annulé"
+      });
+      renderOfflineIncoming();
+    });
+  }
+
+  window.__ndStartOfflineDrop = function () {
+    var plugin = getOfflineDropPlugin();
+    if (!plugin) {
+      if (dropOfflineError) {
+        dropOfflineError.textContent = "Le mode Hors-ligne (Zéro data) est disponible dans l'application Android NetDrop.";
+        dropOfflineError.classList.remove("hidden");
+      }
+      if (dropOfflineQrWrap) dropOfflineQrWrap.classList.add("hidden");
+      return;
+    }
+    bindOfflineListeners(plugin);
+    plugin.startServer({ port: 8787 })
+      .then(function (res) { renderOfflineUrl(res); })
+      .catch(function (err) {
+        if (dropOfflineError) {
+          dropOfflineError.textContent = "Erreur serveur local : " + String((err && err.message) || err);
+          dropOfflineError.classList.remove("hidden");
+        }
+      });
+  };
+
+  window.__ndStopOfflineDrop = function () {
+    var plugin = getOfflineDropPlugin();
+    if (plugin && typeof plugin.stopServer === "function") {
+      plugin.stopServer().catch(function () {});
+    }
+    currentDropOfflineUrl = "";
+  };
+
+  if (btnDropOpenHotspot) {
+    btnDropOpenHotspot.addEventListener("click", function () {
+      var plugin = getOfflineDropPlugin();
+      if (plugin && typeof plugin.openHotspotSettings === "function") {
+        plugin.openHotspotSettings().catch(function () {});
+      } else {
+        showToast("Ouvrez les réglages Hotspot / Wi-Fi de votre téléphone.");
+      }
+    });
+  }
+  if (btnDropOfflineRefreshIp) {
+    btnDropOfflineRefreshIp.addEventListener("click", function () {
+      var plugin = getOfflineDropPlugin();
+      if (!plugin) return;
+      plugin.refreshIp().then(function (res) {
+        renderOfflineUrl(res);
+        if (res && res.hasIp) showToast("IP mise à jour : " + res.ip);
+      }).catch(function () {});
+    });
+  }
+  if (btnDropOfflineCopy) {
+    btnDropOfflineCopy.addEventListener("click", function () {
+      if (currentDropOfflineUrl) copyText(currentDropOfflineUrl, btnDropOfflineCopy, "Lien hors-ligne copié");
+    });
+  }
+  if (btnDropOfflinePick) {
+    btnDropOfflinePick.addEventListener("click", function () {
+      var plugin = getOfflineDropPlugin();
+      if (!plugin) return;
+      plugin.pickFilesToShare().then(function (res) {
+        renderOfflineSharedFiles(res && res.files);
+      }).catch(function () {});
     });
   }
 

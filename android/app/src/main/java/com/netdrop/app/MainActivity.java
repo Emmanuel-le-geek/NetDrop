@@ -26,6 +26,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NetDropStoragePlugin.class);
         registerPlugin(NetDropBrowserPlugin.class);
         registerPlugin(NetDropGpsPlugin.class);
+        registerPlugin(OfflineDropPlugin.class);
         super.onCreate(savedInstanceState);
         installExternalLinkWebViewClient();
         forwardShareIntent(getIntent());
