@@ -1,16 +1,33 @@
 package com.netdrop.app;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
+import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -20,7 +37,10 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
+import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -36,6 +56,10 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
+
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -46,7 +70,16 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -57,8 +90,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -78,7 +116,12 @@ public class NetDropBrowserPlugin extends Plugin {
     private static final String KEY_WHITELIST = "adblock_whitelist_json";
     private static final String KEY_SAVED_TABS = "saved_tabs_json";
     private static final String KEY_ACTIVE_TAB_INDEX = "saved_active_tab_index";
+    private static final String DOWNLOAD_NOTIF_CHANNEL_ID = "netdrop_browser_downloads";
     private static final int MAX_HISTORY = 100;
+    private static final int MAX_FILENAME_STEM_CHARS = 90;
+    private static final int MAX_HTTP_REDIRECTS = 10;
+    private static final long DOWNLOAD_DEDUP_MS = 1500L;
+    private static final long TOAST_AUTO_HIDE_MS = 8000L;
 
     private static final String[] ADBLOCK_DOMAINS = new String[]{
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "googletagmanager.com",
@@ -92,6 +135,36 @@ public class NetDropBrowserPlugin extends Plugin {
         "onclickalgo.com", "tsyndicate.com", "magsrv.com", "pemsrv.com", "adf.ly", "ouo.io",
         "shrinkme.io", "adskeeper.com", "trafficstars.com", "adnium.com", "deloplen.com"
     };
+
+    private static final String[] POPUP_AD_DOMAINS = new String[]{
+        "1xbet.", "1xbit.", "betwinner.", "melbet.", "1win.", "linebet.", "mostbet.",
+        "paripesa.", "22bet.", "megapari.", "premierbet.", "bc.game", "stake.",
+        "wpadmngr.com", "acscdn.com", "dtscout.com", "pushame.com", "pushwelcome.com",
+        "notifpush.com", "retagapp.com", "dolohen.com", "effectivegatecpm.com",
+        "highrevenuegate.com", "toprevenuegate.com", "betteradsystem.com", "adspyglass.com",
+        "trafficforce.com", "popunderjs.com", "onclickmax.com", "onclickperformance.com",
+        "clksite.com", "clkrev.com", "adsco.re", "voluumtrk.com", "bemobtracks.com",
+        "redirectvoluum.com", "trackvoluum.com", "go.xlirdr.com", "go.rmhfrtnd.com",
+        "preferencenotification.com", "myavlive.com", "stripchat.com", "chaturbate.com",
+        "bongacams.com", "livejasmin.com"
+    };
+
+    private static final Pattern DOWNLOAD_FILE_EXT_RE = Pattern.compile(
+        "\\.(?:apk|xapk|apkm|mp3|m4a|wav|flac|ogg|opus|mp4|mkv|webm|mov|zip|rar|7z|tar|gz|pdf|docx?|xlsx?|pptx?|txt|csv|epub|iso|exe|msi|dmg|png|jpe?g|webp|gif)(?:[?#]|$)",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern POPUP_REDIRECT_PATH_RE = Pattern.compile(
+        "/(?:afu\\.php|click\\.php|out\\.php|go\\.php|pop\\.php|redirect(?:\\.php|\\?)|jump)",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern CD_FILENAME_STAR_RE = Pattern.compile(
+        "filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern CD_FILENAME_RE = Pattern.compile(
+        "filename\\s*=\\s*(?:\"([^\"]+)\"|([^;\\s]+))",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private static final String[] BLOCKED_SCHEMES = new String[]{
         "intent:", "market:", "chrome:", "microsoft-edge:", "ms-windows-store:"
@@ -110,7 +183,7 @@ public class NetDropBrowserPlugin extends Plugin {
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern POPUP_QUERY_RE = Pattern.compile(
-        "(?:^|[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|click_id)=",
+        "(?:^|[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|click_id|subid|btag|adid|campaign_id|ymid)=",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern IGNORE_RE = Pattern.compile(
@@ -131,8 +204,8 @@ public class NetDropBrowserPlugin extends Plugin {
         "(function(){"
         + "if(window.__ndMobBrowserInstalled)return;window.__ndMobBrowserInstalled=true;"
         + "if(typeof window.__ndAdblock==='undefined')window.__ndAdblock=true;"
-        + "var AD_RE=/(?:doubleclick\\.net|googlesyndication|popads\\.net|popcash\\.net|exoclick\\.com|exosrv\\.com|propellerads\\.com|adsterra\\.com|highcpmgate\\.com|clickadu\\.com|hilltopads|ad-?maven\\.com|monetag\\.com|tsyndicate\\.com|magsrv\\.com|adf\\.ly|ouo\\.io)/i;"
-        + "var Q_RE=/(?:[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid)=/i;"
+        + "var AD_RE=/(?:doubleclick\\.net|googlesyndication|popads\\.net|popcash\\.net|exoclick\\.com|exosrv\\.com|propellerads\\.com|adsterra\\.com|highcpmgate\\.com|clickadu\\.com|hilltopads|ad-?maven\\.com|monetag\\.com|tsyndicate\\.com|magsrv\\.com|adf\\.ly|ouo\\.io|1xbet\\.|1xbit\\.|betwinner\\.|melbet\\.|1win\\.|linebet\\.|mostbet\\.|paripesa\\.|22bet\\.|megapari\\.|premierbet\\.|bc\\.game|stake\\.|wpadmngr\\.com|acscdn\\.com|effectivegatecpm\\.com|highrevenuegate\\.com|toprevenuegate\\.com|betteradsystem\\.com|adspyglass\\.com|onclickmax\\.com|clksite\\.com|clkrev\\.com|adsco\\.re|voluumtrk\\.com|bemobtracks\\.com|dtscout\\.com|pushame\\.com|notifpush\\.com|retagapp\\.com|dolohen\\.com|stripchat\\.com|chaturbate\\.com|bongacams\\.com|livejasmin\\.com)/i;"
+        + "var Q_RE=/(?:[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|subid|btag|adid|campaign_id|ymid)=/i;"
         + "var EXT_RE=/^(?:intent|market|chrome):/i;"
         + "try{Object.defineProperty(window,'open',{configurable:true,writable:true,value:function(u){"
         + "var s=u?String(u):'';if(!s||s==='about:blank'||EXT_RE.test(s)||(window.__ndAdblock&&(AD_RE.test(s)||Q_RE.test(s)))){"
@@ -208,9 +281,69 @@ public class NetDropBrowserPlugin extends Plugin {
         }
     }
 
+    private static final class BrowserDownloadItem {
+        final String id;
+        final String url;
+        volatile String fileName;
+        volatile String mimeType;
+        volatile String status = "downloading";
+        volatile long downloaded = 0L;
+        volatile long total = 0L;
+        volatile int pct = 0;
+        volatile double speedMbps = 0.0;
+        volatile String savedPath = "";
+        volatile String contentUri = "";
+        volatile String error = "";
+        final long createdAt;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final int notifId;
+
+        BrowserDownloadItem(String id, String url, String fileName, String mimeType, long total, int notifId) {
+            this.id = id;
+            this.url = url;
+            this.fileName = fileName;
+            this.mimeType = mimeType;
+            this.total = Math.max(0L, total);
+            this.createdAt = System.currentTimeMillis();
+            this.notifId = notifId;
+        }
+    }
+
+    private static final class DownloadTarget {
+        final OutputStream stream;
+        final Uri mediaUri;
+        final File fallbackFile;
+        final String savedPath;
+        final boolean isMediaStore;
+
+        DownloadTarget(OutputStream stream, Uri mediaUri, File fallbackFile, String savedPath, boolean isMediaStore) {
+            this.stream = stream;
+            this.mediaUri = mediaUri;
+            this.fallbackFile = fallbackFile;
+            this.savedPath = savedPath;
+            this.isMediaStore = isMediaStore;
+        }
+    }
+
+    private static final class BlobDownloadSession {
+        final BrowserDownloadItem item;
+        final DownloadTarget target;
+        final long startedAt;
+        volatile long lastEmitMs = 0L;
+
+        BlobDownloadSession(BrowserDownloadItem item, DownloadTarget target) {
+            this.item = item;
+            this.target = target;
+            this.startedAt = System.currentTimeMillis();
+        }
+    }
+
     private LinearLayout browserOverlay;
     private FrameLayout webContainer;
     private LinearLayout tabStripRow;
+    private LinearLayout downloadToastBar;
+    private TextView downloadToastText;
+    private Button downloadToastOpenBtn;
     private EditText urlEdit;
     private TextView lockIcon;
     private TextView streamBadge;
@@ -227,6 +360,22 @@ public class NetDropBrowserPlugin extends Plugin {
     private volatile boolean adblockEnabled = true;
     private final Set<String> adblockWhitelist = Collections.synchronizedSet(new HashSet<>());
     private NetDropFilterEngine filterEngine;
+
+    private final ExecutorService browserDownloadExecutor = Executors.newFixedThreadPool(3);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ConcurrentHashMap<String, BrowserDownloadItem> browserDownloads = new ConcurrentHashMap<>();
+    private final List<String> browserDownloadOrder = Collections.synchronizedList(new ArrayList<>());
+    private final ConcurrentHashMap<String, BlobDownloadSession> activeBlobSessions = new ConcurrentHashMap<>();
+    private final AtomicInteger nextNotifId = new AtomicInteger(4200);
+    private volatile int unreadCompletedDownloads = 0;
+    private volatile String lastDownloadTriggerUrl = "";
+    private volatile long lastDownloadTriggerMs = 0L;
+    private volatile BrowserDownloadItem lastCompletedToastItem = null;
+    private final Runnable hideDownloadToastTask = () -> {
+        if (downloadToastBar != null) {
+            downloadToastBar.setVisibility(View.GONE);
+        }
+    };
 
     @Override
     public void load() {
@@ -308,6 +457,24 @@ public class NetDropBrowserPlugin extends Plugin {
         return false;
     }
 
+    private static boolean isPopupAdDomain(String url) {
+        String host = extractHost(url);
+        if (host.isEmpty()) {
+            return false;
+        }
+        String hostDot = host + ".";
+        for (String pat : POPUP_AD_DOMAINS) {
+            if (pat.endsWith(".")) {
+                if (host.startsWith(pat) || host.contains("." + pat)) {
+                    return true;
+                }
+            } else if (host.equals(pat) || host.endsWith("." + pat) || hostDot.startsWith(pat + ".")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isAdDomain(String url) {
         String host = extractHost(url);
         if (host.isEmpty()) {
@@ -318,7 +485,7 @@ public class NetDropBrowserPlugin extends Plugin {
                 return true;
             }
         }
-        return false;
+        return isPopupAdDomain(url);
     }
 
     private boolean isAdUrl(String reqUrl, String pageUrl) {
@@ -334,7 +501,7 @@ public class NetDropBrowserPlugin extends Plugin {
         if (filterEngine != null && filterEngine.shouldBlock(reqUrl, pageUrl)) {
             return true;
         }
-        if (LEGIT_VIDEO_RE.matcher(reqUrl).find()) {
+        if (LEGIT_VIDEO_RE.matcher(reqUrl).find() || DOWNLOAD_FILE_EXT_RE.matcher(reqUrl).find()) {
             return false;
         }
         return AD_PATH_RE.matcher(reqUrl).find();
@@ -351,10 +518,24 @@ public class NetDropBrowserPlugin extends Plugin {
         if (!low.startsWith("http://") && !low.startsWith("https://")) {
             return true;
         }
-        if (isAdDomain(low) || isAdUrl(low, pageUrl)) {
+        if (isAdDomain(low) || isPopupAdDomain(low) || isAdUrl(low, pageUrl)) {
             return true;
         }
-        return POPUP_QUERY_RE.matcher(low).find() && !LEGIT_VIDEO_RE.matcher(low).find();
+        boolean isLegitDownload = LEGIT_VIDEO_RE.matcher(low).find() || DOWNLOAD_FILE_EXT_RE.matcher(low).find();
+        if (isLegitDownload) {
+            return false;
+        }
+        if (POPUP_QUERY_RE.matcher(low).find()) {
+            return true;
+        }
+        if (POPUP_REDIRECT_PATH_RE.matcher(low).find()) {
+            String srcHost = extractHost(pageUrl);
+            String dstHost = extractHost(low);
+            if (!dstHost.isEmpty() && !dstHost.equals(srcHost)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private int dp(int value) {
@@ -400,28 +581,49 @@ public class NetDropBrowserPlugin extends Plugin {
         return url != null && !url.isEmpty() && VIDEO_WATCH_RE.matcher(url).find();
     }
 
+    private int getActiveBrowserDownloadsCount() {
+        int active = 0;
+        for (BrowserDownloadItem it : browserDownloads.values()) {
+            if (it != null && "downloading".equals(it.status)) {
+                active += 1;
+            }
+        }
+        return active;
+    }
+
     private void updateDownloadButtonState(BrowserTab tab) {
         if (btnDownload == null) return;
+        int activeCount = getActiveBrowserDownloadsCount();
+        int unreadCount = unreadCompletedDownloads;
         boolean videoDetected = tab != null && (
             getBestStream(tab) != null || tab.hasActiveVideo || isVideoWatchUrl(tab.url)
         );
-        if (videoDetected) {
-            btnDownload.setEnabled(true);
-            btnDownload.setAlpha(1.0f);
+        btnDownload.setEnabled(true);
+        btnDownload.setAlpha(1.0f);
+        if (activeCount > 0) {
+            btnDownload.setText("↓" + activeCount);
+            btnDownload.setTextColor(Color.WHITE);
+            btnDownload.setBackground(roundedBg(Color.parseColor("#3B82F6"), Color.parseColor("#60A5FA"), 8));
+        } else if (unreadCount > 0) {
+            btnDownload.setText("↓" + unreadCount);
             btnDownload.setTextColor(Color.WHITE);
             btnDownload.setBackground(roundedBg(Color.parseColor("#10B981"), Color.parseColor("#34D399"), 8));
-            if (!lastDownloadBtnActive) {
-                btnDownload.animate().scaleX(1.09f).scaleY(1.09f).setDuration(140)
-                    .withEndAction(() -> btnDownload.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140).start())
-                    .start();
-            }
+        } else if (videoDetected) {
+            btnDownload.setText("↓");
+            btnDownload.setTextColor(Color.WHITE);
+            btnDownload.setBackground(roundedBg(Color.parseColor("#059669"), Color.parseColor("#34D399"), 8));
         } else {
-            btnDownload.setEnabled(false);
-            btnDownload.setAlpha(0.55f);
-            btnDownload.setTextColor(Color.parseColor("#64748B"));
+            btnDownload.setText("↓");
+            btnDownload.setTextColor(Color.parseColor("#E2E8F0"));
             btnDownload.setBackground(roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 8));
         }
-        lastDownloadBtnActive = videoDetected;
+        boolean highlighted = activeCount > 0 || unreadCount > 0 || videoDetected;
+        if (highlighted && !lastDownloadBtnActive) {
+            btnDownload.animate().scaleX(1.09f).scaleY(1.09f).setDuration(140)
+                .withEndAction(() -> btnDownload.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140).start())
+                .start();
+        }
+        lastDownloadBtnActive = highlighted;
     }
 
     private void saveOpenTabsState() {
@@ -807,7 +1009,34 @@ public class NetDropBrowserPlugin extends Plugin {
                     act.runOnUiThread(() -> createTab(url, tab.isPrivate, true));
                 }
             }
+
+            @JavascriptInterface
+            public void beginBlobDownload(String downloadId, String fileName, String mimeType, long totalSize) {
+                handleBeginBlobDownload(downloadId, fileName, mimeType, totalSize);
+            }
+
+            @JavascriptInterface
+            public boolean appendBlobChunk(String downloadId, String base64Chunk) {
+                return handleAppendBlobChunk(downloadId, base64Chunk);
+            }
+
+            @JavascriptInterface
+            public void finishBlobDownload(String downloadId) {
+                handleFinishBlobDownload(downloadId);
+            }
+
+            @JavascriptInterface
+            public void failBlobDownload(String downloadId, String errorMessage) {
+                handleFailBlobDownload(downloadId, errorMessage);
+            }
         }, "NetDropNative");
+
+        wv.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(String dlUrl, String userAgent, String contentDisposition, String mimeType, long contentLength) {
+                handleWebViewDownload(tab, dlUrl, userAgent, contentDisposition, mimeType, contentLength);
+            }
+        });
 
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -835,6 +1064,10 @@ public class NetDropBrowserPlugin extends Plugin {
                     return false;
                 }
                 WebView tmp = new WebView(act);
+                tmp.setDownloadListener((dlUrl, userAgent, contentDisposition, mimeType, contentLength) -> {
+                    handleWebViewDownload(tab, dlUrl, userAgent, contentDisposition, mimeType, contentLength);
+                    try { tmp.destroy(); } catch (Exception ignored) {}
+                });
                 tmp.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
@@ -866,6 +1099,13 @@ public class NetDropBrowserPlugin extends Plugin {
                     bumpBlocked(tab);
                     return true;
                 }
+                String srcHost = extractHost(tab.url);
+                String dstHost = extractHost(u);
+                if (!dstHost.isEmpty() && !dstHost.equals(srcHost) && isPopupAdDomain(u)) {
+                    bumpBlocked(tab);
+                    return true;
+                }
+                // Laisser la WebView suivre les redirections HTTP/HTTPS pour déclencher DownloadListener
                 return false;
             }
 
@@ -964,7 +1204,829 @@ public class NetDropBrowserPlugin extends Plugin {
             bumpBlocked(sourceTab);
             return;
         }
+        if (url != null && DOWNLOAD_FILE_EXT_RE.matcher(url).find() && !isKnownVideoHost(url)) {
+            handleWebViewDownload(sourceTab, url, defaultUserAgent, "", "", -1L);
+            return;
+        }
         createTab(url, sourceTab.isPrivate, true);
+    }
+
+    private static String normalizeMimeType(String mimeType, String fileName) {
+        String clean = mimeType == null ? "" : mimeType.trim();
+        if (clean.contains(";")) {
+            clean = clean.substring(0, clean.indexOf(';')).trim();
+        }
+        if (clean.isEmpty() || "application/octet-stream".equalsIgnoreCase(clean)) {
+            String guessed = guessMimeFromFileName(fileName);
+            if (!TextUtils.isEmpty(guessed)) {
+                return guessed;
+            }
+        }
+        return TextUtils.isEmpty(clean) ? "application/octet-stream" : clean.toLowerCase(Locale.ROOT);
+    }
+
+    private static String guessMimeFromFileName(String fileName) {
+        if (TextUtils.isEmpty(fileName)) return "application/octet-stream";
+        String low = fileName.trim().toLowerCase(Locale.ROOT);
+        if (low.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (low.endsWith(".xapk") || low.endsWith(".apkm") || low.endsWith(".zip")) return "application/zip";
+        if (low.endsWith(".rar")) return "application/vnd.rar";
+        if (low.endsWith(".7z")) return "application/x-7z-compressed";
+        if (low.endsWith(".pdf")) return "application/pdf";
+        if (low.endsWith(".mp3")) return "audio/mpeg";
+        if (low.endsWith(".m4a")) return "audio/mp4";
+        if (low.endsWith(".wav")) return "audio/wav";
+        if (low.endsWith(".flac")) return "audio/flac";
+        if (low.endsWith(".ogg") || low.endsWith(".opus")) return "audio/ogg";
+        if (low.endsWith(".mp4") || low.endsWith(".m4v")) return "video/mp4";
+        if (low.endsWith(".webm")) return "video/webm";
+        if (low.endsWith(".mkv")) return "video/x-matroska";
+        if (low.endsWith(".mov")) return "video/quicktime";
+        if (low.endsWith(".png")) return "image/png";
+        if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+        if (low.endsWith(".webp")) return "image/webp";
+        if (low.endsWith(".gif")) return "image/gif";
+        if (low.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        if (low.endsWith(".doc")) return "application/msword";
+        if (low.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (low.endsWith(".xls")) return "application/vnd.ms-excel";
+        if (low.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        if (low.endsWith(".txt")) return "text/plain";
+        if (low.endsWith(".csv")) return "text/csv";
+        if (low.endsWith(".epub")) return "application/epub+zip";
+        int dot = low.lastIndexOf('.');
+        if (dot >= 0 && dot < low.length() - 1) {
+            String ext = low.substring(dot + 1);
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (!TextUtils.isEmpty(m)) return m;
+        }
+        return "application/octet-stream";
+    }
+
+    private static String extensionForMime(String mimeType) {
+        if (TextUtils.isEmpty(mimeType)) return "";
+        String m = mimeType.trim().toLowerCase(Locale.ROOT);
+        if (m.contains(";")) m = m.substring(0, m.indexOf(';')).trim();
+        if ("application/vnd.android.package-archive".equals(m)) return ".apk";
+        if ("application/zip".equals(m)) return ".zip";
+        if ("application/vnd.rar".equals(m) || "application/x-rar-compressed".equals(m)) return ".rar";
+        if ("application/x-7z-compressed".equals(m)) return ".7z";
+        if ("application/pdf".equals(m)) return ".pdf";
+        if ("audio/mpeg".equals(m) || "audio/mp3".equals(m)) return ".mp3";
+        if ("audio/mp4".equals(m)) return ".m4a";
+        if ("video/mp4".equals(m)) return ".mp4";
+        if ("video/webm".equals(m)) return ".webm";
+        if ("image/png".equals(m)) return ".png";
+        if ("image/jpeg".equals(m)) return ".jpg";
+        if ("image/webp".equals(m)) return ".webp";
+        if ("image/gif".equals(m)) return ".gif";
+        if ("application/vnd.openxmlformats-officedocument.wordprocessingml.document".equals(m)) return ".docx";
+        String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(m);
+        return TextUtils.isEmpty(ext) ? "" : ("." + ext.toLowerCase(Locale.ROOT));
+    }
+
+    private static String sanitizeFileName(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "fichier_netdrop";
+        }
+        String trimmed = raw.trim();
+        String stem = trimmed;
+        String ext = "";
+        int lastDot = trimmed.lastIndexOf('.');
+        if (lastDot > 0 && lastDot < trimmed.length() - 1) {
+            String candExt = trimmed.substring(lastDot + 1).trim();
+            if (candExt.length() <= 10 && candExt.matches("[A-Za-z0-9]+")) {
+                stem = trimmed.substring(0, lastDot);
+                ext = "." + candExt.toLowerCase(Locale.ROOT);
+            }
+        }
+        String cleaned = stem
+            .replace("..", "_")
+            .replaceAll("[|\\\\/:*?\"<>\\u00b7\\r\\n\\t\\p{Cntrl}]+", "_")
+            .replaceAll("\\s+", " ")
+            .replaceAll("_+", "_")
+            .replaceAll("^[._\\s]+|[._\\s]+$", "")
+            .trim();
+        if (cleaned.length() > MAX_FILENAME_STEM_CHARS) {
+            cleaned = cleaned.substring(0, MAX_FILENAME_STEM_CHARS)
+                .replaceAll("[._\\s]+$", "")
+                .trim();
+        }
+        if (cleaned.isEmpty()) {
+            cleaned = "fichier_netdrop";
+        }
+        return cleaned + ext;
+    }
+
+    private static String guessCleanFileName(String url, String contentDisposition, String mimeType) {
+        String candidate = "";
+        if (!TextUtils.isEmpty(contentDisposition)) {
+            Matcher mStar = CD_FILENAME_STAR_RE.matcher(contentDisposition);
+            if (mStar.find()) {
+                try {
+                    candidate = URLDecoder.decode(mStar.group(1).trim(), "UTF-8");
+                } catch (Exception ignored) {
+                    candidate = mStar.group(1).trim();
+                }
+            }
+            if (TextUtils.isEmpty(candidate)) {
+                Matcher mStd = CD_FILENAME_RE.matcher(contentDisposition);
+                if (mStd.find()) {
+                    String g = mStd.group(1) != null ? mStd.group(1) : mStd.group(2);
+                    if (g != null) {
+                        candidate = g.trim();
+                    }
+                }
+            }
+        }
+        if (TextUtils.isEmpty(candidate)) {
+            String effMime = TextUtils.isEmpty(mimeType) ? null : mimeType.trim();
+            try {
+                candidate = URLUtil.guessFileName(url, contentDisposition, effMime);
+            } catch (Exception ignored) {
+                candidate = "fichier_netdrop";
+            }
+        }
+        String clean = sanitizeFileName(candidate);
+        if (clean.toLowerCase(Locale.ROOT).endsWith(".bin")) {
+            String urlExt = "";
+            if (!TextUtils.isEmpty(url)) {
+                String pathPart = url.split("[?#]")[0].toLowerCase(Locale.ROOT);
+                Matcher extM = DOWNLOAD_FILE_EXT_RE.matcher(pathPart);
+                if (extM.find()) {
+                    urlExt = extM.group(0).replaceAll("[?#]$", "").toLowerCase(Locale.ROOT);
+                }
+            }
+            String betterExt = !TextUtils.isEmpty(urlExt) ? urlExt : extensionForMime(mimeType);
+            if (!TextUtils.isEmpty(betterExt) && !".bin".equals(betterExt)) {
+                clean = clean.substring(0, clean.length() - 4) + betterExt;
+            }
+        }
+        if (!clean.contains(".")) {
+            String ext = extensionForMime(mimeType);
+            if (!TextUtils.isEmpty(ext)) {
+                clean = clean + ext;
+            }
+        }
+        return clean;
+    }
+
+    private static String getCookieForUrl(String url, String fallbackUrl) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String c = !TextUtils.isEmpty(url) ? cm.getCookie(url) : null;
+            if (!TextUtils.isEmpty(c)) return c;
+            if (!TextUtils.isEmpty(fallbackUrl)) {
+                String c2 = cm.getCookie(fallbackUrl);
+                if (!TextUtils.isEmpty(c2)) return c2;
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private BrowserDownloadItem registerDownloadItem(String url, String fileName, String mimeType, long total) {
+        String id = "bdl-" + UUID.randomUUID().toString();
+        BrowserDownloadItem item = new BrowserDownloadItem(id, url, fileName, mimeType, total, nextNotifId.incrementAndGet());
+        browserDownloads.put(id, item);
+        browserDownloadOrder.add(id);
+        return item;
+    }
+
+    private JSObject toDownloadJsObject(BrowserDownloadItem item) {
+        JSObject o = new JSObject();
+        o.put("id", item.id);
+        o.put("url", item.url);
+        o.put("fileName", item.fileName);
+        o.put("mimeType", item.mimeType);
+        o.put("status", item.status);
+        o.put("downloaded", item.downloaded);
+        o.put("total", item.total);
+        o.put("pct", item.pct);
+        o.put("speedMbps", item.speedMbps);
+        o.put("savedPath", item.savedPath);
+        o.put("contentUri", item.contentUri);
+        o.put("error", item.error);
+        o.put("createdAt", item.createdAt);
+        return o;
+    }
+
+    private void emitBrowserDownloadEvent(BrowserDownloadItem item) {
+        notifyListeners("browserFileDownloadEvent", toDownloadJsObject(item));
+        mainHandler.post(() -> updateDownloadButtonState(activeTab));
+    }
+
+    private void ensureDownloadNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel ch = new NotificationChannel(
+                DOWNLOAD_NOTIF_CHANNEL_ID,
+                "Téléchargements du navigateur",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setDescription("Progression des téléchargements lancés depuis le navigateur NetDrop");
+            nm.createNotificationChannel(ch);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean canPostNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private void updateDownloadNotification(BrowserDownloadItem item, boolean finished, boolean failed) {
+        if (!canPostNotifications()) return;
+        try {
+            ensureDownloadNotificationChannel();
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationCompat.Builder b = new NotificationCompat.Builder(getContext(), DOWNLOAD_NOTIF_CHANNEL_ID)
+                .setSmallIcon(finished ? android.R.drawable.stat_sys_download_done : android.R.drawable.stat_sys_download)
+                .setContentTitle(finished ? ("Téléchargé : " + item.fileName) : (failed ? ("Échec : " + item.fileName) : item.fileName))
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(finished || failed);
+            if (finished) {
+                b.setContentText("Appuyez pour ouvrir").setOngoing(false).setProgress(0, 0, false);
+                Intent openIntent = buildOpenFileIntent(item.contentUri, item.savedPath, item.mimeType, item.fileName);
+                if (openIntent != null) {
+                    int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        flags |= PendingIntent.FLAG_IMMUTABLE;
+                    }
+                    PendingIntent pi = PendingIntent.getActivity(getContext(), item.notifId, openIntent, flags);
+                    b.setContentIntent(pi);
+                }
+            } else if (failed) {
+                b.setContentText(TextUtils.isEmpty(item.error) ? "Téléchargement interrompu" : item.error)
+                    .setOngoing(false).setProgress(0, 0, false);
+            } else {
+                String txt = item.total > 0 ? (item.pct + " %") : "Téléchargement…";
+                b.setContentText(txt).setOngoing(true).setProgress(100, item.pct, item.total <= 0);
+            }
+            nm.notify(item.notifId, b.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelDownloadNotification(BrowserDownloadItem item) {
+        try {
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(item.notifId);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private DownloadTarget openDownloadStorageTarget(String fileName, String mimeType) throws Exception {
+        String safeName = sanitizeFileName(fileName);
+        String effMime = normalizeMimeType(mimeType, safeName);
+        ContentResolver resolver = getContext().getContentResolver();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Uri dlCol = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            Uri uri = insertDownloadMediaStore(resolver, dlCol, safeName, effMime, Environment.DIRECTORY_DOWNLOADS + "/NetDrop");
+            String savedPath = "Downloads/NetDrop/" + safeName;
+            if (uri == null) {
+                uri = insertDownloadMediaStore(resolver, dlCol, safeName, effMime, Environment.DIRECTORY_DOWNLOADS);
+                savedPath = "Downloads/" + safeName;
+            }
+            if (uri == null) {
+                throw new Exception("Impossible de créer le fichier dans Downloads/NetDrop.");
+            }
+            OutputStream raw = resolver.openOutputStream(uri, "w");
+            if (raw == null) {
+                try { resolver.delete(uri, null, null); } catch (Exception ignored) {}
+                throw new Exception("Flux MediaStore indisponible.");
+            }
+            return new DownloadTarget(new BufferedOutputStream(raw, 64 * 1024), uri, null, savedPath, true);
+        }
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NetDrop");
+        if (!dir.exists() && !dir.mkdirs()) {
+            dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new Exception("Impossible d'accéder au dossier Téléchargements.");
+            }
+        }
+        File target = makeUniqueFile(dir, safeName);
+        return new DownloadTarget(new BufferedOutputStream(new FileOutputStream(target), 64 * 1024), null, target, target.getAbsolutePath(), false);
+    }
+
+    private static Uri insertDownloadMediaStore(ContentResolver resolver, Uri collection, String fileName, String mimeType, String relPath) {
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
+            cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            return resolver.insert(collection, cv);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static File makeUniqueFile(File dir, String fileName) {
+        File candidate = new File(dir, fileName);
+        if (!candidate.exists()) return candidate;
+        int dot = fileName.lastIndexOf('.');
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        String ext = dot > 0 ? fileName.substring(dot) : "";
+        int counter = 1;
+        while (candidate.exists()) {
+            candidate = new File(dir, stem + " (" + counter + ")" + ext);
+            counter++;
+        }
+        return candidate;
+    }
+
+    private void finalizeDownloadStorageTarget(DownloadTarget target, String mimeType) {
+        if (target == null) return;
+        ContentResolver resolver = getContext().getContentResolver();
+        if (target.isMediaStore && target.mediaUri != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    resolver.update(target.mediaUri, cv, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+            try (Cursor c = resolver.query(target.mediaUri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int idx = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                    if (idx >= 0) {
+                        String absPath = c.getString(idx);
+                        if (!TextUtils.isEmpty(absPath)) {
+                            MediaScannerConnection.scanFile(getContext(), new String[]{absPath}, new String[]{mimeType}, null);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        } else if (target.fallbackFile != null && target.fallbackFile.exists()) {
+            MediaScannerConnection.scanFile(getContext(), new String[]{target.fallbackFile.getAbsolutePath()}, new String[]{mimeType}, null);
+        }
+    }
+
+    private void cleanupFailedDownloadTarget(DownloadTarget target) {
+        if (target == null) return;
+        try {
+            if (target.stream != null) target.stream.close();
+        } catch (Exception ignored) {}
+        if (target.isMediaStore && target.mediaUri != null) {
+            try { getContext().getContentResolver().delete(target.mediaUri, null, null); } catch (Exception ignored) {}
+        }
+        if (target.fallbackFile != null && target.fallbackFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            target.fallbackFile.delete();
+        }
+    }
+
+    private void markDownloadCompleted(BrowserDownloadItem item, DownloadTarget target) {
+        finalizeDownloadStorageTarget(target, item.mimeType);
+        item.savedPath = target.savedPath;
+        item.contentUri = target.mediaUri != null ? target.mediaUri.toString() : "";
+        item.status = "completed";
+        item.pct = 100;
+        unreadCompletedDownloads += 1;
+        updateDownloadNotification(item, true, false);
+        emitBrowserDownloadEvent(item);
+        showInBrowserDownloadCompletedToast(item);
+    }
+
+    private void showInBrowserDownloadCompletedToast(BrowserDownloadItem item) {
+        mainHandler.post(() -> {
+            lastCompletedToastItem = item;
+            if (browserOverlay != null && browserOverlay.getVisibility() == View.VISIBLE
+                && downloadToastBar != null && downloadToastText != null) {
+                downloadToastText.setText("Téléchargé : " + item.fileName);
+                downloadToastBar.setVisibility(View.VISIBLE);
+                downloadToastBar.bringToFront();
+                mainHandler.removeCallbacks(hideDownloadToastTask);
+                mainHandler.postDelayed(hideDownloadToastTask, TOAST_AUTO_HIDE_MS);
+            } else {
+                Toast.makeText(getContext(), "Téléchargé : " + item.fileName, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void handleWebViewDownload(BrowserTab tab, String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {
+        if (TextUtils.isEmpty(url)) return;
+        String cleanUrl = url.trim();
+        long now = System.currentTimeMillis();
+        if (cleanUrl.equals(lastDownloadTriggerUrl) && (now - lastDownloadTriggerMs) < DOWNLOAD_DEDUP_MS) {
+            return;
+        }
+        lastDownloadTriggerUrl = cleanUrl;
+        lastDownloadTriggerMs = now;
+
+        String referer = (tab != null && tab.webView != null && !TextUtils.isEmpty(tab.webView.getUrl()))
+            ? tab.webView.getUrl()
+            : (tab != null ? tab.url : "");
+        String ua = !TextUtils.isEmpty(userAgent) ? userAgent : defaultUserAgent;
+        String cookie = getCookieForUrl(cleanUrl, referer);
+        String fileName = guessCleanFileName(cleanUrl, contentDisposition, mimeType);
+        String effMime = normalizeMimeType(mimeType, fileName);
+
+        String low = cleanUrl.toLowerCase(Locale.ROOT);
+        if (low.startsWith("blob:")) {
+            startBlobDownload(tab, cleanUrl, fileName, effMime, contentLength);
+        } else if (low.startsWith("data:")) {
+            startDataUriDownload(cleanUrl, fileName, effMime);
+        } else if (low.startsWith("http://") || low.startsWith("https://")) {
+            startNativeHttpDownload(cleanUrl, referer, ua, cookie, contentDisposition, fileName, effMime, contentLength);
+        } else {
+            mainHandler.post(() -> Toast.makeText(getContext(), "Type de lien non pris en charge pour le téléchargement.", Toast.LENGTH_SHORT).show());
+        }
+    }
+
+    private HttpURLConnection openHttpWithRedirects(String startUrl, String referer, String userAgent, String initialCookie) throws Exception {
+        String currentUrl = startUrl;
+        String currentReferer = referer;
+        for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+            URL u = new URL(currentUrl);
+            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("Accept", "*/*");
+            if (!TextUtils.isEmpty(userAgent)) {
+                conn.setRequestProperty("User-Agent", userAgent);
+            }
+            if (!TextUtils.isEmpty(currentReferer)) {
+                conn.setRequestProperty("Referer", currentReferer);
+            }
+            String hopCookie = getCookieForUrl(currentUrl, currentReferer);
+            String effCookie = !TextUtils.isEmpty(hopCookie) ? hopCookie : initialCookie;
+            if (!TextUtils.isEmpty(effCookie)) {
+                conn.setRequestProperty("Cookie", effCookie);
+            }
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                || code == HttpURLConnection.HTTP_MOVED_TEMP
+                || code == HttpURLConnection.HTTP_SEE_OTHER
+                || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (TextUtils.isEmpty(loc)) {
+                    throw new Exception("Redirection HTTP invalide (" + code + ").");
+                }
+                URL next = new URL(u, loc);
+                currentReferer = currentUrl;
+                currentUrl = next.toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new Exception("Trop de redirections HTTP.");
+    }
+
+    private void startNativeHttpDownload(String url, String referer, String userAgent, String cookie,
+                                         String initialCd, String initialName, String initialMime, long initialLen) {
+        BrowserDownloadItem item = registerDownloadItem(url, initialName, initialMime, initialLen);
+        emitBrowserDownloadEvent(item);
+        mainHandler.post(() -> Toast.makeText(getContext(), "Téléchargement lancé : " + item.fileName, Toast.LENGTH_SHORT).show());
+        updateDownloadNotification(item, false, false);
+
+        browserDownloadExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            DownloadTarget target = null;
+            try {
+                conn = openHttpWithRedirects(url, referer, userAgent, cookie);
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new Exception("Erreur HTTP " + code);
+                }
+                String finalUrl = conn.getURL() != null ? conn.getURL().toString() : url;
+                String cd = conn.getHeaderField("Content-Disposition");
+                if (TextUtils.isEmpty(cd)) cd = initialCd;
+                String ct = conn.getContentType();
+                String refinedName = guessCleanFileName(finalUrl, cd, !TextUtils.isEmpty(ct) ? ct : initialMime);
+                if (!TextUtils.isEmpty(refinedName)) {
+                    item.fileName = refinedName;
+                }
+                item.mimeType = normalizeMimeType(!TextUtils.isEmpty(ct) ? ct : initialMime, item.fileName);
+                long contentLen = conn.getContentLengthLong();
+                if (contentLen > 0) {
+                    item.total = contentLen;
+                }
+
+                target = openDownloadStorageTarget(item.fileName, item.mimeType);
+                long startedAt = System.currentTimeMillis();
+                long lastEmit = 0L;
+                byte[] buf = new byte[64 * 1024];
+                try (InputStream is = conn.getInputStream()) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        if (item.cancelled.get()) {
+                            throw new Exception("CANCELLED");
+                        }
+                        target.stream.write(buf, 0, n);
+                        item.downloaded += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 250) {
+                            lastEmit = now;
+                            double elapsed = Math.max(0.001, (now - startedAt) / 1000.0);
+                            item.speedMbps = (item.downloaded / (1024.0 * 1024.0)) / elapsed;
+                            item.pct = item.total > 0 ? (int) Math.min(99, Math.round((item.downloaded * 100.0) / item.total)) : 0;
+                            emitBrowserDownloadEvent(item);
+                            updateDownloadNotification(item, false, false);
+                        }
+                    }
+                }
+                target.stream.flush();
+                target.stream.close();
+                markDownloadCompleted(item, target);
+                target = null;
+            } catch (Exception exc) {
+                if (target != null) {
+                    cleanupFailedDownloadTarget(target);
+                }
+                String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur réseau";
+                if ("CANCELLED".equals(msg) || item.cancelled.get()) {
+                    item.status = "cancelled";
+                    item.error = "Téléchargement annulé.";
+                    cancelDownloadNotification(item);
+                } else {
+                    item.status = "failed";
+                    item.error = msg;
+                    updateDownloadNotification(item, false, true);
+                }
+                emitBrowserDownloadEvent(item);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    private void startDataUriDownload(String dataUrl, String fileName, String mimeType) {
+        BrowserDownloadItem item = registerDownloadItem(dataUrl, fileName, mimeType, 0L);
+        emitBrowserDownloadEvent(item);
+        mainHandler.post(() -> Toast.makeText(getContext(), "Téléchargement lancé : " + item.fileName, Toast.LENGTH_SHORT).show());
+        browserDownloadExecutor.execute(() -> {
+            DownloadTarget target = null;
+            try {
+                int commaIdx = dataUrl.indexOf(',');
+                if (commaIdx < 0) throw new Exception("URI data: invalide.");
+                String meta = dataUrl.substring(5, commaIdx);
+                String payload = dataUrl.substring(commaIdx + 1);
+                boolean isBase64 = meta.toLowerCase(Locale.ROOT).contains(";base64");
+                String metaMime = meta.split(";")[0].trim();
+                if (!TextUtils.isEmpty(metaMime)) {
+                    item.mimeType = normalizeMimeType(metaMime, item.fileName);
+                    if (!item.fileName.contains(".")) {
+                        String ext = extensionForMime(item.mimeType);
+                        if (!TextUtils.isEmpty(ext)) item.fileName = item.fileName + ext;
+                    }
+                }
+                byte[] bytes = isBase64
+                    ? Base64.decode(payload, Base64.DEFAULT)
+                    : URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);
+                item.total = bytes.length;
+                target = openDownloadStorageTarget(item.fileName, item.mimeType);
+                target.stream.write(bytes);
+                target.stream.flush();
+                target.stream.close();
+                item.downloaded = bytes.length;
+                markDownloadCompleted(item, target);
+                target = null;
+            } catch (Exception exc) {
+                if (target != null) cleanupFailedDownloadTarget(target);
+                item.status = "failed";
+                item.error = exc.getMessage() != null ? exc.getMessage() : "Erreur data:";
+                updateDownloadNotification(item, false, true);
+                emitBrowserDownloadEvent(item);
+            }
+        });
+    }
+
+    private void startBlobDownload(BrowserTab tab, String blobUrl, String fileName, String mimeType, long totalLen) {
+        if (tab == null || tab.webView == null) {
+            mainHandler.post(() -> Toast.makeText(getContext(), "Onglet fermé, téléchargement blob annulé.", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        BrowserDownloadItem item = registerDownloadItem(blobUrl, fileName, mimeType, totalLen);
+        emitBrowserDownloadEvent(item);
+        mainHandler.post(() -> Toast.makeText(getContext(), "Téléchargement lancé : " + item.fileName, Toast.LENGTH_SHORT).show());
+        updateDownloadNotification(item, false, false);
+
+        String js = "(async function(){"
+            + "var id=" + JSONObject.quote(item.id) + ";"
+            + "var u=" + JSONObject.quote(blobUrl) + ";"
+            + "var fn=" + JSONObject.quote(item.fileName) + ";"
+            + "var mt=" + JSONObject.quote(item.mimeType) + ";"
+            + "try{"
+            + "var r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);"
+            + "var b=await r.blob();var effMime=b.type||mt||'application/octet-stream';"
+            + "window.NetDropNative.beginBlobDownload(id,fn,effMime,b.size||0);"
+            + "var off=0,chunk=262144;"
+            + "while(off<b.size){"
+            + "var slice=b.slice(off,off+chunk);"
+            + "var dataUrl=await new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(fr.result||'');};fr.onerror=function(){rej(fr.error||new Error('FileReader'));};fr.readAsDataURL(slice);});"
+            + "var idx=dataUrl.indexOf(',');var b64=idx>=0?dataUrl.slice(idx+1):'';"
+            + "var ok=window.NetDropNative.appendBlobChunk(id,b64);"
+            + "if(!ok)return;"
+            + "off+=chunk;}"
+            + "window.NetDropNative.finishBlobDownload(id);"
+            + "}catch(e){try{window.NetDropNative.failBlobDownload(id,String((e&&e.message)||e||'Erreur blob'));}catch(_e){}}"
+            + "})();";
+        mainHandler.post(() -> {
+            if (tab.webView != null) {
+                tab.webView.evaluateJavascript(js, null);
+            } else {
+                handleFailBlobDownload(item.id, "Onglet indisponible.");
+            }
+        });
+    }
+
+    private void handleBeginBlobDownload(String downloadId, String fileName, String mimeType, long totalSize) {
+        BrowserDownloadItem item = browserDownloads.get(downloadId);
+        if (item == null || item.cancelled.get()) return;
+        try {
+            if (!TextUtils.isEmpty(fileName)) item.fileName = sanitizeFileName(fileName);
+            item.mimeType = normalizeMimeType(mimeType, item.fileName);
+            if (!item.fileName.contains(".")) {
+                String ext = extensionForMime(item.mimeType);
+                if (!TextUtils.isEmpty(ext)) item.fileName = item.fileName + ext;
+            }
+            if (totalSize > 0) item.total = totalSize;
+            DownloadTarget target = openDownloadStorageTarget(item.fileName, item.mimeType);
+            activeBlobSessions.put(downloadId, new BlobDownloadSession(item, target));
+            emitBrowserDownloadEvent(item);
+        } catch (Exception exc) {
+            handleFailBlobDownload(downloadId, exc.getMessage());
+        }
+    }
+
+    private boolean handleAppendBlobChunk(String downloadId, String base64Chunk) {
+        BlobDownloadSession session = activeBlobSessions.get(downloadId);
+        if (session == null || session.item.cancelled.get()) {
+            if (session != null) {
+                activeBlobSessions.remove(downloadId);
+                cleanupFailedDownloadTarget(session.target);
+                session.item.status = "cancelled";
+                cancelDownloadNotification(session.item);
+                emitBrowserDownloadEvent(session.item);
+            }
+            return false;
+        }
+        try {
+            if (!TextUtils.isEmpty(base64Chunk)) {
+                byte[] data = Base64.decode(base64Chunk, Base64.DEFAULT);
+                session.target.stream.write(data);
+                session.item.downloaded += data.length;
+                long now = System.currentTimeMillis();
+                if (now - session.lastEmitMs >= 250) {
+                    session.lastEmitMs = now;
+                    double elapsed = Math.max(0.001, (now - session.startedAt) / 1000.0);
+                    session.item.speedMbps = (session.item.downloaded / (1024.0 * 1024.0)) / elapsed;
+                    session.item.pct = session.item.total > 0
+                        ? (int) Math.min(99, Math.round((session.item.downloaded * 100.0) / session.item.total))
+                        : 0;
+                    emitBrowserDownloadEvent(session.item);
+                    updateDownloadNotification(session.item, false, false);
+                }
+            }
+            return true;
+        } catch (Exception exc) {
+            handleFailBlobDownload(downloadId, exc.getMessage());
+            return false;
+        }
+    }
+
+    private void handleFinishBlobDownload(String downloadId) {
+        BlobDownloadSession session = activeBlobSessions.remove(downloadId);
+        if (session == null) return;
+        try {
+            if (session.item.cancelled.get()) {
+                cleanupFailedDownloadTarget(session.target);
+                session.item.status = "cancelled";
+                cancelDownloadNotification(session.item);
+                emitBrowserDownloadEvent(session.item);
+                return;
+            }
+            session.target.stream.flush();
+            session.target.stream.close();
+            markDownloadCompleted(session.item, session.target);
+        } catch (Exception exc) {
+            cleanupFailedDownloadTarget(session.target);
+            session.item.status = "failed";
+            session.item.error = exc.getMessage() != null ? exc.getMessage() : "Erreur finalisation blob";
+            updateDownloadNotification(session.item, false, true);
+            emitBrowserDownloadEvent(session.item);
+        }
+    }
+
+    private void handleFailBlobDownload(String downloadId, String errorMessage) {
+        BlobDownloadSession session = activeBlobSessions.remove(downloadId);
+        if (session != null) {
+            cleanupFailedDownloadTarget(session.target);
+        }
+        BrowserDownloadItem item = browserDownloads.get(downloadId);
+        if (item == null) return;
+        if (item.cancelled.get()) {
+            item.status = "cancelled";
+            cancelDownloadNotification(item);
+        } else {
+            item.status = "failed";
+            item.error = TextUtils.isEmpty(errorMessage) ? "Erreur blob:" : errorMessage;
+            updateDownloadNotification(item, false, true);
+        }
+        emitBrowserDownloadEvent(item);
+    }
+
+    private Intent buildOpenFileIntent(String contentUriStr, String savedPath, String mimeType, String fileName) {
+        try {
+            String effMime = normalizeMimeType(mimeType, !TextUtils.isEmpty(fileName) ? fileName : savedPath);
+            Uri uri = null;
+            if (!TextUtils.isEmpty(contentUriStr)) {
+                uri = Uri.parse(contentUriStr);
+            } else if (!TextUtils.isEmpty(savedPath)) {
+                File f = new File(savedPath);
+                if (f.exists()) {
+                    uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+                }
+            }
+            if (uri == null) return null;
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, effMime);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            return intent;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Uri copyUriToOpenCache(String contentUriStr, String fileName) {
+        try {
+            if (TextUtils.isEmpty(contentUriStr)) return null;
+            File cacheDir = new File(getContext().getCacheDir(), "open_cache");
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) return null;
+            File dest = new File(cacheDir, sanitizeFileName(fileName));
+            try (InputStream is = getContext().getContentResolver().openInputStream(Uri.parse(contentUriStr));
+                 OutputStream os = new BufferedOutputStream(new FileOutputStream(dest), 64 * 1024)) {
+                if (is == null) return null;
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    os.write(buf, 0, n);
+                }
+                os.flush();
+            }
+            return FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", dest);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private boolean openDownloadedFileInternal(String contentUriStr, String savedPath, String mimeType, String fileName) {
+        String effName = !TextUtils.isEmpty(fileName) ? fileName : (savedPath != null ? new File(savedPath).getName() : "fichier");
+        String effMime = normalizeMimeType(mimeType, effName);
+        boolean isApk = "application/vnd.android.package-archive".equals(effMime)
+            || effName.toLowerCase(Locale.ROOT).endsWith(".apk");
+        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (!getContext().getPackageManager().canRequestPackageInstalls()) {
+                    Intent settingsIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getContext().getPackageName())
+                    );
+                    settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(settingsIntent);
+                    mainHandler.post(() -> Toast.makeText(getContext(), "Autorisez l'installation depuis NetDrop puis appuyez sur Ouvrir.", Toast.LENGTH_LONG).show());
+                    return false;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        Intent intent = buildOpenFileIntent(contentUriStr, savedPath, effMime, effName);
+        if (intent == null) {
+            mainHandler.post(() -> Toast.makeText(getContext(), "Fichier introuvable.", Toast.LENGTH_SHORT).show());
+            return false;
+        }
+        try {
+            getContext().startActivity(isApk ? intent : Intent.createChooser(intent, "Ouvrir avec"));
+            return true;
+        } catch (Exception firstErr) {
+            Uri fallbackUri = copyUriToOpenCache(contentUriStr, effName);
+            if (fallbackUri != null) {
+                try {
+                    Intent retry = new Intent(Intent.ACTION_VIEW);
+                    retry.setDataAndType(fallbackUri, effMime);
+                    retry.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(isApk ? retry : Intent.createChooser(retry, "Ouvrir avec"));
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
+            mainHandler.post(() -> Toast.makeText(getContext(), "Aucune application disponible pour ouvrir ce fichier.", Toast.LENGTH_LONG).show());
+            return false;
+        }
     }
 
     private void switchToTab(BrowserTab target) {
@@ -1149,9 +2211,9 @@ public class NetDropBrowserPlugin extends Plugin {
 
         btnStar = makeNavButton("☆", Color.parseColor("#1c2b45"), Color.parseColor("#f59e0b"), 30);
         btnShield = makeNavButton("🛡", Color.parseColor("#14532d"), Color.parseColor("#dcfce7"), 44);
-        btnDownload = makeNavButton("↓", Color.parseColor("#1E293B"), Color.parseColor("#64748B"), 34);
-        btnDownload.setEnabled(false);
-        btnDownload.setAlpha(0.55f);
+        btnDownload = makeNavButton("↓", Color.parseColor("#1E293B"), Color.parseColor("#E2E8F0"), 40);
+        btnDownload.setEnabled(true);
+        btnDownload.setAlpha(1.0f);
         Button btnClose = makeNavButton("✕", Color.parseColor("#7f1d1d"), Color.parseColor("#f8fafc"), 30);
         ((LinearLayout.LayoutParams) btnClose.getLayoutParams()).rightMargin = 0;
 
@@ -1212,10 +2274,66 @@ public class NetDropBrowserPlugin extends Plugin {
         scScroll.addView(scRow);
         root.addView(scScroll);
 
-        // Conteneur multi-onglets persistant (ne jamais détruire lors du changement d'onglet)
+        // Conteneur multi-onglets persistant + toast discret fin de téléchargement avec bouton Ouvrir
+        FrameLayout contentFrame = new FrameLayout(act);
+        contentFrame.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
         webContainer = new FrameLayout(act);
-        webContainer.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
-        root.addView(webContainer);
+        webContainer.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        contentFrame.addView(webContainer);
+
+        downloadToastBar = new LinearLayout(act);
+        downloadToastBar.setOrientation(LinearLayout.HORIZONTAL);
+        downloadToastBar.setGravity(Gravity.CENTER_VERTICAL);
+        downloadToastBar.setBackground(roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#10B981"), 12));
+        downloadToastBar.setPadding(dp(12), dp(8), dp(8), dp(8));
+        FrameLayout.LayoutParams toastLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+        );
+        toastLp.setMargins(dp(10), 0, dp(10), dp(12));
+        downloadToastBar.setLayoutParams(toastLp);
+        downloadToastBar.setVisibility(View.GONE);
+
+        downloadToastText = new TextView(act);
+        downloadToastText.setTextColor(Color.parseColor("#F1F5F9"));
+        downloadToastText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        downloadToastText.setSingleLine(true);
+        downloadToastText.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        downloadToastText.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        downloadToastOpenBtn = new Button(act);
+        downloadToastOpenBtn.setText("Ouvrir");
+        downloadToastOpenBtn.setAllCaps(false);
+        downloadToastOpenBtn.setTextColor(Color.WHITE);
+        downloadToastOpenBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        downloadToastOpenBtn.setBackground(roundedBg(Color.parseColor("#10B981"), Color.parseColor("#34D399"), 8));
+        downloadToastOpenBtn.setPadding(dp(12), 0, dp(12), 0);
+        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        openLp.leftMargin = dp(8);
+        downloadToastOpenBtn.setLayoutParams(openLp);
+        downloadToastOpenBtn.setOnClickListener(v -> {
+            downloadToastBar.setVisibility(View.GONE);
+            mainHandler.removeCallbacks(hideDownloadToastTask);
+            BrowserDownloadItem done = lastCompletedToastItem;
+            if (done != null) {
+                openDownloadedFileInternal(done.contentUri, done.savedPath, done.mimeType, done.fileName);
+            }
+        });
+
+        TextView toastClose = new TextView(act);
+        toastClose.setText("×");
+        toastClose.setTextColor(Color.parseColor("#94A3B8"));
+        toastClose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        toastClose.setPadding(dp(10), 0, dp(4), 0);
+        toastClose.setOnClickListener(v -> {
+            downloadToastBar.setVisibility(View.GONE);
+            mainHandler.removeCallbacks(hideDownloadToastTask);
+        });
+
+        downloadToastBar.addView(downloadToastText);
+        downloadToastBar.addView(downloadToastOpenBtn);
+        downloadToastBar.addView(toastClose);
+        contentFrame.addView(downloadToastBar);
+        root.addView(contentFrame);
 
         btnBack.setOnClickListener(v -> {
             if (activeTab != null && activeTab.webView != null && activeTab.webView.canGoBack()) {
@@ -1261,7 +2379,10 @@ public class NetDropBrowserPlugin extends Plugin {
             return true;
         });
         btnDownload.setOnClickListener(v -> {
-            if (activeTab != null) emitDownload(activeTab, activeTab.url, activeTab.title, activeTab.url);
+            unreadCompletedDownloads = 0;
+            updateDownloadButtonState(activeTab);
+            hideBrowserOverlay();
+            notifyListeners("browserOpenDownloads", new JSObject());
         });
         btnClose.setOnClickListener(v -> hideBrowserOverlay());
 
@@ -1434,6 +2555,64 @@ public class NetDropBrowserPlugin extends Plugin {
         prefs().edit().remove(KEY_HISTORY).apply();
         JSObject res = new JSObject();
         res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void cancelBrowserDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
+        if (item != null) {
+            item.cancelled.set(true);
+            item.status = "cancelled";
+            item.error = "Téléchargement annulé.";
+            cancelDownloadNotification(item);
+            BlobDownloadSession bs = activeBlobSessions.remove(downloadId);
+            if (bs != null) {
+                cleanupFailedDownloadTarget(bs.target);
+            }
+            emitBrowserDownloadEvent(item);
+        }
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openBrowserDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        String contentUri = call.getString("contentUri", "");
+        String savedPath = call.getString("savedPath", "");
+        String mimeType = call.getString("mimeType", "");
+        String fileName = call.getString("fileName", "");
+        if (!TextUtils.isEmpty(downloadId)) {
+            BrowserDownloadItem item = browserDownloads.get(downloadId);
+            if (item != null) {
+                if (TextUtils.isEmpty(contentUri)) contentUri = item.contentUri;
+                if (TextUtils.isEmpty(savedPath)) savedPath = item.savedPath;
+                if (TextUtils.isEmpty(mimeType)) mimeType = item.mimeType;
+                if (TextUtils.isEmpty(fileName)) fileName = item.fileName;
+            }
+        }
+        boolean opened = openDownloadedFileInternal(contentUri, savedPath, mimeType, fileName);
+        JSObject res = new JSObject();
+        res.put("ok", opened);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getBrowserDownloads(PluginCall call) {
+        JSArray out = new JSArray();
+        synchronized (browserDownloadOrder) {
+            for (String id : browserDownloadOrder) {
+                BrowserDownloadItem item = browserDownloads.get(id);
+                if (item != null) {
+                    out.put(toDownloadJsObject(item));
+                }
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("items", out);
         call.resolve(res);
     }
 }

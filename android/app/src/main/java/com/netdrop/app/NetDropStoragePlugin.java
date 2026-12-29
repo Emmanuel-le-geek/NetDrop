@@ -67,6 +67,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2349,6 +2350,12 @@ public class NetDropStoragePlugin extends Plugin {
         if (mimeType == null || mimeType.trim().isEmpty()) {
             mimeType = "*/*";
         }
+        String lowerMime = mimeType.trim().toLowerCase(Locale.ROOT);
+        String lowerPath = savedPath != null ? savedPath.trim().toLowerCase(Locale.ROOT) : "";
+        boolean isApk = "application/vnd.android.package-archive".equals(lowerMime) || lowerPath.endsWith(".apk");
+        if (isApk) {
+            mimeType = "application/vnd.android.package-archive";
+        }
         try {
             Uri uri = resolveShareUri(contentUriStr, savedPath);
             if (uri == null) {
@@ -2358,7 +2365,11 @@ public class NetDropStoragePlugin extends Plugin {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, mimeType);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(Intent.createChooser(intent, "Ouvrir avec"));
+            if (isApk) {
+                getContext().startActivity(intent);
+            } else {
+                getContext().startActivity(Intent.createChooser(intent, "Ouvrir avec"));
+            }
             call.resolve();
         } catch (Exception exc) {
             call.reject("Aucune application disponible pour ouvrir ce fichier : " + exc.getMessage(), exc);

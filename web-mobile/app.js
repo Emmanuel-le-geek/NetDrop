@@ -2172,9 +2172,12 @@
         item.status === "cancelled" ? "Annulé" :
         "En cours…";
       var meta = item.meta || (pct + "%");
-      var cancelHtml = item.status === "downloading" && item.isDirect
-        ? '<button class="btn btn-secondary btn-sm" data-cancel-dl="' + escapeHtml(item.id) + '" type="button">Annuler</button>'
-        : "";
+      var actionBtns = "";
+      if (item.status === "downloading" && (item.isDirect || item.isBrowserDownload)) {
+        actionBtns = '<button class="btn btn-secondary btn-sm btn-dl-action" data-cancel-dl="' + escapeHtml(item.id) + '" type="button">Annuler</button>';
+      } else if (item.status === "completed" && (item.contentUri || item.savedPath)) {
+        actionBtns = '<button class="btn btn-primary btn-sm btn-dl-action" data-open-dl="' + escapeHtml(item.id) + '" type="button">Ouvrir</button>';
+      }
       card.innerHTML =
         '<div class="transfer-top">' +
           '<div class="transfer-name dl-wrap-text">' + svgIcon("download", 13) + " " + escapeHtml(item.title || item.url) + "</div>" +
@@ -2183,7 +2186,7 @@
         '<div class="progress-track"><div class="progress-fill ' + barClass + '" style="width:' + pct + '%"></div></div>' +
         '<div class="transfer-meta">' +
           '<span class="dl-wrap-text dl-meta-text">' + escapeHtml(meta) + "</span>" +
-          cancelHtml +
+          actionBtns +
         "</div>";
       dlListEl.appendChild(card);
     });
@@ -2191,12 +2194,56 @@
     Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-cancel-dl]"), function (btn) {
       btn.addEventListener("click", function () {
         var did = btn.getAttribute("data-cancel-dl");
+        var item = mobileDownloads.get(did);
+        if (item && item.isBrowserDownload) {
+          var bp = getBrowserPlugin();
+          if (bp && typeof bp.cancelBrowserDownload === "function") {
+            bp.cancelBrowserDownload({ downloadId: did }).catch(function () {});
+          }
+          return;
+        }
         var nativePlugin =
           window.Capacitor &&
           window.Capacitor.Plugins &&
           window.Capacitor.Plugins.NetDropStorage;
         if (nativePlugin && typeof nativePlugin.cancelDirectDownload === "function") {
           nativePlugin.cancelDirectDownload({ downloadId: did }).catch(function () {});
+        }
+      });
+    });
+
+    Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-open-dl]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var did = btn.getAttribute("data-open-dl");
+        var item = mobileDownloads.get(did);
+        if (!item) return;
+        if (item.isBrowserDownload) {
+          var bp = getBrowserPlugin();
+          if (bp && typeof bp.openBrowserDownload === "function") {
+            bp.openBrowserDownload({
+              downloadId: item.id,
+              contentUri: item.contentUri || "",
+              savedPath: item.savedPath || "",
+              mimeType: item.mimeType || "",
+              fileName: item.title || ""
+            }).catch(function () {
+              showToast("Impossible d'ouvrir ce fichier.");
+            });
+          }
+          return;
+        }
+        var nativePlugin =
+          window.Capacitor &&
+          window.Capacitor.Plugins &&
+          window.Capacitor.Plugins.NetDropStorage;
+        if (nativePlugin && typeof nativePlugin.openSavedFile === "function") {
+          nativePlugin.openSavedFile({
+            contentUri: item.contentUri || "",
+            savedPath: item.savedPath || "",
+            mimeType: item.mimeType || "*/*"
+          }).catch(function () {
+            showToast("Aucune application disponible pour ouvrir ce fichier.");
+          });
         }
       });
     });
@@ -2657,6 +2704,9 @@
                 item.title = (res && res.fileName) || item.title;
                 item.status = "completed";
                 item.pct = 100;
+                item.contentUri = (res && res.contentUri) || "";
+                item.savedPath = (res && res.savedPath) || "";
+                item.mimeType = (res && res.mimeType) || "application/octet-stream";
                 item.meta = "Enregistré dans " + ((res && res.savedPath) || "Downloads/NetDrop") + " (" + formatBytes((res && res.size) || 0) + ")";
                 renderMobileDownloads();
               }
@@ -3016,6 +3066,103 @@
   function setupBrowserListeners() {
     var bp = getBrowserPlugin();
     if (!bp || typeof bp.addListener !== "function") return;
+    bp.addListener("browserOpenDownloads", function () {
+      switchToTab("tab-download");
+      renderMobileDownloads();
+    });
+    bp.addListener("browserFileDownloadEvent", function (ev) {
+      if (!ev || !ev.id) return;
+      var prev = mobileDownloads.get(ev.id) || {};
+      var status = String(ev.status || "downloading");
+      var total = Number(ev.total || 0);
+      var downloaded = Number(ev.downloaded || 0);
+      var pct = Math.max(0, Math.min(100, Number(ev.pct || 0)));
+      var meta = "";
+      if (status === "completed") {
+        pct = 100;
+        meta = "Enregistré dans " + (ev.savedPath || "Downloads/NetDrop") + (downloaded > 0 ? " (" + formatBytes(downloaded) + ")" : "");
+      } else if (status === "cancelled") {
+        meta = "Téléchargement annulé.";
+      } else if (status === "failed") {
+        meta = ev.error || "Erreur de téléchargement.";
+      } else {
+        var parts = [];
+        if (total > 0) {
+          parts.push(pct + " %");
+          parts.push(formatBytes(downloaded).replace(".", ",") + " / " + formatBytes(total).replace(".", ","));
+        } else if (downloaded > 0) {
+          parts.push(formatBytes(downloaded).replace(".", ","));
+        } else {
+          parts.push("Démarrage…");
+        }
+        if (Number(ev.speedMbps || 0) > 0) {
+          parts.push(formatNumFr(ev.speedMbps, 1) + " Mo/s");
+        }
+        meta = parts.join(" • ");
+      }
+      var nextItem = {
+        id: ev.id,
+        url: String(ev.url || prev.url || ""),
+        title: String(ev.fileName || prev.title || "Fichier"),
+        status: status,
+        pct: pct,
+        meta: meta,
+        isBrowserDownload: true,
+        isDirect: false,
+        contentUri: String(ev.contentUri || prev.contentUri || ""),
+        savedPath: String(ev.savedPath || prev.savedPath || ""),
+        mimeType: String(ev.mimeType || prev.mimeType || "application/octet-stream"),
+        recordedInReceived: Boolean(prev.recordedInReceived)
+      };
+      if (status === "completed" && !nextItem.recordedInReceived) {
+        nextItem.recordedInReceived = true;
+        receivedItems.unshift({
+          id: ev.id,
+          name: nextItem.title,
+          size: downloaded || total || 0,
+          mimeType: nextItem.mimeType,
+          senderName: "Navigateur NetDrop",
+          sha256: "",
+          savedPath: nextItem.savedPath || ("Downloads/NetDrop/" + nextItem.title),
+          contentUri: nextItem.contentUri,
+          timestamp: Date.now()
+        });
+        saveReceivedMeta(receivedItems);
+        renderReceived();
+        showToast("Téléchargé : " + nextItem.title);
+      }
+      mobileDownloads.set(ev.id, nextItem);
+      renderMobileDownloads();
+    });
+    if (typeof bp.getBrowserDownloads === "function") {
+      bp.getBrowserDownloads()
+        .then(function (res) {
+          var list = (res && Array.isArray(res.items)) ? res.items : [];
+          list.forEach(function (ev) {
+            if (!ev || !ev.id || mobileDownloads.has(ev.id)) return;
+            var status = String(ev.status || "downloading");
+            var downloaded = Number(ev.downloaded || 0);
+            mobileDownloads.set(ev.id, {
+              id: ev.id,
+              url: String(ev.url || ""),
+              title: String(ev.fileName || "Fichier"),
+              status: status,
+              pct: status === "completed" ? 100 : Number(ev.pct || 0),
+              meta: status === "completed"
+                ? ("Enregistré dans " + (ev.savedPath || "Downloads/NetDrop") + (downloaded > 0 ? " (" + formatBytes(downloaded) + ")" : ""))
+                : (ev.error || (Number(ev.pct || 0) + " %")),
+              isBrowserDownload: true,
+              isDirect: false,
+              contentUri: String(ev.contentUri || ""),
+              savedPath: String(ev.savedPath || ""),
+              mimeType: String(ev.mimeType || "application/octet-stream"),
+              recordedInReceived: status === "completed"
+            });
+          });
+          if (list.length > 0) renderMobileDownloads();
+        })
+        .catch(function () {});
+    }
     bp.addListener("browserDownloadRequested", function (ev) {
       if (!ev || !ev.url) return;
       switchToTab("tab-download");
