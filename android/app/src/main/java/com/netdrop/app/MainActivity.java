@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
@@ -56,6 +57,13 @@ public class MainActivity extends BridgeActivity {
     private void installExternalLinkWebViewClient() {
         if (this.bridge == null) {
             return;
+        }
+        try {
+            WebView wv = this.bridge.getWebView();
+            if (wv != null) {
+                wv.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+            }
+        } catch (Exception ignored) {
         }
         this.bridge.setWebViewClient(new BridgeWebViewClient(this.bridge) {
             @Override

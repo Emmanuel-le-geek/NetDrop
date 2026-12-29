@@ -86,14 +86,51 @@
   var LAYER_GPS_ACCURACY_LINE = "nd-gps-accuracy-line";
   var LAYER_TRAFFIC_LIGHTS = "nd-traffic-lights-layer";
 
-  var OFF_ROUTE_DIST_METERS = 35;
+  var OFF_ROUTE_DIST_METERS = 45;
   var STEP_GROW_THRESHOLD_METERS = 40;
   var REROUTE_THRESHOLD_METERS = OFF_ROUTE_DIST_METERS;
   var REROUTE_COOLDOWN_MS = 5000;
   var MAX_RELIABLE_ACCURACY_M = 50;
+  var MAX_GPS_JUMP_METERS_1S = 120;
+  var ARRIVAL_CROW_FLIES_RADIUS_M = 60;
   var WEAK_GPS_ACCURACY_M = 30;
   var INTERP_DURATION_MS = 850;
   var SIM_TICK_MS = 200;
+  var DEFAULT_TRAFFIC_STATUS = { text: "Estimation", tone: "estimate" };
+
+  function isAberrantGpsFix(prevFix, nextFix, dtMs) {
+    if (!nextFix) return true;
+    var acc = Number(nextFix.accuracy);
+    if (prevFix && isFinite(acc) && acc > MAX_RELIABLE_ACCURACY_M) {
+      return true;
+    }
+    if (prevFix && isFinite(Number(prevFix.lat)) && isFinite(Number(prevFix.lng))) {
+      var jumpM = haversineMeters(Number(prevFix.lat), Number(prevFix.lng), Number(nextFix.lat), Number(nextFix.lng));
+      var dt = Number(dtMs);
+      if (isFinite(dt) && dt > 0 && dt < 1500 && jumpM > MAX_GPS_JUMP_METERS_1S) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveSafeTrafficStatus(nextBadge, lastTrafficStatus) {
+    if (nextBadge && typeof nextBadge === "object") {
+      var txt = String(nextBadge.text || "").trim();
+      if (txt) {
+        return { text: txt, tone: String(nextBadge.tone || "estimate").trim() || "estimate" };
+      }
+    } else if (typeof nextBadge === "string" && nextBadge.trim()) {
+      return { text: nextBadge.trim(), tone: "estimate" };
+    }
+    if (lastTrafficStatus && typeof lastTrafficStatus === "object" && String(lastTrafficStatus.text || "").trim()) {
+      return {
+        text: String(lastTrafficStatus.text).trim(),
+        tone: String(lastTrafficStatus.tone || "estimate").trim() || "estimate"
+      };
+    }
+    return { text: DEFAULT_TRAFFIC_STATUS.text, tone: DEFAULT_TRAFFIC_STATUS.tone };
+  }
   var SIM_STEP_METERS = 3.0; // ~54 km/h
   var EARTH_RADIUS_M = 6371000;
 
@@ -811,7 +848,8 @@
   }
 
   function evaluateHighwayMapMatch(proj, vehicleHeadingDeg, speedMs, baseSnapDistM) {
-    var baseDist = Math.max(OFF_ROUTE_DIST_METERS, Number(baseSnapDistM || OFF_ROUTE_DIST_METERS));
+    var parsedBase = Number(baseSnapDistM);
+    var baseDist = isFinite(parsedBase) && parsedBase > 0 ? parsedBase : OFF_ROUTE_DIST_METERS;
     if (!proj || !isFinite(proj.perpDist)) {
       return { locked: false, highwayLocked: false, headingDiffDeg: null, lockDistM: baseDist };
     }
@@ -1478,12 +1516,10 @@
   function resolvePersistentTrafficBadge(route, liveState, lastBadge, isNavActive) {
     var fresh = formatTrafficBadgeInfo(route, liveState);
     if (fresh && fresh.text) {
-      return fresh;
+      return resolveSafeTrafficStatus(fresh, lastBadge);
     }
     if (isNavActive) {
-      return (lastBadge && lastBadge.text)
-        ? lastBadge
-        : { text: "Estimation", tone: "estimate" };
+      return resolveSafeTrafficStatus(null, lastBadge);
     }
     return null;
   }
@@ -2320,8 +2356,12 @@
     var trafficLayerVisible = true;
     var trafficProvider = "osrm";
     var trafficDelaySec = null;
-    var trafficBadgeInfo = null;
-    var lastKnownTrafficBadge = null;
+    var trafficBadgeInfo = { text: DEFAULT_TRAFFIC_STATUS.text, tone: DEFAULT_TRAFFIC_STATUS.tone };
+    var lastKnownTrafficBadge = { text: DEFAULT_TRAFFIC_STATUS.text, tone: DEFAULT_TRAFFIC_STATUS.tone };
+    var lastAcceptedFix = null;
+    var lastAcceptedFixMs = 0;
+    var tileRetryTimer = null;
+    var tileRetryCount = 0;
     var tomtomIncidents = [];
     var communityReports = [];
     var slowCells = [];
@@ -3758,7 +3798,9 @@
           maxPitch: 75,
           pitch: 0,
           fadeDuration: 0,
-          maxTileCacheSize: 120,
+          maxTileCacheSize: 512,
+          maxTileCacheZoomLevels: 8,
+          refreshExpiredTiles: false,
           attributionControl: false
         });
       } catch (_e) {
@@ -3824,9 +3866,37 @@
         try { map.getCanvas().style.cursor = ""; } catch (_e) {}
       });
 
+      function scheduleTileRetry() {
+        if (!map || !styleLoadedOnce || tileRetryTimer || tileRetryCount >= 8) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        tileRetryTimer = setTimeout(function () {
+          tileRetryTimer = null;
+          if (!map || !styleLoadedOnce) return;
+          if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+          tileRetryCount += 1;
+          try {
+            if (typeof map.triggerRepaint === "function") map.triggerRepaint();
+            var stObj = typeof map.getStyle === "function" ? map.getStyle() : null;
+            if (stObj && stObj.sources) {
+              Object.keys(stObj.sources).forEach(function (srcId) {
+                var def = stObj.sources[srcId];
+                if (def && def.type === "vector") {
+                  var srcInst = map.getSource(srcId);
+                  if (srcInst && typeof srcInst.reload === "function") {
+                    srcInst.reload();
+                  }
+                }
+              });
+            }
+          } catch (_e) {}
+        }, 4000);
+      }
+
       map.on("error", function () {
         if (!styleLoadedOnce && !usingOsmFallback) {
           switchToOsmFallback();
+        } else if (styleLoadedOnce) {
+          scheduleTileRetry();
         }
       });
 
@@ -3906,10 +3976,11 @@
         sustainedSlowSec: sustainedSlowSec,
         isSimulation: simulationActive
       };
-      trafficBadgeInfo = resolvePersistentTrafficBadge(activeRt, curLiveState, lastKnownTrafficBadge, navigationActive);
-      if (trafficBadgeInfo && trafficBadgeInfo.text) {
-        lastKnownTrafficBadge = trafficBadgeInfo;
-      }
+      trafficBadgeInfo = resolveSafeTrafficStatus(
+        resolvePersistentTrafficBadge(activeRt, curLiveState, lastKnownTrafficBadge, navigationActive),
+        lastKnownTrafficBadge
+      );
+      lastKnownTrafficBadge = trafficBadgeInfo;
       progressAlongDist = 0;
       lastProj = null;
       traversedCoords = [];
@@ -3936,9 +4007,8 @@
       var acc = Number(coords.accuracy != null ? coords.accuracy : 20);
       var speed = Number(coords.speed != null ? coords.speed : 0);
       var rawHeading = Number(coords.heading);
-
-      fixCount += 1;
-      updateWeakGpsBadge(acc);
+      var fixTs = Number(coords.timestamp);
+      var fixNowMs = (isFinite(fixTs) && fixTs > 0) ? fixTs : nowFn();
 
       var fix = {
         lat: lat,
@@ -3947,6 +4017,13 @@
         speed: isFinite(speed) ? speed : 0,
         heading: isFinite(rawHeading) ? rawHeading : -1
       };
+      updateWeakGpsBadge(acc);
+      if (!simulationActive && lastAcceptedFix && isAberrantGpsFix(lastAcceptedFix, fix, fixNowMs - lastAcceptedFixMs)) {
+        return;
+      }
+      lastAcceptedFix = fix;
+      lastAcceptedFixMs = fixNowMs;
+      fixCount += 1;
       var isReliableFix = !isFinite(acc) || acc <= MAX_RELIABLE_ACCURACY_M;
       var reliableHeading = isReliableFix ? computeReliableHeading(fix, prevValidFix) : null;
       if (reliableHeading !== null) {
@@ -4023,7 +4100,7 @@
       if (map && root.maplibregl) {
         animateMarkerTo(visualLat, visualLng, targetVehicleBearing, simulationActive ? SIM_TICK_MS : INTERP_DURATION_MS);
         if (driveMode && cameraState === CAMERA_STATE_FOLLOW_3D) {
-          programmaticMoveUntilMs = nowFn() + (simulationActive ? SIM_TICK_MS + 120 : 850);
+          programmaticMoveUntilMs = nowFn() + (simulationActive ? SIM_TICK_MS + 180 : 1000);
           map.easeTo({
             center: [visualLng, visualLat],
             zoom: Math.max(map.getZoom(), is3DMode ? 17 : 16.5),
@@ -4671,7 +4748,13 @@
       }
 
       var remTotalDist = Math.max(0, activeRouteGeom.totalDist - progressAlongDist);
-      if (arrived || remTotalDist <= 15) {
+      var crowFliesDestM = (destination && isFinite(Number(destination.lat)) && isFinite(Number(destination.lng)))
+        ? haversineMeters(currentPos.lat, currentPos.lng, Number(destination.lat), Number(destination.lng))
+        : Infinity;
+      var arrivedLabel = (destination && destination.name)
+        ? ("Vous êtes arrivé à " + destination.name)
+        : "Vous êtes arrivé !";
+      if (arrived || remTotalDist <= 15 || (navigationActive && !simulationActive && isReliableFix && crowFliesDestM <= ARRIVAL_CROW_FLIES_RADIUS_M)) {
         arrived = true;
         progressAlongDist = activeRouteGeom.totalDist;
         lastRemDist = 0;
@@ -4682,10 +4765,10 @@
         }
         hideTurnMarker();
         updateSpeedBadge(0);
-        updateNavBanner("Vous êtes arrivé !", 0, { maneuver: { type: "arrive" } });
+        updateNavBanner(arrivedLabel, 0, { maneuver: { type: "arrive" } });
         if (lastSpokenKey !== "arrived") {
           lastSpokenKey = "arrived";
-          speakFr("Vous êtes arrivé à destination");
+          speakFr(arrivedLabel);
         }
         updateRoutePanel();
         return;
@@ -4881,7 +4964,7 @@
       );
       var stepGrowSustained = (
         consecutiveStepGrow >= OFF_ROUTE_MIN_FIXES &&
-        proj.perpDist > 25 &&
+        proj.perpDist > OFF_ROUTE_DIST_METERS &&
         offRouteSinceMs > 0 &&
         (nowFn() - offRouteSinceMs) >= OFF_ROUTE_MIN_DURATION_MS
       );
@@ -5296,8 +5379,8 @@
       trafficLightsCount = 0;
       trafficProvider = "osrm";
       trafficDelaySec = null;
-      trafficBadgeInfo = null;
-      lastKnownTrafficBadge = null;
+      trafficBadgeInfo = { text: DEFAULT_TRAFFIC_STATUS.text, tone: DEFAULT_TRAFFIC_STATUS.tone };
+      lastKnownTrafficBadge = { text: DEFAULT_TRAFFIC_STATUS.text, tone: DEFAULT_TRAFFIC_STATUS.tone };
       altRouteSuggestion = null;
       dismissedAltKey = "";
       renderAltRouteBanner();
@@ -5559,8 +5642,36 @@
       });
     }
 
+    function onNetworkRestored() {
+      tileRetryCount = 0;
+      if (!map || !styleLoadedOnce) return;
+      try {
+        if (typeof map.triggerRepaint === "function") map.triggerRepaint();
+        var stObj = typeof map.getStyle === "function" ? map.getStyle() : null;
+        if (stObj && stObj.sources) {
+          Object.keys(stObj.sources).forEach(function (srcId) {
+            var def = stObj.sources[srcId];
+            if (def && def.type === "vector") {
+              var srcInst = map.getSource(srcId);
+              if (srcInst && typeof srcInst.reload === "function") {
+                srcInst.reload();
+              }
+            }
+          });
+        }
+      } catch (_e) {}
+      if (trafficLayerVisible || navigationActive) {
+        refreshTrafficOverlays();
+      }
+    }
+
+    if (typeof root.addEventListener === "function") {
+      root.addEventListener("online", onNetworkRestored);
+    }
+
     return {
       onTabActivated: onTabActivated,
+      onNetworkRestored: onNetworkRestored,
       applyLicenseState: applyLicenseState,
       isNavigationActive: function () { return navigationActive; },
       isSimulationActive: function () { return simulationActive; },
@@ -5709,6 +5820,11 @@
     getIncidentIconSvg: getIncidentIconSvg,
     formatTrafficBadgeInfo: formatTrafficBadgeInfo,
     resolvePersistentTrafficBadge: resolvePersistentTrafficBadge,
+    resolveSafeTrafficStatus: resolveSafeTrafficStatus,
+    isAberrantGpsFix: isAberrantGpsFix,
+    DEFAULT_TRAFFIC_STATUS: DEFAULT_TRAFFIC_STATUS,
+    MAX_GPS_JUMP_METERS_1S: MAX_GPS_JUMP_METERS_1S,
+    ARRIVAL_CROW_FLIES_RADIUS_M: ARRIVAL_CROW_FLIES_RADIUS_M,
     normalizeTomTomProxyRoute: normalizeTomTomProxyRoute,
     fetchTrafficProxyRoutes: fetchTrafficProxyRoutes,
     fetchHybridRoutes: fetchHybridRoutes,

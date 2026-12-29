@@ -2923,6 +2923,7 @@ body.map-nav-fullscreen .toast {
 .map-route-panel.is-nav-compact .map-route-dest,
 .map-route-panel.is-nav-compact .map-route-alt-hint,
 .map-route-panel.is-nav-compact .map-stat-label,
+.map-route-panel.is-nav-compact .map-gmaps-btn,
 .map-route-panel.is-nav-compact #btn-map-simulate {
   display: none !important;
 }
@@ -2981,6 +2982,9 @@ body.map-nav-fullscreen .toast {
 .map-route-panel.is-nav-compact .map-sim-badge {
   font-size: 9.5px;
   padding: 2px 6px;
+  display: inline-flex;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .map-route-panel.is-nav-compact .map-route-actions {

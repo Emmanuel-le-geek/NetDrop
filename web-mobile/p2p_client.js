@@ -16,7 +16,28 @@
   var READ_BUFFER_SIZE = 1024 * 1024;       // 1 Mo par lecture fichier
   var NATIVE_WRITE_BATCH = 512 * 1024;      // 512 Ko par lot disque/JNI/Worker
   var PROGRESS_THROTTLE_MS = 200;           // 200 ms entre rafraîchissements UI
-  var SIGNALING_PING_INTERVAL_MS = 25000;
+  var SIGNALING_PING_INTERVAL_MS = 15000;
+  var SIGNALING_PONG_TIMEOUT_MS = 6000;
+  var SIGNALING_CONNECT_TIMEOUT_MS = 20000;
+  var SIGNALING_BACKOFF_BASE_MS = 1000;
+  var SIGNALING_BACKOFF_MAX_MS = 8000;
+
+  function computeReconnectDelayMs(attemptIndex) {
+    var idx = Math.max(0, Math.floor(Number(attemptIndex || 0)));
+    return Math.min(SIGNALING_BACKOFF_MAX_MS, SIGNALING_BACKOFF_BASE_MS * Math.pow(2, idx));
+  }
+
+  function deriveHealthUrlFromSignaling(wsUrl) {
+    try {
+      var raw = String(wsUrl || "").trim();
+      if (!raw) return "";
+      var httpUrl = raw.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+      var u = new URL(httpUrl);
+      return u.origin + "/health";
+    } catch (_e) {
+      return "";
+    }
+  }
   var ICE_GATHER_WAIT_MS = 4000;
   var ICE_SRFLX_GRACE_MS = 500;
 
@@ -619,8 +640,17 @@
     this._stopped = true;
     this._reconnectTimer = null;
     this._pingTimer = null;
-    this._backoffMs = 1000;
+    this._pongTimer = null;
+    this._connectTimer = null;
+    this._backoffMs = SIGNALING_BACKOFF_BASE_MS;
+    this._reconnectAttempt = 0;
+    this._consecutiveFailures = 0;
+    this._healthWakeInFlight = false;
     this._reconnecting = false;
+    this._networkBound = false;
+    this._onWindowOnline = null;
+    this._onVisibilityChange = null;
+    this._onConnectionChange = null;
 
     this._peerOnline = new Map();
     this._peerNames = new Map();
@@ -683,15 +713,108 @@
     });
   };
 
+  NetDropP2PClient.prototype._bindNetworkEvents = function () {
+    if (this._networkBound) return;
+    this._networkBound = true;
+    var self = this;
+    if (typeof root !== "undefined" && typeof root.addEventListener === "function") {
+      this._onWindowOnline = function () {
+        if (!self._stopped) self.forceReconnect("online");
+      };
+      root.addEventListener("online", this._onWindowOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this._onVisibilityChange = function () {
+        if (!self._stopped && document.visibilityState === "visible" && !self._wsConnected) {
+          self.forceReconnect("visibilitychange");
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVisibilityChange);
+    }
+    try {
+      var navConn = typeof navigator !== "undefined" && navigator.connection;
+      if (navConn && typeof navConn.addEventListener === "function") {
+        this._onConnectionChange = function () {
+          if (!self._stopped) self.forceReconnect("network_change");
+        };
+        navConn.addEventListener("change", this._onConnectionChange);
+      }
+    } catch (_e) {}
+  };
+
+  NetDropP2PClient.prototype._unbindNetworkEvents = function () {
+    if (!this._networkBound) return;
+    this._networkBound = false;
+    if (typeof root !== "undefined" && typeof root.removeEventListener === "function" && this._onWindowOnline) {
+      root.removeEventListener("online", this._onWindowOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function" && this._onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    }
+    try {
+      var navConn = typeof navigator !== "undefined" && navigator.connection;
+      if (navConn && typeof navConn.removeEventListener === "function" && this._onConnectionChange) {
+        navConn.removeEventListener("change", this._onConnectionChange);
+      }
+    } catch (_e) {}
+    this._onWindowOnline = null;
+    this._onVisibilityChange = null;
+    this._onConnectionChange = null;
+  };
+
+  NetDropP2PClient.prototype._wakeServerHealth = function () {
+    if (this._healthWakeInFlight || typeof fetch !== "function") return;
+    var healthUrl = deriveHealthUrlFromSignaling(this.signalingUrl);
+    if (!healthUrl) return;
+    this._healthWakeInFlight = true;
+    var self = this;
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (_e) {} }, 6000) : null;
+    fetch(healthUrl, {
+      method: "GET",
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined
+    })
+      .catch(function () {})
+      .then(function () {
+        if (timer) clearTimeout(timer);
+        self._healthWakeInFlight = false;
+      });
+  };
+
+  NetDropP2PClient.prototype.forceReconnect = function (reason) {
+    if (this._stopped) return;
+    this._clearTimers();
+    this._backoffMs = SIGNALING_BACKOFF_BASE_MS;
+    this._reconnectAttempt = 0;
+    this._reconnecting = true;
+    this._log("info", "Reconnexion immédiate (" + (reason || "force") + ")");
+    var oldWs = this._ws;
+    this._ws = null;
+    this._wsConnected = false;
+    if (oldWs) {
+      try {
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onclose = null;
+        oldWs.onerror = null;
+        oldWs.close();
+      } catch (_err) {}
+    }
+    this._connectSignaling();
+  };
+
   NetDropP2PClient.prototype.start = function () {
     if (!this._stopped) return;
     this._stopped = false;
+    this._bindNetworkEvents();
     this._log("info", "Démarrage client P2P (chunks=" + (CHUNK_SIZE / 1024) + " Ko, sha256=JS pur)");
     this._connectSignaling();
   };
 
   NetDropP2PClient.prototype.stop = function () {
     this._stopped = true;
+    this._unbindNetworkEvents();
     this._clearTimers();
     if (this._ws) {
       try {
@@ -722,6 +845,14 @@
     if (this._pingTimer) {
       clearInterval(this._pingTimer);
       this._pingTimer = null;
+    }
+    if (this._pongTimer) {
+      clearTimeout(this._pongTimer);
+      this._pongTimer = null;
+    }
+    if (this._connectTimer) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
     }
   };
 
@@ -804,11 +935,34 @@
       return;
     }
     this._ws = ws;
+    this._connectTimer = setTimeout(function () {
+      self._connectTimer = null;
+      if (self._ws === ws && !self._wsConnected) {
+        self._log("warn", "Délai de connexion relais dépassé (20 s), nouvelle tentative…");
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onclose = null;
+          ws.onerror = null;
+          ws.close();
+        } catch (_e) {}
+        self._ws = null;
+        self._consecutiveFailures += 1;
+        if (self._consecutiveFailures >= 2) self._wakeServerHealth();
+        if (!self._stopped) self._scheduleReconnect();
+      }
+    }, SIGNALING_CONNECT_TIMEOUT_MS);
 
     ws.onopen = function () {
       if (self._ws !== ws) return;
+      if (self._connectTimer) {
+        clearTimeout(self._connectTimer);
+        self._connectTimer = null;
+      }
       self._wsConnected = true;
-      self._backoffMs = 1000;
+      self._backoffMs = SIGNALING_BACKOFF_BASE_MS;
+      self._reconnectAttempt = 0;
+      self._consecutiveFailures = 0;
       self._reconnecting = false;
       self._log("info", "Connexion au relais établie");
       self._sendSignaling({
@@ -823,13 +977,28 @@
       self._emit({ type: "signaling_status", status: "connected" });
       self._pingTimer = setInterval(function () {
         if (self._ws === ws && self._wsConnected) {
+          if (self._pongTimer) {
+            clearTimeout(self._pongTimer);
+            self._pongTimer = null;
+          }
           self._sendSignaling({ type: "ping" });
+          self._pongTimer = setTimeout(function () {
+            self._pongTimer = null;
+            if (self._ws === ws && self._wsConnected) {
+              self._log("warn", "Pong absent (6 s) — fermeture socket zombie et reconnexion");
+              try { ws.close(); } catch (_e) {}
+            }
+          }, SIGNALING_PONG_TIMEOUT_MS);
         }
       }, SIGNALING_PING_INTERVAL_MS);
     };
 
     ws.onmessage = function (ev) {
       if (self._ws !== ws || typeof ev.data !== "string") return;
+      if (self._pongTimer) {
+        clearTimeout(self._pongTimer);
+        self._pongTimer = null;
+      }
       var msg;
       try {
         msg = JSON.parse(ev.data);
@@ -844,12 +1013,16 @@
       self._clearTimers();
       self._ws = null;
       self._wsConnected = false;
+      self._consecutiveFailures += 1;
       self._peerOnline.forEach(function (_v, k) {
         self._peerOnline.set(k, false);
       });
       self._log("warn", "WebSocket fermé (code=" + ((ev && ev.code) || "?") + ")");
       self._emit({ type: "signaling_status", status: "disconnected" });
       self._emit({ type: "presence_reset" });
+      if (self._consecutiveFailures >= 2) {
+        self._wakeServerHealth();
+      }
       if (!self._stopped) {
         self._scheduleReconnect();
       }
@@ -861,12 +1034,18 @@
   };
 
   NetDropP2PClient.prototype._scheduleReconnect = function () {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
     var self = this;
     this._reconnecting = true;
-    var delay = this._backoffMs;
-    this._backoffMs = Math.min(Math.round(this._backoffMs * 1.6), 15000);
+    var delay = computeReconnectDelayMs(this._reconnectAttempt);
+    this._backoffMs = delay;
+    this._reconnectAttempt += 1;
     this._emit({ type: "signaling_status", status: "reconnecting" });
     this._reconnectTimer = setTimeout(function () {
+      self._reconnectTimer = null;
       self._connectSignaling();
     }, delay);
   };
@@ -2570,6 +2749,12 @@
       classifyCandidate: classifyCandidate,
       extractCandidatesFromSdp: extractCandidatesFromSdp,
       summarizeCandidateCounts: summarizeCandidateCounts,
+      SIGNALING_PING_INTERVAL_MS: SIGNALING_PING_INTERVAL_MS,
+      SIGNALING_PONG_TIMEOUT_MS: SIGNALING_PONG_TIMEOUT_MS,
+      SIGNALING_CONNECT_TIMEOUT_MS: SIGNALING_CONNECT_TIMEOUT_MS,
+      SIGNALING_BACKOFF_MAX_MS: SIGNALING_BACKOFF_MAX_MS,
+      computeReconnectDelayMs: computeReconnectDelayMs,
+      deriveHealthUrlFromSignaling: deriveHealthUrlFromSignaling,
       guessMimeType: guessMimeType
     };
   }
@@ -2578,6 +2763,12 @@
       NetDropP2PClient: NetDropP2PClient,
       DEFAULT_STUN_SERVERS: DEFAULT_STUN_SERVERS,
       CHUNK_SIZE: CHUNK_SIZE,
+      SIGNALING_PING_INTERVAL_MS: SIGNALING_PING_INTERVAL_MS,
+      SIGNALING_PONG_TIMEOUT_MS: SIGNALING_PONG_TIMEOUT_MS,
+      SIGNALING_CONNECT_TIMEOUT_MS: SIGNALING_CONNECT_TIMEOUT_MS,
+      SIGNALING_BACKOFF_MAX_MS: SIGNALING_BACKOFF_MAX_MS,
+      computeReconnectDelayMs: computeReconnectDelayMs,
+      deriveHealthUrlFromSignaling: deriveHealthUrlFromSignaling,
       selectChunkSize: selectChunkSize,
       stripCandidatePrefix: stripCandidatePrefix,
       ensureCandidatePrefix: ensureCandidatePrefix,

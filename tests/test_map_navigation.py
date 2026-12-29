@@ -219,8 +219,8 @@ const assert = require("assert");
 const mapMod = require("./web-mobile/map_nav.js");
 
 assert.strictEqual(mapMod.DEFAULT_CENTER.label, "Libreville, Gabon");
-assert.strictEqual(mapMod.REROUTE_THRESHOLD_METERS, 35);
-assert.strictEqual(mapMod.OFF_ROUTE_DIST_METERS, 35);
+assert.strictEqual(mapMod.REROUTE_THRESHOLD_METERS, 45);
+assert.strictEqual(mapMod.OFF_ROUTE_DIST_METERS, 45);
 assert.strictEqual(mapMod.STEP_GROW_THRESHOLD_METERS, 40);
 assert.strictEqual(mapMod.REROUTE_COOLDOWN_MS, 5000);
 
@@ -551,20 +551,20 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
 
     assert 'id="map-top-stack"' in html
     assert "fadeDuration: 0" in map_js
-    assert "maxTileCacheSize: 120" in map_js
+    assert "maxTileCacheSize: 512" in map_js
 
     import app
-    assert app.APP_VERSION == "2.11.19"
-    assert '#define AppVersion "2.11.19"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.11.20"
+    assert '#define AppVersion "2.11.20"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.11.19"' in gradle
+    assert '?: "2.11.20"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.11.19"
+    assert pkg["version"] == "2.11.20"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.11.19"
-    assert "v2.11.19" in html
-    assert 'APP_VERSION = "2.11.19"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
-    assert (2 * 10000) + (11 * 100) + 19 == 21119
+    assert ext_manifest["version"] == "2.11.20"
+    assert "v2.11.20" in html
+    assert 'APP_VERSION = "2.11.20"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert (2 * 10000) + (11 * 100) + 20 == 21120
     print("  OK")
 
 
@@ -1224,7 +1224,7 @@ setTimeout(() => {
     assert.strictEqual(sArr.arrived, true, "État arrived attendu à <= 15 m");
     assert.strictEqual(el.routeDistance.textContent, "0 m");
     assert.strictEqual(el.routeDuration.textContent, "0 min");
-    assert.strictEqual(el.navInstruction.textContent, "Vous êtes arrivé !");
+    assert.ok(el.navInstruction.textContent.startsWith("Vous êtes arrivé à "), "Bandeau arrivée attendu, reçu: " + el.navInstruction.textContent);
     assert.ok(el.navBannerIcon.innerHTML.includes('M5 21V4'), "Icône drapeau attendue à l'arrivée !");
     assert.strictEqual(el.btnStartNav.textContent, "Terminer");
 
@@ -1638,7 +1638,7 @@ const ctrl = mapMod.createMapController({
   // Arrivée <= 15 m -> "Vous êtes arrivé !" + drapeau + 0 min / 0 m
   ctrl.ingestPosition({ latitude: 0.41885, longitude: 9.46273, accuracy: 5, speed: 0, heading: 90 });
   assert.strictEqual(ctrl.getStateSnapshot().arrived, true);
-  assert.strictEqual(el.navInstruction.textContent, "Vous êtes arrivé !");
+  assert.ok(el.navInstruction.textContent.startsWith("Vous êtes arrivé à "), "Bandeau arrivée attendu, reçu: " + el.navInstruction.textContent);
   assert.ok(el.navBannerIcon.innerHTML.includes("M5 21V4"));
   assert.strictEqual(el.routeDistance.textContent, "0 m");
   assert.strictEqual(el.routeDuration.textContent, "0 min");
@@ -1795,23 +1795,24 @@ function makeEl() {
     },
     onToast: () => {}
   });
-  ctrl.ingestPosition({ latitude: 0.47500, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180 });
+  const baseTs = Date.now();
+  ctrl.ingestPosition({ latitude: 0.47500, longitude: 9.40300, accuracy: 6, speed: 10, heading: 180, timestamp: baseTs });
   ctrl.chooseDestination({ name: "Awendjé", lat: 0.45000, lng: 9.40322 });
   await new Promise(r => setTimeout(r, 80));
   ctrl.startNavigation();
 
   // Passer le rond-point (~30 m après entrée, sur la ligne droite sortante) -> bascule rapide vers step 1 !
-  ctrl.ingestPosition({ latitude: 0.47200, longitude: 9.40300, accuracy: 5, speed: 8, heading: 180 });
-  ctrl.ingestPosition({ latitude: 0.47145, longitude: 9.40322, accuracy: 5, speed: 9, heading: 180 }); // ~33 m après sortie
+  ctrl.ingestPosition({ latitude: 0.47200, longitude: 9.40300, accuracy: 5, speed: 8, heading: 180, timestamp: baseTs + 35000 });
+  ctrl.ingestPosition({ latitude: 0.47145, longitude: 9.40322, accuracy: 5, speed: 9, heading: 180, timestamp: baseTs + 43000 }); // ~33 m après sortie
   assert.ok(ctrl.getStateSnapshot().currentStepIndex >= 1, "Bascule sortie rond-point trop lente !");
 
   // Devant Pharmacie d'Okala Aéroport (0.47065) puis TotalEnergies Okala (0.46826) -> Boulevard Georges Rawiri !
-  ctrl.ingestPosition({ latitude: 0.47065, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.47065, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180, timestamp: baseTs + 52000 });
   assert.strictEqual(el.navInstruction.textContent, "Continuez tout droit sur Boulevard Georges Rawiri");
   assert.strictEqual(ctrl.getStateSnapshot().currentNeighborhood, "Okala Aéroport");
   assert.ok(el.locationPill.textContent.includes("Okala Aéroport") && el.locationPill.textContent.includes("Boulevard Georges Rawiri"));
 
-  ctrl.ingestPosition({ latitude: 0.46826, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180 });
+  ctrl.ingestPosition({ latitude: 0.46826, longitude: 9.40322, accuracy: 5, speed: 12, heading: 180, timestamp: baseTs + 75000 });
   assert.strictEqual(el.navInstruction.textContent, "Continuez tout droit sur Boulevard Georges Rawiri");
 
   ctrl.destroy();
@@ -2689,7 +2690,7 @@ def main() -> None:
     test_14_all_gabon_international_and_traffic_lock()
     test_15_gue_gue_avorbam_field_fixes()
     test_16_avorbam_pk5_field_fixes()
-    print("\nALL V2.11.19 MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.11.20 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

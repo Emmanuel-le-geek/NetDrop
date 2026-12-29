@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.11.19";
+  var APP_VERSION = "2.11.20";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -2462,6 +2462,16 @@
       nativePlugin.addListener("sharedFilesReceived", function (ev) {
         if (ev && Array.isArray(ev.files)) ingestSharedNativeFiles(ev.files);
       });
+      nativePlugin.addListener("networkChanged", function (ev) {
+        if (ev && ev.online) {
+          if (client && typeof client.forceReconnect === "function") {
+            client.forceReconnect("android_network_" + String(ev.type || "change"));
+          }
+          if (mapController && typeof mapController.onNetworkRestored === "function") {
+            mapController.onNetworkRestored();
+          }
+        }
+      });
       nativePlugin.addListener("directDownloadProgress", function (ev) {
         if (!ev || !ev.downloadId) return;
         if (ev.codecLog) {
@@ -4213,6 +4223,17 @@
     }
     syncPeersToEngine();
     renderPeers();
+    var btnSigStatus = document.getElementById("btn-sig-status");
+    if (btnSigStatus) {
+      btnSigStatus.addEventListener("click", function () {
+        if (!signalingConnected && client && typeof client.forceReconnect === "function") {
+          sigDot.className = "dot dot-connecting";
+          sigLabel.textContent = "Reconnexion…";
+          client.forceReconnect("manual_tap");
+          showToast("Reconnexion au serveur…");
+        }
+      });
+    }
     renderDownloadPcMenu();
     renderNearbyDevices();
     renderReceived();

@@ -13,6 +13,9 @@ import android.database.Cursor;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -494,15 +497,80 @@ public class NetDropStoragePlugin extends Plugin {
     private static volatile String pendingSharedUrl = null;
     private static final List<JSObject> pendingSharedFiles = Collections.synchronizedList(new ArrayList<>());
     private static volatile NetDropStoragePlugin activeInstance = null;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
+    private volatile long lastNetworkNotifyMs = 0L;
+
+    private void registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        try {
+            connectivityManager = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null || networkCallback != null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                private void emitNet(Network network, boolean online) {
+                    long now = System.currentTimeMillis();
+                    if (online && (now - lastNetworkNotifyMs) < 800L) return;
+                    lastNetworkNotifyMs = now;
+                    String netType = "unknown";
+                    try {
+                        if (network != null && connectivityManager != null) {
+                            NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
+                            if (caps != null) {
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) netType = "wifi";
+                                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) netType = "cellular";
+                                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) netType = "ethernet";
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    JSObject payload = new JSObject();
+                    payload.put("online", online);
+                    payload.put("type", netType);
+                    try {
+                        notifyListeners("networkChanged", payload, true);
+                    } catch (Exception ignored) {}
+                }
+
+                @Override
+                public void onAvailable(Network network) {
+                    emitNet(network, true);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        emitNet(network, true);
+                    }
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    emitNet(network, false);
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {}
+        }
+        networkCallback = null;
+    }
 
     @Override
     public void load() {
         super.load();
         activeInstance = this;
+        registerNetworkCallback();
     }
 
     @Override
     protected void handleOnDestroy() {
+        unregisterNetworkCallback();
         if (activeInstance == this) {
             activeInstance = null;
         }
