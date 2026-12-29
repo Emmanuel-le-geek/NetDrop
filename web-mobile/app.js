@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.11.6";
+  var APP_VERSION = "2.11.7";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -287,6 +287,36 @@
   var settingsVersionLabel = document.getElementById("settings-version-label");
 
   var btnOpenAddDevice = document.getElementById("btn-open-add-device");
+  var sendNearbyList = document.getElementById("send-nearby-list");
+  var btnSendNearbyScan = document.getElementById("btn-send-nearby-scan");
+  var btnOpenIphoneDrop = document.getElementById("btn-open-iphone-drop");
+  var iphoneDropModal = document.getElementById("iphone-drop-modal");
+  var btnCloseIphoneDrop = document.getElementById("btn-close-iphone-drop");
+  var btnDropTabOnline = document.getElementById("btn-drop-tab-online");
+  var btnDropTabOffline = document.getElementById("btn-drop-tab-offline");
+  var dropPaneOnline = document.getElementById("drop-pane-online");
+  var dropPaneOffline = document.getElementById("drop-pane-offline");
+  var dropOnlineDot = document.getElementById("drop-online-dot");
+  var dropOnlineStatus = document.getElementById("drop-online-status");
+  var dropOnlineQr = document.getElementById("drop-online-qr");
+  var dropOnlineUrl = document.getElementById("drop-online-url");
+  var btnDropOnlineCopy = document.getElementById("btn-drop-online-copy");
+  var btnDropOnlineRefresh = document.getElementById("btn-drop-online-refresh");
+  var btnDropOnlineSend = document.getElementById("btn-drop-online-send");
+  var btnDropOpenHotspot = document.getElementById("btn-drop-open-hotspot");
+  var dropOfflineError = document.getElementById("drop-offline-error");
+  var dropOfflineQrWrap = document.getElementById("drop-offline-qr-wrap");
+  var dropOfflineQr = document.getElementById("drop-offline-qr");
+  var dropOfflineUrl = document.getElementById("drop-offline-url");
+  var btnDropOfflineCopy = document.getElementById("btn-drop-offline-copy");
+  var btnDropOfflineRefreshIp = document.getElementById("btn-drop-offline-refresh-ip");
+  var btnDropOfflinePick = document.getElementById("btn-drop-offline-pick");
+  var dropOfflineSharedList = document.getElementById("drop-offline-shared-list");
+  var dropOfflineIncomingList = document.getElementById("drop-offline-incoming-list");
+  var currentDropOnlineUrl = "";
+  var currentDropOfflineUrl = "";
+  var pairedDropPeer = null;
+  var activeDropMode = "online";
   var btnCloseAddDevice = document.getElementById("btn-close-add-device");
   var addDeviceModal = document.getElementById("add-device-modal");
 
@@ -572,6 +602,43 @@
 
     if (ev.type === "diag_log") {
       pushDiagLog(ev.level, ev.message, ev.timestamp);
+      return;
+    }
+
+    if (ev.type === "drop_session_created") {
+      currentDropOnlineUrl = String(ev.url || "");
+      if (dropOnlineUrl) dropOnlineUrl.textContent = currentDropOnlineUrl || "—";
+      if (dropOnlineQr && window.NetDropQR && currentDropOnlineUrl) {
+        try {
+          dropOnlineQr.innerHTML = window.NetDropQR.toSvg(currentDropOnlineUrl, 210);
+        } catch (_e) {
+          dropOnlineQr.textContent = "QR indisponible";
+        }
+      }
+      if (dropOnlineDot) dropOnlineDot.className = "dot dot-connecting";
+      if (dropOnlineStatus) dropOnlineStatus.textContent = "En attente du scan par l'iPhone…";
+      return;
+    }
+
+    if (ev.type === "drop_peer_joined") {
+      var jId = String(ev.peer_id || "");
+      var jName = String(ev.name || jId);
+      pairedDropPeer = { id: jId, name: jName, type: String(ev.device_type || "mobile") };
+      peerOnline.set(jId, true);
+      if (dropOnlineDot) dropOnlineDot.className = "dot dot-online";
+      if (dropOnlineStatus) dropOnlineStatus.textContent = jName + " connecté — prêt à transférer";
+      if (btnDropOnlineSend) btnDropOnlineSend.classList.remove("hidden");
+      nearbyDevices.set(jId, {
+        id: jId,
+        name: jName,
+        type: String(ev.device_type || "mobile"),
+        version: "",
+        http_port: 0,
+        ip: "",
+        source: "same_ip"
+      });
+      renderNearbyDevices();
+      showToast(jName + " connecté via QR Code");
       return;
     }
 
@@ -1506,7 +1573,85 @@
     } catch (_e) {}
   }
 
+  function sendFilesDirectToPeer(peerId, peerName) {
+    if (!peerId) return;
+    if (!selectedFiles.length) {
+      showToast("Choisissez d'abord un fichier pour " + (peerName || peerId));
+      if (fileInput) fileInput.click();
+      return;
+    }
+    var filesToSend = selectedFiles.slice();
+    if (licenseManager) {
+      var p2pCheck = licenseManager.canSendP2p(filesToSend.map(function (f) { return f.size || 0; }));
+      if (!p2pCheck.allowed) {
+        openLicenseModal(p2pCheck.reason);
+        return;
+      }
+    }
+    var names = {};
+    names[peerId] = peerName || peerId;
+    var lp = lanPeers.get(peerId);
+    if (lp && (lanModeEnabled || !signalingConnected) && window.NetDropLan) {
+      var chain = Promise.resolve();
+      filesToSend.forEach(function (file) {
+        chain = chain.then(function () {
+          var handle = window.NetDropLan.sendFileLanHttp(
+            file, lp, { deviceId: config.deviceId, deviceName: config.deviceName },
+            function (ev) { handleEngineEvent(ev); }
+          );
+          activeLanTransfers.set(handle.transferId, handle);
+          return handle.promise.finally(function () { activeLanTransfers.delete(handle.transferId); });
+        });
+      });
+      if (licenseManager) licenseManager.recordP2pTransfer();
+      refreshLicenseUi();
+      showToast("Envoi local vers " + (peerName || peerId) + "…");
+      return;
+    }
+    try {
+      client.sendFiles(filesToSend, [peerId], names);
+      if (licenseManager) licenseManager.recordP2pTransfer();
+      refreshLicenseUi();
+      showToast("Envoi vers " + (peerName || peerId) + "…");
+    } catch (err) {
+      showToast(String((err && err.message) || err));
+    }
+  }
+
+  function renderSendNearbyDevices() {
+    if (!sendNearbyList) return;
+    sendNearbyList.innerHTML = "";
+    var list = [];
+    nearbyDevices.forEach(function (dev) {
+      var uid = String(dev.id || "").toUpperCase();
+      if (!uid || uid === String(config.deviceId || "").toUpperCase()) return;
+      if (ignoredNearbyIds.has(uid)) return;
+      list.push(dev);
+    });
+    if (!list.length) {
+      sendNearbyList.innerHTML = '<div class="empty-state send-nearby-empty">Aucun appareil détecté sur ce Wi-Fi.</div>';
+      return;
+    }
+    list.forEach(function (dev) {
+      var badge = dev.source === "udp" ? "Wi-Fi direct" : "Même Wi-Fi";
+      var row = document.createElement("div");
+      row.className = "send-nearby-row";
+      row.innerHTML =
+        '<span class="dot dot-online" style="flex-shrink:0;"></span>' +
+        '<div class="send-nearby-meta">' +
+          '<div class="send-nearby-name">' + escapeHtml(dev.name || dev.id) + "</div>" +
+          '<div class="send-nearby-sub">' + escapeHtml(dev.id) + " • " + escapeHtml(badge) + "</div>" +
+        "</div>" +
+        '<button type="button" class="btn btn-primary btn-sm">Envoyer</button>';
+      row.querySelector("button").addEventListener("click", function () {
+        sendFilesDirectToPeer(String(dev.id), String(dev.name || dev.id));
+      });
+      sendNearbyList.appendChild(row);
+    });
+  }
+
   function renderNearbyDevices() {
+    renderSendNearbyDevices();
     if (!nearbyDevicesList) return;
     nearbyDevicesList.innerHTML = "";
     var savedIds = new Set(config.peers.map(function (p) { return String(p.id || "").toUpperCase(); }));
@@ -1575,6 +1720,103 @@
         renderNearbyDevices();
       });
       nearbyDevicesList.appendChild(row);
+    });
+  }
+
+  function requestOnlineDropQr() {
+    pairedDropPeer = null;
+    if (btnDropOnlineSend) btnDropOnlineSend.classList.add("hidden");
+    if (dropOnlineDot) dropOnlineDot.className = "dot dot-connecting";
+    if (dropOnlineStatus) dropOnlineStatus.textContent = "Création de la session sécurisée…";
+    if (dropOnlineUrl) dropOnlineUrl.textContent = "—";
+    if (dropOnlineQr) dropOnlineQr.innerHTML = "";
+
+    var sent = client && typeof client.createDropSession === "function" && client.createDropSession();
+    if (!sent) {
+      fetch("https://netdrop-signaling.onrender.com/api/drop/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host_peer_id: config.deviceId,
+          host_name: config.deviceName,
+          device_type: "mobile"
+        })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res && res.ok && res.url) {
+            handleEngineEvent({ type: "drop_session_created", session_id: res.session_id, url: res.url, expires_in: res.expires_in });
+          } else {
+            if (dropOnlineDot) dropOnlineDot.className = "dot dot-error";
+            if (dropOnlineStatus) dropOnlineStatus.textContent = "Serveur inaccessible — essayez l'onglet Hors-ligne.";
+          }
+        })
+        .catch(function () {
+          if (dropOnlineDot) dropOnlineDot.className = "dot dot-error";
+          if (dropOnlineStatus) dropOnlineStatus.textContent = "Pas d'Internet — utilisez l'onglet Hors-ligne.";
+        });
+    }
+  }
+
+  function setDropModalMode(mode) {
+    activeDropMode = mode === "offline" ? "offline" : "online";
+    if (btnDropTabOnline) btnDropTabOnline.classList.toggle("active", activeDropMode === "online");
+    if (btnDropTabOffline) btnDropTabOffline.classList.toggle("active", activeDropMode === "offline");
+    if (dropPaneOnline) dropPaneOnline.classList.toggle("hidden", activeDropMode !== "online");
+    if (dropPaneOffline) dropPaneOffline.classList.toggle("hidden", activeDropMode !== "offline");
+    if (activeDropMode === "online") {
+      if (typeof window.__ndStopOfflineDrop === "function") window.__ndStopOfflineDrop();
+      if (!currentDropOnlineUrl) requestOnlineDropQr();
+    } else if (typeof window.__ndStartOfflineDrop === "function") {
+      window.__ndStartOfflineDrop();
+    }
+  }
+
+  function openIphoneDropModal() {
+    if (!iphoneDropModal) return;
+    iphoneDropModal.classList.remove("hidden");
+    setDropModalMode(signalingConnected ? "online" : "offline");
+    if (signalingConnected) requestOnlineDropQr();
+  }
+
+  function closeIphoneDropModal() {
+    if (iphoneDropModal) iphoneDropModal.classList.add("hidden");
+    if (typeof window.__ndStopOfflineDrop === "function") window.__ndStopOfflineDrop();
+  }
+
+  if (btnSendNearbyScan) {
+    btnSendNearbyScan.addEventListener("click", function () { runNearbyScan(true); });
+  }
+  if (btnOpenIphoneDrop) {
+    btnOpenIphoneDrop.addEventListener("click", openIphoneDropModal);
+  }
+  if (btnCloseIphoneDrop) {
+    btnCloseIphoneDrop.addEventListener("click", closeIphoneDropModal);
+  }
+  if (iphoneDropModal) {
+    iphoneDropModal.addEventListener("click", function (ev) {
+      if (ev.target === iphoneDropModal) closeIphoneDropModal();
+    });
+  }
+  if (btnDropTabOnline) {
+    btnDropTabOnline.addEventListener("click", function () { setDropModalMode("online"); });
+  }
+  if (btnDropTabOffline) {
+    btnDropTabOffline.addEventListener("click", function () { setDropModalMode("offline"); });
+  }
+  if (btnDropOnlineRefresh) {
+    btnDropOnlineRefresh.addEventListener("click", requestOnlineDropQr);
+  }
+  if (btnDropOnlineCopy) {
+    btnDropOnlineCopy.addEventListener("click", function () {
+      if (currentDropOnlineUrl) copyText(currentDropOnlineUrl, btnDropOnlineCopy, "Lien copié");
+    });
+  }
+  if (btnDropOnlineSend) {
+    btnDropOnlineSend.addEventListener("click", function () {
+      if (!pairedDropPeer) return;
+      closeIphoneDropModal();
+      sendFilesDirectToPeer(pairedDropPeer.id, pairedDropPeer.name);
     });
   }
 

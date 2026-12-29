@@ -770,6 +770,10 @@
     return this._sendSignaling({ type: "scan_nearby" });
   };
 
+  NetDropP2PClient.prototype.createDropSession = function () {
+    return this._sendSignaling({ type: "create_drop_session" });
+  };
+
   NetDropP2PClient.prototype._sendSignaling = function (msg) {
     if (!this._ws || !this._wsConnected || this._ws.readyState !== 1) {
       return false;
@@ -875,6 +879,34 @@
       this._emit({
         type: "nearby_peers",
         peers: Array.isArray(msg.peers) ? msg.peers : []
+      });
+      return;
+    }
+
+    if (type === "drop_session_created") {
+      this._emit({
+        type: "drop_session_created",
+        session_id: String(msg.session_id || ""),
+        url: String(msg.url || ""),
+        expires_in: Number(msg.expires_in || 600),
+        expires_at: Number(msg.expires_at || 0)
+      });
+      return;
+    }
+
+    if (type === "drop_peer_joined") {
+      var joinedId = String(msg.peer_id || "");
+      var joinedName = String(msg.name || joinedId);
+      if (joinedId) {
+        this._peerOnline.set(joinedId, true);
+        this._peerNames.set(joinedId, joinedName);
+      }
+      this._emit({
+        type: "drop_peer_joined",
+        session_id: String(msg.session_id || ""),
+        peer_id: joinedId,
+        name: joinedName,
+        device_type: String(msg.device_type || "mobile")
       });
       return;
     }

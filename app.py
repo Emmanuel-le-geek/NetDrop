@@ -139,7 +139,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.6"
+APP_VERSION = "2.11.7"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -2236,7 +2236,7 @@ class NetDropApp(_BaseWindow):
         )
         peers_card.grid(row=2, column=1, sticky="nsew", padx=(10, 0), pady=(0, 12))
         peers_card.grid_columnconfigure(0, weight=1)
-        peers_card.grid_rowconfigure(1, weight=1)
+        peers_card.grid_rowconfigure(2, weight=1)
 
         peers_header = ctk.CTkFrame(peers_card, fg_color="transparent")
         peers_header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
@@ -2293,6 +2293,18 @@ class NetDropApp(_BaseWindow):
             command=self._select_all_online,
         ).grid(row=0, column=3, sticky="e")
 
+        # Bandeau compact : appareils à proximité (même Wi-Fi / iPhone Safari)
+        self.send_nearby_frame = ctk.CTkFrame(
+            peers_card,
+            fg_color="#0F1623",
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER,
+        )
+        self.send_nearby_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self.send_nearby_frame.grid_columnconfigure(0, weight=1)
+        self._refresh_send_nearby_ui()
+
         self.send_peers_scroll = style_scrollable_frame(
             ctk.CTkScrollableFrame(
                 peers_card,
@@ -2300,7 +2312,7 @@ class NetDropApp(_BaseWindow):
                 height=190,
             )
         )
-        self.send_peers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 12))
+        self.send_peers_scroll.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 12))
         self.send_peers_scroll.grid_columnconfigure(0, weight=1)
 
         # Pied d'action compact aligné à droite
@@ -5422,7 +5434,75 @@ class NetDropApp(_BaseWindow):
         save_config(self.config_data)
         self._refresh_nearby_devices_ui()
 
+    def _send_to_nearby_peer(self, pid: str, name: str) -> None:
+        if not self.selected_paths:
+            messagebox.showinfo(
+                "Aucun fichier sélectionné",
+                f"Sélectionnez d'abord au moins un fichier à envoyer vers {name}.",
+            )
+            return
+        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.selected_paths))
+        if not allowed:
+            self._open_license_dialog(reason=reason)
+            return
+        self._check_vpn_async(pending_send={
+            "paths": list(self.selected_paths),
+            "targets": [pid],
+            "peer_names": {pid: name},
+        })
+
+    def _refresh_send_nearby_ui(self) -> None:
+        if not hasattr(self, "send_nearby_frame"):
+            return
+        for w in self.send_nearby_frame.winfo_children():
+            w.destroy()
+        ignored_ids = {str(x).upper() for x in (self.config_data.get("ignored_nearby_ids") or [])}
+        my_id = str(self.config_data.get("device_id") or "").upper()
+        items = [
+            dev for pid, dev in self.nearby_devices.items()
+            if pid.upper() != my_id and pid.upper() not in ignored_ids
+        ]
+        ctk.CTkLabel(
+            self.send_nearby_frame,
+            text="À proximité (même Wi-Fi)",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=CYAN,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(6, 4))
+        if not items:
+            ctk.CTkLabel(
+                self.send_nearby_frame,
+                text="Aucun appareil détecté sur ce Wi-Fi.",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).grid(row=1, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
+            return
+        for i, dev in enumerate(items[:4]):
+            pid = str(dev.get("id") or "")
+            name = str(dev.get("name") or pid)
+            ctk.CTkLabel(
+                self.send_nearby_frame,
+                text=f"{name} ({pid})",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color=TEXT_PRIMARY,
+                anchor="w",
+            ).grid(row=i + 1, column=0, sticky="w", padx=(10, 6), pady=(2, 6 if i == min(len(items), 4) - 1 else 2))
+            ctk.CTkButton(
+                self.send_nearby_frame,
+                text="Envoyer",
+                width=74,
+                height=24,
+                corner_radius=7,
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                text_color=TEXT_WHITE,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                command=lambda _p=pid, _n=name: self._send_to_nearby_peer(_p, _n),
+            ).grid(row=i + 1, column=1, sticky="e", padx=(0, 10), pady=(2, 6 if i == min(len(items), 4) - 1 else 2))
+
     def _refresh_nearby_devices_ui(self) -> None:
+        self._refresh_send_nearby_ui()
         if not hasattr(self, "nearby_scroll"):
             return
         for w in self.nearby_scroll.winfo_children():

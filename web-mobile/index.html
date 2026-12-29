@@ -34,7 +34,7 @@
       <div class="brand">
         <img src="icon.png" alt="NetDrop" class="brand-icon" />
         <div class="brand-title">NetDrop</div>
-        <span class="brand-version-badge" id="lbl-version">v2.11.6</span>
+        <span class="brand-version-badge" id="lbl-version">v2.11.7</span>
       </div>
       <div class="header-actions">
         <button id="btn-header-license" class="license-pill" type="button" title="Abonnement / Licence">Essai 7 j</button>
@@ -89,9 +89,19 @@
         <div class="card">
           <div class="card-header-row">
             <h2 class="card-title">Appareils &amp; PC</h2>
-            <div class="inline-actions">
+            <div class="inline-actions send-peer-actions">
+              <button class="btn btn-secondary btn-sm" id="btn-open-iphone-drop" type="button">iPhone / Sans appli (QR)</button>
               <button class="btn btn-primary btn-sm" id="btn-open-add-device" type="button">+ Ajouter un appareil</button>
               <button class="btn-link" id="btn-select-online" type="button">En ligne</button>
+            </div>
+          </div>
+          <div class="send-nearby-box" id="send-nearby-box">
+            <div class="send-nearby-hdr">
+              <span class="send-nearby-title">À proximité (même Wi-Fi)</span>
+              <button class="btn-link" id="btn-send-nearby-scan" type="button">Actualiser</button>
+            </div>
+            <div id="send-nearby-list" class="send-nearby-list">
+              <div class="empty-state send-nearby-empty">Aucun appareil détecté sur ce Wi-Fi.</div>
             </div>
           </div>
           <div id="send-peers-list" class="peer-list"></div>
@@ -505,7 +515,7 @@
       </div>
 
       <div class="card-header-row" style="margin-bottom:8px;">
-        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.11.6</strong></div>
+        <div class="hint-text" style="margin:0;">Version installée : <strong id="settings-version-label">v2.11.7</strong></div>
         <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Vérifier MAJ</button>
       </div>
 
@@ -702,6 +712,70 @@
     </div>
   </div>
 
+  <!-- Modale : Partager avec un iPhone / Sans appli (QR Code WebRTC & Mode Hors-ligne) -->
+  <div class="modal-backdrop hidden" id="iphone-drop-modal">
+    <div class="modal modal-scroll iphone-drop-modal">
+      <div class="card-header-row">
+        <div class="license-head-titles">
+          <h3 class="card-title license-main-title">iPhone / Sans appli (QR)</h3>
+          <div class="hint-text license-modal-subtitle">Envoyez et recevez avec un iPhone directement depuis Safari</div>
+        </div>
+        <button class="icon-btn" id="btn-close-iphone-drop" type="button" aria-label="Fermer">×</button>
+      </div>
+
+      <div class="drop-mode-tabs" role="tablist">
+        <button id="btn-drop-tab-online" class="drop-mode-tab active" type="button" data-mode="online">Avec Internet (Rapide)</button>
+        <button id="btn-drop-tab-offline" class="drop-mode-tab" type="button" data-mode="offline">Hors-ligne (Zéro data)</button>
+      </div>
+
+      <!-- Onglet 1 : WebRTC via netdrop-signaling -->
+      <div id="drop-pane-online" class="drop-pane">
+        <div class="drop-status-row">
+          <span class="dot dot-connecting" id="drop-online-dot"></span>
+          <span id="drop-online-status">Création de la session sécurisée…</span>
+        </div>
+        <div class="drop-qr-card">
+          <div id="drop-online-qr" class="drop-qr-svg"></div>
+        </div>
+        <div class="drop-url-box" id="drop-online-url">—</div>
+        <div class="drop-btn-row">
+          <button id="btn-drop-online-copy" class="btn btn-secondary btn-sm" type="button">Copier le lien</button>
+          <button id="btn-drop-online-refresh" class="btn btn-secondary btn-sm" type="button">Nouveau QR</button>
+        </div>
+        <button id="btn-drop-online-send" class="btn btn-primary btn-block hidden" type="button">Envoyer les fichiers sélectionnés</button>
+        <div class="hint-text" style="margin:0;text-align:center;">Scannez avec la caméra native de l'iPhone. Lien valable 10 minutes.</div>
+      </div>
+
+      <!-- Onglet 2 : Serveur HTTP local 100 % hors-ligne -->
+      <div id="drop-pane-offline" class="drop-pane hidden">
+        <div class="drop-offline-guide">
+          1. Activez le partage de connexion (ou le même Wi-Fi) • 2. Scannez ce QR Code avec l'iPhone
+        </div>
+        <button id="btn-drop-open-hotspot" class="btn btn-secondary btn-sm btn-block" type="button">Ouvrir réglages Hotspot</button>
+        <div id="drop-offline-error" class="drop-offline-error hidden">
+          Aucun Wi-Fi ni partage de connexion détecté. Activez le Point d'accès mobile puis touchez « Réactualiser l'IP ».
+        </div>
+        <div id="drop-offline-qr-wrap" class="hidden">
+          <div class="drop-qr-card">
+            <div id="drop-offline-qr" class="drop-qr-svg"></div>
+          </div>
+          <div class="drop-url-box" id="drop-offline-url">—</div>
+        </div>
+        <div class="drop-btn-row">
+          <button id="btn-drop-offline-copy" class="btn btn-secondary btn-sm" type="button">Copier le lien</button>
+          <button id="btn-drop-offline-refresh-ip" class="btn btn-secondary btn-sm" type="button">Réactualiser l'IP</button>
+        </div>
+        <div class="drop-offline-share-box">
+          <button id="btn-drop-offline-pick" class="btn btn-primary btn-sm btn-block" type="button">Choisir des fichiers à envoyer à l'iPhone</button>
+          <div id="drop-offline-shared-list" class="drop-offline-list">
+            <div class="empty-state" style="padding:6px 0;">Aucun fichier partagé pour l'instant.</div>
+          </div>
+        </div>
+        <div id="drop-offline-incoming-list" class="drop-offline-list"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modale de renommage -->
   <div class="modal-backdrop hidden" id="rename-modal">
     <div class="modal">
@@ -717,6 +791,7 @@
   <div class="toast hidden" id="toast"></div>
 
   <script src="sha256.js"></script>
+  <script src="qrcode_gen.js"></script>
   <script src="nacl-fast.min.js"></script>
   <script src="vendor/maplibre/maplibre-gl.js"></script>
   <script src="license.js"></script>
