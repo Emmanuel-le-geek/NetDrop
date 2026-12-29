@@ -52,10 +52,30 @@ from browser_adblock import (
     ADBLOCK_DOMAINS,
     DEFAULT_BOOKMARKS,
     DOCUMENT_START_SHIELD_JS,
+    INVISIBLE_URL_CHARS_RE,
     AdBlocker,
     BrowserDataStore,
+    is_builtin_safe_url,
     is_captcha_or_challenge_url,
+    sanitize_bookmark_url,
 )
+
+# Arguments Chromium uniques (jamais deux flags --disable-features séparés).
+# AsyncDns est désactivé pour utiliser le résolveur DNS système Windows et éviter les caches NXDOMAIN figés.
+WEBVIEW2_BROWSER_ARGUMENTS = (
+    "--disable-features=ElasticOverscroll,AsyncDns "
+    "--disable-blink-features=AutomationControlled"
+)
+
+
+def should_retry_dns_navigation(err_status: str, failed_url: str, already_retried_url: str = "") -> bool:
+    """Autorise une unique nouvelle tentative silencieuse sur HostNameNotResolved pour une URL HTTP(S)."""
+    clean = sanitize_bookmark_url(failed_url)
+    return (
+        str(err_status or "").strip() == "HostNameNotResolved"
+        and bool(clean)
+        and sanitize_bookmark_url(already_retried_url) != clean
+    )
 from video_downloader import (
     get_browser_cookies_txt_path,
     get_browser_profile_dir,
@@ -458,7 +478,7 @@ def is_fbcdn_dash_video_only(url: str) -> bool:
 
 def normalize_browser_input(raw: str) -> str:
     """Convertit une saisie barre d'adresse en URL ou recherche Google."""
-    text = (raw or "").strip()
+    text = INVISIBLE_URL_CHARS_RE.sub("", str(raw or "")).strip()
     if not text:
         return "https://www.google.com"
     if text.lower().startswith("magnet:"):
@@ -2288,11 +2308,11 @@ def run_browser_worker(argv: list[str]) -> int:
 
                     env_opts = CoreWebView2EnvironmentOptions()
                     env_opts.AreBrowserExtensionsEnabled = bool(state["ubol_dir"])
-                    env_opts.AdditionalBrowserArguments = "--disable-features=ElasticOverscroll --disable-blink-features=AutomationControlled"
+                    env_opts.AdditionalBrowserArguments = WEBVIEW2_BROWSER_ARGUMENTS
 
                     logger.info(
-                        "Création singleton CoreWebView2Environment (cache=%s, extensions=%s)",
-                        cache_dir, env_opts.AreBrowserExtensionsEnabled,
+                        "Création singleton CoreWebView2Environment (cache=%s, extensions=%s, args=%s)",
+                        cache_dir, env_opts.AreBrowserExtensionsEnabled, env_opts.AdditionalBrowserArguments,
                     )
                     env_task = CoreWebView2Environment.CreateAsync(None, cache_dir, env_opts)
                     state["env_task"] = env_task
@@ -2362,7 +2382,7 @@ def run_browser_worker(argv: list[str]) -> int:
 
             def _patched_load_url(self_ec: Any, url: str) -> None:
                 """Navigue vers une URL sans jamais passer '' à CoreWebView2.Navigate ni déclencher EnsureCoreWebView2Async(None)."""
-                clean_u = str(url or "").strip()
+                clean_u = INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()
                 if not clean_u or clean_u.lower() == "about:blank":
                     priv_flag = bool(getattr(self_ec, "_is_private_tab", is_private))
                     _patched_load_html(self_ec, build_home_html(private=priv_flag), "")
@@ -2619,7 +2639,12 @@ def run_browser_worker(argv: list[str]) -> int:
                         return
                     req_uri = str(args.Request.Uri or "")
                     page_url = tab["tracker"].page_url
-                    if not (is_captcha_or_challenge_url(req_uri) or is_captcha_or_challenge_url(page_url)):
+                    if not (
+                        is_captcha_or_challenge_url(req_uri)
+                        or is_captcha_or_challenge_url(page_url)
+                        or is_builtin_safe_url(req_uri)
+                        or is_builtin_safe_url(page_url)
+                    ):
                         if adblocker.is_ad_url(req_uri, page_url):
                             resp = sender.Environment.CreateWebResourceResponse(
                                 None, 403, "Blocked", "Content-Type: text/plain"
@@ -2825,6 +2850,9 @@ def run_browser_worker(argv: list[str]) -> int:
                                 tab["download_status_shown"] = False
                                 tab["auto_close_requested"] = False
                                 tab["pending_nav_url"] = u
+                                tab["last_requested_url"] = u
+                                if sanitize_bookmark_url(u) != sanitize_bookmark_url(str(tab.get("dns_retry_url") or "")):
+                                    tab["dns_retry_url"] = ""
                                 if nav_id is not None:
                                     nav_urls = tab["nav_urls"]
                                     nav_urls[nav_id] = u
@@ -2852,7 +2880,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                     http_code = int(getattr(nav_args, "HttpStatusCode", 0) or 0)
                                 except Exception:
                                     http_code = 0
-                                failed_url = (
+                                failed_url = sanitize_bookmark_url(
                                     tracked_url
                                     if tracked_url.startswith(("http://", "https://"))
                                     else (
@@ -2861,7 +2889,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                         else (
                                             str(tab.get("pending_nav_url") or "")
                                             if str(tab.get("pending_nav_url") or "").startswith(("http://", "https://"))
-                                            else ""
+                                            else str(tab.get("last_requested_url") or "")
                                         )
                                     )
                                 )
@@ -2902,11 +2930,53 @@ def run_browser_worker(argv: list[str]) -> int:
                                     "NavigationCompleted non-success (tab=%s, status=%s, http=%s, url=%s)",
                                     tab["id"], err_status, http_code, failed_url,
                                 )
+                                if should_retry_dns_navigation(err_status, failed_url, str(tab.get("dns_retry_url") or "")):
+                                    tab["dns_retry_url"] = failed_url
+                                    tab["last_requested_url"] = failed_url
+                                    tab["error_url"] = ""
+                                    logger.info(
+                                        "HostNameNotResolved (tab=%s, url=%s) -> 1 nouvelle tentative silencieuse dans 600 ms",
+                                        tab["id"], failed_url,
+                                    )
+
+                                    def _retry_dns_once(_url: str = failed_url, _tab: dict[str, Any] = tab, _cwv: Any = cwv) -> None:
+                                        try:
+                                            if _tab.get("closing") or _tab.get("disposed"):
+                                                return
+                                            if _tab.get("dns_retry_url") != _url:
+                                                return
+
+                                            def _exec_retry() -> None:
+                                                try:
+                                                    if _tab.get("closing") or _tab.get("disposed"):
+                                                        return
+                                                    if _tab.get("dns_retry_url") != _url:
+                                                        return
+                                                    _tab["pending_nav_url"] = _url
+                                                    _tab["last_requested_url"] = _url
+                                                    _cwv.Navigate(_url)
+                                                except Exception as exc_rn:
+                                                    logger.warning("Retry DNS Navigate(%r) échoué : %s", _url, _format_hresult(exc_rn))
+
+                                            t_form = _tab.get("form")
+                                            if t_form is not None and not getattr(t_form, "IsDisposed", False) and getattr(t_form, "InvokeRequired", False):
+                                                from System import Action  # type: ignore
+                                                t_form.BeginInvoke(Action(_exec_retry))
+                                            else:
+                                                _tab["window"].load_url(_url)
+                                        except Exception as exc_rt:
+                                            logger.warning("Timer retry DNS erreur : %s", exc_rt)
+
+                                    retry_timer = threading.Timer(0.6, _retry_dns_once)
+                                    retry_timer.daemon = True
+                                    retry_timer.start()
+                                    return
                                 if should_show_custom_error_page(err_status, http_code, failed_url):
                                     if tab.get("error_url") == failed_url:
                                         _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                                         return
                                     tab["error_url"] = failed_url
+                                    tab["last_requested_url"] = failed_url
                                     tab["tracker"].page_url = failed_url
                                     tab["tracker"].set_page_title("Page inaccessible")
                                     try:
@@ -2931,7 +3001,9 @@ def run_browser_worker(argv: list[str]) -> int:
                             is_local = (not cur_src) or cur_src.startswith(("data:", "about:"))
                             if not is_local:
                                 tab["error_url"] = ""
+                                tab["dns_retry_url"] = ""
                                 tab["pending_nav_url"] = ""
+                                tab["last_requested_url"] = cur_src
                                 tab["committed_pages"] = int(tab.get("committed_pages") or 0) + 1
                                 tab["last_loaded_url"] = cur_src
                                 final_title = cur_title or _domain_fallback_title(cur_src)
@@ -3335,10 +3407,20 @@ def run_browser_worker(argv: list[str]) -> int:
                                     tab["tracker"].set_page_title(str(data["title"]))
                                 _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": p_url, "title": tab["tracker"].page_title})
                             elif mtype == "retry_navigation":
-                                retry_url = str(data.get("url") or tab.get("error_url") or tab["tracker"].page_url or "").strip()
-                                if retry_url.startswith(("http://", "https://")):
+                                retry_url = sanitize_bookmark_url(
+                                    str(
+                                        data.get("url")
+                                        or tab.get("last_requested_url")
+                                        or tab.get("error_url")
+                                        or tab["tracker"].page_url
+                                        or ""
+                                    )
+                                )
+                                if retry_url:
                                     tab["error_url"] = ""
+                                    tab["dns_retry_url"] = ""
                                     tab["pending_nav_url"] = retry_url
+                                    tab["last_requested_url"] = retry_url
                                     tab["tracker"].reset_for_page(retry_url)
                                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": retry_url})
                                     _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": retry_url, "title": _domain_fallback_title(retry_url)})
@@ -3651,6 +3733,8 @@ def run_browser_worker(argv: list[str]) -> int:
             "handlers": [],
             "error_url": "",
             "pending_nav_url": "",
+            "last_requested_url": "",
+            "dns_retry_url": "",
             "nav_urls": {},
             "user_agent": "",
             "committed_pages": 0,
@@ -4104,7 +4188,9 @@ def run_browser_worker(argv: list[str]) -> int:
                         })
                         continue
                     tab["error_url"] = ""
+                    tab["dns_retry_url"] = ""
                     tab["pending_nav_url"] = target
+                    tab["last_requested_url"] = target
                     tab["tracker"].reset_for_page(target)
                     tab["req_meta"].clear()
                     tab["blocked_count"] = 0
@@ -4124,10 +4210,20 @@ def run_browser_worker(argv: list[str]) -> int:
                 elif action == "forward" and tab:
                     tab["window"].evaluate_js("history.forward()")
                 elif action == "reload" and tab:
-                    err_u = str(tab.get("error_url") or "")
-                    if err_u.startswith(("http://", "https://")):
+                    err_u = sanitize_bookmark_url(str(tab.get("error_url") or ""))
+                    if not err_u:
+                        cur_src_u = ""
+                        try:
+                            cur_src_u = str(tab["window"].get_current_url() or "")
+                        except Exception:
+                            cur_src_u = ""
+                        if not cur_src_u or cur_src_u.startswith(("data:", "about:")):
+                            err_u = sanitize_bookmark_url(str(tab.get("last_requested_url") or ""))
+                    if err_u:
                         tab["error_url"] = ""
+                        tab["dns_retry_url"] = ""
                         tab["pending_nav_url"] = err_u
+                        tab["last_requested_url"] = err_u
                         tab["tracker"].reset_for_page(err_u)
                         _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": err_u})
                         _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": err_u, "title": _domain_fallback_title(err_u)})
@@ -4850,8 +4946,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         for child in self.bookmarks_bar.winfo_children():
             child.destroy()
         for bm in self.data_store.get_bookmarks()[:10]:
-            u = str(bm.get("url") or "")
-            t = str(bm.get("title") or u)[:20]
+            u = sanitize_bookmark_url(str(bm.get("url") or ""))
+            if not u:
+                continue
+            t = INVISIBLE_URL_CHARS_RE.sub("", str(bm.get("title") or u)).strip()[:20] or u[:20]
             b = ctk.CTkButton(
                 self.bookmarks_bar, text=t, height=24, corner_radius=12,
                 fg_color=CARD_BG, hover_color=CARD_ALT, border_width=1, border_color=BORDER,

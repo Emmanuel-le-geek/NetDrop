@@ -118,10 +118,19 @@ CHALLENGE_WHITELIST_DOMAINS: tuple[str, ...] = (
     "funcaptcha.com",
 )
 
+# Domaines d'applications critiques toujours exclus du blocage (HTTP et WebSockets wss://)
+TRUSTED_APP_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "web.whatsapp.com",
+    "whatsapp.com",
+    "whatsapp.net",
+)
+
+_PROTECTED_WHITELIST_DOMAINS: tuple[str, ...] = CHALLENGE_WHITELIST_DOMAINS + TRUSTED_APP_WHITELIST_DOMAINS
+
 
 def _is_challenge_whitelisted_domain(dom: str) -> bool:
     d = (dom or "").strip().lower().strip(".")
-    return any(d == wd or d.endswith("." + wd) for wd in CHALLENGE_WHITELIST_DOMAINS)
+    return any(d == wd or d.endswith("." + wd) for wd in _PROTECTED_WHITELIST_DOMAINS)
 
 
 # Protection stricte : jamais d'exclusion cosmétique ni de règle chemin touchant la vidéo ou NetDrop
@@ -265,8 +274,8 @@ def parse_filter_lists(texts: dict[str, str], max_paths: int = 400, max_cosmetic
                     seen_paths.add(tok)
                     path_tokens.append(tok)
 
-    # Les exceptions explicites et domaines de vérification l'emportent toujours pour limiter les faux positifs
-    exceptions.update(CHALLENGE_WHITELIST_DOMAINS)
+    # Les exceptions explicites, domaines de vérification et applications de confiance l'emportent toujours
+    exceptions.update(_PROTECTED_WHITELIST_DOMAINS)
     domains = {d for d in (domains - exceptions) if not _is_challenge_whitelisted_domain(d)}
 
     now_ts = int(time.time())
@@ -318,7 +327,7 @@ def is_snapshot_stale(snapshot: Optional[dict[str, Any]], max_age_days: int = 7)
 
 def _sanitize_loaded_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
     excs = {str(d).strip().lower().strip(".") for d in (snap.get("exceptions") or []) if str(d).strip()}
-    excs.update(CHALLENGE_WHITELIST_DOMAINS)
+    excs.update(_PROTECTED_WHITELIST_DOMAINS)
     doms = [
         d for d in (snap.get("domains") or [])
         if str(d).strip().lower().strip(".") not in excs

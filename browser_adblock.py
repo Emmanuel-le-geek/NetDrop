@@ -143,6 +143,50 @@ CHALLENGE_WHITELIST_DOMAINS: tuple[str, ...] = (
     "funcaptcha.com",
 )
 
+BUILTIN_SAFE_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "web.whatsapp.com",
+    "whatsapp.com",
+    "whatsapp.net",
+)
+
+INVISIBLE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200d\ufeff]")
+
+
+def sanitize_bookmark_url(url: str) -> str:
+    """Supprime les caractères invisibles/de contrôle et valide le schéma HTTP(S) d'une URL de favori."""
+    cleaned = INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").strip()
+    if not host or any(ch.isspace() for ch in host):
+        return ""
+    return cleaned
+
+
+def is_builtin_safe_url(url: str) -> bool:
+    """Retourne True pour les domaines critiques toujours autorisés (HTTP et WebSockets wss://), sans passer le bouclier en Pause."""
+    cleaned = INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https", "ws", "wss"):
+        return False
+    host = (parsed.hostname or "").strip().lower().strip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in BUILTIN_SAFE_WHITELIST_DOMAINS)
+
 CAPTCHA_CHALLENGE_HOST_RE = re.compile(
     r"(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com|js\.stripe\.com|arkoselabs\.com|funcaptcha\.com)$",
     re.IGNORECASE,
@@ -271,7 +315,7 @@ class AdBlocker:
             return True
 
     def is_ad_domain(self, url: str) -> bool:
-        if is_captcha_or_challenge_url(url):
+        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url):
             return False
         host = _extract_host(url)
         if not host:
@@ -296,6 +340,8 @@ class AdBlocker:
         if not self.is_enabled():
             return False
         if is_captcha_or_challenge_url(url) or (page_url and is_captcha_or_challenge_url(page_url)):
+            return False
+        if is_builtin_safe_url(url) or (page_url and is_builtin_safe_url(page_url)):
             return False
         if page_url and self.is_whitelisted(page_url):
             return False
@@ -326,7 +372,7 @@ class AdBlocker:
             return True
         if not (low.startswith("http://") or low.startswith("https://")):
             return True
-        if is_captcha_or_challenge_url(url):
+        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url):
             return False
         if self.is_ad_domain(url):
             return True
@@ -411,6 +457,7 @@ class BrowserDataStore:
         self.load()
 
     def load(self) -> None:
+        dirty = False
         with self._lock:
             if not self._path.is_file():
                 return
@@ -422,11 +469,21 @@ class BrowserDataStore:
                     self._data["adblock_whitelist"] = [str(x) for x in wl] if isinstance(wl, list) else []
                     bms = raw.get("bookmarks")
                     if isinstance(bms, list) and bms:
-                        self._data["bookmarks"] = [
-                            {"title": str(b.get("title") or b.get("url")), "url": str(b.get("url"))}
-                            for b in bms
-                            if isinstance(b, dict) and b.get("url")
-                        ]
+                        cleaned_bms: list[dict[str, str]] = []
+                        for b in bms:
+                            if not isinstance(b, dict):
+                                dirty = True
+                                continue
+                            raw_u = str(b.get("url") or "")
+                            clean_u = sanitize_bookmark_url(raw_u)
+                            if not clean_u:
+                                dirty = True
+                                continue
+                            if clean_u != raw_u:
+                                dirty = True
+                            title_val = INVISIBLE_URL_CHARS_RE.sub("", str(b.get("title") or clean_u)).strip() or clean_u
+                            cleaned_bms.append({"title": title_val, "url": clean_u})
+                        self._data["bookmarks"] = cleaned_bms
                     hist = raw.get("history")
                     if isinstance(hist, list):
                         self._data["history"] = [
@@ -440,6 +497,8 @@ class BrowserDataStore:
                         ][: self._max_history]
             except Exception:
                 pass
+        if dirty:
+            self.save()
 
     def save(self) -> None:
         with self._lock:
@@ -471,42 +530,53 @@ class BrowserDataStore:
 
     def get_bookmarks(self) -> list[dict[str, str]]:
         with self._lock:
-            return [dict(b) for b in (self._data.get("bookmarks") or [])]
+            out: list[dict[str, str]] = []
+            for b in (self._data.get("bookmarks") or []):
+                if not isinstance(b, dict):
+                    continue
+                clean_u = sanitize_bookmark_url(str(b.get("url") or ""))
+                if not clean_u:
+                    continue
+                out.append({"title": str(b.get("title") or clean_u), "url": clean_u})
+            return out
 
     def is_bookmarked(self, url: str) -> bool:
-        clean = (url or "").strip().rstrip("/")
+        clean = sanitize_bookmark_url(url).rstrip("/")
         if not clean:
             return False
         with self._lock:
-            return any(str(b.get("url") or "").strip().rstrip("/") == clean for b in (self._data.get("bookmarks") or []))
+            return any(sanitize_bookmark_url(str(b.get("url") or "")).rstrip("/") == clean for b in (self._data.get("bookmarks") or []))
 
     def toggle_bookmark(self, url: str, title: str = "") -> bool:
         """Ajoute ou retire un favori. Retourne True si l'URL est maintenant en favori."""
-        clean = (url or "").strip()
-        if not clean.startswith(("http://", "https://")):
+        clean = sanitize_bookmark_url(url)
+        if not clean:
             return False
         norm = clean.rstrip("/")
+        clean_title = INVISIBLE_URL_CHARS_RE.sub("", str(title or "")).strip()
         with self._lock:
             bms = list(self._data.get("bookmarks") or [])
             for i, b in enumerate(bms):
-                if str(b.get("url") or "").strip().rstrip("/") == norm:
+                if sanitize_bookmark_url(str(b.get("url") or "")).rstrip("/") == norm:
                     bms.pop(i)
                     self._data["bookmarks"] = bms
                     added = False
                     break
             else:
-                bms.append({"title": (title or _extract_host(clean) or clean).strip()[:48], "url": clean})
+                bms.append({"title": (clean_title or _extract_host(clean) or clean).strip()[:48], "url": clean})
                 self._data["bookmarks"] = bms
                 added = True
         self.save()
         return added
 
     def remove_bookmark(self, url: str) -> None:
-        norm = (url or "").strip().rstrip("/")
+        norm = sanitize_bookmark_url(url).rstrip("/")
+        if not norm:
+            return
         with self._lock:
             self._data["bookmarks"] = [
                 b for b in (self._data.get("bookmarks") or [])
-                if str(b.get("url") or "").strip().rstrip("/") != norm
+                if sanitize_bookmark_url(str(b.get("url") or "")).rstrip("/") != norm
             ]
         self.save()
 
