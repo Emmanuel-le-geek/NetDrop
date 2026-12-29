@@ -33,11 +33,19 @@ if not _IS_BROWSER_WORKER:
     import customtkinter as ctk
     import tkinter as tk
     from tkinter import Menu
+    from win_drag_drop import (
+        MISSING_FILE_TEXT,
+        attach_file_drag_source,
+        is_file_available,
+    )
     _BROWSER_BASE_FRAME: Any = ctk.CTkFrame
 else:
     ctk = None  # type: ignore[assignment]
     tk = None  # type: ignore[assignment]
     Menu = None  # type: ignore[assignment]
+    MISSING_FILE_TEXT = "Fichier introuvable"
+    attach_file_drag_source = None  # type: ignore[assignment]
+    is_file_available = lambda _p: False  # type: ignore[assignment]
     _BROWSER_BASE_FRAME = object
 
 from browser_adblock import (
@@ -832,11 +840,16 @@ def build_home_html(private: bool = False) -> str:
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{
-    margin: 0; padding: 0; min-height: 100%;
+    margin: 0; padding: 0; width: 100%; height: 100%; min-height: 100%;
+    overflow-x: clip; overflow-y: auto;
     background: {bg}; color: #f8fafc;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
-  .wrap {{ max-width: 820px; margin: 0 auto; padding: 56px 24px 40px; text-align: center; }}
+  .wrap {{
+    width: 100%; max-width: 820px; min-height: 100vh; margin: 0 auto;
+    padding: 40px 24px 36px; text-align: center;
+    display: flex; flex-direction: column; justify-content: center;
+  }}
   h1 {{ margin: 0 0 8px; font-size: 30px; letter-spacing: -0.5px; }}
   .subtitle {{ color: #94a3b8; font-size: 13.5px; margin-bottom: 26px; }}
   .priv-badge {{
@@ -1763,7 +1776,12 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
         return
     w, h = _win32_get_client_size(parent_hwnd, fallback_w, fallback_h) if parent_hwnd else (max(100, int(fallback_w)), max(100, int(fallback_h)))
     try:
-        ctypes.windll.user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
+        user32 = ctypes.windll.user32
+        SWP_NOACTIVATE = 0x0010
+        SWP_NOZORDER = 0x0004
+        SWP_FRAMECHANGED = 0x0020
+        user32.SetWindowPos(child_hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        user32.MoveWindow(child_hwnd, 0, 0, w, h, True)
     except Exception:
         pass
     form = tab.get("form")
@@ -1777,16 +1795,22 @@ def _win32_lock_child_bounds(tab: dict[str, Any], parent_hwnd: int, fallback_w: 
                 try:
                     if tab.get("closing") or tab.get("disposed") or getattr(form, "IsDisposed", False):
                         return
+                    cw, ch = _win32_get_client_size(parent_hwnd, w, h) if parent_hwnd else (w, h)
                     form.Location = Point(0, 0)
-                    form.ClientSize = Size(w, h)
+                    form.Size = Size(cw, ch)
+                    form.ClientSize = Size(cw, ch)
                     wv = tab.get("wv_ctrl")
                     if wv is not None and not getattr(wv, "IsDisposed", False):
                         wv.Dock = WinForms.DockStyle.Fill
-                        wv.Bounds = Rectangle(0, 0, w, h)
+                        wv.Location = Point(0, 0)
+                        wv.Size = Size(cw, ch)
+                        wv.Bounds = Rectangle(0, 0, cw, ch)
                         try:
                             ctrl = getattr(wv, "Controller", None)
                             if ctrl is not None:
-                                ctrl.Bounds = Rectangle(0, 0, w, h)
+                                ctrl.Bounds = Rectangle(0, 0, cw, ch)
+                                if hasattr(ctrl, "NotifyParentWindowPositionChanged"):
+                                    ctrl.NotifyParentWindowPositionChanged()
                         except Exception:
                             pass
                 except Exception:
@@ -1992,6 +2016,30 @@ def run_browser_worker(argv: list[str]) -> int:
         with tabs_lock:
             tid = uid_to_tab_id.get(uid)
             return tabs.get(tid) if tid else None
+
+    def _sync_worker_tab_bounds(tab: Optional[dict[str, Any]], schedule_catchup: bool = True) -> None:
+        if tab is None or tab.get("closing") or tab.get("disposed"):
+            return
+        if sys.platform != "win32" or not opts["parent_hwnd"]:
+            return
+        w, h = _win32_get_client_size(opts["parent_hwnd"], state["width"], state["height"])
+        state["width"] = w
+        state["height"] = h
+        _win32_lock_child_bounds(tab, opts["parent_hwnd"], w, h)
+        if schedule_catchup:
+            for delay_s in (0.04, 0.18):
+                def _late(t_ref: dict[str, Any] = tab) -> None:
+                    if state["quitting"] or t_ref.get("closing") or t_ref.get("disposed"):
+                        return
+                    if state["active_tab_id"] != t_ref.get("id"):
+                        return
+                    cw, ch = _win32_get_client_size(opts["parent_hwnd"], state["width"], state["height"])
+                    state["width"] = cw
+                    state["height"] = ch
+                    _win32_lock_child_bounds(t_ref, opts["parent_hwnd"], cw, ch)
+                tmr = threading.Timer(delay_s, _late)
+                tmr.daemon = True
+                tmr.start()
 
     def _bump_blocked(tab: Optional[dict[str, Any]], blocked_url: str) -> None:
         if tab is None:
@@ -2616,6 +2664,8 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["cwv"] = cwv
                     tab["wv_ctrl"] = sender
                     tab["ec"] = self_ec
+                    _sync_worker_tab_bounds(tab, schedule_catchup=True)
+                    _emit_ipc({"event": "webview_ready", "tab_id": tab["id"]})
                     # Si un nouvel ordre de navigation est arrivé avant la fin d'init, l'honorer maintenant
                     if pending_url:
                         _patched_load_url(self_ec, pending_url)
@@ -2827,6 +2877,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                 if final_title:
                                     tab["tracker"].set_page_title(final_title)
                                 _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
+                            _sync_worker_tab_bounds(tab, schedule_catchup=True)
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                         except Exception:
                             logger.error("Callback _on_nav_done erreur :\n%s", traceback.format_exc())
@@ -3598,7 +3649,7 @@ def run_browser_worker(argv: list[str]) -> int:
                     emit_url = cur_url
                 _emit_ipc({"event": "url_changed", "tab_id": tab_id, "url": emit_url, "title": tab["tracker"].page_title})
                 if sys.platform == "win32" and opts["parent_hwnd"]:
-                    _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
+                    _sync_worker_tab_bounds(tab, schedule_catchup=True)
                 if not private_tab:
                     threading.Thread(target=lambda: _export_cookies_all(win, force=False), daemon=True).start()
             except Exception:
@@ -3626,7 +3677,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                     tab["reparented"] = _win32_reparent_window(
                                         hwnd, opts["parent_hwnd"], state["width"], state["height"], visible=is_vis
                                     )
-                                    _win32_lock_child_bounds(tab, opts["parent_hwnd"], state["width"], state["height"])
+                                    _sync_worker_tab_bounds(tab, schedule_catchup=True)
                                     _win32_set_visible(hwnd, is_vis)
                                     _apply_tab_visibility()
                                 except Exception:
@@ -3815,6 +3866,9 @@ def run_browser_worker(argv: list[str]) -> int:
                 elif action == "switch_tab":
                     state["active_tab_id"] = tid
                     _apply_tab_visibility()
+                    with tabs_lock:
+                        _sw_tab = tabs.get(tid)
+                    _sync_worker_tab_bounds(_sw_tab, schedule_catchup=True)
                 elif action == "close_tab":
                     with tabs_lock:
                         rem = tabs.get(tid)
@@ -3987,6 +4041,18 @@ def run_browser_worker(argv: list[str]) -> int:
                     state["width"] = max(200, int(cmd.get("width") or state["width"]))
                     state["height"] = max(200, int(cmd.get("height") or state["height"]))
                     _apply_tab_visibility()
+                elif action == "sync_bounds":
+                    if sys.platform == "win32" and opts["parent_hwnd"]:
+                        cw, ch = _win32_get_client_size(opts["parent_hwnd"], int(cmd.get("width") or state["width"]), int(cmd.get("height") or state["height"]))
+                        state["width"] = max(200, cw)
+                        state["height"] = max(200, ch)
+                    else:
+                        state["width"] = max(200, int(cmd.get("width") or state["width"]))
+                        state["height"] = max(200, int(cmd.get("height") or state["height"]))
+                    _apply_tab_visibility()
+                    with tabs_lock:
+                        _act_tab = tabs.get(state["active_tab_id"])
+                    _sync_worker_tab_bounds(_act_tab, schedule_catchup=False)
                 elif action == "set_visible":
                     state["visible"] = bool(cmd.get("visible", True))
                     _apply_tab_visibility()
@@ -4089,6 +4155,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         "req_id": req_id,
                         "private": bool(tab.get("private")),
                         "ready": bool(tab.get("cwv") is not None),
+                        "child_hwnd": int(tab.get("child_hwnd") or 0),
                         "in_private_enabled": bool(tab.get("in_private_enabled", False)),
                         "url": str(tab["tracker"].page_url or ""),
                         "title": str(tab["tracker"].page_title or ""),
@@ -4191,6 +4258,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         on_download_request: Callable[[dict[str, Any]], None],
         on_open_downloads: Optional[Callable[[], None]] = None,
         on_native_download_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_open_file: Optional[Callable[[str], None]] = None,
+        on_open_folder: Optional[Callable[[str], None]] = None,
+        on_background_notify: Optional[Callable[[str, str], None]] = None,
         pinned_tabs_path: Optional[Path] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
@@ -4198,6 +4268,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._on_download_request = on_download_request
         self._on_open_downloads = on_open_downloads
         self._on_native_download_event = on_native_download_event
+        self._on_open_file = on_open_file
+        self._on_open_folder = on_open_folder
+        self._on_background_notify = on_background_notify
         self.data_store = BrowserDataStore()
         self.pinned_store = PinnedTabsStore(path=pinned_tabs_path)
         self.adblocker = AdBlocker(
@@ -4212,6 +4285,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._modal_depth = 0
         self._fullscreen = False
         self._top_configure_bind_id: Optional[str] = None
+        self._top_unmap_bind_id: Optional[str] = None
+        self._top_focusout_bind_id: Optional[str] = None
         self._last_resize: tuple[int, int] = (0, 0)
         self._tab_seq = 0
         self._active_tab_id = ""
@@ -4223,6 +4298,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._tab_init_timer: Optional[str] = None
         self._progress_anim_job: Optional[str] = None
         self._resize_after_id: Optional[str] = None
+        self._bounds_catchup_jobs: list[str] = []
         self._dl_fallback_job: Optional[str] = None
         self._dl_req_seq = 0
         self._dl_pending_req_id = 0
@@ -4232,6 +4308,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._suggest_win: Optional[ctk.CTkToplevel] = None
         self._outside_click_bind_id: Optional[str] = None
         self._active_dl_count = 0
+        self._unread_completed_count = 0
+        self._recent_downloads: list[dict[str, Any]] = []
+        self._dl_bubble_win: Optional[ctk.CTkToplevel] = None
+        self._dl_bubble_hide_job: Optional[str] = None
+        self._dl_bubble_hovering = False
+        self._dl_bubble_dragging = False
         self._ubol_loaded = False
         self._ubol_id = ""
         self._ubol_enabled = bool(self.adblocker.is_enabled())
@@ -4314,11 +4396,16 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.entry_url._entry.bind("<Escape>", self._on_url_escape)
             self.entry_url._entry.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions), add="+")
         try:
-            self._outside_click_bind_id = self.winfo_toplevel().bind("<Button-1>", self._on_global_click, add="+")
-            self._top_configure_bind_id = self.winfo_toplevel().bind("<Configure>", self._on_host_configure, add="+")
+            top_w = self.winfo_toplevel()
+            self._outside_click_bind_id = top_w.bind("<Button-1>", self._on_global_click, add="+")
+            self._top_configure_bind_id = top_w.bind("<Configure>", self._on_host_configure, add="+")
+            self._top_unmap_bind_id = top_w.bind("<Unmap>", self._on_host_unmap, add="+")
+            self._top_focusout_bind_id = top_w.bind("<FocusOut>", self._on_host_focus_out, add="+")
         except Exception:
             self._outside_click_bind_id = None
             self._top_configure_bind_id = None
+            self._top_unmap_bind_id = None
+            self._top_focusout_bind_id = None
 
         star_pin_frame = ctk.CTkFrame(nav, fg_color="transparent")
         star_pin_frame.grid(row=0, column=6, padx=2)
@@ -4362,8 +4449,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.btn_downloads_shortcut = ctk.CTkButton(
             dl_slot, text="", image=get_accent_icon("download", 14, glow=False), compound="left",
             width=58, height=30, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
+            border_width=0, border_color=BORDER,
             text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-            command=self._on_open_downloads_clicked,
+            command=self.toggle_download_bubble,
         )
         self.btn_downloads_shortcut.grid(row=0, column=0, sticky="nsew")
 
@@ -4938,10 +5026,58 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._hide_suggestions()
         return "break"
 
+    def _on_host_unmap(self, _event: Any = None) -> None:
+        if not self._dl_bubble_dragging:
+            self.hide_download_bubble()
+
+    def _on_host_focus_out(self, _event: Any = None) -> None:
+        if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
+            return
+        if self._dl_bubble_dragging:
+            return
+        def _check_focus() -> None:
+            if self._destroyed or self._dl_bubble_dragging:
+                return
+            if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
+                return
+            try:
+                focused = self.winfo_toplevel().focus_displayof()
+                if focused is None:
+                    self.hide_download_bubble()
+                    return
+                cur = focused
+                while cur is not None:
+                    if cur is self._dl_bubble_win or cur is self.winfo_toplevel():
+                        return
+                    cur = getattr(cur, "master", None)
+                self.hide_download_bubble()
+            except Exception:
+                pass
+        try:
+            self.after(120, _check_focus)
+        except Exception:
+            pass
+
     def _on_global_click(self, event: Any) -> None:
+        widget = getattr(event, "widget", None)
+        # Fermer la bulle de téléchargement sur clic extérieur
+        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            keep_bubble = False
+            cur_b = widget
+            allowed_b = {self._dl_bubble_win, self.btn_downloads_shortcut}
+            for attr in ("_canvas", "_text_label", "_image_label"):
+                sub = getattr(self.btn_downloads_shortcut, attr, None)
+                if sub is not None:
+                    allowed_b.add(sub)
+            while cur_b is not None:
+                if cur_b in allowed_b:
+                    keep_bubble = True
+                    break
+                cur_b = getattr(cur_b, "master", None)
+            if not keep_bubble and not self._dl_bubble_dragging:
+                self.hide_download_bubble()
         if self._suggest_win is None or not self._suggest_win.winfo_exists():
             return
-        widget = getattr(event, "widget", None)
         if widget is None:
             self._hide_suggestions()
             return
@@ -5140,13 +5276,365 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 command=lambda target=u: (self.navigate(target), dlg.destroy()),
             ).pack(fill="x", padx=4, pady=2)
 
+    @staticmethod
+    def _format_dl_size(num_bytes: int) -> str:
+        val = float(max(0, int(num_bytes or 0)))
+        if val <= 0:
+            return "—"
+        for unit in ("o", "Ko", "Mo", "Go"):
+            if val < 1024.0 or unit == "Go":
+                return f"{val:.0f} {unit}" if unit == "o" else f"{val:.1f} {unit}"
+            val /= 1024.0
+        return f"{val:.1f} Go"
+
+    def _is_host_window_foreground(self) -> bool:
+        try:
+            top = self.winfo_toplevel()
+            if top.state() == "iconic" or not top.winfo_viewable():
+                return False
+            if sys.platform == "win32":
+                fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                if fg:
+                    top_hwnd = int(top.winfo_id())
+                    GA_ROOT = 2
+                    root_hwnd = int(ctypes.windll.user32.GetAncestor(top_hwnd, GA_ROOT) or top_hwnd)
+                    return fg == root_hwnd or fg == top_hwnd
+            return True
+        except Exception:
+            return False
+
+    def _refresh_downloads_shortcut_ui(self) -> None:
+        if not hasattr(self, "btn_downloads_shortcut"):
+            return
+        try:
+            if self._active_dl_count > 0:
+                self.btn_downloads_shortcut.configure(
+                    text=f" {self._active_dl_count}",
+                    width=58,
+                    image=get_accent_icon("download", 14, glow=False),
+                    fg_color=ACCENT_SUBTLE,
+                    border_width=1,
+                    border_color=ACCENT_LIGHT,
+                    text_color="#BFDBFE",
+                )
+            elif self._unread_completed_count > 0:
+                badge_txt = f" {self._unread_completed_count}" if self._unread_completed_count <= 9 else " 9+"
+                self.btn_downloads_shortcut.configure(
+                    text=badge_txt,
+                    width=58,
+                    image=get_icon("download", 14, GREEN_LIGHT),
+                    fg_color=GREEN_SUBTLE,
+                    border_width=1,
+                    border_color=GREEN,
+                    text_color=GREEN_LIGHT,
+                )
+            else:
+                self.btn_downloads_shortcut.configure(
+                    text="",
+                    width=58,
+                    image=get_accent_icon("download", 14, glow=False),
+                    fg_color="transparent",
+                    border_width=0,
+                    border_color=BORDER,
+                    text_color=TEXT_PRIMARY,
+                )
+        except Exception:
+            pass
+
     def update_active_downloads_count(self, count: int) -> None:
         self._active_dl_count = max(0, int(count or 0))
-        txt = f" {self._active_dl_count}" if self._active_dl_count > 0 else ""
-        # Largeur STRICTEMENT fixe (58px) dans slot figé pour 0px de décalage
-        self.btn_downloads_shortcut.configure(text=txt, width=58)
+        self._refresh_downloads_shortcut_ui()
+
+    def record_download_event(self, event: dict[str, Any]) -> None:
+        if self._destroyed or not isinstance(event, dict):
+            return
+        did = str(event.get("download_id") or "").strip()
+        if not did:
+            return
+        status = str(event.get("status") or "").strip().lower()
+        existing = next((it for it in self._recent_downloads if it["download_id"] == did), None)
+        prev_status = existing["status"] if existing else ""
+        rec = {
+            "download_id": did,
+            "title": str(event.get("title") or (existing["title"] if existing else "Fichier")),
+            "saved_path": str(event.get("saved_path") or (existing["saved_path"] if existing else "")),
+            "total_bytes": int(event.get("total_bytes") or (existing["total_bytes"] if existing else 0)),
+            "downloaded_bytes": int(event.get("downloaded_bytes") or (existing["downloaded_bytes"] if existing else 0)),
+            "progress": float(event.get("progress") if event.get("progress") is not None else (existing["progress"] if existing else 0.0)),
+            "status": status or prev_status or "downloading",
+            "error": str(event.get("error") or ""),
+        }
+        if existing is not None:
+            self._recent_downloads.remove(existing)
+        self._recent_downloads.insert(0, rec)
+        if len(self._recent_downloads) > 15:
+            del self._recent_downloads[15:]
+
+        active_n = sum(
+            1 for it in self._recent_downloads
+            if it["status"] in ("starting", "downloading", "merging", "converting", "queued")
+        )
+        self._active_dl_count = active_n
+        just_completed = (rec["status"] == "completed" and prev_status != "completed")
+        if just_completed:
+            self._unread_completed_count += 1
+        self._refresh_downloads_shortcut_ui()
+
+        if just_completed:
+            if self._effective_visible() and self._is_host_window_foreground():
+                self.show_download_bubble(auto_close_ms=6000)
+            elif self._on_background_notify is not None:
+                try:
+                    sz_str = self._format_dl_size(rec["total_bytes"] or rec["downloaded_bytes"])
+                    self._on_background_notify(
+                        "NetDrop — Téléchargement terminé",
+                        f"{rec['title']} ({sz_str}) est prêt.",
+                    )
+                except Exception:
+                    pass
+        elif self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self._render_download_bubble_items()
+
+    def _open_file_action(self, path: str) -> None:
+        if not path or not is_file_available(path):
+            return
+        if self._on_open_file is not None:
+            self._on_open_file(path)
+        elif sys.platform == "win32":
+            try:
+                os.startfile(path)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def _open_folder_action(self, path: str) -> None:
+        if not path or not is_file_available(path):
+            return
+        if self._on_open_folder is not None:
+            self._on_open_folder(path)
+        elif sys.platform == "win32":
+            try:
+                subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            except Exception:
+                pass
+
+    def _cancel_bubble_hide_timer(self) -> None:
+        if self._dl_bubble_hide_job is not None:
+            try:
+                self.after_cancel(self._dl_bubble_hide_job)
+            except Exception:
+                pass
+            self._dl_bubble_hide_job = None
+
+    def _schedule_bubble_hide(self, delay_ms: int) -> None:
+        self._cancel_bubble_hide_timer()
+        if self._destroyed or self._dl_bubble_hovering or self._dl_bubble_dragging:
+            return
+        try:
+            self._dl_bubble_hide_job = self.after(int(delay_ms), self.hide_download_bubble)
+        except Exception:
+            self._dl_bubble_hide_job = None
+
+    def toggle_download_bubble(self) -> None:
+        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self.hide_download_bubble()
+        else:
+            self._unread_completed_count = 0
+            self._refresh_downloads_shortcut_ui()
+            self.show_download_bubble(auto_close_ms=None)
+
+    def show_download_bubble(self, auto_close_ms: Optional[int] = None) -> None:
+        if self._destroyed:
+            return
+        self._hide_suggestions()
+        self._cancel_bubble_hide_timer()
+        top = self.winfo_toplevel()
+        if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
+            win = ctk.CTkToplevel(top)
+            win.overrideredirect(True)
+            try:
+                win.transient(top)
+            except Exception:
+                pass
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            win.configure(fg_color=SURFACE)
+            win.bind("<Enter>", lambda _e: self._on_bubble_hover(True), add="+")
+            win.bind("<Leave>", lambda _e: self._on_bubble_hover(False), add="+")
+            self._dl_bubble_win = win
+        self._render_download_bubble_items()
+        win = self._dl_bubble_win
+        try:
+            win.update_idletasks()
+            bubble_w = 368
+            req_h = max(116, min(420, int(win.winfo_reqheight() or 220)))
+            btn_x = self.btn_downloads_shortcut.winfo_rootx() + self.btn_downloads_shortcut.winfo_width()
+            btn_y = self.btn_downloads_shortcut.winfo_rooty() + self.btn_downloads_shortcut.winfo_height() + 6
+            scr_w = top.winfo_screenwidth()
+            scr_h = top.winfo_screenheight()
+            pos_x = max(8, min(scr_w - bubble_w - 8, btn_x - bubble_w))
+            pos_y = max(8, min(scr_h - req_h - 12, btn_y))
+            win.geometry(f"{bubble_w}x{req_h}+{pos_x}+{pos_y}")
+            win.deiconify()
+            win.lift()
+        except Exception:
+            pass
+        if auto_close_ms is not None and auto_close_ms > 0:
+            self._schedule_bubble_hide(auto_close_ms)
+
+    def _on_bubble_hover(self, entering: bool) -> None:
+        self._dl_bubble_hovering = bool(entering)
+        if entering:
+            self._cancel_bubble_hide_timer()
+        elif self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self._schedule_bubble_hide(2500)
+
+    def _render_download_bubble_items(self) -> None:
+        win = self._dl_bubble_win
+        if win is None or not win.winfo_exists():
+            return
+        for c in win.winfo_children():
+            c.destroy()
+        outer = ctk.CTkFrame(win, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER_LIGHT_TOP)
+        outer.pack(fill="both", expand=True)
+
+        hdr = ctk.CTkFrame(outer, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(
+            hdr, text="Téléchargements récents",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(side="left")
+        ctk.CTkButton(
+            hdr, text="", image=get_icon("x", 13, TEXT_SECONDARY),
+            width=24, height=24, corner_radius=6, fg_color="transparent", hover_color=HOVER_BG,
+            command=self.hide_download_bubble,
+        ).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(
+            hdr, text="Tout voir", width=68, height=24, corner_radius=6,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._on_open_downloads_clicked,
+        ).pack(side="right")
+
+        items = self._recent_downloads[:5]
+        if not items:
+            ctk.CTkLabel(
+                outer, text="Aucun téléchargement récent.",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12), text_color=TEXT_SECONDARY,
+            ).pack(pady=18)
+            return
+
+        for rec in items:
+            saved_path = str(rec.get("saved_path") or "")
+            status = str(rec.get("status") or "")
+            is_done = (status == "completed")
+            exists = is_file_available(saved_path) if is_done else False
+
+            row = ctk.CTkFrame(outer, fg_color=CARD_ALT, corner_radius=9, border_width=1, border_color=BORDER)
+            row.pack(fill="x", padx=10, pady=(0, 6))
+
+            top_r = ctk.CTkFrame(row, fg_color="transparent")
+            top_r.pack(fill="x", padx=10, pady=(7, 2))
+            name_raw = str(rec.get("title") or "Fichier")
+            short_name = (name_raw[:32] + "…") if len(name_raw) > 33 else name_raw
+            lbl_n = ctk.CTkLabel(
+                top_r, text=short_name, anchor="w",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                text_color=TEXT_PRIMARY,
+            )
+            lbl_n.pack(side="left", fill="x", expand=True)
+
+            if is_done and not exists:
+                st_txt, st_col = MISSING_FILE_TEXT, ORANGE
+            elif is_done:
+                st_txt, st_col = "Terminé", GREEN_LIGHT
+            elif status in ("downloading", "starting", "merging", "converting"):
+                pct = int(round(max(0.0, min(1.0, float(rec.get("progress") or 0.0))) * 100))
+                st_txt, st_col = f"{pct}%", CYAN
+            elif status == "cancelled":
+                st_txt, st_col = "Annulé", TEXT_SECONDARY
+            else:
+                st_txt, st_col = "Erreur", RED
+
+            lbl_st = ctk.CTkLabel(
+                top_r, text=st_txt,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                text_color=st_col,
+            )
+            lbl_st.pack(side="right", padx=(6, 0))
+
+            bot_r = ctk.CTkFrame(row, fg_color="transparent")
+            bot_r.pack(fill="x", padx=10, pady=(0, 7))
+            sz_bytes = int(rec.get("total_bytes") or rec.get("downloaded_bytes") or 0)
+            lbl_sz = ctk.CTkLabel(
+                bot_r, text=self._format_dl_size(sz_bytes),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=TEXT_SECONDARY,
+            )
+            lbl_sz.pack(side="left")
+
+            btn_dir = ctk.CTkButton(
+                bot_r, text="Dossier", width=62, height=24, corner_radius=6,
+                fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                state="normal" if exists else "disabled",
+                command=lambda p=saved_path: (self.hide_download_bubble(), self._open_folder_action(p)),
+            )
+            btn_dir.pack(side="right", padx=(4, 0))
+
+            btn_open = ctk.CTkButton(
+                bot_r, text="Ouvrir", width=60, height=24, corner_radius=6,
+                fg_color=ACCENT if exists else CARD_BG,
+                hover_color=ACCENT_HOVER if exists else CARD_BG,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                state="normal" if exists else "disabled",
+                command=lambda p=saved_path: (self.hide_download_bubble(), self._open_file_action(p)),
+            )
+            btn_open.pack(side="right")
+
+            if is_done and exists and attach_file_drag_source is not None:
+                def _on_miss(ls: Any = lbl_st, bo: Any = btn_open, bd: Any = btn_dir) -> None:
+                    try:
+                        ls.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
+                        bo.configure(state="disabled")
+                        bd.configure(state="disabled")
+                    except Exception:
+                        pass
+
+                def _on_ds() -> None:
+                    self._dl_bubble_dragging = True
+                    self._cancel_bubble_hide_timer()
+
+                def _on_de(_res: str) -> None:
+                    self._dl_bubble_dragging = False
+                    if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists() and not self._dl_bubble_hovering:
+                        self._schedule_bubble_hide(2000)
+
+                attach_file_drag_source(
+                    [row, top_r, bot_r, lbl_n, lbl_st, lbl_sz],
+                    path_getter=lambda p=saved_path: p,
+                    on_missing=_on_miss,
+                    on_drag_start=_on_ds,
+                    on_drag_end=_on_de,
+                )
+
+    def hide_download_bubble(self) -> None:
+        self._cancel_bubble_hide_timer()
+        self._dl_bubble_hovering = False
+        if self._dl_bubble_win is not None:
+            try:
+                if self._dl_bubble_win.winfo_exists():
+                    self._dl_bubble_win.destroy()
+            except Exception:
+                pass
+        self._dl_bubble_win = None
 
     def _on_open_downloads_clicked(self) -> None:
+        self.hide_download_bubble()
+        self._unread_completed_count = 0
+        self._refresh_downloads_shortcut_ui()
         if self._on_open_downloads is not None:
             self._on_open_downloads()
 
@@ -5319,13 +5807,18 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if ev == "ready":
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
-            self._on_host_configure(None)
+            self._sync_active_webview_bounds(schedule_catchup=True)
             self._send_all({"cmd": "set_visible", "visible": self._effective_visible()})
+        elif ev == "webview_ready":
+            if tid == self._active_tab_id:
+                self._sync_active_webview_bounds(schedule_catchup=True)
         elif ev == "tab_created":
             self._hide_suggestions()
             self._release_new_tab_guard()
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
+            if tid == self._active_tab_id:
+                self._sync_active_webview_bounds(schedule_catchup=True)
         elif ev == "tab_error":
             self._release_new_tab_guard()
             logger.error("Erreur onglet navigateur (%s) : %s", tid, msg.get("message"))
@@ -5335,6 +5828,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 self._sync_toolbar_to_active_tab()
         elif ev == "page_clicked":
             self._hide_suggestions()
+            if not self._dl_bubble_dragging:
+                self.hide_download_bubble()
         elif ev == "shortcut":
             sk = str(msg.get("key") or "")
             sh = bool(msg.get("shift"))
@@ -5362,6 +5857,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             if tid == self._active_tab_id:
                 if not loading:
                     self._hide_suggestions()
+                    self._sync_active_webview_bounds(schedule_catchup=True)
                 self.btn_reload_stop.configure(image=get_icon("x" if loading else "refresh", 14, TEXT_PRIMARY), text="")
                 self._start_progress_anim() if loading else self._stop_progress_anim()
         elif ev == "ad_blocked" and tab:
@@ -5439,8 +5935,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 self._on_download_request(payload)
         elif ev == "native_download_progress":
             payload = dict(msg.get("payload") or {})
-            if payload and self._on_native_download_event is not None:
-                self._on_native_download_event(payload)
+            if payload:
+                self.record_download_event(payload)
+                if self._on_native_download_event is not None:
+                    self._on_native_download_event(payload)
 
     def _release_new_tab_guard(self) -> None:
         self._tab_init_pending = False
@@ -5500,6 +5998,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
         if not target:
             self.after(20, lambda: self._focus_url_bar(select_all=False))
+        self._sync_active_webview_bounds(schedule_catchup=True)
         return tid
 
     def switch_tab(self, tab_id: str) -> None:
@@ -5527,9 +6026,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                         "activate": True,
                     },
                 )
+            self._sync_active_webview_bounds(schedule_catchup=True)
             return
         self._send_to_proc(self._proc, {"cmd": "set_visible", "visible": self._effective_visible()})
         self._send_to_proc(self._proc, {"cmd": "switch_tab", "tab_id": tab_id})
+        self._sync_active_webview_bounds(schedule_catchup=True)
 
     def close_tab(self, tab_id: str, *, record_closed: bool = True, switch_target: str = "") -> None:
         t = self._tabs.get(tab_id)
@@ -5594,6 +6095,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.ensure_started()
         else:
             self._send_active({"cmd": "home"})
+            self._sync_active_webview_bounds(schedule_catchup=True)
 
     def _effective_visible(self) -> bool:
         return bool(self._visible and self._modal_depth == 0)
@@ -5601,6 +6103,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def suspend_for_modal(self) -> None:
         self._modal_depth += 1
         self._hide_suggestions()
+        self.hide_download_bubble()
         if self._started:
             self._send_all({"cmd": "set_visible", "visible": False})
 
@@ -5609,7 +6112,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._modal_depth -= 1
         if self._effective_visible() and self._started:
             self.switch_tab(self._active_tab_id)
-            self._on_host_configure(None)
+            self._sync_active_webview_bounds(schedule_catchup=True)
 
     def track_modal(self, win: Any) -> None:
         self.suspend_for_modal()
@@ -5632,10 +6135,48 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 self.after(30, self.ensure_started)
             else:
                 self.switch_tab(self._active_tab_id)
-                self._on_host_configure(None)
+                self._sync_active_webview_bounds(schedule_catchup=True)
         else:
             self._hide_suggestions()
+            self.hide_download_bubble()
             self._send_all({"cmd": "set_visible", "visible": False})
+
+    def _cancel_bounds_catchups(self) -> None:
+        for jid in self._bounds_catchup_jobs:
+            try:
+                self.after_cancel(jid)
+            except Exception:
+                pass
+        self._bounds_catchup_jobs.clear()
+
+    def _sync_active_webview_bounds(self, schedule_catchup: bool = True) -> None:
+        """Relit la taille client Win32 réelle (DPI physique) et synchronise WebView2 sans décalage."""
+        if not self._started or self._destroyed:
+            return
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        fallback_w = int(self.host_frame.winfo_width() or 0)
+        fallback_h = int(self.host_frame.winfo_height() or 0)
+        parent_hwnd = 0
+        if sys.platform == "win32":
+            try:
+                parent_hwnd = int(self.host_frame.winfo_id())
+            except Exception:
+                parent_hwnd = 0
+        w, h = _win32_get_client_size(parent_hwnd, fallback_w, fallback_h)
+        if w >= 100 and h >= 100:
+            self._last_resize = (w, h)
+            self._send_all({"cmd": "sync_bounds", "width": w, "height": h})
+        if schedule_catchup:
+            self._cancel_bounds_catchups()
+            for delay_ms in (40, 180):
+                try:
+                    jid = self.after(delay_ms, lambda: self._sync_active_webview_bounds(schedule_catchup=False))
+                    self._bounds_catchup_jobs.append(jid)
+                except Exception:
+                    pass
 
     def _on_host_configure(self, _event: Any) -> None:
         if not self._started or self._destroyed:
@@ -5652,14 +6193,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._resize_after_id = None
         if not self._started or self._destroyed:
             return
-        w = int(self.host_frame.winfo_width() or 0)
-        h = int(self.host_frame.winfo_height() or 0)
-        if w < 100 or h < 100:
-            return
-        lw, lh = self._last_resize
-        if lw == 0 or abs(w - lw) >= 2 or abs(h - lh) >= 2:
-            self._last_resize = (w, h)
-            self._send_all({"cmd": "resize", "width": w, "height": h})
+        self._sync_active_webview_bounds(schedule_catchup=False)
 
     def _build_fallback_download_payload(self) -> Optional[dict[str, Any]]:
         t = self._tabs.get(self._active_tab_id) or {}
@@ -5739,6 +6273,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._destroyed = True
         self._stop_progress_anim()
         self._stop_hls_pulse()
+        self._cancel_bounds_catchups()
+        self.hide_download_bubble()
         for jattr in ("_resize_after_id", "_dl_fallback_job", "_spin_job", "_tab_init_timer"):
             job = getattr(self, jattr, None)
             if job:
@@ -5748,18 +6284,19 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     pass
                 setattr(self, jattr, None)
         self._hide_suggestions()
-        if self._outside_click_bind_id:
-            try:
-                self.winfo_toplevel().unbind("<Button-1>", self._outside_click_bind_id)
-            except Exception:
-                pass
-            self._outside_click_bind_id = None
-        if self._top_configure_bind_id:
-            try:
-                self.winfo_toplevel().unbind("<Configure>", self._top_configure_bind_id)
-            except Exception:
-                pass
-            self._top_configure_bind_id = None
+        for battr, ev_name in (
+            ("_outside_click_bind_id", "<Button-1>"),
+            ("_top_configure_bind_id", "<Configure>"),
+            ("_top_unmap_bind_id", "<Unmap>"),
+            ("_top_focusout_bind_id", "<FocusOut>"),
+        ):
+            bid = getattr(self, battr, None)
+            if bid:
+                try:
+                    self.winfo_toplevel().unbind(ev_name, bid)
+                except Exception:
+                    pass
+                setattr(self, battr, None)
         for attr in ("_proc",):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)

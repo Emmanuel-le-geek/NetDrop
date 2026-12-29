@@ -76,6 +76,11 @@ from license_manager import (
     LicenseManager,
 )
 from browser_view import EmbeddedBrowserFrame
+from win_drag_drop import (
+    MISSING_FILE_TEXT,
+    attach_file_drag_source,
+    is_file_available,
+)
 from video_downloader import (
     BrowserBridgeServer,
     DownloadManager,
@@ -139,7 +144,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.9"
+APP_VERSION = "2.11.10"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -1097,10 +1102,25 @@ class DownloadCard(ctk.CTkFrame):
         )
         self.btn_action.pack(side="left", padx=(6, 0))
 
+    def _mark_file_missing(self) -> None:
+        try:
+            self.lbl_status.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
+            self.btn_open_file.configure(state="disabled")
+            self.btn_open_dir.configure(state="disabled")
+            self.btn_send_pc.configure(state="disabled")
+            self.btn_send_phone.configure(state="disabled")
+        except Exception:
+            pass
+
     def _show_completed_buttons(self) -> None:
         self.btn_refresh_link.pack_forget()
         self.btn_resume.pack_forget()
         self.btn_action.pack_forget()
+        exists = is_file_available(self.saved_path)
+        self.btn_open_file.configure(state="normal" if exists else "disabled")
+        self.btn_open_dir.configure(state="normal" if exists else "disabled")
+        self.btn_send_pc.configure(state="normal" if exists else "disabled")
+        self.btn_send_phone.configure(state="normal" if exists else "disabled")
         self.btn_open_file.pack(side="left", padx=(6, 0))
         self.btn_open_dir.pack(side="left", padx=(6, 0))
         self.btn_send_pc.pack(side="left", padx=(6, 0))
@@ -1113,6 +1133,15 @@ class DownloadCard(ctk.CTkFrame):
             command=lambda: self._on_dismiss(self.download_id),
         )
         self.btn_action.pack(side="left", padx=(6, 0))
+        if not exists:
+            self.lbl_status.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
+        else:
+            attach_file_drag_source(
+                [self, self.lbl_title, self.lbl_meta, self.lbl_status],
+                path_getter=lambda: self.saved_path,
+                on_missing=self._mark_file_missing,
+                tooltip_text="Glisser pour partager ou déplacer ce fichier",
+            )
 
     def _start_progress_anim(self) -> None:
         if self._anim_active or not self.winfo_exists():
@@ -1985,6 +2014,9 @@ class NetDropApp(_BaseWindow):
             on_download_request=self._on_inapp_browser_download,
             on_open_downloads=lambda: self.tabs.set("Télécharger"),
             on_native_download_event=self._on_downloader_event,
+            on_open_file=open_file_default,
+            on_open_folder=open_in_explorer,
+            on_background_notify=lambda t, m: self._notify(title=t, message=m),
         )
         self.browser_view.grid(row=0, column=0, sticky="nsew")
         self._bind_browser_shortcuts()
@@ -6934,13 +6966,8 @@ class NetDropApp(_BaseWindow):
                 return
             self._dl_last_events[did] = dict(event)
             if hasattr(self, "browser_view"):
-                active_n = sum(
-                    1
-                    for ev in self._dl_last_events.values()
-                    if str(ev.get("status") or "") in ("starting", "downloading", "merging", "converting", "queued")
-                )
                 try:
-                    self.browser_view.update_active_downloads_count(active_n)
+                    self.browser_view.record_download_event(event)
                 except Exception:
                     pass
             card = self.download_cards.get(did)
@@ -6978,6 +7005,14 @@ class NetDropApp(_BaseWindow):
             saved_path = str(event.get("saved_path") or "")
             t_name = str(event.get("title") or "Fichier")
             sz = format_bytes(int(event.get("total_bytes") or 0))
+            if hasattr(self, "browser_view"):
+                try:
+                    comp_ev = dict(event)
+                    comp_ev["status"] = "completed"
+                    comp_ev["progress"] = 1.0
+                    self.browser_view.record_download_event(comp_ev)
+                except Exception:
+                    pass
             pdlg = self.progress_dialogs.get(did)
             comp_opts = self._dl_completion_opts.pop(did, None) or {}
             if pdlg is not None and pdlg.winfo_exists():
