@@ -3,6 +3,7 @@ package com.netdrop.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -40,6 +41,7 @@ import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.SafeBrowsingResponse;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -271,6 +273,9 @@ public class NetDropBrowserPlugin extends Plugin {
         volatile boolean loading = false;
         volatile boolean hasActiveVideo = false;
         final AtomicInteger blockedCount = new AtomicInteger(0);
+        final AtomicInteger adsBlocked = new AtomicInteger(0);
+        final AtomicInteger trackersBlocked = new AtomicInteger(0);
+        final AtomicInteger threatsBlocked = new AtomicInteger(0);
         final ConcurrentHashMap<String, StreamEntry> streams = new ConcurrentHashMap<>();
 
         BrowserTab(int id, boolean isPrivate, String startUrl) {
@@ -293,6 +298,8 @@ public class NetDropBrowserPlugin extends Plugin {
         volatile double speedMbps = 0.0;
         volatile String savedPath = "";
         volatile String contentUri = "";
+        volatile String sourceDomain = "";
+        volatile boolean isAndroidApp = false;
         volatile String error = "";
         final long createdAt;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -360,6 +367,7 @@ public class NetDropBrowserPlugin extends Plugin {
     private volatile boolean adblockEnabled = true;
     private final Set<String> adblockWhitelist = Collections.synchronizedSet(new HashSet<>());
     private NetDropFilterEngine filterEngine;
+    private SecurityShield securityShield;
 
     private final ExecutorService browserDownloadExecutor = Executors.newFixedThreadPool(3);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -381,6 +389,8 @@ public class NetDropBrowserPlugin extends Plugin {
     public void load() {
         super.load();
         filterEngine = NetDropFilterEngine.getInstance(getContext());
+        securityShield = new SecurityShield(getContext());
+        securityShield.refreshAsync();
     }
 
     private SharedPreferences prefs() {
@@ -834,14 +844,75 @@ public class NetDropBrowserPlugin extends Plugin {
         int cnt = activeTab != null ? activeTab.blockedCount.get() : 0;
         String curUrl = activeTab != null ? activeTab.url : "";
         if (!adblockEnabled) {
-            btnShield.setText("🛡");
+            btnShield.setText("OFF");
             btnShield.setBackground(roundedBg(Color.parseColor("#1c2b45"), Color.parseColor("#475569"), 8));
         } else if (isWhitelisted(curUrl)) {
-            btnShield.setText("🛡!");
+            btnShield.setText("PAUSE");
             btnShield.setBackground(roundedBg(Color.parseColor("#78350f"), Color.parseColor("#f59e0b"), 8));
         } else {
-            btnShield.setText(cnt > 0 ? ("🛡" + cnt) : "🛡");
+            btnShield.setText(cnt > 0 ? ("ON " + cnt) : "ON");
             btnShield.setBackground(roundedBg(Color.parseColor("#14532d"), Color.parseColor("#22c55e"), 8));
+        }
+    }
+
+    private void showShieldSummarySheet(Activity act) {
+        if (act == null) return;
+        final BrowserTab tab = activeTab;
+        final String curUrl = tab != null ? tab.url : "";
+        final String host = extractHost(curUrl);
+        final int ads = tab != null ? tab.adsBlocked.get() : 0;
+        final int trk = tab != null ? tab.trackersBlocked.get() : 0;
+        final int thr = tab != null ? tab.threatsBlocked.get() : 0;
+        final boolean siteWl = !host.isEmpty() && adblockWhitelist.contains(host);
+
+        StringBuilder msg = new StringBuilder();
+        msg.append("Pubs bloquées : ").append(ads).append("\n");
+        msg.append("Traqueurs bloqués : ").append(trk).append("\n");
+        msg.append("Menaces bloquées : ").append(thr).append("\n\n");
+        msg.append("Protection Safe Browsing : Active");
+        if (!host.isEmpty()) {
+            msg.append("\nSite actuel : ").append(host);
+            if (siteWl) msg.append(" (désactivé)");
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        builder.setTitle("Bouclier NetDrop");
+        builder.setMessage(msg.toString());
+        if (!host.isEmpty()) {
+            builder.setPositiveButton(siteWl ? "Activer pour ce site" : "Désactiver pour ce site", (d, w) -> {
+                if (adblockWhitelist.contains(host)) {
+                    adblockWhitelist.remove(host);
+                    Toast.makeText(act, "Bouclier réactivé sur " + host, Toast.LENGTH_SHORT).show();
+                } else {
+                    adblockWhitelist.add(host);
+                    Toast.makeText(act, "Bouclier désactivé sur " + host, Toast.LENGTH_SHORT).show();
+                }
+                saveAdblockPrefs();
+                applyShieldStateToAllTabs();
+                refreshShieldUi();
+            });
+        }
+        builder.setNeutralButton(adblockEnabled ? "Désactiver globalement" : "Activer globalement", (d, w) -> {
+            adblockEnabled = !adblockEnabled;
+            saveAdblockPrefs();
+            applyShieldStateToAllTabs();
+            refreshShieldUi();
+            Toast.makeText(act, adblockEnabled ? "Bouclier activé" : "Bouclier désactivé", Toast.LENGTH_SHORT).show();
+        });
+        builder.setNegativeButton("Fermer", null);
+        builder.show();
+    }
+
+    private void applyShieldStateToAllTabs() {
+        CookieManager cm = CookieManager.getInstance();
+        for (BrowserTab t : tabs) {
+            if (t.webView != null) {
+                boolean adOn = adblockEnabled && !isWhitelisted(t.url);
+                t.webView.evaluateJavascript("if(window.__ndSetAdblock)window.__ndSetAdblock(" + adOn + ");", null);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cm.setAcceptThirdPartyCookies(t.webView, !t.isPrivate && !adOn);
+                }
+            }
         }
     }
 
@@ -965,12 +1036,17 @@ public class NetDropBrowserPlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ws.setSafeBrowsingEnabled(true);
+        }
         defaultUserAgent = ws.getUserAgentString();
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(!isPrivate);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            cm.setAcceptThirdPartyCookies(wv, !isPrivate);
+            cm.setAcceptThirdPartyCookies(wv, !isPrivate && !adblockEnabled);
         }
 
         wv.addJavascriptInterface(new Object() {
@@ -1093,15 +1169,65 @@ public class NetDropBrowserPlugin extends Plugin {
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
+            public void onSafeBrowsingHit(WebView view, WebResourceRequest request, int threatType, SafeBrowsingResponse callback) {
+                tab.threatsBlocked.incrementAndGet();
+                bumpBlocked(tab);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && callback != null) {
+                    callback.showInterstitial(true);
+                } else {
+                    super.onSafeBrowsingHit(view, request, threatType, callback);
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String u = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                if (u.startsWith("netdrop-security://back")) {
+                    if (view.canGoBack()) view.goBack();
+                    else view.loadUrl("https://www.google.com");
+                    return true;
+                }
+                if (u.startsWith("netdrop-security://proceed")) {
+                    try {
+                        Uri pUri = Uri.parse(u);
+                        String target = pUri.getQueryParameter("url");
+                        if (!TextUtils.isEmpty(target) && (target.startsWith("http://") || target.startsWith("https://"))) {
+                            if (securityShield != null) securityShield.allowHostForSession(target);
+                            view.loadUrl(target);
+                        }
+                    } catch (Exception ignored) {}
+                    return true;
+                }
                 if (isBlockedScheme(u) || isAdUrl(u, tab.url)) {
+                    tab.adsBlocked.incrementAndGet();
                     bumpBlocked(tab);
                     return true;
+                }
+                if (securityShield != null && (u.startsWith("http://") || u.startsWith("https://"))) {
+                    if (securityShield.isThreatUrl(u)) {
+                        tab.threatsBlocked.incrementAndGet();
+                        bumpBlocked(tab);
+                        view.loadDataWithBaseURL(
+                            "https://netdrop.blocked/",
+                            SecurityShield.buildThreatWarningHtml(u, SecurityShield.extractHost(u)),
+                            "text/html", "UTF-8", null
+                        );
+                        return true;
+                    }
+                    if (adblockEnabled && !isWhitelisted(u) && !SecurityShield.isSafeWhitelistedHost(u)) {
+                        String cleaned = SecurityShield.stripTrackingParams(u);
+                        if (!cleaned.equals(u)) {
+                            tab.trackersBlocked.incrementAndGet();
+                            bumpBlocked(tab);
+                            view.loadUrl(cleaned);
+                            return true;
+                        }
+                    }
                 }
                 String srcHost = extractHost(tab.url);
                 String dstHost = extractHost(u);
                 if (!dstHost.isEmpty() && !dstHost.equals(srcHost) && isPopupAdDomain(u)) {
+                    tab.adsBlocked.incrementAndGet();
                     bumpBlocked(tab);
                     return true;
                 }
@@ -1114,13 +1240,25 @@ public class NetDropBrowserPlugin extends Plugin {
                 try {
                     if (request != null && request.getUrl() != null) {
                         String u = request.getUrl().toString();
-                        if (isAdUrl(u, tab.url)) {
-                            bumpBlocked(tab);
-                            return new WebResourceResponse(
-                                "text/plain", "utf-8", 403, "Blocked",
-                                Collections.emptyMap(),
-                                new ByteArrayInputStream(new byte[0])
-                            );
+                        if (adblockEnabled && !isWhitelisted(tab.url)) {
+                            if (isAdUrl(u, tab.url)) {
+                                tab.adsBlocked.incrementAndGet();
+                                bumpBlocked(tab);
+                                return new WebResourceResponse(
+                                    "text/plain", "utf-8", 403, "Blocked",
+                                    Collections.emptyMap(),
+                                    new ByteArrayInputStream(new byte[0])
+                                );
+                            }
+                            if (securityShield != null && securityShield.isTrackerUrl(u, tab.url)) {
+                                tab.trackersBlocked.incrementAndGet();
+                                bumpBlocked(tab);
+                                return new WebResourceResponse(
+                                    "text/plain", "utf-8", 403, "Blocked",
+                                    Collections.emptyMap(),
+                                    new ByteArrayInputStream(new byte[0])
+                                );
+                            }
                         }
                         Map<String, String> hdrs = request.getRequestHeaders();
                         String ref = "";
@@ -1145,6 +1283,9 @@ public class NetDropBrowserPlugin extends Plugin {
                 tab.loading = true;
                 tab.hasActiveVideo = false;
                 tab.blockedCount.set(0);
+                tab.adsBlocked.set(0);
+                tab.trackersBlocked.set(0);
+                tab.threatsBlocked.set(0);
                 tab.streams.clear();
                 tab.url = url == null ? "" : url;
                 if (tab == activeTab) {
@@ -1406,6 +1547,8 @@ public class NetDropBrowserPlugin extends Plugin {
         o.put("speedMbps", item.speedMbps);
         o.put("savedPath", item.savedPath);
         o.put("contentUri", item.contentUri);
+        o.put("sourceDomain", item.sourceDomain);
+        o.put("isAndroidApp", item.isAndroidApp);
         o.put("error", item.error);
         o.put("createdAt", item.createdAt);
         return o;
@@ -1602,7 +1745,8 @@ public class NetDropBrowserPlugin extends Plugin {
             lastCompletedToastItem = item;
             if (browserOverlay != null && browserOverlay.getVisibility() == View.VISIBLE
                 && downloadToastBar != null && downloadToastText != null) {
-                downloadToastText.setText("Téléchargé : " + item.fileName);
+                String prefix = item.isAndroidApp ? "Application Android téléchargée : " : "Téléchargé : ";
+                downloadToastText.setText(prefix + item.fileName);
                 downloadToastBar.setVisibility(View.VISIBLE);
                 downloadToastBar.bringToFront();
                 mainHandler.removeCallbacks(hideDownloadToastTask);
@@ -1632,12 +1776,35 @@ public class NetDropBrowserPlugin extends Plugin {
         String effMime = normalizeMimeType(mimeType, fileName);
 
         String low = cleanUrl.toLowerCase(Locale.ROOT);
+        if (securityShield != null && (low.startsWith("http://") || low.startsWith("https://")) && securityShield.isThreatUrl(cleanUrl)) {
+            if (tab != null) {
+                tab.threatsBlocked.incrementAndGet();
+                bumpBlocked(tab);
+            }
+            mainHandler.post(() -> {
+                Activity a = getActivity();
+                if (a != null) {
+                    new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Bouclier NetDrop")
+                        .setMessage("Téléchargement bloqué : source signalée comme dangereuse")
+                        .setPositiveButton("OK", null)
+                        .show();
+                } else {
+                    Toast.makeText(getContext(), "Téléchargement bloqué : source signalée comme dangereuse", Toast.LENGTH_LONG).show();
+                }
+            });
+            return;
+        }
+        String srcDomain = extractHost(cleanUrl);
+        if (TextUtils.isEmpty(srcDomain) && !TextUtils.isEmpty(referer)) {
+            srcDomain = extractHost(referer);
+        }
         if (low.startsWith("blob:")) {
             startBlobDownload(tab, cleanUrl, fileName, effMime, contentLength);
         } else if (low.startsWith("data:")) {
             startDataUriDownload(cleanUrl, fileName, effMime);
         } else if (low.startsWith("http://") || low.startsWith("https://")) {
-            startNativeHttpDownload(cleanUrl, referer, ua, cookie, contentDisposition, fileName, effMime, contentLength);
+            startNativeHttpDownload(cleanUrl, referer, ua, cookie, contentDisposition, fileName, effMime, contentLength, srcDomain);
         } else {
             mainHandler.post(() -> Toast.makeText(getContext(), "Type de lien non pris en charge pour le téléchargement.", Toast.LENGTH_SHORT).show());
         }
@@ -1685,8 +1852,13 @@ public class NetDropBrowserPlugin extends Plugin {
     }
 
     private void startNativeHttpDownload(String url, String referer, String userAgent, String cookie,
-                                         String initialCd, String initialName, String initialMime, long initialLen) {
+                                         String initialCd, String initialName, String initialMime, long initialLen,
+                                         String sourceDomain) {
         BrowserDownloadItem item = registerDownloadItem(url, initialName, initialMime, initialLen);
+        item.sourceDomain = sourceDomain != null ? sourceDomain : "";
+        String fnLow = (initialName == null ? "" : initialName.toLowerCase(Locale.ROOT));
+        item.isAndroidApp = fnLow.endsWith(".apk") || fnLow.endsWith(".xapk")
+            || "application/vnd.android.package-archive".equals(initialMime);
         emitBrowserDownloadEvent(item);
         mainHandler.post(() -> Toast.makeText(getContext(), "Téléchargement lancé : " + item.fileName, Toast.LENGTH_SHORT).show());
         updateDownloadNotification(item, false, false);
@@ -1985,10 +2157,30 @@ public class NetDropBrowserPlugin extends Plugin {
     }
 
     private boolean openDownloadedFileInternal(String contentUriStr, String savedPath, String mimeType, String fileName) {
+        return openDownloadedFileInternal(contentUriStr, savedPath, mimeType, fileName, "", false);
+    }
+
+    private boolean openDownloadedFileInternal(String contentUriStr, String savedPath, String mimeType, String fileName, String sourceDomain, boolean skipApkConfirm) {
         String effName = !TextUtils.isEmpty(fileName) ? fileName : (savedPath != null ? new File(savedPath).getName() : "fichier");
         String effMime = normalizeMimeType(mimeType, effName);
+        String fnLow = effName.toLowerCase(Locale.ROOT);
         boolean isApk = "application/vnd.android.package-archive".equals(effMime)
-            || effName.toLowerCase(Locale.ROOT).endsWith(".apk");
+            || fnLow.endsWith(".apk") || fnLow.endsWith(".xapk");
+        if (isApk && !skipApkConfirm) {
+            Activity act = getActivity();
+            if (act != null) {
+                final String domLabel = !TextUtils.isEmpty(sourceDomain) ? sourceDomain : "cette source";
+                mainHandler.post(() -> new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Application Android")
+                    .setMessage("N'installez ce fichier que si vous faites confiance à " + domLabel + ".")
+                    .setNegativeButton("Annuler", null)
+                    .setPositiveButton("Installer", (d, w) ->
+                        openDownloadedFileInternal(contentUriStr, savedPath, mimeType, fileName, sourceDomain, true)
+                    )
+                    .show());
+                return true;
+            }
+        }
         if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 if (!getContext().getPackageManager().canRequestPackageInstalls()) {
@@ -2210,7 +2402,7 @@ public class NetDropBrowserPlugin extends Plugin {
         urlEdit.setLayoutParams(editLp);
 
         btnStar = makeNavButton("☆", Color.parseColor("#1c2b45"), Color.parseColor("#f59e0b"), 30);
-        btnShield = makeNavButton("🛡", Color.parseColor("#14532d"), Color.parseColor("#dcfce7"), 44);
+        btnShield = makeNavButton("ON", Color.parseColor("#14532d"), Color.parseColor("#dcfce7"), 48);
         btnDownload = makeNavButton("↓", Color.parseColor("#1E293B"), Color.parseColor("#E2E8F0"), 40);
         btnDownload.setEnabled(true);
         btnDownload.setAlpha(1.0f);
@@ -2315,7 +2507,7 @@ public class NetDropBrowserPlugin extends Plugin {
             mainHandler.removeCallbacks(hideDownloadToastTask);
             BrowserDownloadItem done = lastCompletedToastItem;
             if (done != null) {
-                openDownloadedFileInternal(done.contentUri, done.savedPath, done.mimeType, done.fileName);
+                openDownloadedFileInternal(done.contentUri, done.savedPath, done.mimeType, done.fileName, done.sourceDomain, false);
             }
         });
 
@@ -2351,31 +2543,9 @@ public class NetDropBrowserPlugin extends Plugin {
             Toast.makeText(act, added ? "Ajouté aux favoris ★" : "Retiré des favoris", Toast.LENGTH_SHORT).show();
             syncToolbarToActiveTab();
         });
-        btnShield.setOnClickListener(v -> {
-            adblockEnabled = !adblockEnabled;
-            saveAdblockPrefs();
-            for (BrowserTab t : tabs) {
-                if (t.webView != null) {
-                    boolean adOn = adblockEnabled && !isWhitelisted(t.url);
-                    t.webView.evaluateJavascript("if(window.__ndSetAdblock)window.__ndSetAdblock(" + adOn + ");", null);
-                }
-            }
-            refreshShieldUi();
-            Toast.makeText(act, adblockEnabled ? "Bouclier AdBlock activé" : "Bouclier AdBlock désactivé", Toast.LENGTH_SHORT).show();
-        });
+        btnShield.setOnClickListener(v -> showShieldSummarySheet(act));
         btnShield.setOnLongClickListener(v -> {
-            if (activeTab == null) return true;
-            String host = extractHost(activeTab.url);
-            if (host.isEmpty()) return true;
-            if (adblockWhitelist.contains(host)) {
-                adblockWhitelist.remove(host);
-                Toast.makeText(act, "Site retiré de la liste blanche : " + host, Toast.LENGTH_SHORT).show();
-            } else {
-                adblockWhitelist.add(host);
-                Toast.makeText(act, "Pubs autorisées sur : " + host, Toast.LENGTH_SHORT).show();
-            }
-            saveAdblockPrefs();
-            refreshShieldUi();
+            showShieldSummarySheet(act);
             return true;
         });
         btnDownload.setOnClickListener(v -> {
@@ -2461,6 +2631,21 @@ public class NetDropBrowserPlugin extends Plugin {
         if (act != null) act.runOnUiThread(this::hideBrowserOverlay);
         JSObject res = new JSObject();
         res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getShieldSummary(PluginCall call) {
+        loadPrefs();
+        JSObject res = new JSObject();
+        res.put("enabled", adblockEnabled);
+        res.put("safeBrowsing", true);
+        res.put("adsBlocked", activeTab != null ? activeTab.adsBlocked.get() : 0);
+        res.put("trackersBlocked", activeTab != null ? activeTab.trackersBlocked.get() : 0);
+        res.put("threatsBlocked", activeTab != null ? activeTab.threatsBlocked.get() : 0);
+        String curUrl = activeTab != null ? activeTab.url : "";
+        res.put("host", extractHost(curUrl));
+        res.put("whitelisted", isWhitelisted(curUrl));
         call.resolve(res);
     }
 
@@ -2585,6 +2770,7 @@ public class NetDropBrowserPlugin extends Plugin {
         String savedPath = call.getString("savedPath", "");
         String mimeType = call.getString("mimeType", "");
         String fileName = call.getString("fileName", "");
+        String sourceDomain = call.getString("sourceDomain", "");
         if (!TextUtils.isEmpty(downloadId)) {
             BrowserDownloadItem item = browserDownloads.get(downloadId);
             if (item != null) {
@@ -2592,9 +2778,10 @@ public class NetDropBrowserPlugin extends Plugin {
                 if (TextUtils.isEmpty(savedPath)) savedPath = item.savedPath;
                 if (TextUtils.isEmpty(mimeType)) mimeType = item.mimeType;
                 if (TextUtils.isEmpty(fileName)) fileName = item.fileName;
+                if (TextUtils.isEmpty(sourceDomain)) sourceDomain = item.sourceDomain;
             }
         }
-        boolean opened = openDownloadedFileInternal(contentUri, savedPath, mimeType, fileName);
+        boolean opened = openDownloadedFileInternal(contentUri, savedPath, mimeType, fileName, sourceDomain, false);
         JSObject res = new JSObject();
         res.put("ok", opened);
         call.resolve(res);

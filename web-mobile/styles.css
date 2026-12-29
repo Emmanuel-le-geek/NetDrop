@@ -367,6 +367,19 @@ html, body {
   color: var(--accent);
 }
 
+.badge-android-app {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #6EE7B7;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  vertical-align: middle;
+}
+
 .file-list {
   display: flex;
   flex-direction: column;

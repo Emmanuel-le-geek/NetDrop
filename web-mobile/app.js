@@ -2178,9 +2178,15 @@
       } else if (item.status === "completed" && (item.contentUri || item.savedPath)) {
         actionBtns = '<button class="btn btn-primary btn-sm btn-dl-action" data-open-dl="' + escapeHtml(item.id) + '" type="button">Ouvrir</button>';
       }
+      var isApkItem = Boolean(
+        item.isAndroidApp || /\.(apk|xapk)$/i.test(String(item.title || ""))
+      );
+      var apkBadge = isApkItem
+        ? ' <span class="badge-android-app">Application Android</span>'
+        : "";
       card.innerHTML =
         '<div class="transfer-top">' +
-          '<div class="transfer-name dl-wrap-text">' + svgIcon("download", 13) + " " + escapeHtml(item.title || item.url) + "</div>" +
+          '<div class="transfer-name dl-wrap-text">' + svgIcon("download", 13) + " " + escapeHtml(item.title || item.url) + apkBadge + "</div>" +
           '<div class="transfer-status">' + escapeHtml(statusLabel) + "</div>" +
         "</div>" +
         '<div class="progress-track"><div class="progress-fill ' + barClass + '" style="width:' + pct + '%"></div></div>' +
@@ -2225,7 +2231,8 @@
               contentUri: item.contentUri || "",
               savedPath: item.savedPath || "",
               mimeType: item.mimeType || "",
-              fileName: item.title || ""
+              fileName: item.title || "",
+              sourceDomain: item.sourceDomain || ""
             }).catch(function () {
               showToast("Impossible d'ouvrir ce fichier.");
             });
@@ -3059,7 +3066,7 @@
       if (bp && typeof bp.setAdBlockEnabled === "function") {
         bp.setAdBlockEnabled({ enabled: chkMobileAdblock.checked }).catch(function () {});
       }
-      showToast(chkMobileAdblock.checked ? "AdBlock activé 🛡" : "AdBlock désactivé");
+      showToast(chkMobileAdblock.checked ? "AdBlock activé" : "AdBlock désactivé");
     });
   }
 
@@ -3112,6 +3119,8 @@
         contentUri: String(ev.contentUri || prev.contentUri || ""),
         savedPath: String(ev.savedPath || prev.savedPath || ""),
         mimeType: String(ev.mimeType || prev.mimeType || "application/octet-stream"),
+        sourceDomain: String(ev.sourceDomain || prev.sourceDomain || ""),
+        isAndroidApp: Boolean(ev.isAndroidApp || prev.isAndroidApp || /\.(apk|xapk)$/i.test(String(ev.fileName || prev.title || ""))),
         recordedInReceived: Boolean(prev.recordedInReceived)
       };
       if (status === "completed" && !nextItem.recordedInReceived) {
@@ -3156,6 +3165,8 @@
               contentUri: String(ev.contentUri || ""),
               savedPath: String(ev.savedPath || ""),
               mimeType: String(ev.mimeType || "application/octet-stream"),
+              sourceDomain: String(ev.sourceDomain || ""),
+              isAndroidApp: Boolean(ev.isAndroidApp || /\.(apk|xapk)$/i.test(String(ev.fileName || ""))),
               recordedInReceived: status === "completed"
             });
           });
