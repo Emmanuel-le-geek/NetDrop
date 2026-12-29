@@ -187,28 +187,90 @@ def check_disk_space(dest_dir: Path, required_bytes: int) -> tuple[bool, int, st
 
 MULTI_CONN_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_DIRECT_CONNECTIONS = 8
-ALLOWED_DIRECT_CONNECTIONS = (4, 8, 16)
-MAX_CONNECTIONS = 16
+ALLOWED_DIRECT_CONNECTIONS = (4, 8, 16, 24)
+MAX_CONNECTIONS = 24
+AUTO_START_CONNECTIONS = 8
+AUTO_SCALE_MAX_CONNECTIONS = 16
+AUTO_SCALE_EVAL_SECONDS = 4.0
+AUTO_SCALE_SLOW_SEG_BPS = 250 * 1024  # 250 Ko/s par segment
 DYNAMIC_SPLIT_MIN_REMAINING = 4 * 1024 * 1024  # 4 MiB
-SOCKET_RCVBUF_BYTES = 2 * 1024 * 1024  # 2 MiB
+SOCKET_RCVBUF_BYTES = 4 * 1024 * 1024  # 4 MiB (BDP haute latence)
 HLS_DEFAULT_CONNECTIONS = 6
 HLS_MAX_CONNECTIONS = 8
 PROGRESS_THROTTLE_SECONDS = 0.2
 HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
-DISK_WRITE_BUFFER_SIZE = 1024 * 1024  # 1 MiB
+DISK_WRITE_BUFFER_SIZE = 512 * 1024  # 512 KiB
+DISK_FLUSH_INTERVAL_SECONDS = 4.0
+HTTP_POOL_MIN_SIZE = 32
 YTDLP_HTTP_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MiB
 
 
+def _build_socket_options(rcvbuf: int = SOCKET_RCVBUF_BYTES) -> list[tuple[int, int, int]]:
+    """Options TCP haute latence appliquées avant connect() (Window Scaling + faible latence)."""
+    return [
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf)),
+    ]
+
+
 def _tune_response_socket(resp: Any, rcvbuf: int = SOCKET_RCVBUF_BYTES) -> None:
-    """Agrandi le tampon TCP de réception (SO_RCVBUF) pour maximiser le débit sur gros fichiers."""
+    """Agrandi SO_RCVBUF (4 Mo) et active TCP_NODELAY=1 sur les sockets urllib ou requests/urllib3."""
     try:
         sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
         if sock is None:
             sock = getattr(resp, "fp", None)
+        if sock is None:
+            # requests.Response -> urllib3 HTTPResponse -> _fp -> fp -> raw -> _sock
+            raw = getattr(resp, "raw", None)
+            fp = getattr(raw, "_fp", None)
+            sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+            if sock is None:
+                conn = getattr(raw, "_connection", None)
+                sock = getattr(conn, "sock", None)
         if sock is not None and hasattr(sock, "setsockopt"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except Exception:
         pass
+
+
+def _build_high_latency_session(pool_size: int = HTTP_POOL_MIN_SIZE, rcvbuf: int = SOCKET_RCVBUF_BYTES) -> Any:
+    """Construit une session requests/urllib3 optimisée haute latence (pool >= 32, SO_RCVBUF=4 Mo, TCP_NODELAY=1)."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.poolmanager import PoolManager
+
+    eff_pool = max(HTTP_POOL_MIN_SIZE, int(pool_size or HTTP_POOL_MIN_SIZE))
+    sock_opts = _build_socket_options(rcvbuf)
+
+    class _HighLatencyHTTPAdapter(HTTPAdapter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._nd_sock_opts = list(sock_opts)
+            super().__init__(*args, **kwargs)
+
+        def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None:
+            pool_kwargs.setdefault("socket_options", self._nd_sock_opts)
+            self.poolmanager = PoolManager(
+                num_pools=connections,
+                maxsize=maxsize,
+                block=block,
+                **pool_kwargs,
+            )
+
+        def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+            proxy_kwargs.setdefault("socket_options", self._nd_sock_opts)
+            return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+    session = requests.Session()
+    adapter = _HighLatencyHTTPAdapter(
+        pool_connections=eff_pool,
+        pool_maxsize=eff_pool,
+        max_retries=0,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers["Accept-Encoding"] = "identity"
+    return session
 
 _route_cache_lock = threading.Lock()
 _route_cache: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -3219,18 +3281,33 @@ class DownloadManager:
         self._shutdown_event = threading.Event()
         self._cookies_mode: str = "none"
         self._cookies_file: str = ""
-        self._direct_connections: int = DEFAULT_DIRECT_CONNECTIONS
+        self._direct_connections_mode: str = "auto"
+        self._direct_connections: int = AUTO_START_CONNECTIONS
 
-    def set_direct_connections(self, count: int) -> int:
+    def set_direct_connections(self, count: int | str) -> int | str:
+        raw = str(count).strip().lower()
+        if raw == "auto":
+            with self._lock:
+                self._direct_connections_mode = "auto"
+                self._direct_connections = AUTO_START_CONNECTIONS
+            return "auto"
         try:
             n = int(count)
         except (TypeError, ValueError):
-            n = DEFAULT_DIRECT_CONNECTIONS
+            with self._lock:
+                self._direct_connections_mode = "auto"
+                self._direct_connections = AUTO_START_CONNECTIONS
+            return "auto"
         if n not in ALLOWED_DIRECT_CONNECTIONS:
             n = DEFAULT_DIRECT_CONNECTIONS
         with self._lock:
+            self._direct_connections_mode = "fixed"
             self._direct_connections = n
         return n
+
+    def get_direct_connections_mode(self) -> str:
+        with self._lock:
+            return self._direct_connections_mode
 
     def get_direct_connections(self) -> int:
         with self._lock:
@@ -6000,10 +6077,13 @@ class DownloadManager:
         limiter: Optional[_SharedRateLimiter] = None,
         max_workers_override: Optional[int] = None,
         http_headers: Optional[dict[str, Any]] = None,
+        auto_scale_eval_seconds: Optional[float] = None,
+        auto_scale_slow_bps: Optional[float] = None,
     ) -> Path:
         pause_flag = pause_ev or threading.Event()
         rate_lim = limiter or _SharedRateLimiter(0)
         req_hdrs = _build_request_headers(http_headers)
+        req_hdrs["Accept-Encoding"] = "identity"
         probe = dict(direct_info) if (direct_info and direct_info.get("ok")) else _probe_direct_url(url, headers=http_headers)
         if not probe.get("ok"):
             raise RuntimeError(str(probe.get("error") or "Serveur distant inaccessible."))
@@ -6068,6 +6148,7 @@ class DownloadManager:
                 except OSError:
                     pass
 
+        is_auto_mode = False
         if max_workers_override is not None:
             if int(max_workers_override) <= 1:
                 return self._download_single_stream(
@@ -6083,8 +6164,11 @@ class DownloadManager:
                     http_headers=http_headers,
                 )
             target_workers = max(2, min(MAX_CONNECTIONS, int(max_workers_override)))
+            pool_cap = target_workers
         else:
-            target_workers = self.get_direct_connections()
+            is_auto_mode = (self.get_direct_connections_mode() == "auto")
+            target_workers = AUTO_START_CONNECTIONS if is_auto_mode else self.get_direct_connections()
+            pool_cap = AUTO_SCALE_MAX_CONNECTIONS if is_auto_mode else target_workers
 
         if not supports_range or total_bytes < MULTI_CONN_THRESHOLD_BYTES:
             return self._download_single_stream(
@@ -6207,6 +6291,15 @@ class DownloadManager:
         active_workers = 0
         last_step_down_at = 0.0
         single_cap_429_hits = 0
+        rate_limited_ever = False
+        auto_eval_s = float(auto_scale_eval_seconds if auto_scale_eval_seconds is not None else AUTO_SCALE_EVAL_SECONDS)
+        auto_slow_bps = float(auto_scale_slow_bps if auto_scale_slow_bps is not None else AUTO_SCALE_SLOW_SEG_BPS)
+        auto_state = "initial" if is_auto_mode else "disabled"
+        pre_scale_bps = 0.0
+        scale_bytes_mark = initial_done
+        scale_time_mark = started_at
+        http_session = _build_high_latency_session(pool_size=max(HTTP_POOL_MIN_SIZE, pool_cap + 8))
+        import requests as _requests_mod
 
         def _interruptible_sleep(secs: float) -> bool:
             end_t = time.monotonic() + secs
@@ -6294,7 +6387,7 @@ class DownloadManager:
                     return None, True
 
                 # 3) Découpage dynamique (work-stealing) du segment actif ayant le plus d'octets restants
-                if len(seg_list) < num_workers * 4:
+                if len(seg_list) < pool_cap * 4:
                     best_seg = None
                     best_rem = 0
                     for s in active_candidates:
@@ -6302,7 +6395,8 @@ class DownloadManager:
                         if rem > best_rem:
                             best_rem = rem
                             best_seg = s
-                    if best_seg is not None and best_rem > DYNAMIC_SPLIT_MIN_REMAINING:
+                    min_split = DYNAMIC_SPLIT_MIN_REMAINING if (not is_auto_mode or auto_state != "scaled_up") else (512 * 1024)
+                    if best_seg is not None and best_rem > min_split:
                         cur_pos = best_seg["start"] + best_seg["done"]
                         new_start = cur_pos + (best_rem // 2)
                         old_end = best_seg["end"]
@@ -6331,9 +6425,11 @@ class DownloadManager:
 
             Retourne True si le worker doit continuer la boucle (après pause), False s'il doit quitter.
             """
-            nonlocal active_workers, active_worker_cap, last_step_down_at, single_cap_429_hits
+            nonlocal active_workers, active_worker_cap, last_step_down_at, single_cap_429_hits, rate_limited_ever, auto_state
             do_sleep = 0.0
             with downloaded_lock:
+                rate_limited_ever = True
+                auto_state = "done"
                 seg["state"] = "pending"
                 seg["status"] = "Attente (limitation serveur)…"
                 active_workers = max(0, active_workers - 1)
@@ -6419,15 +6515,18 @@ class DownloadManager:
                         req_start = seg_start + existing
                         seg_hdrs = dict(req_hdrs)
                         seg_hdrs["Range"] = f"bytes={req_start}-{seg_end}"
-                        req = urllib.request.Request(eff_url, headers=seg_hdrs, method="GET")
+                        seg_hdrs["Accept-Encoding"] = "identity"
                         try:
-                            with urllib.request.urlopen(req, timeout=45) as resp:
+                            with http_session.get(eff_url, headers=seg_hdrs, stream=True, timeout=(15, 45)) as resp:
                                 _tune_response_socket(resp)
-                                status_code = int(getattr(resp, "status", resp.getcode()) or 0)
+                                status_code = int(getattr(resp, "status_code", 0) or 0)
                                 if status_code in (429, 503):
                                     released = True
                                     rate_limited_continue = _handle_rate_limit(seg, status_code)
                                     break
+                                if is_expired_link_http_status(status_code):
+                                    _save_meta()
+                                    raise _DownloadLinkExpired(f"HTTP {status_code}", http_status=status_code)
                                 if status_code == 416 or (status_code == 200 and req_start > 0) or (status_code == 200 and num_workers > 1):
                                     logger.info(
                                         "Téléchargement multi-connexions HTTP %s sur %s -> bascule automatique 1 connexion continue.",
@@ -6443,37 +6542,55 @@ class DownloadManager:
                                     raise _DownloadLinkExpired("Réponse HTML inattendue (lien expiré)", http_status=status_code)
                                 with downloaded_lock:
                                     seg["status"] = "Réception des données…"
-                                with open(ndpart_path, "r+b", buffering=0) as f:
-                                    while True:
-                                        if cancel_ev.is_set():
-                                            raise _DownloadCancelled()
-                                        if pause_flag.is_set():
+                                last_flush_at = time.monotonic()
+                                # Descripteur propre par worker : zéro verrou global pendant seek/write
+                                with open(ndpart_path, "r+b", buffering=DISK_WRITE_BUFFER_SIZE) as f:
+                                    try:
+                                        while True:
+                                            if cancel_ev.is_set():
+                                                raise _DownloadCancelled()
+                                            if pause_flag.is_set():
+                                                with downloaded_lock:
+                                                    seg["status"] = "En pause"
+                                                    seg["state"] = "pending"
+                                                raise _DownloadPaused()
+                                            if fallback_single_ev.is_set():
+                                                return
                                             with downloaded_lock:
-                                                seg["status"] = "En pause"
-                                                seg["state"] = "pending"
-                                            raise _DownloadPaused()
-                                        if fallback_single_ev.is_set():
-                                            return
-                                        with downloaded_lock:
-                                            remaining_seg = (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"])
-                                        if remaining_seg <= 0:
-                                            break
-                                        chunk = resp.read(min(HTTP_CHUNK_SIZE, remaining_seg))
-                                        if not chunk:
-                                            break
-                                        rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
-                                        with downloaded_lock:
-                                            allowed = max(0, (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"]))
-                                            if allowed <= 0:
+                                                remaining_seg = (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"])
+                                            if remaining_seg <= 0:
                                                 break
-                                            write_offset = int(seg["start"]) + int(seg["done"])
-                                            write_chunk = chunk[:allowed] if len(chunk) > allowed else chunk
-                                        f.seek(write_offset)
-                                        f.write(write_chunk)
-                                        with downloaded_lock:
-                                            seg["done"] += len(write_chunk)
-                                            downloaded_bytes += len(write_chunk)
-                                        _report(force=False)
+                                            chunk = resp.raw.read(min(HTTP_CHUNK_SIZE, remaining_seg))
+                                            if not chunk:
+                                                break
+                                            rate_lim.throttle(len(chunk), cancel_ev, pause_flag)
+                                            with downloaded_lock:
+                                                allowed = max(0, (int(seg["end"]) - int(seg["start"]) + 1) - int(seg["done"]))
+                                                if allowed <= 0:
+                                                    break
+                                                write_offset = int(seg["start"]) + int(seg["done"])
+                                                write_chunk = chunk[:allowed] if len(chunk) > allowed else chunk
+                                                # Réserver la plage avant de libérer le verrou -> écriture disque 100 % sans contention
+                                                seg["done"] += len(write_chunk)
+                                                downloaded_bytes += len(write_chunk)
+                                            try:
+                                                f.seek(write_offset)
+                                                f.write(write_chunk)
+                                            except OSError:
+                                                with downloaded_lock:
+                                                    seg["done"] = max(0, int(seg["done"]) - len(write_chunk))
+                                                    downloaded_bytes = max(0, downloaded_bytes - len(write_chunk))
+                                                raise
+                                            now_fl = time.monotonic()
+                                            if (now_fl - last_flush_at) >= DISK_FLUSH_INTERVAL_SECONDS:
+                                                f.flush()
+                                                last_flush_at = now_fl
+                                            _report(force=False)
+                                    finally:
+                                        try:
+                                            f.flush()
+                                        except OSError:
+                                            pass
                                 with downloaded_lock:
                                     cur_expected = int(seg["end"]) - int(seg["start"]) + 1
                                     done_after = int(seg["done"])
@@ -6485,34 +6602,7 @@ class DownloadManager:
                                 raise http.client.IncompleteRead(b"", max(0, cur_expected - done_after))
                         except (_DownloadCancelled, _DownloadPaused, _DownloadLinkExpired):
                             raise
-                        except urllib.error.HTTPError as he:
-                            he_code = int(getattr(he, "code", 0) or 0)
-                            if is_expired_link_http_status(he_code):
-                                _save_meta()
-                                raise _DownloadLinkExpired(f"HTTP {he_code}", http_status=he_code)
-                            if he_code in (429, 503):
-                                released = True
-                                rate_limited_continue = _handle_rate_limit(seg, he_code)
-                                break
-                            if he_code == 416:
-                                logger.info(
-                                    "HTTP %s en multi-connexions sur %s -> bascule automatique 1 connexion continue.",
-                                    he.code, eff_url,
-                                )
-                                fallback_single_ev.set()
-                                return
-                            if attempt >= max_retries:
-                                raise
-                            backoff = min(8.0, float(2 ** attempt))
-                            with downloaded_lock:
-                                seg["status"] = f"Reprise dans {int(backoff)}s…"
-                            if not _interruptible_sleep(backoff):
-                                if cancel_ev.is_set():
-                                    raise _DownloadCancelled()
-                                if pause_flag.is_set():
-                                    raise _DownloadPaused()
-                                return
-                        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
+                        except (_requests_mod.RequestException, urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.HTTPException, OSError):
                             if attempt >= max_retries:
                                 raise
                             backoff = min(8.0, float(2 ** attempt))
@@ -6540,15 +6630,72 @@ class DownloadManager:
 
         _report(force=True, status="downloading")
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
-                futs = [pool.submit(_worker_loop) for _ in range(num_workers)]
-                for fut in concurrent.futures.as_completed(futs):
-                    try:
-                        fut.result()
-                    except (_DownloadCancelled, _DownloadPaused) as ctrl_exc:
-                        worker_errors.append(ctrl_exc)
-                    except Exception as exc:
-                        worker_errors.append(exc)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=pool_cap) as pool:
+                pending_futs: set[concurrent.futures.Future[Any]] = {
+                    pool.submit(_worker_loop) for _ in range(num_workers)
+                }
+                while pending_futs:
+                    done_futs, pending_futs = concurrent.futures.wait(
+                        pending_futs, timeout=0.15, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for fut in done_futs:
+                        try:
+                            fut.result()
+                        except (_DownloadCancelled, _DownloadPaused) as ctrl_exc:
+                            worker_errors.append(ctrl_exc)
+                        except Exception as exc:
+                            worker_errors.append(exc)
+                    if cancel_ev.is_set() or pause_flag.is_set() or fallback_single_ev.is_set():
+                        continue
+                    if is_auto_mode and pending_futs:
+                        now_m = time.monotonic()
+                        with downloaded_lock:
+                            done_now = downloaded_bytes
+                            cur_active = active_workers
+                            rem_bytes = max(0, total_bytes - done_now)
+                            rl_hit = rate_limited_ever
+                            st_auto = auto_state
+                        if st_auto == "initial" and not rl_hit and (now_m - started_at) >= auto_eval_s:
+                            elapsed = max(0.001, now_m - started_at)
+                            total_bps = max(0, done_now - initial_done) / elapsed
+                            avg_seg_bps = total_bps / max(1, cur_active)
+                            if avg_seg_bps < auto_slow_bps and rem_bytes > (2 * 1024 * 1024) and active_worker_cap < pool_cap:
+                                with downloaded_lock:
+                                    pre_scale_bps = total_bps
+                                    scale_bytes_mark = done_now
+                                    scale_time_mark = now_m
+                                    active_worker_cap = pool_cap
+                                    auto_state = "scaled_up"
+                                    extra = max(0, pool_cap - len(pending_futs))
+                                logger.info(
+                                    "Auto-scaling HTTP : %.0f Ko/s/seg (< %.0f) -> montée à %d connexions sur %s",
+                                    avg_seg_bps / 1024.0, auto_slow_bps / 1024.0, pool_cap, eff_url,
+                                )
+                                for _ in range(extra):
+                                    pending_futs.add(pool.submit(_worker_loop))
+                            else:
+                                auto_state = "done"
+                        elif st_auto == "scaled_up" and not rl_hit and (now_m - scale_time_mark) >= auto_eval_s:
+                            post_elapsed = max(0.001, now_m - scale_time_mark)
+                            post_bps = max(0, done_now - scale_bytes_mark) / post_elapsed
+                            if post_bps < pre_scale_bps * 1.05:
+                                with downloaded_lock:
+                                    active_worker_cap = num_workers
+                                    auto_state = "done"
+                                logger.info(
+                                    "Auto-scaling HTTP : gain insuffisant (%.0f vs %.0f Ko/s) -> retour à %d connexions.",
+                                    post_bps / 1024.0, pre_scale_bps / 1024.0, num_workers,
+                                )
+                            else:
+                                auto_state = "done"
+                                logger.info(
+                                    "Auto-scaling HTTP : gain confirmé (%.0f vs %.0f Ko/s) -> maintien à %d connexions.",
+                                    post_bps / 1024.0, pre_scale_bps / 1024.0, pool_cap,
+                                )
+            try:
+                http_session.close()
+            except Exception:
+                pass
 
             if cancel_ev.is_set():
                 _cleanup_partial()

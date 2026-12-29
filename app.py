@@ -533,7 +533,7 @@ def load_config() -> dict[str, Any]:
         "show_download_popups": True,
         "download_categories": list(DEFAULT_CATEGORIES),
         "category_paths": {},
-        "direct_download_connections": 8,
+        "direct_download_connections": "auto",
         "last_engine_update_check": 0.0,
         "peers": [],
     }
@@ -558,11 +558,15 @@ def load_config() -> dict[str, Any]:
             if dc not in cats:
                 cats.append(dc)
         loaded["download_categories"] = cats
-        try:
-            dd_conn = int(loaded.get("direct_download_connections", 8))
-        except (TypeError, ValueError):
-            dd_conn = 8
-        loaded["direct_download_connections"] = dd_conn if dd_conn in (4, 8, 16) else 8
+        raw_dd = loaded.get("direct_download_connections", "auto")
+        if str(raw_dd).strip().lower() == "auto":
+            loaded["direct_download_connections"] = "auto"
+        else:
+            try:
+                dd_conn = int(raw_dd)
+            except (TypeError, ValueError):
+                dd_conn = 0
+            loaded["direct_download_connections"] = dd_conn if dd_conn in (4, 8, 16, 24) else "auto"
         return loaded
     except Exception as exc:
         logger.warning("Erreur de lecture config.json: %s", exc)
@@ -1718,7 +1722,7 @@ class NetDropApp(_BaseWindow):
         )
         self.engine.start()
         self.downloader = DownloadManager(on_event=self._on_downloader_event)
-        self.downloader.set_direct_connections(int(self.config_data.get("direct_download_connections", 8)))
+        self.downloader.set_direct_connections(self.config_data.get("direct_download_connections", "auto"))
         self.downloader.set_cookies_config(
             str(self.config_data.get("yt_cookies_mode") or "none"),
             str(self.config_data.get("yt_cookies_file") or ""),
@@ -3592,15 +3596,16 @@ class NetDropApp(_BaseWindow):
             anchor="w",
         ).grid(row=1, column=0, sticky="w", padx=18, pady=(2, 12))
 
-        cur_conn = int(self.config_data.get("direct_download_connections", 8))
-        if cur_conn not in (4, 8, 16):
-            cur_conn = 8
-        self.var_direct_connections = tk.StringVar(value=str(cur_conn))
+        raw_cur_conn = self.config_data.get("direct_download_connections", "auto")
+        cur_conn_lbl = "Auto" if str(raw_cur_conn).strip().lower() == "auto" else str(raw_cur_conn)
+        if cur_conn_lbl not in ("Auto", "8", "16", "24"):
+            cur_conn_lbl = "Auto"
+        self.var_direct_connections = tk.StringVar(value=cur_conn_lbl)
         self.seg_direct_connections = ctk.CTkSegmentedButton(
             dl_settings_card,
-            values=["4", "8", "16"],
+            values=["Auto", "8", "16", "24"],
             variable=self.var_direct_connections,
-            width=160,
+            width=220,
             height=30,
             fg_color=SURFACE,
             selected_color=ACCENT,
@@ -6662,14 +6667,22 @@ class NetDropApp(_BaseWindow):
         save_config(self.config_data)
 
     def _on_direct_connections_changed(self, value: str) -> None:
+        raw = str(value or "").strip().lower()
+        if raw == "auto":
+            self.config_data["direct_download_connections"] = "auto"
+            self.downloader.set_direct_connections("auto")
+            save_config(self.config_data)
+            return
         try:
-            n = int(value)
+            n = int(raw)
         except (TypeError, ValueError):
-            n = 8
-        if n not in (4, 8, 16):
-            n = 8
-        self.config_data["direct_download_connections"] = n
-        self.downloader.set_direct_connections(n)
+            n = 0
+        if n not in (4, 8, 16, 24):
+            self.config_data["direct_download_connections"] = "auto"
+            self.downloader.set_direct_connections("auto")
+        else:
+            self.config_data["direct_download_connections"] = n
+            self.downloader.set_direct_connections(n)
         save_config(self.config_data)
 
     def _save_settings(self) -> None:
