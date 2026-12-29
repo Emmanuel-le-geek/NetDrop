@@ -1094,6 +1094,62 @@ def is_known_video_platform(url: str) -> bool:
         return False
 
 
+def is_supported_video_page_url(url: str) -> bool:
+    """Retourne True uniquement pour une vraie page vidéo supportée (pas l'accueil YouTube ni la recherche)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (parsed.path or "").strip()
+    path_low = path.lower()
+    qs = urllib.parse.parse_qs(parsed.query or "")
+
+    # YouTube (/watch?v=..., /shorts/..., /live/...)
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+        if path_low == "/watch":
+            return bool(any(str(x).strip() for x in (qs.get("v") or [])))
+        if re.match(r"^/(?:shorts|live)/[^/]+", path, re.IGNORECASE):
+            return True
+        return False
+    if host == "youtu.be":
+        return bool(path.strip("/"))
+
+    # TikTok (/@.../video/<id>, /video/<id>, vm/vt.tiktok.com/...)
+    if host in ("tiktok.com", "m.tiktok.com"):
+        return bool(re.match(r"^/(?:@[^/]+/)?video/\d+", path, re.IGNORECASE))
+    if host in ("vm.tiktok.com", "vt.tiktok.com"):
+        return bool(path.strip("/"))
+
+    # Facebook (/videos/..., /reel/..., /watch?v=..., /watch/?v=..., fb.watch/...)
+    if host in ("facebook.com", "m.facebook.com", "web.facebook.com"):
+        if re.search(r"/(?:videos|reel|reels)/[^/]+", path, re.IGNORECASE):
+            return True
+        if path_low.rstrip("/") == "/watch" and any(str(x).strip() for x in (qs.get("v") or [])):
+            return True
+        return False
+    if host == "fb.watch":
+        return bool(path.strip("/"))
+
+    # Instagram (/reel/..., /reels/..., /p/..., /tv/...)
+    if host in ("instagram.com", "m.instagram.com"):
+        return bool(re.match(r"^/(?:reels?|p|tv)/[^/]+", path, re.IGNORECASE))
+
+    return False
+
+
+def should_show_floating_download_button(url: str, has_direct_stream: bool = False) -> bool:
+    """Source unique de vérité pour afficher le bouton flottant Télécharger (flux direct OU page vidéo)."""
+    return bool(has_direct_stream) or is_supported_video_page_url(url)
+
+
 def build_home_html(private: bool = False) -> str:
     """Page d'accueil sombre style Chrome (inclut YouTube, Facebook, TikTok, Google, Anime-Sama)."""
     cards = []
@@ -1788,6 +1844,32 @@ INJECTED_DETECTOR_JS = r"""
     if (root) root.style.display = "none";
   }
 
+  function isSupportedVideoPageUrl(rawUrl) {
+    try {
+      var u = new URL(String(rawUrl || location.href));
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      var h = (u.hostname || "").replace(/^www\./i, "").toLowerCase();
+      var p = u.pathname || "";
+      if (h === "youtube.com" || h === "m.youtube.com" || h === "music.youtube.com") {
+        if (/^\/watch\/?$/i.test(p)) return !!(u.searchParams.get("v") || "").trim();
+        return /^\/(?:shorts|live)\/[^/]+/i.test(p);
+      }
+      if (h === "youtu.be") return p.replace(/^\/+|\/+$/g, "").length > 0;
+      if (h === "tiktok.com" || h === "m.tiktok.com") return /^\/(?:@[^/]+\/)?video\/\d+/i.test(p);
+      if (h === "vm.tiktok.com" || h === "vt.tiktok.com") return p.replace(/^\/+|\/+$/g, "").length > 0;
+      if (h === "facebook.com" || h === "m.facebook.com" || h === "web.facebook.com") {
+        if (/\/(?:videos|reels?)\/[^/]+/i.test(p)) return true;
+        if (/^\/watch\/?$/i.test(p)) return !!(u.searchParams.get("v") || "").trim();
+        return false;
+      }
+      if (h === "fb.watch") return p.replace(/^\/+|\/+$/g, "").length > 0;
+      if (h === "instagram.com" || h === "m.instagram.com") return /^\/(?:reels?|p|tv)\/[^/]+/i.test(p);
+      return false;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   function ensureButton() {
     if (location.href !== lastHref) {
       lastHref = location.href;
@@ -1798,10 +1880,14 @@ INJECTED_DETECTOR_JS = r"""
     }
     if (dismissed) { hideButton(); return; }
 
+    var isSupportedPage = isSupportedVideoPageUrl(location.href);
     var vid = findMainVideo();
-    var isYtWatch = /(?:youtube\.com\/watch|youtube\.com\/shorts|youtu\.be\/)/i.test(location.href);
     var hasStream = detectedUrls.size > 0;
-    if (!vid && !hasStream && !(isYtWatch && isKnownVideoPage())) {
+    if (window.__ndNativeFloatOverlay === true && (isSupportedPage || hasStream)) {
+      hideButton();
+      return;
+    }
+    if (!isSupportedPage && !hasStream && !(vid && !/^(?:www\.|m\.|music\.)?youtube\.com$/i.test(location.hostname))) {
       hideButton();
       return;
     }
@@ -1830,7 +1916,23 @@ INJECTED_DETECTOR_JS = r"""
       ].join(";");
 
       var dlSpan = document.createElement("span");
-      dlSpan.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-2px;margin-right:5px;"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>';
+      var SVG_NS = "http://www.w3.org/2000/svg";
+      var dlSvg = document.createElementNS(SVG_NS, "svg");
+      dlSvg.setAttribute("width", "13");
+      dlSvg.setAttribute("height", "13");
+      dlSvg.setAttribute("viewBox", "0 0 24 24");
+      dlSvg.setAttribute("fill", "none");
+      dlSvg.setAttribute("stroke", "currentColor");
+      dlSvg.setAttribute("stroke-width", "2.4");
+      dlSvg.setAttribute("stroke-linecap", "round");
+      dlSvg.setAttribute("stroke-linejoin", "round");
+      dlSvg.style.cssText = "flex-shrink:0;vertical-align:-2px;margin-right:5px;";
+      ["M12 3v12", "m7 10 5 5 5-5", "M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"].forEach(function(dStr) {
+        var pEl = document.createElementNS(SVG_NS, "path");
+        pEl.setAttribute("d", dStr);
+        dlSvg.appendChild(pEl);
+      });
+      dlSpan.appendChild(dlSvg);
       floatLabelEl = document.createElement("span");
       floatLabelEl.textContent = "Télécharger";
       floatLabelEl.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
@@ -1907,8 +2009,30 @@ INJECTED_DETECTOR_JS = r"""
     }, 250);
   }
 
-  window.addEventListener("yt-navigate-finish", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 300); });
-  window.addEventListener("popstate", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 300); });
+  function _notifySpaNav() {
+    dismissed = false;
+    setButtonState("idle");
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      detectedUrls.clear();
+      sendToNative("report_page", { page_url: location.href, title: document.title || "", is_top: IS_TOP });
+    }
+    setTimeout(ensureButton, 180);
+  }
+  try {
+    ["pushState", "replaceState"].forEach(function(fnName) {
+      var origFn = history[fnName];
+      if (typeof origFn !== "function") return;
+      history[fnName] = function() {
+        var res = origFn.apply(this, arguments);
+        try { _notifySpaNav(); } catch (_e) {}
+        return res;
+      };
+    });
+  } catch (_e) {}
+  window.addEventListener("yt-navigate-start", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 120); });
+  window.addEventListener("yt-navigate-finish", _notifySpaNav);
+  window.addEventListener("popstate", _notifySpaNav);
   window.addEventListener("resize", scheduleEnsure, { passive: true });
   setInterval(ensureButton, 1600);
   try { new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
@@ -3455,7 +3579,7 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             logger.error("Callback _on_title_changed erreur :\n%s", traceback.format_exc())
 
-                    def _on_source_changed(_s: Any, _a: Any) -> None:
+                    def _sync_spa_navigation(_s: Any, _a: Any) -> None:
                         try:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
@@ -3465,6 +3589,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             if cur_src != tab["tracker"].page_url:
                                 tab["tracker"].reset_for_page(cur_src)
                                 tab["req_meta"].clear()
+                                tab["last_loaded_url"] = cur_src
                                 _emit_ipc({"event": "stream_cleared", "tab_id": tab["id"]})
                             raw_t = str(getattr(cwv, "DocumentTitle", "") or "").strip()
                             final_t = raw_t or _domain_fallback_title(cur_src)
@@ -3472,7 +3597,10 @@ def run_browser_worker(argv: list[str]) -> int:
                                 tab["tracker"].set_page_title(final_t)
                             _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
                         except Exception:
-                            logger.error("Callback _on_source_changed erreur :\n%s", traceback.format_exc())
+                            logger.error("Callback _sync_spa_navigation erreur :\n%s", traceback.format_exc())
+
+                    _on_source_changed = _sync_spa_navigation
+                    _on_history_changed = _sync_spa_navigation
 
                     def _on_download_starting(_s: Any, dl_args: Any) -> None:
                         try:
@@ -3989,6 +4117,12 @@ def run_browser_worker(argv: list[str]) -> int:
                     if hasattr(cwv, "SourceChanged"):
                         cwv.SourceChanged += _on_source_changed
                         tab["handlers"].append((cwv, "SourceChanged", _on_source_changed))
+                    if hasattr(cwv, "HistoryChanged"):
+                        try:
+                            cwv.HistoryChanged += _on_history_changed
+                            tab["handlers"].append((cwv, "HistoryChanged", _on_history_changed))
+                        except Exception:
+                            pass
                     if hasattr(cwv, "DownloadStarting"):
                         cwv.DownloadStarting += _on_download_starting
                         tab["handlers"].append((cwv, "DownloadStarting", _on_download_starting))
@@ -4812,6 +4946,18 @@ def run_browser_worker(argv: list[str]) -> int:
                     with tabs_lock:
                         _act_tab = tabs.get(state["active_tab_id"])
                     _sync_worker_tab_bounds(_act_tab, schedule_catchup=False)
+                elif action == "set_native_float_overlay":
+                    en_ov = bool(cmd.get("enabled", True))
+                    state["native_float_overlay"] = en_ov
+                    with tabs_lock:
+                        snap_ov = list(tabs.values())
+                    for t_ov in snap_ov:
+                        try:
+                            t_ov["window"].evaluate_js(
+                                f"window.__ndNativeFloatOverlay = {'true' if en_ov else 'false'};"
+                            )
+                        except Exception:
+                            pass
                 elif action == "set_visible":
                     state["visible"] = bool(cmd.get("visible", True))
                     _apply_tab_visibility()
@@ -5179,6 +5325,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._dl_bubble_hovering = False
         self._dl_bubble_dragging = False
         self._dl_bubble_sig: Any = None
+        self._float_dl_win: Optional[ctk.CTkToplevel] = None
+        self._float_dl_url: str = ""
+        self._float_dl_btn: Optional[Any] = None
+        self._top_map_bind_id: Optional[str] = None
         self._ubol_loaded = False
         self._ubol_id = ""
         self._ubol_enabled = bool(self.adblocker.is_enabled())
@@ -5309,11 +5459,13 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._outside_click_bind_id = top_w.bind("<Button-1>", self._on_global_click, add="+")
             self._top_configure_bind_id = top_w.bind("<Configure>", self._on_host_configure, add="+")
             self._top_unmap_bind_id = top_w.bind("<Unmap>", self._on_host_unmap, add="+")
+            self._top_map_bind_id = top_w.bind("<Map>", self._on_host_map, add="+")
             self._top_focusout_bind_id = top_w.bind("<FocusOut>", self._on_host_focus_out, add="+")
         except Exception:
             self._outside_click_bind_id = None
             self._top_configure_bind_id = None
             self._top_unmap_bind_id = None
+            self._top_map_bind_id = None
             self._top_focusout_bind_id = None
 
         star_pin_frame = ctk.CTkFrame(nav, fg_color="transparent")
@@ -6237,7 +6389,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.lbl_stream_badge.configure(text=badge, text_color=GREEN_LIGHT)
             self.hls_badge_slot.configure(fg_color=GREEN_SUBTLE, border_color="#1D5D48")
             self._start_hls_pulse()
-        elif is_known_video_platform(url):
+        elif st is None and is_supported_video_page_url(url):
             self.lbl_stream_badge.configure(text="● Plateforme", text_color=CYAN)
             self.hls_badge_slot.configure(fg_color=ACCENT_SUBTLE, border_color="#254A8A")
             self._stop_hls_pulse()
@@ -6246,6 +6398,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.hls_badge_slot.configure(fg_color=CARD_TOP, border_color=CARD_TOP)
             self._stop_hls_pulse()
         self._refresh_adblock_ui()
+        self._sync_floating_download_button()
 
     def _start_hls_pulse(self) -> None:
         if self._pulse_job is not None or self._destroyed:
@@ -6415,6 +6568,144 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def _on_host_unmap(self, _event: Any = None) -> None:
         if not self._dl_bubble_dragging:
             self.hide_download_bubble()
+        self._hide_floating_download_button()
+
+    def _on_host_map(self, _event: Any = None) -> None:
+        if not self._destroyed:
+            self.after(60, self._sync_floating_download_button)
+
+    def _hide_floating_download_button(self) -> None:
+        if self._float_dl_win is not None:
+            try:
+                if self._float_dl_win.winfo_exists():
+                    self._float_dl_win.withdraw()
+            except Exception:
+                pass
+
+    def _destroy_floating_download_button(self) -> None:
+        if self._float_dl_win is not None:
+            try:
+                if self._float_dl_win.winfo_exists():
+                    self._float_dl_win.destroy()
+            except Exception:
+                pass
+        self._float_dl_win = None
+        self._float_dl_btn = None
+
+    def _dismiss_floating_download_button(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if t is not None:
+            t["float_dismissed_url"] = str(t.get("url") or "")
+        self._hide_floating_download_button()
+
+    def _reposition_floating_download_button(self) -> None:
+        win = self._float_dl_win
+        if win is None or not win.winfo_exists():
+            return
+        try:
+            self.host_frame.update_idletasks()
+            hx = int(self.host_frame.winfo_rootx())
+            hy = int(self.host_frame.winfo_rooty())
+            hw = int(self.host_frame.winfo_width())
+            hh = int(self.host_frame.winfo_height())
+            if hw < 160 or hh < 80:
+                win.withdraw()
+                return
+            bw, bh = 152, 34
+            x = max(hx + 8, hx + hw - bw - 18)
+            y = max(hy + 8, hy + 14)
+            win.geometry(f"{bw}x{bh}+{x}+{y}")
+        except Exception:
+            pass
+
+    def _on_floating_download_clicked(self) -> None:
+        t = self._tabs.get(self._active_tab_id) or {}
+        url = str(t.get("url") or self._float_dl_url or "").strip()
+        if not url:
+            return
+        if is_supported_video_page_url(url) and self._on_download_request is not None:
+            title = _clean_page_title(str(t.get("title") or ""))
+            self._on_download_request({
+                "url": url,
+                "master_url": "",
+                "media_url": "",
+                "title": title,
+                "referer": url,
+                "user_agent": "",
+                "page_url": url,
+                "http_headers": {"Referer": url},
+                "source": "inapp_browser",
+            })
+            return
+        payload = self._build_fallback_download_payload()
+        if payload and payload.get("url") and self._on_download_request is not None:
+            self._on_download_request(payload)
+
+    def _sync_floating_download_button(self) -> None:
+        if self._destroyed or not self._effective_visible():
+            self._hide_floating_download_button()
+            return
+        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self._hide_floating_download_button()
+            return
+        try:
+            top = self.winfo_toplevel()
+            if str(top.state()) == "iconic" or not bool(top.winfo_viewable()):
+                self._hide_floating_download_button()
+                return
+        except Exception:
+            self._hide_floating_download_button()
+            return
+        t = self._tabs.get(self._active_tab_id)
+        if not t:
+            self._hide_floating_download_button()
+            return
+        url = str(t.get("url") or "").strip()
+        has_stream = bool(t.get("stream"))
+        if not should_show_floating_download_button(url, has_direct_stream=has_stream):
+            self._hide_floating_download_button()
+            return
+        if str(t.get("float_dismissed_url") or "") == url:
+            self._hide_floating_download_button()
+            return
+        self._float_dl_url = url
+        try:
+            if self._float_dl_win is None or not self._float_dl_win.winfo_exists():
+                win = ctk.CTkToplevel(top)
+                win.overrideredirect(True)
+                try:
+                    win.transient(top)
+                except Exception:
+                    pass
+                win.configure(fg_color="#2563EB")
+                pill = ctk.CTkFrame(
+                    win, fg_color="#2563EB", corner_radius=17,
+                    border_width=1, border_color="#93C5FD", width=152, height=34,
+                )
+                pill.pack(fill="both", expand=True)
+                pill.pack_propagate(False)
+                btn_dl = ctk.CTkButton(
+                    pill, text="Télécharger", image=get_icon("download", 13, "#FFFFFF"),
+                    compound="left", width=116, height=30, corner_radius=15,
+                    fg_color="transparent", hover_color="#1D4ED8", text_color="#FFFFFF",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                    command=self._on_floating_download_clicked,
+                )
+                btn_dl.pack(side="left", padx=(4, 0), pady=2)
+                btn_x = ctk.CTkButton(
+                    pill, text="×", width=26, height=26, corner_radius=13,
+                    fg_color="transparent", hover_color="#1E40AF", text_color="#DBEAFE",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+                    command=self._dismiss_floating_download_button,
+                )
+                btn_x.pack(side="right", padx=(0, 3), pady=2)
+                self._float_dl_win = win
+                self._float_dl_btn = btn_dl
+            self._reposition_floating_download_button()
+            self._float_dl_win.deiconify()
+            self._float_dl_win.lift()
+        except Exception:
+            pass
 
     def _on_host_focus_out(self, _event: Any = None) -> None:
         if self._dl_bubble_win is None or not self._dl_bubble_win.winfo_exists():
@@ -7014,6 +7305,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             pass
         if auto_close_ms is not None and auto_close_ms > 0:
             self._schedule_bubble_hide(auto_close_ms)
+        self._hide_floating_download_button()
 
     def _on_bubble_hover(self, entering: bool) -> None:
         self._dl_bubble_hovering = bool(entering)
@@ -7213,6 +7505,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             except Exception:
                 pass
         self._dl_bubble_win = None
+        self._sync_floating_download_button()
 
     def _on_open_downloads_clicked(self) -> None:
         self.hide_download_bubble()
@@ -7394,7 +7687,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             if msg.get("reparented"):
                 self.lbl_placeholder.place_forget()
             self._sync_active_webview_bounds(schedule_catchup=True)
+            self._send_all({"cmd": "set_native_float_overlay", "enabled": True})
             self._send_all({"cmd": "set_visible", "visible": self._effective_visible()})
+            self._sync_floating_download_button()
         elif ev == "webview_ready":
             if tid == self._active_tab_id:
                 self._sync_active_webview_bounds(schedule_catchup=True)
@@ -7743,6 +8038,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._modal_depth += 1
         self._hide_suggestions()
         self.hide_download_bubble()
+        self._hide_floating_download_button()
         if self._started:
             self._send_all({"cmd": "set_visible", "visible": False})
 
@@ -7752,6 +8048,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if self._effective_visible() and self._started:
             self.switch_tab(self._active_tab_id)
             self._sync_active_webview_bounds(schedule_catchup=True)
+            self._sync_floating_download_button()
 
     def track_modal(self, win: Any) -> None:
         self.suspend_for_modal()
@@ -7775,9 +8072,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             else:
                 self.switch_tab(self._active_tab_id)
                 self._sync_active_webview_bounds(schedule_catchup=True)
+                self._sync_floating_download_button()
         else:
             self._hide_suggestions()
             self.hide_download_bubble()
+            self._hide_floating_download_button()
             self._send_all({"cmd": "set_visible", "visible": False})
 
     def _cancel_bounds_catchups(self) -> None:
@@ -7827,6 +8126,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 pass
         if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
             self.reposition_download_bubble()
+        if self._float_dl_win is not None and self._float_dl_win.winfo_exists():
+            self._reposition_floating_download_button()
         # Debounce 20 ms pour suivre instantanément le passage en mode maximisé / resize sans tremblement
         self._resize_after_id = self.after(20, self._flush_host_resize)
 
@@ -7916,6 +8217,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._stop_hls_pulse()
         self._cancel_bounds_catchups()
         self.hide_download_bubble()
+        self._destroy_floating_download_button()
         for jattr in ("_resize_after_id", "_dl_fallback_job", "_spin_job", "_tab_init_timer"):
             job = getattr(self, jattr, None)
             if job:
@@ -7929,6 +8231,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             ("_outside_click_bind_id", "<Button-1>"),
             ("_top_configure_bind_id", "<Configure>"),
             ("_top_unmap_bind_id", "<Unmap>"),
+            ("_top_map_bind_id", "<Map>"),
             ("_top_focusout_bind_id", "<FocusOut>"),
         ):
             bid = getattr(self, battr, None)
