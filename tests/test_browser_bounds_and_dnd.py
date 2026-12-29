@@ -48,7 +48,12 @@ def test_3_download_bubble_wiring_and_ui() -> None:
     assert "auto_close_ms=6000" in bv_src
     assert "win.overrideredirect(True)" in bv_src
     assert 'win.attributes("-topmost", True)' in bv_src
-    assert "self._recent_downloads[:5]" in bv_src
+    assert "self._recent_downloads" in bv_src
+    assert "def reposition_download_bubble(" in bv_src
+    assert "def normalize_bubble_status(" in bv_src
+    assert "def describe_bubble_card_state(" in bv_src
+    assert "def compute_bubble_height(" in bv_src
+    assert 'pack(side="top", fill="x", padx=10, pady=4, expand=False)' in bv_src
     assert '"<Unmap>"' in bv_src and '"<FocusOut>"' in bv_src
     assert "self._dl_bubble_dragging" in bv_src
 
@@ -143,12 +148,80 @@ def test_5_bubble_runtime_behavior() -> None:
     print("  OK")
 
 
+def test_6_bubble_four_states_and_height() -> None:
+    print("[Test 6] Mapping strict des 4 états (completed/downloading/error/cancelled) & hauteur dynamique...")
+    # Hauteur dynamique sans trou vide (plafonnée à 380px au-delà de 5 cartes)
+    assert browser_view.compute_bubble_height(0) == 96
+    h1 = browser_view.compute_bubble_height(1)
+    h2 = browser_view.compute_bubble_height(2)
+    h5 = browser_view.compute_bubble_height(5)
+    h8 = browser_view.compute_bubble_height(8)
+    assert 96 < h1 < h2 < h5 <= 380
+    assert h8 == 380
+
+    # Normalisation des statuts
+    assert browser_view.normalize_bubble_status("completed") == "completed"
+    assert browser_view.normalize_bubble_status("downloading") == "downloading"
+    assert browser_view.normalize_bubble_status("paused") == "downloading"
+    assert browser_view.normalize_bubble_status("starting") == "downloading"
+    assert browser_view.normalize_bubble_status("merging") == "downloading"
+    assert browser_view.normalize_bubble_status("link_expired") == "error"
+    assert browser_view.normalize_bubble_status("error") == "error"
+    assert browser_view.normalize_bubble_status("cancelled") == "cancelled"
+
+    # completed + fichier présent
+    st_ok = browser_view.describe_bubble_card_state({"status": "completed", "progress": 1.0}, file_exists=True)
+    assert st_ok["badge_text"] == "Terminé"
+    assert st_ok["actions"] == ["open", "folder"]
+    assert st_ok["can_drag"] is True
+
+    # completed + fichier absent
+    st_miss = browser_view.describe_bubble_card_state({"status": "completed", "progress": 1.0}, file_exists=False)
+    assert "open" not in st_miss["actions"] and "folder" not in st_miss["actions"]
+    assert st_miss["can_drag"] is False
+
+    # downloading (jamais Ouvrir / Dossier)
+    st_dl = browser_view.describe_bubble_card_state({"status": "downloading", "progress": 0.42}, file_exists=False)
+    assert st_dl["badge_text"] == "42%"
+    assert st_dl["show_progress"] is True
+    assert "pause" in st_dl["actions"] and "cancel" in st_dl["actions"]
+    assert "open" not in st_dl["actions"] and "folder" not in st_dl["actions"]
+
+    # error (jamais Ouvrir / Dossier, Réessayer + Retirer)
+    st_err = browser_view.describe_bubble_card_state({"status": "error", "progress": 0.2}, file_exists=False)
+    assert st_err["badge_text"] == "Erreur"
+    assert "retry" in st_err["actions"] and "dismiss" in st_err["actions"]
+    assert "open" not in st_err["actions"] and "folder" not in st_err["actions"]
+
+    # cancelled (jamais Ouvrir / Dossier, Retirer uniquement)
+    st_can = browser_view.describe_bubble_card_state({"status": "cancelled", "progress": 0.2}, file_exists=False)
+    assert st_can["badge_text"] == "Annulé"
+    assert st_can["actions"] == ["dismiss"]
+    assert "open" not in st_can["actions"] and "folder" not in st_can["actions"]
+
+    # Persistance du badge Erreur lors d'un événement ultérieur sans status
+    from tkinterdnd2 import TkinterDnD
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        bv = browser_view.EmbeddedBrowserFrame(root, on_download_request=lambda _p: None)
+        bv.record_download_event({"download_id": "e1", "title": "bad.zip", "status": "error", "error": "HTTP 403"})
+        bv.record_download_event({"download_id": "e1", "title": "bad.zip"})  # sans status
+        rec = next(it for it in bv._recent_downloads if it["download_id"] == "e1")
+        assert rec["status"] == "error", f"Le statut Erreur ne doit pas disparaître: {rec}"
+        bv.shutdown()
+    finally:
+        root.destroy()
+    print("  OK")
+
+
 def main() -> None:
     test_1_home_html_fullscreen_centered()
     test_2_bounds_sync_wiring()
     test_3_download_bubble_wiring_and_ui()
     test_4_native_cf_hdrop_data_object()
     test_5_bubble_runtime_behavior()
+    test_6_bubble_four_states_and_height()
     print("\nALL BROWSER BOUNDS, DOWNLOAD BUBBLE & CF_HDROP TESTS PASSED!")
 
 

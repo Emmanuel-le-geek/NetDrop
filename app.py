@@ -2043,7 +2043,7 @@ class NetDropApp(_BaseWindow):
             height=30,
             fg_color="transparent",
             hover_color=HOVER_BG,
-            command=self.update_banner.grid_forget,
+            command=self._dismiss_update_banner,
         ).grid(row=0, column=3, padx=(2, 8), pady=8)
 
         self.banner_progress = ctk.CTkProgressBar(
@@ -2095,6 +2095,10 @@ class NetDropApp(_BaseWindow):
             on_open_file=open_file_default,
             on_open_folder=open_in_explorer,
             on_background_notify=lambda t, m: self._notify(title=t, message=m),
+            on_pause_download=self._dl_pause,
+            on_resume_download=self._dl_resume,
+            on_cancel_download=self._dl_cancel,
+            on_retry_download=self._dl_retry_from_bubble,
         )
         self.browser_view.grid(row=0, column=0, sticky="nsew")
         self._bind_browser_shortcuts()
@@ -5033,6 +5037,24 @@ class NetDropApp(_BaseWindow):
                 self.after(0, _ui_done)
 
         threading.Thread(target=_worker, name="NetDropRefreshLink", daemon=True).start()
+
+    def _dismiss_update_banner(self) -> None:
+        self.update_banner.grid_forget()
+        if hasattr(self, "browser_view"):
+            try:
+                self.after(20, self.browser_view.reposition_download_bubble)
+            except Exception:
+                pass
+
+    def _dl_retry_from_bubble(self, download_id: str) -> None:
+        if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
+            self.torrent_engine.resume(download_id)
+            return
+        last_ev = self._dl_last_events.get(download_id) or {}
+        if str(last_ev.get("status") or "") == "link_expired":
+            self._dl_refresh_link(download_id)
+            return
+        self.downloader.resume_download(download_id)
 
     def _dl_rate_limit(self, download_id: str, bytes_per_sec: int) -> None:
         if hasattr(self, "torrent_engine") and self.torrent_engine.has_download(download_id):
@@ -8377,6 +8399,11 @@ class NetDropApp(_BaseWindow):
                 text=f"Nouvelle version disponible : NetDrop v{latest_ver} (installée : v{APP_VERSION})"
             )
             self.update_banner.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
+            if hasattr(self, "browser_view"):
+                try:
+                    self.after(20, self.browser_view.reposition_download_bubble)
+                except Exception:
+                    pass
             self.lbl_update_status.configure(
                 text=f"Mise à jour disponible : v{latest_ver} (installée : v{APP_VERSION})",
                 text_color=CYAN,

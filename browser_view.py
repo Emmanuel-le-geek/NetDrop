@@ -4616,6 +4616,85 @@ def run_browser_worker(argv: list[str]) -> int:
     return 0
 
 
+def normalize_bubble_status(raw_status: str) -> str:
+    """Normalise un statut de téléchargement vers 4 états stricts : completed, downloading, error, cancelled."""
+    s = str(raw_status or "").strip().lower()
+    if s == "completed":
+        return "completed"
+    if s == "cancelled":
+        return "cancelled"
+    if s in ("error", "link_expired", "failed"):
+        return "error"
+    if s in ("starting", "downloading", "merging", "converting", "queued", "paused"):
+        return "downloading"
+    return "downloading"
+
+
+def compute_bubble_height(item_count: int, *, header_h: int = 44, card_h: int = 72, max_h: int = 380) -> int:
+    """Calcule la hauteur dynamique exacte de la bulle (aucun trou vide, scroll au-delà de 5 cartes)."""
+    n = max(0, int(item_count or 0))
+    if n == 0:
+        return 96
+    shown = min(5, n)
+    return min(int(max_h), int(header_h) + shown * int(card_h) + 12)
+
+
+def describe_bubble_card_state(rec: dict[str, Any], *, file_exists: bool) -> dict[str, Any]:
+    """Source unique de vérité pour le badge et les actions affichées sur chaque carte de la bulle."""
+    status = normalize_bubble_status(str(rec.get("status") or ""))
+    is_paused = bool(rec.get("is_paused"))
+    pct = int(round(max(0.0, min(1.0, float(rec.get("progress") or 0.0))) * 100))
+    if status == "completed":
+        if file_exists:
+            return {
+                "status": "completed",
+                "badge_text": "Terminé",
+                "badge_color": GREEN_LIGHT,
+                "show_progress": False,
+                "progress": 1.0,
+                "actions": ["open", "folder"],
+                "can_drag": True,
+            }
+        return {
+            "status": "completed",
+            "badge_text": MISSING_FILE_TEXT,
+            "badge_color": ORANGE,
+            "show_progress": False,
+            "progress": 1.0,
+            "actions": ["dismiss"],
+            "can_drag": False,
+        }
+    if status == "downloading":
+        return {
+            "status": "downloading",
+            "badge_text": "En pause" if is_paused else f"{pct}%",
+            "badge_color": ORANGE if is_paused else CYAN,
+            "show_progress": True,
+            "progress": max(0.0, min(1.0, float(rec.get("progress") or 0.0))),
+            "actions": ["resume" if is_paused else "pause", "cancel"],
+            "can_drag": False,
+        }
+    if status == "error":
+        return {
+            "status": "error",
+            "badge_text": "Erreur",
+            "badge_color": RED,
+            "show_progress": False,
+            "progress": 0.0,
+            "actions": ["retry", "dismiss"],
+            "can_drag": False,
+        }
+    return {
+        "status": "cancelled",
+        "badge_text": "Annulé",
+        "badge_color": TEXT_SECONDARY,
+        "show_progress": False,
+        "progress": 0.0,
+        "actions": ["dismiss"],
+        "can_drag": False,
+    }
+
+
 class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     """Interface complète style Google Chrome dans l'onglet « Navigateur » de NetDrop."""
 
@@ -4628,6 +4707,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         on_open_file: Optional[Callable[[str], None]] = None,
         on_open_folder: Optional[Callable[[str], None]] = None,
         on_background_notify: Optional[Callable[[str, str], None]] = None,
+        on_pause_download: Optional[Callable[[str], None]] = None,
+        on_resume_download: Optional[Callable[[str], None]] = None,
+        on_cancel_download: Optional[Callable[[str], None]] = None,
+        on_retry_download: Optional[Callable[[str], None]] = None,
         pinned_tabs_path: Optional[Path] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
@@ -4638,6 +4721,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._on_open_file = on_open_file
         self._on_open_folder = on_open_folder
         self._on_background_notify = on_background_notify
+        self._on_pause_download = on_pause_download
+        self._on_resume_download = on_resume_download
+        self._on_cancel_download = on_cancel_download
+        self._on_retry_download = on_retry_download
         self.data_store = BrowserDataStore()
         self.pinned_store = PinnedTabsStore(path=pinned_tabs_path)
         self.adblocker = AdBlocker(
@@ -4681,6 +4768,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._dl_bubble_hide_job: Optional[str] = None
         self._dl_bubble_hovering = False
         self._dl_bubble_dragging = False
+        self._dl_bubble_sig: Any = None
         self._ubol_loaded = False
         self._ubol_id = ""
         self._ubol_enabled = bool(self.adblocker.is_enabled())
@@ -5822,24 +5910,65 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._active_dl_count = max(0, int(count or 0))
         self._refresh_downloads_shortcut_ui()
 
+    def _bubble_state_signature(self) -> tuple[Any, ...]:
+        sig = []
+        for it in self._recent_downloads:
+            sp = str(it.get("saved_path") or "")
+            exists = (os.path.exists(sp) if it.get("status") == "completed" and sp else False)
+            sig.append((
+                it.get("download_id"),
+                it.get("status"),
+                bool(it.get("is_paused")),
+                round(float(it.get("progress") or 0.0), 3),
+                int(it.get("downloaded_bytes") or 0),
+                int(it.get("total_bytes") or 0),
+                it.get("title"),
+                exists,
+            ))
+        return tuple(sig)
+
+    def dismiss_recent_download(self, download_id: str) -> None:
+        before = len(self._recent_downloads)
+        self._recent_downloads = [it for it in self._recent_downloads if it.get("download_id") != download_id]
+        if len(self._recent_downloads) != before:
+            self._dl_bubble_sig = None
+            self._active_dl_count = sum(1 for it in self._recent_downloads if it.get("status") == "downloading" and not it.get("is_paused"))
+            self._refresh_downloads_shortcut_ui()
+            if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+                self._render_download_bubble_items()
+                self.reposition_download_bubble()
+
     def record_download_event(self, event: dict[str, Any]) -> None:
         if self._destroyed or not isinstance(event, dict):
             return
         did = str(event.get("download_id") or "").strip()
         if not did:
             return
-        status = str(event.get("status") or "").strip().lower()
+        raw_status = str(event.get("status") or "").strip().lower()
         existing = next((it for it in self._recent_downloads if it["download_id"] == did), None)
         prev_status = existing["status"] if existing else ""
+        if raw_status:
+            norm_status = normalize_bubble_status(raw_status)
+            is_paused = (raw_status == "paused")
+        elif prev_status in ("error", "cancelled", "completed"):
+            # Ne jamais écraser un statut terminal/erreur par un événement sans champ status
+            norm_status = prev_status
+            is_paused = False
+        else:
+            norm_status = "downloading"
+            is_paused = bool(existing.get("is_paused")) if existing else False
         rec = {
             "download_id": did,
             "title": str(event.get("title") or (existing["title"] if existing else "Fichier")),
             "saved_path": str(event.get("saved_path") or (existing["saved_path"] if existing else "")),
+            "url": str(event.get("url") or (existing.get("url", "") if existing else "")),
+            "mode": str(event.get("mode") or (existing.get("mode", "") if existing else "")),
             "total_bytes": int(event.get("total_bytes") or (existing["total_bytes"] if existing else 0)),
             "downloaded_bytes": int(event.get("downloaded_bytes") or (existing["downloaded_bytes"] if existing else 0)),
             "progress": float(event.get("progress") if event.get("progress") is not None else (existing["progress"] if existing else 0.0)),
-            "status": status or prev_status or "downloading",
-            "error": str(event.get("error") or ""),
+            "status": norm_status,
+            "is_paused": is_paused,
+            "error": str(event.get("error") or (existing.get("error", "") if existing else "")),
         }
         if existing is not None:
             self._recent_downloads.remove(existing)
@@ -5849,7 +5978,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
         active_n = sum(
             1 for it in self._recent_downloads
-            if it["status"] in ("starting", "downloading", "merging", "converting", "queued")
+            if it["status"] == "downloading" and not it.get("is_paused")
         )
         self._active_dl_count = active_n
         just_completed = (rec["status"] == "completed" and prev_status != "completed")
@@ -5870,7 +5999,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 except Exception:
                     pass
         elif self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
-            self._render_download_bubble_items()
+            new_sig = self._bubble_state_signature()
+            if new_sig != self._dl_bubble_sig:
+                self._render_download_bubble_items()
+                self.reposition_download_bubble()
 
     def _open_file_action(self, path: str) -> None:
         if not path or not os.path.exists(path):
@@ -5925,6 +6057,29 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._refresh_downloads_shortcut_ui()
             self.show_download_bubble(auto_close_ms=None)
 
+    def reposition_download_bubble(self) -> None:
+        win = self._dl_bubble_win
+        if win is None or not win.winfo_exists() or self._destroyed:
+            return
+        try:
+            top = self.winfo_toplevel()
+            top.update_idletasks()
+            win.update_idletasks()
+            bubble_w = 376
+            bubble_h = compute_bubble_height(len(self._recent_downloads))
+            btn_right = self.btn_downloads_shortcut.winfo_rootx() + self.btn_downloads_shortcut.winfo_width()
+            btn_y = self.btn_downloads_shortcut.winfo_rooty() + self.btn_downloads_shortcut.winfo_height() + 6
+            win_left = int(top.winfo_rootx())
+            win_w = int(top.winfo_width() or top.winfo_screenwidth())
+            min_x = win_left + 8
+            max_x = max(min_x, win_left + win_w - bubble_w - 8)
+            scr_h = int(top.winfo_screenheight())
+            pos_x = max(min_x, min(max_x, btn_right - bubble_w))
+            pos_y = max(8, min(scr_h - bubble_h - 12, btn_y))
+            win.geometry(f"{bubble_w}x{bubble_h}+{pos_x}+{pos_y}")
+        except Exception:
+            pass
+
     def show_download_bubble(self, auto_close_ms: Optional[int] = None) -> None:
         if self._destroyed:
             return
@@ -5946,19 +6101,13 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             win.bind("<Enter>", lambda _e: self._on_bubble_hover(True), add="+")
             win.bind("<Leave>", lambda _e: self._on_bubble_hover(False), add="+")
             self._dl_bubble_win = win
-        self._render_download_bubble_items()
+            self._dl_bubble_sig = None
+        new_sig = self._bubble_state_signature()
+        if new_sig != self._dl_bubble_sig or not self._dl_bubble_win.winfo_children():
+            self._render_download_bubble_items()
         win = self._dl_bubble_win
         try:
-            win.update_idletasks()
-            bubble_w = 368
-            req_h = max(116, min(420, int(win.winfo_reqheight() or 220)))
-            btn_x = self.btn_downloads_shortcut.winfo_rootx() + self.btn_downloads_shortcut.winfo_width()
-            btn_y = self.btn_downloads_shortcut.winfo_rooty() + self.btn_downloads_shortcut.winfo_height() + 6
-            scr_w = top.winfo_screenwidth()
-            scr_h = top.winfo_screenheight()
-            pos_x = max(8, min(scr_w - bubble_w - 8, btn_x - bubble_w))
-            pos_y = max(8, min(scr_h - req_h - 12, btn_y))
-            win.geometry(f"{bubble_w}x{req_h}+{pos_x}+{pos_y}")
+            self.reposition_download_bubble()
             win.deiconify()
             win.lift()
         except Exception:
@@ -5977,13 +6126,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         win = self._dl_bubble_win
         if win is None or not win.winfo_exists():
             return
+        self._dl_bubble_sig = self._bubble_state_signature()
         for c in win.winfo_children():
             c.destroy()
         outer = ctk.CTkFrame(win, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER_LIGHT_TOP)
-        outer.pack(fill="both", expand=True)
+        outer.pack(side="top", fill="x", expand=False)
 
-        hdr = ctk.CTkFrame(outer, fg_color="transparent")
-        hdr.pack(fill="x", padx=12, pady=(10, 6))
+        hdr = ctk.CTkFrame(outer, fg_color="transparent", height=36)
+        hdr.pack(side="top", fill="x", padx=12, pady=(8, 4), expand=False)
         ctk.CTkLabel(
             hdr, text="Téléchargements récents",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
@@ -6001,27 +6151,36 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             command=self._on_open_downloads_clicked,
         ).pack(side="right")
 
-        items = self._recent_downloads[:5]
-        if not items:
+        all_items = list(self._recent_downloads)
+        if not all_items:
             ctk.CTkLabel(
                 outer, text="Aucun téléchargement récent.",
                 font=ctk.CTkFont(family=FONT_FAMILY, size=12), text_color=TEXT_SECONDARY,
-            ).pack(pady=18)
+            ).pack(side="top", pady=16, expand=False)
             return
 
-        for rec in items:
-            saved_path = str(rec.get("saved_path") or "")
-            status = str(rec.get("status") or "")
-            is_done = (status == "completed")
-            is_dir_item = bool(is_done and saved_path and os.path.isdir(saved_path))
-            exists = (os.path.exists(saved_path) if is_done else False)
-            can_drag = bool(is_done and saved_path and os.path.isfile(saved_path))
+        use_scroll = len(all_items) > 5
+        if use_scroll:
+            list_container: Any = style_scrollable_frame(ctk.CTkScrollableFrame(outer, fg_color="transparent", height=320))
+            list_container.pack(side="top", fill="x", padx=4, pady=(0, 6), expand=False)
+        else:
+            list_container = ctk.CTkFrame(outer, fg_color="transparent")
+            list_container.pack(side="top", fill="x", padx=0, pady=(0, 6), expand=False)
 
-            row = ctk.CTkFrame(outer, fg_color=CARD_ALT, corner_radius=9, border_width=1, border_color=BORDER)
-            row.pack(fill="x", padx=10, pady=(0, 6))
+        for rec in all_items:
+            did = str(rec.get("download_id") or "")
+            saved_path = str(rec.get("saved_path") or "")
+            status = normalize_bubble_status(str(rec.get("status") or ""))
+            exists = (os.path.exists(saved_path) if (status == "completed" and saved_path) else False)
+            desc = describe_bubble_card_state(rec, file_exists=exists)
+            actions = list(desc["actions"])
+            can_drag = bool(desc["can_drag"] and saved_path and os.path.isfile(saved_path))
+
+            row = ctk.CTkFrame(list_container, fg_color=CARD_ALT, corner_radius=9, border_width=1, border_color=BORDER)
+            row.pack(side="top", fill="x", padx=10, pady=4, expand=False)
 
             top_r = ctk.CTkFrame(row, fg_color="transparent")
-            top_r.pack(fill="x", padx=10, pady=(7, 2))
+            top_r.pack(side="top", fill="x", padx=10, pady=(6, 2), expand=False)
             name_raw = str(rec.get("title") or "Fichier")
             short_name = (name_raw[:32] + "…") if len(name_raw) > 33 else name_raw
             lbl_n = ctk.CTkLabel(
@@ -6031,27 +6190,20 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
             lbl_n.pack(side="left", fill="x", expand=True)
 
-            if is_done and not exists:
-                st_txt, st_col = MISSING_FILE_TEXT, ORANGE
-            elif is_done:
-                st_txt, st_col = "Terminé", GREEN_LIGHT
-            elif status in ("downloading", "starting", "merging", "converting"):
-                pct = int(round(max(0.0, min(1.0, float(rec.get("progress") or 0.0))) * 100))
-                st_txt, st_col = f"{pct}%", CYAN
-            elif status == "cancelled":
-                st_txt, st_col = "Annulé", TEXT_SECONDARY
-            else:
-                st_txt, st_col = "Erreur", RED
-
             lbl_st = ctk.CTkLabel(
-                top_r, text=st_txt,
+                top_r, text=str(desc["badge_text"]),
                 font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
-                text_color=st_col,
+                text_color=str(desc["badge_color"]),
             )
             lbl_st.pack(side="right", padx=(6, 0))
 
+            if desc["show_progress"]:
+                pbar = ctk.CTkProgressBar(row, height=5, corner_radius=3, fg_color=INPUT_BG, progress_color=ACCENT)
+                pbar.set(max(0.0, min(1.0, float(desc["progress"] or 0.0))))
+                pbar.pack(side="top", fill="x", padx=10, pady=(0, 3), expand=False)
+
             bot_r = ctk.CTkFrame(row, fg_color="transparent")
-            bot_r.pack(fill="x", padx=10, pady=(0, 7))
+            bot_r.pack(side="top", fill="x", padx=10, pady=(0, 6), expand=False)
             sz_bytes = int(rec.get("total_bytes") or rec.get("downloaded_bytes") or 0)
             lbl_sz = ctk.CTkLabel(
                 bot_r, text=self._format_dl_size(sz_bytes),
@@ -6060,31 +6212,69 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             )
             lbl_sz.pack(side="left")
 
-            btn_dir = ctk.CTkButton(
-                bot_r, text="Dossier", width=62, height=24, corner_radius=6,
-                fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
-                state="normal" if exists else "disabled",
-                command=lambda p=saved_path: (self.hide_download_bubble(), self._open_folder_action(p)),
-            )
-            btn_dir.pack(side="right", padx=(4, 0))
+            btn_open: Any = None
+            btn_dir: Any = None
+            if "dismiss" in actions:
+                ctk.CTkButton(
+                    bot_r, text="×", width=26, height=22, corner_radius=6,
+                    fg_color="transparent", hover_color="#2B1418",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                    text_color=TEXT_SECONDARY,
+                    command=lambda d=did: self.dismiss_recent_download(d),
+                ).pack(side="right", padx=(4, 0))
+            if "cancel" in actions:
+                ctk.CTkButton(
+                    bot_r, text="Annuler", width=62, height=22, corner_radius=6,
+                    fg_color="#2B1418", hover_color=RED_HOVER, border_width=1, border_color="#4C1D24",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    command=lambda d=did: self._on_cancel_download(d) if self._on_cancel_download else self.dismiss_recent_download(d),
+                ).pack(side="right", padx=(4, 0))
+            if "pause" in actions:
+                ctk.CTkButton(
+                    bot_r, text="Pause", width=54, height=22, corner_radius=6,
+                    fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    command=lambda d=did: self._on_pause_download(d) if self._on_pause_download else None,
+                ).pack(side="right")
+            if "resume" in actions:
+                ctk.CTkButton(
+                    bot_r, text="Reprendre", width=72, height=22, corner_radius=6,
+                    fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    command=lambda d=did: self._on_resume_download(d) if self._on_resume_download else None,
+                ).pack(side="right")
+            if "retry" in actions:
+                ctk.CTkButton(
+                    bot_r, text="Réessayer", width=74, height=22, corner_radius=6,
+                    fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    command=lambda d=did: self._on_retry_download(d) if self._on_retry_download else None,
+                ).pack(side="right")
+            if "folder" in actions:
+                btn_dir = ctk.CTkButton(
+                    bot_r, text="Dossier", width=62, height=22, corner_radius=6,
+                    fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                    command=lambda p=saved_path: (self.hide_download_bubble(), self._open_folder_action(p)),
+                )
+                btn_dir.pack(side="right", padx=(4, 0))
+            if "open" in actions:
+                btn_open = ctk.CTkButton(
+                    bot_r, text="Ouvrir", width=60, height=22, corner_radius=6,
+                    fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                    command=lambda p=saved_path: (self.hide_download_bubble(), self._open_file_action(p)),
+                )
+                btn_open.pack(side="right")
 
-            btn_open = ctk.CTkButton(
-                bot_r, text="Ouvrir", width=60, height=24, corner_radius=6,
-                fg_color=ACCENT if exists else CARD_BG,
-                hover_color=ACCENT_HOVER if exists else CARD_BG,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
-                state="normal" if exists else "disabled",
-                command=lambda p=saved_path: (self.hide_download_bubble(), self._open_file_action(p)),
-            )
-            btn_open.pack(side="right")
-
-            if is_done and can_drag and attach_file_drag_source is not None:
+            if can_drag and attach_file_drag_source is not None:
                 def _on_miss(ls: Any = lbl_st, bo: Any = btn_open, bd: Any = btn_dir) -> None:
                     try:
                         ls.configure(text=MISSING_FILE_TEXT, text_color=ORANGE)
-                        bo.configure(state="disabled")
-                        bd.configure(state="disabled")
+                        if bo is not None:
+                            bo.configure(state="disabled")
+                        if bd is not None:
+                            bd.configure(state="disabled")
                     except Exception:
                         pass
 
@@ -6703,6 +6893,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 self.after_cancel(self._resize_after_id)
             except Exception:
                 pass
+        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self.reposition_download_bubble()
         # Debounce 50 ms pour éviter tout tremblement WebView2 lors du redimensionnement
         self._resize_after_id = self.after(50, self._flush_host_resize)
 
