@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
 import sys
 import threading
@@ -59,12 +60,50 @@ DEFAULT_RECV_SOCKET_BUFFER_SIZE = 2 * 1024 * 1024
 DEFAULT_SEND_BUFFER_WATERMARK = 2 * 1024 * 1024
 DEFAULT_CACHE_SIZE_BLOCKS = 4096  # 64 Mo en blocs de 16 Ko
 DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS = 300 * 1024  # 300 Ko/s (tit-for-tat optimal sans saturer les ACK)
+MIN_LISTEN_PORT = 49152
+MAX_LISTEN_PORT = 65535
+BLOCKED_LISTEN_PORT_RANGE = range(6881, 6890)
 POLL_INTERVAL_SECONDS = 0.5
 RESUME_SAVE_INTERVAL_SECONDS = 10.0
 STAGNATION_SPEED_BPS = 15 * 1024
 STAGNATION_THRESHOLD_SECONDS = 15.0
 STAGNATION_REANNOUNCE_COOLDOWN_SECONDS = 20.0
 _LOG_HANDLER_ATTACHED = False
+
+
+def is_valid_torrent_listen_port(port: Any) -> bool:
+    """Vérifie qu'un port d'écoute est valide et hors de la plage 6881-6889 souvent bridée/rejetée."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    return (1024 <= p <= 65535) and (p not in BLOCKED_LISTEN_PORT_RANGE)
+
+
+def generate_high_random_port() -> int:
+    """Génère un port d'écoute aléatoire élevé entre 49152 et 65535."""
+    return random.randint(MIN_LISTEN_PORT, MAX_LISTEN_PORT)
+
+
+def _extract_short_client_name(raw_client: Any) -> str:
+    """Extrait un nom court lisible de client BitTorrent (ex. qBittorrent, Transmission)."""
+    if not raw_client:
+        return ""
+    try:
+        txt = raw_client.decode("utf-8", errors="ignore") if isinstance(raw_client, (bytes, bytearray)) else str(raw_client)
+    except Exception:
+        return ""
+    txt = re.sub(r"[\x00-\x1f\x7f]+", "", txt).strip()
+    if not txt:
+        return ""
+    known = ("qBittorrent", "uTorrent", "µTorrent", "Transmission", "Deluge", "BiglyBT", "Vuze", "BitTorrent", "Aria2", "NetDrop", "libtorrent")
+    low = txt.lower()
+    for name in known:
+        if name.lower() in low:
+            return name.replace("libtorrent", "").strip()
+    # Couper au premier séparateur de version
+    base = re.split(r"[\s/_-]+\d", txt, maxsplit=1)[0].strip()
+    return base[:18] if base and not re.match(r"^[0-9.]+$", base) else ""
 
 
 def get_torrent_log_path() -> Path:
@@ -178,31 +217,29 @@ def format_top_torrent_peers(
                 total_dl = int(p.get("total_download") or p.get("downloaded") or 0)
                 flags = int(p.get("flags") or 0)
                 conn_type = int(p.get("connection_type") or 0)
-                is_webseed = bool(p.get("is_webseed") or conn_type in (1, 2))
-                is_connecting = bool(p.get("connecting") or p.get("handshake") or (flags & 0x04) or (flags & 0x08))
+                # Dans libtorrent : standard_bittorrent=1, web_seed=2, http_seed=4 (enum connection_type, jamais masque de flags !)
+                is_webseed = bool(p.get("is_webseed")) or (conn_type in (2, 4))
+                is_connecting = bool(p.get("connecting") or p.get("handshake") or (flags & 0x40) or (flags & 0x80))
+                client_name = "" if is_webseed else _extract_short_client_name(p.get("client"))
             else:
                 down_bps = int(getattr(p, "payload_down_speed", 0) or getattr(p, "down_speed", 0) or 0)
                 total_dl = int(getattr(p, "total_download", 0) or 0)
                 flags = int(getattr(p, "flags", 0) or 0)
                 conn_type = int(getattr(p, "connection_type", 0) or 0)
-                http_seed_flag = getattr(p, "http_seed", None)
-                web_seed_flag = getattr(p, "web_seed", None)
-                is_webseed = bool(
-                    conn_type in (1, 2)
-                    or (http_seed_flag is not None and bool(flags & int(http_seed_flag)))
-                    or (web_seed_flag is not None and bool(flags & int(web_seed_flag)))
-                )
-                connecting_flag = getattr(p, "connecting", 0)
-                handshake_flag = getattr(p, "handshake", 0)
-                is_connecting = bool(
-                    (connecting_flag and bool(flags & int(connecting_flag)))
-                    or (handshake_flag and bool(flags & int(handshake_flag)))
-                )
+                # web_seed=2 et http_seed=4 sont des valeurs de connection_type (jamais des bits de flags où 2=choked, 4=remote_interested)
+                ws_enum = int(getattr(p, "web_seed", 2) or 2)
+                hs_enum = int(getattr(p, "http_seed", 4) or 4)
+                is_webseed = conn_type in (ws_enum, hs_enum)
+                connecting_flag = int(getattr(p, "connecting", 128) or 128)
+                handshake_flag = int(getattr(p, "handshake", 64) or 64)
+                is_connecting = bool((flags & connecting_flag) or (flags & handshake_flag))
+                client_name = "" if is_webseed else _extract_short_client_name(getattr(p, "client", ""))
             normalized.append({
                 "down_bps": max(0, down_bps),
                 "total_dl": max(0, total_dl),
                 "is_webseed": is_webseed,
                 "is_connecting": is_connecting,
+                "client_name": client_name,
             })
         except Exception:
             continue
@@ -215,7 +252,12 @@ def format_top_torrent_peers(
     limit = max(1, min(max_rows, limit))
     rows: list[dict[str, Any]] = []
     for idx, item in enumerate(normalized[:limit], start=1):
-        tag = " [WebSeed]" if item["is_webseed"] else ""
+        if item["is_webseed"]:
+            tag = " [WebSeed]"
+        elif item["client_name"]:
+            tag = f" [{item['client_name']}]"
+        else:
+            tag = ""
         if item["down_bps"] > 0:
             info = f"Réception des données… ({_format_speed_fr_compact(item['down_bps'])}){tag}"
         elif item["is_connecting"]:
@@ -232,11 +274,17 @@ def format_top_torrent_peers(
     return rows, max_peer_kbps
 
 
-def build_high_perf_session_settings(lt: Any, upload_limit_bps: int = DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS) -> dict[str, Any]:
+def build_high_perf_session_settings(
+    lt: Any,
+    upload_limit_bps: int = DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS,
+    listen_port: Optional[int] = None,
+) -> dict[str, Any]:
     """Construit un profil de session haute latence (Libreville <-> Europe/US) compatible multi-versions."""
     defaults = lt.default_settings()
+    eff_port = int(listen_port) if is_valid_torrent_listen_port(listen_port) else generate_high_random_port()
     settings: dict[str, Any] = {
         "user_agent": "NetDrop/2.11",
+        "listen_interfaces": f"0.0.0.0:{eff_port},[::]:{eff_port}",
         "enable_dht": True,
         "enable_lsd": True,
         "enable_upnp": True,
@@ -478,6 +526,7 @@ class TorrentEngine:
         default_dest_dir: Optional[Path] = None,
         stop_seeding_on_complete: bool = True,
         upload_limit_bps: int = DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS,
+        listen_port: Optional[int] = None,
     ) -> None:
         self._on_event = on_event
         self._resume_dir = Path(resume_dir) if resume_dir else get_torrent_resume_dir()
@@ -486,6 +535,7 @@ class TorrentEngine:
         self._default_dest_dir = Path(default_dest_dir) if default_dest_dir else get_default_torrents_dir()
         self._stop_seeding_on_complete = bool(stop_seeding_on_complete)
         self._upload_limit_bps = max(0, int(upload_limit_bps))
+        self.listen_port = int(listen_port) if is_valid_torrent_listen_port(listen_port) else generate_high_random_port()
 
         self._lock = threading.RLock()
         self._session: Any = None
@@ -494,13 +544,31 @@ class TorrentEngine:
         self._poll_thread: Optional[threading.Thread] = None
         self._last_resume_save = 0.0
 
+    def set_listen_port(self, port: int) -> int:
+        if not is_valid_torrent_listen_port(port):
+            raise ValueError("Port invalide (choisissez un port entre 49152 et 65535, hors 6881-6889).")
+        eff = int(port)
+        self.listen_port = eff
+        with self._lock:
+            sess = self._session
+        if sess is not None:
+            try:
+                sess.apply_settings({"listen_interfaces": f"0.0.0.0:{eff},[::]:{eff}"})
+            except Exception as exc:
+                logger.warning("Application du port d'écoute %s échouée : %s", eff, exc)
+        return eff
+
     def _ensure_session(self) -> Any:
         with self._lock:
             if self._session is not None:
                 return self._session
             _ensure_torrent_file_logger()
             lt = _import_lt()
-            settings = build_high_perf_session_settings(lt, self._upload_limit_bps)
+            settings = build_high_perf_session_settings(
+                lt,
+                self._upload_limit_bps,
+                listen_port=self.listen_port,
+            )
             self._session = lt.session(settings)
             try:
                 logger.info(
@@ -621,11 +689,11 @@ class TorrentEngine:
             return str(dest / name), is_multi
         return str(dest), is_multi
 
-    def _inject_public_trackers(self, handle: Any, params: Any) -> int:
+    def _inject_public_trackers(self, handle: Any, params: Any = None, *, torrent_info: Any = None) -> int:
         """Ajoute les trackers publics rapides sur les torrents non privés sans dupliquer."""
         is_private = False
         try:
-            ti = getattr(params, "ti", None)
+            ti = torrent_info if torrent_info is not None else getattr(params, "ti", None)
             if ti is not None and bool(ti.priv()):
                 is_private = True
         except Exception:
@@ -778,6 +846,18 @@ class TorrentEngine:
         did = download_id or f"tor_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         target_dir = Path(dest_dir) if (dest_dir and str(dest_dir).strip()) else self._default_dest_dir
         params = lt.parse_magnet_uri(str(magnet_uri).strip())
+        # Injecter les trackers publics AVANT add_torrent pour accélérer la résolution magnet
+        try:
+            existing_tr = list(getattr(params, "trackers", []) or [])
+            seen_tr = {str(u).strip() for u in existing_tr if str(u).strip()}
+            for tr in PUBLIC_TRACKERS:
+                if tr not in seen_tr:
+                    existing_tr.append(tr)
+                    seen_tr.add(tr)
+            params.trackers = existing_tr
+            params.tracker_tiers = [0 if i == 0 else 1 for i in range(len(existing_tr))]
+        except Exception:
+            pass
         return self._add_handle(
             params=params,
             download_id=did,
@@ -1087,6 +1167,14 @@ class TorrentEngine:
                         rec["info_hash"] = ih
 
                     has_meta = bool(getattr(st, "has_metadata", False))
+                    if has_meta and not rec.get("post_meta_announced") and not rec.get("paused"):
+                        rec["post_meta_announced"] = True
+                        try:
+                            ti_meta = h.torrent_file()
+                            self._inject_public_trackers(h, torrent_info=ti_meta)
+                        except Exception:
+                            pass
+                        self._trigger_fast_announce(h)
                     total_b = int(getattr(st, "total_wanted", 0) or 0)
                     done_b = int(getattr(st, "total_wanted_done", 0) or 0)
                     if total_b <= 0 and has_meta:

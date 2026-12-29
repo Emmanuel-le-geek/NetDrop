@@ -327,6 +327,57 @@ def test_6_exact_progress_segments_and_top_peers_popup() -> None:
     print("  OK")
 
 
+def test_7_high_random_port_magnet_boost_and_webseed_label() -> None:
+    print("[Test 7] Port aléatoire 49152..65535 (hors 6881-6889), boost magnet & faux [WebSeed] corrigé...")
+    assert not te.is_valid_torrent_listen_port(6881)
+    assert not te.is_valid_torrent_listen_port(6889)
+    assert te.is_valid_torrent_listen_port(52345)
+    for _ in range(25):
+        p = te.generate_high_random_port()
+        assert 49152 <= p <= 65535, f"Port hors plage: {p}"
+        assert p not in range(6881, 6890)
+
+    # Un pair BitTorrent standard (connection_type=1, flags=6 -> choked|remote_interested) ne doit JAMAIS être [WebSeed]
+    class _FakePeer:
+        def __init__(self, conn_type: int, flags: int, down_speed: int, client: bytes = b"") -> None:
+            self.connection_type = conn_type
+            self.flags = flags
+            self.payload_down_speed = down_speed
+            self.down_speed = down_speed
+            self.total_download = 18 * 1024 * 1024
+            self.client = client
+            self.web_seed = 2
+            self.http_seed = 4
+            self.connecting = 128
+            self.handshake = 64
+
+    rows, _max_k = te.format_top_torrent_peers([
+        _FakePeer(1, 6, 142 * 1024, b"qBittorrent/4.6.5"),
+        _FakePeer(2, 0, 90 * 1024, b""),
+        _FakePeer(4, 0, 60 * 1024, b""),
+    ])
+    assert "[WebSeed]" not in rows[0]["status"], f"Faux [WebSeed] sur pair standard: {rows[0]}"
+    assert "[qBittorrent]" in rows[0]["status"], f"Nom client attendu: {rows[0]}"
+    assert "142 Ko/s" in rows[0]["status"]
+    assert "[WebSeed]" in rows[1]["status"]
+    assert "[WebSeed]" in rows[2]["status"]
+
+    with tempfile.TemporaryDirectory() as tmp_res, tempfile.TemporaryDirectory() as tmp_dest:
+        eng = te.TorrentEngine(on_event=lambda _e: None, resume_dir=Path(tmp_res), default_dest_dir=Path(tmp_dest))
+        try:
+            assert 49152 <= eng.listen_port <= 65535
+            gs = eng.get_live_session_settings()
+            assert f":{eng.listen_port}" in gs["listen_interfaces"]
+            assert ":6881" not in gs["listen_interfaces"]
+        finally:
+            eng.shutdown()
+
+    te_src = (ROOT / "torrent_engine.py").read_text(encoding="utf-8")
+    assert "post_meta_announced" in te_src
+    assert "params.trackers = existing_tr" in te_src
+    print("  OK")
+
+
 def main() -> None:
     test_1_helpers_and_parsing()
     test_2_engine_lifecycle_pause_resume_cancel()
@@ -334,6 +385,7 @@ def main() -> None:
     test_4_ui_wiring_and_no_internal_leaks()
     test_5_high_perf_tuning_and_public_trackers()
     test_6_exact_progress_segments_and_top_peers_popup()
+    test_7_high_random_port_magnet_boost_and_webseed_label()
     print("\nALL BITTORRENT & MAGNET ENGINE TESTS PASSED!")
 
 

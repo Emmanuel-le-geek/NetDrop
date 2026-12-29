@@ -83,9 +83,11 @@ from win_drag_drop import (
 )
 from torrent_engine import (
     TorrentEngine,
+    generate_high_random_port,
     get_default_torrents_dir,
     is_magnet_url,
     is_torrent_url,
+    is_valid_torrent_listen_port,
 )
 from video_downloader import (
     BrowserBridgeServer,
@@ -150,7 +152,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.14"
+APP_VERSION = "2.11.15"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -541,6 +543,7 @@ def load_config() -> dict[str, Any]:
         "category_paths": {},
         "direct_download_connections": "auto",
         "torrent_stop_seeding": True,
+        "torrent_listen_port": 0,
         "last_engine_update_check": 0.0,
         "peers": [],
     }
@@ -558,6 +561,9 @@ def load_config() -> dict[str, Any]:
         loaded["launch_at_startup"] = is_autostart_enabled()
         if not loaded.get("device_id"):
             loaded["device_id"] = generate_device_id()
+        if not is_valid_torrent_listen_port(loaded.get("torrent_listen_port")):
+            loaded["torrent_listen_port"] = generate_high_random_port()
+            save_config(loaded)
         if not isinstance(loaded.get("peers"), list):
             loaded["peers"] = []
         cats = list(loaded.get("download_categories") or [])
@@ -1796,9 +1802,15 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_file") or ""),
         )
         if not hasattr(self, "torrent_engine"):
+            tor_port = int(self.config_data.get("torrent_listen_port") or 0)
+            if not is_valid_torrent_listen_port(tor_port):
+                tor_port = generate_high_random_port()
+                self.config_data["torrent_listen_port"] = tor_port
+                save_config(self.config_data)
             self.torrent_engine = TorrentEngine(
                 on_event=self._on_downloader_event,
                 stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+                listen_port=tor_port,
             )
             self.after(1500, self._restore_saved_torrents_async)
         self.browser_bridge = BrowserBridgeServer(app_version=APP_VERSION, on_enqueue=self.event_queue.put)
@@ -3751,7 +3763,40 @@ class NetDropApp(_BaseWindow):
             border_color=BORDER,
             command=self._on_torrent_stop_seeding_toggled,
         )
-        self.chk_torrent_stop_seeding.grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 14))
+        self.chk_torrent_stop_seeding.grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 8))
+
+        tor_port_row = ctk.CTkFrame(dl_settings_card, fg_color="transparent")
+        tor_port_row.grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 14))
+        ctk.CTkLabel(
+            tor_port_row,
+            text="Port d'écoute BitTorrent (49152–65535) :",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_SECONDARY,
+        ).pack(side="left", padx=(0, 8))
+        self.entry_torrent_port = ctk.CTkEntry(
+            tor_port_row,
+            width=96,
+            height=30,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+            text_color=TEXT_PRIMARY,
+        )
+        self.entry_torrent_port.insert(0, str(self.config_data.get("torrent_listen_port") or ""))
+        self.entry_torrent_port.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            tor_port_row,
+            text="Appliquer",
+            width=88,
+            height=30,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_apply_torrent_port,
+        ).pack(side="left")
 
         # Carte Réseau, Pare-feu & Anti-blocage P2P
         net_card = ctk.CTkFrame(
@@ -4503,9 +4548,15 @@ class NetDropApp(_BaseWindow):
             str(self.config_data.get("yt_cookies_file") or ""),
         )
         if not hasattr(self, "torrent_engine"):
+            tor_port = int(self.config_data.get("torrent_listen_port") or 0)
+            if not is_valid_torrent_listen_port(tor_port):
+                tor_port = generate_high_random_port()
+                self.config_data["torrent_listen_port"] = tor_port
+                save_config(self.config_data)
             self.torrent_engine = TorrentEngine(
                 on_event=self._on_downloader_event,
                 stop_seeding_on_complete=bool(self.config_data.get("torrent_stop_seeding", True)),
+                listen_port=tor_port,
             )
             self.after(1500, self._restore_saved_torrents_async)
 
@@ -4553,6 +4604,29 @@ class NetDropApp(_BaseWindow):
         if hasattr(self, "torrent_engine"):
             self.torrent_engine.set_stop_seeding_on_complete(val)
         save_config(self.config_data)
+
+    def _on_apply_torrent_port(self) -> None:
+        raw = self.entry_torrent_port.get().strip() if hasattr(self, "entry_torrent_port") else ""
+        try:
+            port = int(raw)
+        except ValueError:
+            messagebox.showwarning("Port invalide", "Entrez un numéro de port entre 49152 et 65535.")
+            return
+        if not is_valid_torrent_listen_port(port):
+            messagebox.showwarning(
+                "Port non recommandé",
+                "Choisissez un port entre 49152 et 65535 (la plage 6881–6889 est souvent bridée).",
+            )
+            return
+        self.config_data["torrent_listen_port"] = port
+        save_config(self.config_data)
+        if hasattr(self, "torrent_engine"):
+            try:
+                self.torrent_engine.set_listen_port(port)
+            except Exception as exc:
+                messagebox.showwarning("Port d'écoute", str(exc))
+                return
+        messagebox.showinfo("Port mis à jour", f"Port d'écoute BitTorrent réglé sur {port}.")
 
     def _dl_open_torrent_file(self) -> None:
         path = filedialog.askopenfilename(
