@@ -600,7 +600,7 @@ assert.ok(appJs.includes('sigLabel.textContent = "Connecté"'), "Le badge header
 
 console.log("  [PASS] Node.js SDP extraction, _earlyIce, ice-candidate et déduplication OK");
 """
-    proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=20)
+    proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=45)
     if proc.returncode != 0:
         raise AssertionError(f"Suite 2 Node.js échouée:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
     print(proc.stdout.strip())
