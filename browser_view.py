@@ -57,6 +57,8 @@ from browser_adblock import (
     BrowserDataStore,
     is_builtin_safe_url,
     is_captcha_or_challenge_url,
+    is_whatsapp_allowed_resource,
+    is_whatsapp_host_url,
     sanitize_bookmark_url,
 )
 
@@ -66,6 +68,26 @@ WEBVIEW2_BROWSER_ARGUMENTS = (
     "--disable-features=ElasticOverscroll,AsyncDns "
     "--disable-blink-features=AutomationControlled"
 )
+
+# Nettoyage ciblé de l'origine courante uniquement (Service Workers + Cache Storage).
+# Préserve strictement les cookies, localStorage, sessionStorage et IndexedDB.
+SITE_CACHE_SW_RESET_JS = r"""
+(async function() {
+  try {
+    if ("serviceWorker" in navigator && typeof navigator.serviceWorker.getRegistrations === "function") {
+      var regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(function(r) { return r.unregister(); }));
+    }
+  } catch (_e) {}
+  try {
+    if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+      var keys = await caches.keys();
+      await Promise.all(keys.map(function(k) { return caches.delete(k); }));
+    }
+  } catch (_e) {}
+  return "ok";
+})();
+"""
 
 
 def should_retry_dns_navigation(err_status: str, failed_url: str, already_retried_url: str = "") -> bool:
@@ -1230,6 +1252,7 @@ INJECTED_DETECTOR_JS = r"""
     var _ch = (location.hostname || "").toLowerCase();
     var _cp = (location.pathname || "").toLowerCase();
     if (
+      /(?:^|\.)whatsapp\.com$/i.test(_ch) ||
       /(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com|js\.stripe\.com|arkoselabs\.com|funcaptcha\.com)$/i.test(_ch) ||
       (/(?:^|\.)cloudflare\.com$/i.test(_ch) && /^\/cdn-cgi(?:\/|$)/i.test(_cp)) ||
       /^\/cdn-cgi\/(?:challenge-platform|bm)(?:\/|$)/i.test(_cp) ||
@@ -2638,12 +2661,25 @@ def run_browser_worker(argv: list[str]) -> int:
                     if tab is None or tab.get("closing") or tab.get("disposed"):
                         return
                     req_uri = str(args.Request.Uri or "")
-                    page_url = tab["tracker"].page_url
+                    page_url = str(
+                        tab["tracker"].page_url
+                        or tab.get("pending_nav_url")
+                        or tab.get("last_requested_url")
+                        or tab.get("last_loaded_url")
+                        or ""
+                    )
+                    req_ref = ""
+                    try:
+                        if args.Request.Headers.Contains("Referer"):
+                            req_ref = str(args.Request.Headers.GetHeader("Referer") or "")
+                    except Exception:
+                        req_ref = ""
                     if not (
                         is_captcha_or_challenge_url(req_uri)
                         or is_captcha_or_challenge_url(page_url)
                         or is_builtin_safe_url(req_uri)
                         or is_builtin_safe_url(page_url)
+                        or is_whatsapp_allowed_resource(req_uri, page_url, req_ref)
                     ):
                         if adblocker.is_ad_url(req_uri, page_url):
                             resp = sender.Environment.CreateWebResourceResponse(
@@ -3441,6 +3477,19 @@ def run_browser_worker(argv: list[str]) -> int:
                                     _bump_blocked(tab, u_new)
                             elif mtype == "page_clicked":
                                 _emit_ipc({"event": "page_clicked", "tab_id": tab["id"]})
+                            elif mtype == "page_stuck_detected":
+                                _emit_ipc({
+                                    "event": "page_repair_needed",
+                                    "tab_id": tab["id"],
+                                    "url": str(data.get("url") or tab["tracker"].page_url or ""),
+                                    "reason": str(data.get("reason") or "initial_startup_timeout"),
+                                })
+                            elif mtype == "page_healthy":
+                                _emit_ipc({
+                                    "event": "page_repair_cleared",
+                                    "tab_id": tab["id"],
+                                    "url": str(data.get("url") or ""),
+                                })
                             elif mtype == "shortcut":
                                 _emit_ipc({
                                     "event": "shortcut",
@@ -3469,6 +3518,38 @@ def run_browser_worker(argv: list[str]) -> int:
                             req_uri = str(r_args.Request.Uri or "")
                             if not req_uri or IGNORE_SEGMENT_RE.search(req_uri):
                                 return
+                            status_code = 0
+                            try:
+                                if r_args.Response is not None:
+                                    status_code = int(getattr(r_args.Response, "StatusCode", 0) or 0)
+                            except Exception:
+                                status_code = 0
+                            eff_page = str(
+                                tab["tracker"].page_url
+                                or tab.get("pending_nav_url")
+                                or tab.get("last_loaded_url")
+                                or ""
+                            )
+                            if status_code >= 400 and is_whatsapp_host_url(eff_page):
+                                low_u = req_uri.lower()
+                                is_critical_wa = (
+                                    "static.whatsapp.net" in low_u
+                                    or (
+                                        any(d in low_u for d in ("whatsapp.net", "fbcdn.net", "cdninstagram.com"))
+                                        and bool(re.search(r"\.(?:js|css)(?:[?#]|$)", low_u))
+                                    )
+                                )
+                                if is_critical_wa:
+                                    logger.warning(
+                                        "Ressource critique WhatsApp en échec (tab=%s, HTTP %s, url=%s)",
+                                        tab["id"], status_code, req_uri[:160],
+                                    )
+                                    _emit_ipc({
+                                        "event": "page_repair_needed",
+                                        "tab_id": tab["id"],
+                                        "url": eff_page,
+                                        "reason": f"HTTP {status_code}",
+                                    })
                             ct = ""
                             try:
                                 if r_args.Response is not None and r_args.Response.Headers.Contains("Content-Type"):
@@ -4209,6 +4290,95 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["window"].evaluate_js("history.back()")
                 elif action == "forward" and tab:
                     tab["window"].evaluate_js("history.forward()")
+                elif action in ("hard_reload", "clear_site_cache_and_reload") and tab:
+                    clear_sw = (action == "clear_site_cache_and_reload")
+                    cwv_ref = tab.get("cwv")
+                    t_form = tab.get("form")
+                    reload_target = sanitize_bookmark_url(
+                        str(
+                            tab.get("error_url")
+                            or tab.get("last_requested_url")
+                            or tab.get("last_loaded_url")
+                            or tab["tracker"].page_url
+                            or ""
+                        )
+                    )
+                    tab["error_url"] = ""
+                    tab["dns_retry_url"] = ""
+                    if reload_target:
+                        tab["pending_nav_url"] = reload_target
+                        tab["last_requested_url"] = reload_target
+                        tab["tracker"].reset_for_page(reload_target)
+                        _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True, "url": reload_target})
+                    else:
+                        _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True})
+
+                    def _do_cache_reset(_cwv: Any = cwv_ref, _tab: dict[str, Any] = tab, _url: str = reload_target, _clear_sw: bool = clear_sw) -> None:
+                        if _tab.get("closing") or _tab.get("disposed"):
+                            return
+                        if _cwv is not None:
+                            if _clear_sw:
+                                try:
+                                    _cwv.ExecuteScriptAsync(SITE_CACHE_SW_RESET_JS)
+                                except Exception as exc_sw:
+                                    logger.warning("Reset ServiceWorker/CacheStorage erreur : %s", _format_hresult(exc_sw))
+                            try:
+                                _cwv.CallDevToolsProtocolMethodAsync("Network.clearBrowserCache", "{}")
+                                logger.info(
+                                    "Cache navigateur vidé (tab=%s, clear_sw=%s, url=%s)",
+                                    _tab["id"], _clear_sw, _url,
+                                )
+                            except Exception as exc_cdp:
+                                logger.warning("CDP Network.clearBrowserCache erreur : %s", _format_hresult(exc_cdp))
+
+                        def _do_reload_after() -> None:
+                            try:
+                                if _tab.get("closing") or _tab.get("disposed"):
+                                    return
+                                cur_cwv = _tab.get("cwv")
+                                f_obj = _tab.get("form")
+
+                                def _exec_reload() -> None:
+                                    if _tab.get("closing") or _tab.get("disposed"):
+                                        return
+                                    if cur_cwv is not None:
+                                        cur_src = ""
+                                        try:
+                                            cur_src = str(getattr(cur_cwv, "Source", "") or "")
+                                        except Exception:
+                                            cur_src = ""
+                                        if cur_src.startswith(("http://", "https://")):
+                                            try:
+                                                cur_cwv.CallDevToolsProtocolMethodAsync("Page.reload", '{"ignoreCache":true}')
+                                                return
+                                            except Exception as exc_pr:
+                                                logger.debug("CDP Page.reload repli Navigate : %s", _format_hresult(exc_pr))
+                                        if _url:
+                                            cur_cwv.Navigate(_url)
+                                            return
+                                    if _url:
+                                        _tab["window"].load_url(_url)
+                                    else:
+                                        _tab["window"].evaluate_js("location.reload()")
+
+                                if f_obj is not None and not getattr(f_obj, "IsDisposed", False) and getattr(f_obj, "InvokeRequired", False):
+                                    from System import Action  # type: ignore
+                                    f_obj.BeginInvoke(Action(_exec_reload))
+                                else:
+                                    _exec_reload()
+                            except Exception as exc_ra:
+                                logger.warning("Reload sans cache erreur : %s", exc_ra)
+
+                        delay = 0.35 if _clear_sw else 0.15
+                        rt = threading.Timer(delay, _do_reload_after)
+                        rt.daemon = True
+                        rt.start()
+
+                    if t_form is not None and not getattr(t_form, "IsDisposed", False) and getattr(t_form, "InvokeRequired", False):
+                        from System import Action  # type: ignore
+                        t_form.BeginInvoke(Action(_do_cache_reset))
+                    else:
+                        _do_cache_reset()
                 elif action == "reload" and tab:
                     err_u = sanitize_bookmark_url(str(tab.get("error_url") or ""))
                     if not err_u:
@@ -4570,6 +4740,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         ctk.CTkButton(nav, image=get_icon("arrow_right", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1)
         self.btn_reload_stop = ctk.CTkButton(nav, image=get_icon("refresh", 14, TEXT_PRIMARY), command=self._on_reload_or_stop, **btn_cfg)
         self.btn_reload_stop.grid(row=0, column=2, padx=1)
+        self.btn_reload_stop.bind("<Button-3>", self._show_reload_context_menu, add="+")
+        for _attr in ("_canvas", "_image_label", "_text_label"):
+            _sub = getattr(self.btn_reload_stop, _attr, None)
+            if _sub is not None:
+                try:
+                    _sub.bind("<Button-3>", self._show_reload_context_menu, add="+")
+                except Exception:
+                    pass
         ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4))
 
         self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 14, glow=False), width=24)
@@ -4732,6 +4910,45 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             command=self.cancel_link_refresh_capture,
         ).pack(side="left", padx=(0, 10), pady=5)
 
+        # Bandeau discret de réparation en cas de blocage de chargement (ex. cache/Service Worker WhatsApp Web)
+        self.page_repair_banner = ctk.CTkFrame(
+            self,
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=10,
+            border_width=1,
+            border_color=ORANGE,
+        )
+        self.lbl_repair_banner = ctk.CTkLabel(
+            self.page_repair_banner,
+            text="Chargement bloqué — Réparer cette page",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color="#FDE68A",
+            anchor="w",
+        )
+        self.lbl_repair_banner.pack(side="left", fill="x", expand=True, padx=(12, 8), pady=6)
+        ctk.CTkButton(
+            self.page_repair_banner,
+            text="Réparer cette page",
+            width=142,
+            height=26,
+            corner_radius=7,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: self.clear_site_cache_and_reload(self._active_tab_id),
+        ).pack(side="left", padx=(0, 6), pady=5)
+        ctk.CTkButton(
+            self.page_repair_banner,
+            text="",
+            image=get_icon("x", 12, TEXT_SECONDARY),
+            width=26,
+            height=26,
+            corner_radius=7,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            command=self._dismiss_page_repair_banner,
+        ).pack(side="left", padx=(0, 8), pady=5)
+
         # Ligne 4 : Zone hôte native WebView2
         self.host_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=0, bd=0)
         self.host_frame.grid(row=4, column=0, sticky="nsew", padx=4, pady=(0, 4))
@@ -4832,7 +5049,13 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 state="normal" if can_pin else "disabled",
                 command=lambda x=tab_id: self.pin_tab(x),
             )
+        can_reload_site = str(t.get("url") or "").lower().startswith(("http://", "https://"))
         menu.add_command(label="Dupliquer l'onglet", command=lambda x=tab_id: self.duplicate_tab(x))
+        menu.add_command(
+            label="Vider le cache de ce site et recharger",
+            state="normal" if can_reload_site else "disabled",
+            command=lambda x=tab_id: self.clear_site_cache_and_reload(x),
+        )
         menu.add_separator()
         menu.add_command(
             label="Fermer l'onglet",
@@ -4860,6 +5083,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             "materialized": bool(materialized),
             "loading": False, "blocked": 0, "stream": None,
             "playing_audio": False, "muted": False, "zoom": 1.0,
+            "repair_needed": False, "repair_reason": "",
         }
         if tab_id not in self._tab_order:
             self._tab_order.append(tab_id)
@@ -5370,6 +5594,60 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self._animate_refresh_spin()
             self._send_active({"cmd": "reload"})
 
+    def _show_reload_context_menu(self, event: Any) -> None:
+        menu = Menu(self, tearoff=0)
+        tid = self._active_tab_id
+        menu.add_command(label="Recharger (F5)", command=lambda x=tid: (self._animate_refresh_spin(), self._send_to_tab(x, {"cmd": "reload"})))
+        menu.add_command(label="Recharger sans cache (Ctrl+F5)", command=lambda x=tid: self.hard_reload_tab(x))
+        menu.add_separator()
+        menu.add_command(label="Vider le cache de ce site et recharger", command=lambda x=tid: self.clear_site_cache_and_reload(x))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+
+    def hard_reload_tab(self, tab_id: str) -> None:
+        t = self._tabs.get(tab_id)
+        if not t:
+            return
+        t["repair_needed"] = False
+        self._sync_repair_banner_for_active_tab()
+        self._animate_refresh_spin()
+        self._send_to_tab(tab_id, {"cmd": "hard_reload"})
+
+    def clear_site_cache_and_reload(self, tab_id: str) -> None:
+        t = self._tabs.get(tab_id)
+        if not t:
+            return
+        t["repair_needed"] = False
+        t["repair_reason"] = ""
+        self._sync_repair_banner_for_active_tab()
+        self._animate_refresh_spin()
+        self._send_to_tab(tab_id, {"cmd": "clear_site_cache_and_reload"})
+
+    def _dismiss_page_repair_banner(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        if t:
+            t["repair_needed"] = False
+            t["repair_reason"] = ""
+        self._sync_repair_banner_for_active_tab()
+
+    def _sync_repair_banner_for_active_tab(self) -> None:
+        t = self._tabs.get(self._active_tab_id)
+        need = bool(t and t.get("repair_needed"))
+        if need and self._link_refresh_session is None:
+            try:
+                self.find_bar.grid_forget()
+            except Exception:
+                pass
+            self.lbl_repair_banner.configure(text="Chargement bloqué — Réparer cette page")
+            self.page_repair_banner.grid(row=3, column=0, sticky="ew", padx=4, pady=(2, 2))
+        else:
+            try:
+                self.page_repair_banner.grid_forget()
+            except Exception:
+                pass
+
     def _adjust_zoom(self, delta: float, reset: bool = False) -> None:
         t = self._tabs.get(self._active_tab_id)
         if not t:
@@ -5877,6 +6155,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if k == "l":
             self._focus_url_bar(select_all=True)
             return True
+        if k == "hard_reload" or (k in ("r", "f5") and shift):
+            self.hard_reload_tab(self._active_tab_id)
+            return True
         if k in ("r", "f5"):
             self._send_active({"cmd": "reload"})
             return True
@@ -6098,6 +6379,16 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     else:
                         opener_tid = next((x for x in self._tab_order if x != tid), "")
                 self.after(0, lambda x=tid, sw=opener_tid: self.close_tab(x, record_closed=False, switch_target=sw))
+        elif ev == "page_repair_needed" and tab:
+            tab["repair_needed"] = True
+            tab["repair_reason"] = str(msg.get("reason") or "")
+            if tid == self._active_tab_id:
+                self._sync_repair_banner_for_active_tab()
+        elif ev == "page_repair_cleared" and tab:
+            tab["repair_needed"] = False
+            tab["repair_reason"] = ""
+            if tid == self._active_tab_id:
+                self._sync_repair_banner_for_active_tab()
         elif ev == "stream_detected" and tab:
             st = msg.get("stream")
             if st:
@@ -6216,6 +6507,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._active_tab_id = tab_id
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
+        self._sync_repair_banner_for_active_tab()
         if not t.get("materialized"):
             t["materialized"] = True
             if not self._started or self._proc is None or self._proc.poll() is not None:
@@ -6293,9 +6585,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if t:
             t["url"] = target
             t["stream"] = None
+            t["repair_needed"] = False
+            t["repair_reason"] = ""
             if t.get("pinned") and not t.get("private"):
                 self._save_pinned_tabs()
             self._sync_toolbar_to_active_tab()
+            self._sync_repair_banner_for_active_tab()
         if not self._started:
             self.ensure_started(initial_url=target)
         else:
@@ -6307,9 +6602,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         if t:
             t["url"] = ""
             t["stream"] = None
+            t["repair_needed"] = False
+            t["repair_reason"] = ""
             t["title"] = "Onglet privé" if t.get("private") else "Nouvel onglet"
             self._render_tab_strip()
             self._sync_toolbar_to_active_tab()
+            self._sync_repair_banner_for_active_tab()
         if not self._started:
             self.ensure_started()
         else:

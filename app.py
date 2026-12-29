@@ -2097,7 +2097,9 @@ class NetDropApp(_BaseWindow):
             ("<Control-l>", "l", False),
             ("<Control-L>", "l", False),
             ("<Control-r>", "r", False),
-            ("<Control-R>", "r", False),
+            ("<Control-R>", "hard_reload", True),
+            ("<Control-Shift-r>", "hard_reload", True),
+            ("<Control-Shift-R>", "hard_reload", True),
             ("<Control-f>", "f", False),
             ("<Alt-Left>", "alt_left", False),
             ("<Alt-Right>", "alt_right", False),
@@ -2106,6 +2108,7 @@ class NetDropApp(_BaseWindow):
             ("<Control-minus>", "minus", False),
             ("<Control-0>", "0", False),
             ("<F5>", "f5", False),
+            ("<Control-F5>", "hard_reload", False),
             ("<F11>", "f11", False),
         ):
             try:

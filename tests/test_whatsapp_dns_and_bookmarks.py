@@ -124,6 +124,68 @@ class TestWhatsAppDnsAndBookmarks(unittest.TestCase):
         self.assertFalse(bv.should_retry_dns_navigation("CannotConnect", url, ""))
         self.assertFalse(bv.should_retry_dns_navigation("HostNameNotResolved", "javascript:alert(1)", ""))
 
+    def test_whatsapp_cdn_resources_allowed_and_no_forced_css(self) -> None:
+        wa_page = "https://web.whatsapp.com/"
+        for u in (
+            "https://web.whatsapp.com/",
+            "https://static.whatsapp.net/rsrc.php/v3/y1/r/app.js",
+            "https://static.whatsapp.net/rsrc.php/v3/y1/l/0,cross/app.css",
+            "https://mmg.whatsapp.net/v/t62.7118-24/media.enc",
+            "https://pps.whatsapp.net/v/t61.24694-24/pic.jpg",
+            "https://media-fra5-1.cdn.whatsapp.net/v/t62.7118-24/file",
+            "wss://web.whatsapp.com/ws/chat",
+        ):
+            self.assertTrue(ba.is_whatsapp_host_url(u), u)
+            self.assertTrue(ba.is_whatsapp_allowed_resource(u, ""), u)
+
+        # Ressources Meta CDN chargées depuis l'onglet WhatsApp Web
+        for meta_u in (
+            "https://static.xx.fbcdn.net/rsrc.php/v3/y1/r/bundle.js",
+            "https://scontent.flbv1-1.fna.fbcdn.net/v/t39.30808-6/photo.jpg",
+            "https://static.cdninstagram.com/rsrc.php/v3/y2/r/style.css",
+            "https://scontent.cdninstagram.com/v/t51.2885-15/img.jpg",
+        ):
+            self.assertTrue(ba.is_whatsapp_allowed_resource(meta_u, page_url=wa_page), meta_u)
+            self.assertTrue(ba.is_whatsapp_allowed_resource(meta_u, page_url="", referer=wa_page), meta_u)
+
+        # Hors contexte WhatsApp, les CDNs Meta ne sont pas autorisés aveuglément comme hôtes WhatsApp
+        self.assertFalse(ba.is_whatsapp_host_url("https://static.xx.fbcdn.net/rsrc.php/v3/y1/r/bundle.js"))
+        self.assertFalse(ba.is_whatsapp_allowed_resource("https://static.xx.fbcdn.net/rsrc.php/x.js", page_url="https://example.com/"))
+
+        # Vérifier la garde WhatsApp dans DOCUMENT_START_SHIELD_JS et INJECTED_DETECTOR_JS
+        shield = ba.DOCUMENT_START_SHIELD_JS
+        self.assertIn("function isWhatsAppPage()", shield)
+        self.assertIn("if (isWhatsAppPage())", shield)
+        self.assertIn('shortcutKey = "hard_reload"', shield)
+        self.assertIn("initial_startup", shield)
+        self.assertIn("page_stuck_detected", shield)
+        self.assertIn("page_healthy", shield)
+        self.assertIn("whatsapp\\.com", bv.INJECTED_DETECTOR_JS)
+
+    def test_site_cache_and_service_worker_reset_preserves_sessions(self) -> None:
+        js = bv.SITE_CACHE_SW_RESET_JS
+        self.assertIn("navigator.serviceWorker.getRegistrations", js)
+        self.assertIn(".unregister()", js)
+        self.assertIn("caches.keys", js)
+        self.assertIn("caches.delete", js)
+        # Ne jamais effacer cookies, localStorage, sessionStorage ni IndexedDB
+        self.assertNotIn("document.cookie", js)
+        self.assertNotIn("localStorage", js)
+        self.assertNotIn("sessionStorage", js)
+        self.assertNotIn("indexedDB", js)
+
+        src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        self.assertIn("Network.clearBrowserCache", src)
+        self.assertIn('"Page.reload", \'{"ignoreCache":true}\'', src)
+        self.assertIn("Vider le cache de ce site et recharger", src)
+        self.assertIn("Chargement bloqué — Réparer cette page", src)
+        self.assertIn("clear_site_cache_and_reload", src)
+        self.assertIn("hard_reload", src)
+
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn('("<Control-F5>", "hard_reload", False)', app_src)
+        self.assertIn('("<Control-Shift-R>", "hard_reload", True)', app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

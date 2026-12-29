@@ -149,7 +149,56 @@ BUILTIN_SAFE_WHITELIST_DOMAINS: tuple[str, ...] = (
     "whatsapp.net",
 )
 
+WHATSAPP_APP_DOMAINS: tuple[str, ...] = (
+    "web.whatsapp.com",
+    "whatsapp.com",
+    "whatsapp.net",
+)
+
+WHATSAPP_META_CDN_DOMAINS: tuple[str, ...] = (
+    "fbcdn.net",
+    "cdninstagram.com",
+)
+
 INVISIBLE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200d\ufeff]")
+
+
+def _host_matches_any(host: str, domains: tuple[str, ...]) -> bool:
+    h = (host or "").strip().lower().strip(".")
+    if not h:
+        return False
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def _extract_url_host_any_scheme(url: str) -> str:
+    cleaned = INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https", "ws", "wss"):
+        return ""
+    return (parsed.hostname or "").strip().lower().strip(".")
+
+
+def is_whatsapp_host_url(url: str) -> bool:
+    """Retourne True pour HTTP/HTTPS/WS/WSS sur web.whatsapp.com, *.whatsapp.com et *.whatsapp.net."""
+    return _host_matches_any(_extract_url_host_any_scheme(url), WHATSAPP_APP_DOMAINS)
+
+
+def is_whatsapp_allowed_resource(req_url: str, page_url: str = "", referer: str = "") -> bool:
+    """Autorise toutes les ressources WhatsApp Web ainsi que *.fbcdn.net et *.cdninstagram.com depuis l'onglet WhatsApp."""
+    req_host = _extract_url_host_any_scheme(req_url)
+    if req_host and _host_matches_any(req_host, WHATSAPP_APP_DOMAINS):
+        return True
+    ctx_is_wa = is_whatsapp_host_url(page_url) or is_whatsapp_host_url(referer)
+    if ctx_is_wa:
+        if req_host and _host_matches_any(req_host, WHATSAPP_META_CDN_DOMAINS):
+            return True
+        return True
+    return False
 
 
 def sanitize_bookmark_url(url: str) -> str:
@@ -315,7 +364,7 @@ class AdBlocker:
             return True
 
     def is_ad_domain(self, url: str) -> bool:
-        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url):
+        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url) or is_whatsapp_host_url(url):
             return False
         host = _extract_host(url)
         if not host:
@@ -342,6 +391,8 @@ class AdBlocker:
         if is_captcha_or_challenge_url(url) or (page_url and is_captcha_or_challenge_url(page_url)):
             return False
         if is_builtin_safe_url(url) or (page_url and is_builtin_safe_url(page_url)):
+            return False
+        if is_whatsapp_allowed_resource(url, page_url):
             return False
         if page_url and self.is_whitelisted(page_url):
             return False
@@ -372,7 +423,7 @@ class AdBlocker:
             return True
         if not (low.startswith("http://") or low.startswith("https://")):
             return True
-        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url):
+        if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url) or is_whatsapp_allowed_resource(url, page_url):
             return False
         if self.is_ad_domain(url):
             return True
@@ -650,6 +701,138 @@ DOCUMENT_START_SHIELD_JS = r"""
   // afin de préserver toutes les APIs JS natives ([native code]) sans interférence.
   if (isCaptchaPage()) return;
 
+  function isWhatsAppPage() {
+    try {
+      var h = (location.hostname || "").toLowerCase();
+      return /(?:^|\.)whatsapp\.com$/i.test(h);
+    } catch (_e) {}
+    return false;
+  }
+
+  function postShortcutMessage(shortcutKey, shiftFlag) {
+    try {
+      var payload = JSON.stringify({
+        __netdrop: true,
+        type: "shortcut",
+        key: shortcutKey,
+        shift: Boolean(shiftFlag)
+      });
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage(payload);
+        return true;
+      }
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
+        window.webkit.messageHandlers.netdrop.postMessage({
+          __netdrop: true, type: "shortcut", key: shortcutKey, shift: Boolean(shiftFlag)
+        });
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function bindGlobalShortcutRelay() {
+    window.addEventListener("keydown", function(ev) {
+      try {
+        var k = (ev.key || "").toLowerCase();
+        var shortcutKey = "";
+        var shiftFlag = Boolean(ev.shiftKey);
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          if (k === "arrowleft") shortcutKey = "alt_left";
+          else if (k === "arrowright") shortcutKey = "alt_right";
+        } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "f5") {
+          shortcutKey = "hard_reload";
+        } else if (ev.ctrlKey && shiftFlag && !ev.altKey && !ev.metaKey && k === "r") {
+          shortcutKey = "hard_reload";
+        } else if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "f5") {
+          shortcutKey = "f5";
+        } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          if (k === "t" || k === "w" || k === "l" || k === "r" || (k === "n" && shiftFlag) || (k === "p" && shiftFlag)) {
+            shortcutKey = k;
+          }
+        }
+        if (!shortcutKey) return;
+        if (postShortcutMessage(shortcutKey, shiftFlag)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      } catch (_e) {}
+    }, true);
+  }
+
+  function postNativeMessage(type, extra) {
+    try {
+      var data = Object.assign({ __netdrop: true, type: type }, extra || {});
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage(JSON.stringify(data));
+        return true;
+      }
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
+        window.webkit.messageHandlers.netdrop.postMessage(data);
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  // Sur WhatsApp Web : zéro CSS injecté, zéro surcharge window.open, zéro mode sombre forcé.
+  // On conserve uniquement le relais des raccourcis clavier et la détection de blocage #initial_startup.
+  if (isWhatsAppPage()) {
+    bindGlobalShortcutRelay();
+    try {
+      if (window === window.top) {
+        var waStuckSent = false;
+        var waHealthySent = false;
+        function isWaUiMounted() {
+          try {
+            return Boolean(document.querySelector('#pane-side, #side, [data-testid="qrcode"], canvas[aria-label], [data-ref]'));
+          } catch (_e) {
+            return false;
+          }
+        }
+        function isWaStartupVisible() {
+          try {
+            var el = document.getElementById("initial_startup");
+            if (!el) return false;
+            var cs = window.getComputedStyle(el);
+            return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+          } catch (_e) {
+            return false;
+          }
+        }
+        function checkWaHealth() {
+          if (isWaUiMounted() && document.styleSheets && document.styleSheets.length > 0 && !isWaStartupVisible()) {
+            if (!waHealthySent) {
+              waHealthySent = true;
+              postNativeMessage("page_healthy", { url: location.href });
+            }
+            return true;
+          }
+          return false;
+        }
+        setTimeout(function() {
+          if (checkWaHealth()) return;
+          var noStyles = !document.styleSheets || document.styleSheets.length === 0;
+          if (!waStuckSent && (isWaStartupVisible() || noStyles)) {
+            waStuckSent = true;
+            postNativeMessage("page_stuck_detected", {
+              url: location.href,
+              reason: noStyles ? "missing_stylesheets" : "initial_startup_timeout"
+            });
+          }
+          var tries = 0;
+          var poll = setInterval(function() {
+            tries += 1;
+            if (checkWaHealth() || tries >= 15) {
+              clearInterval(poll);
+            }
+          }, 2000);
+        }, 10000);
+      }
+    } catch (_e) {}
+    return;
+  }
+
   function isAdPopupUrl(u) {
     if (!u || typeof u !== "string") return true;
     var s = u.trim();
@@ -918,45 +1101,8 @@ DOCUMENT_START_SHIELD_JS = r"""
     }
   }, { passive: false });
 
-  // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+Shift+N, Ctrl+W, Ctrl+L, Ctrl+R, F5, Alt+Left/Right) vers l'hôte NetDrop
-  window.addEventListener("keydown", function(ev) {
-    try {
-      var k = (ev.key || "").toLowerCase();
-      var shortcutKey = "";
-      var shiftFlag = Boolean(ev.shiftKey);
-      if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-        if (k === "arrowleft") shortcutKey = "alt_left";
-        else if (k === "arrowright") shortcutKey = "alt_right";
-      } else if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "f5") {
-        shortcutKey = "f5";
-      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        if (k === "t" || k === "w" || k === "l" || k === "r" || (k === "n" && shiftFlag) || (k === "p" && shiftFlag)) {
-          shortcutKey = k;
-        }
-      }
-      if (!shortcutKey) return;
-      var payload = JSON.stringify({
-        __netdrop: true,
-        type: "shortcut",
-        key: shortcutKey,
-        shift: shiftFlag
-      });
-      var sent = false;
-      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
-        window.chrome.webview.postMessage(payload);
-        sent = true;
-      } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.netdrop) {
-        window.webkit.messageHandlers.netdrop.postMessage({
-          __netdrop: true, type: "shortcut", key: shortcutKey, shift: shiftFlag
-        });
-        sent = true;
-      }
-      if (sent) {
-        ev.preventDefault();
-        ev.stopPropagation();
-      }
-    } catch (_e) {}
-  }, true);
+  // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+Shift+N, Ctrl+W, Ctrl+L, Ctrl+R, Ctrl+Shift+R, F5, Ctrl+F5, Alt+Left/Right) vers l'hôte NetDrop
+  bindGlobalShortcutRelay();
 
   applyPageLock();
   applyAdblockCss();
