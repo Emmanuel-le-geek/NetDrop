@@ -1268,6 +1268,11 @@ class TorrentEngine:
                             except Exception:
                                 pass
                         self._save_state()
+                        try:
+                            from security_shield import apply_mark_of_the_web
+                            apply_mark_of_the_web(saved_path, host_url="bittorrent://netdrop")
+                        except Exception:
+                            pass
                         self._emit({
                             "type": "download_progress",
                             "download_id": did,

@@ -544,6 +544,7 @@ def load_config() -> dict[str, Any]:
         "direct_download_connections": "auto",
         "torrent_stop_seeding": True,
         "torrent_listen_port": 0,
+        "defender_scan_enabled": True,
         "last_engine_update_check": 0.0,
         "peers": [],
     }
@@ -986,6 +987,15 @@ class DownloadCard(ctk.CTkFrame):
         )
         self.lbl_status.grid(row=0, column=1, padx=(8, 0))
 
+        self.lbl_security_badge = ctk.CTkLabel(
+            top,
+            text="",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=ORANGE,
+        )
+        self.lbl_security_badge.grid(row=0, column=2, padx=(8, 0))
+        self.lbl_security_badge.grid_remove()
+
         self.progress = ctk.CTkProgressBar(
             self,
             height=10,
@@ -1131,6 +1141,57 @@ class DownloadCard(ctk.CTkFrame):
             command=lambda: self._on_cancel(self.download_id),
         )
         self.btn_action.pack(side="left", padx=(6, 0))
+
+        self.btn_delete_threat = ctk.CTkButton(
+            self.actions_frame,
+            text="Supprimer",
+            width=82,
+            height=26,
+            fg_color="#991B1B",
+            hover_color="#B91C1C",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._delete_threat_file,
+        )
+
+    def _delete_threat_file(self) -> None:
+        import shutil
+        p = self.saved_path
+        try:
+            if p and os.path.exists(p):
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+        except Exception:
+            pass
+        self.lbl_security_badge.configure(text="Fichier supprimé", text_color=TEXT_SECONDARY)
+        self.lbl_security_badge.grid()
+        self.lbl_status.configure(text="Fichier supprimé", text_color=TEXT_SECONDARY)
+        self.btn_delete_threat.pack_forget()
+        self.btn_open_file.configure(state="disabled")
+        self.btn_send_pc.configure(state="disabled")
+        self.btn_send_phone.configure(state="disabled")
+
+    def set_security_status(self, status: str) -> None:
+        st = str(status or "").strip().lower()
+        if st == "scanning":
+            self.lbl_security_badge.configure(text="Analyse de sécurité...", text_color=ORANGE)
+            self.lbl_security_badge.grid()
+            self.btn_delete_threat.pack_forget()
+        elif st == "clean":
+            self.lbl_security_badge.configure(text="Vérifié ✓", text_color=GREEN)
+            self.lbl_security_badge.grid()
+            self.btn_delete_threat.pack_forget()
+        elif st == "threat":
+            self.lbl_security_badge.configure(text="Menace détectée", text_color=RED)
+            self.lbl_security_badge.grid()
+            self.btn_open_file.configure(state="disabled")
+            self.btn_send_pc.configure(state="disabled")
+            self.btn_send_phone.configure(state="disabled")
+            self.btn_delete_threat.pack(side="left", padx=(6, 0))
+        else:
+            self.lbl_security_badge.grid_remove()
+            self.btn_delete_threat.pack_forget()
 
     def _mark_file_missing(self) -> None:
         try:
@@ -3765,8 +3826,24 @@ class NetDropApp(_BaseWindow):
         )
         self.chk_torrent_stop_seeding.grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 8))
 
+        self.var_defender_scan = tk.BooleanVar(
+            value=bool(self.config_data.get("defender_scan_enabled", True))
+        )
+        self.chk_defender_scan = ctk.CTkCheckBox(
+            dl_settings_card,
+            text="Analyser automatiquement les fichiers téléchargés (Windows Defender)",
+            variable=self.var_defender_scan,
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            border_color=BORDER,
+            command=self._on_defender_scan_toggled,
+        )
+        self.chk_defender_scan.grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 8))
+
         tor_port_row = ctk.CTkFrame(dl_settings_card, fg_color="transparent")
-        tor_port_row.grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 14))
+        tor_port_row.grid(row=6, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 14))
         ctk.CTkLabel(
             tor_port_row,
             text="Port d'écoute BitTorrent (49152–65535) :",
@@ -6991,6 +7068,10 @@ class NetDropApp(_BaseWindow):
         self.config_data["auto_update"] = bool(self.var_auto_update.get())
         save_config(self.config_data)
 
+    def _on_defender_scan_toggled(self) -> None:
+        self.config_data["defender_scan_enabled"] = bool(self.var_defender_scan.get())
+        save_config(self.config_data)
+
     def _on_direct_connections_changed(self, value: str) -> None:
         raw = str(value or "").strip().lower()
         if raw == "auto":
@@ -7031,6 +7112,8 @@ class NetDropApp(_BaseWindow):
         self.config_data["remote_access_enabled"] = bool(self.var_remote_access.get())
         self.config_data["remote_allow_delete"] = bool(self.var_remote_delete.get())
         self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
+        if hasattr(self, "var_defender_scan"):
+            self.config_data["defender_scan_enabled"] = bool(self.var_defender_scan.get())
         save_config(self.config_data)
 
         set_autostart(bool(self.var_launch_startup.get()))
@@ -7362,7 +7445,38 @@ class NetDropApp(_BaseWindow):
             if should_notify:
                 self._notify(title="NetDrop — Téléchargement terminé", message=f"{t_name} ({sz}) est prêt.")
             if saved_path and Path(saved_path).exists():
-                if comp_opts.get("open_file") and Path(saved_path).is_file():
+                deferred_open = False
+                if sys.platform == "win32" and bool(self.config_data.get("defender_scan_enabled", True)):
+                    try:
+                        from security_shield import is_risky_download_path, scan_file_async
+                        if is_risky_download_path(saved_path):
+                            deferred_open = bool(comp_opts.get("open_file") and Path(saved_path).is_file())
+                            dl_card = self.download_cards.get(did)
+                            if dl_card is not None and dl_card.winfo_exists():
+                                dl_card.set_security_status("scanning")
+                            if hasattr(self, "browser_view"):
+                                self.browser_view.update_download_security_status(did, "scanning")
+
+                            def _apply_scan_res(res: dict[str, Any], _did: str = did, _sp: str = saved_path, _auto_open: bool = deferred_open) -> None:
+                                st = str(res.get("status") or "")
+                                ui_st = st if st in ("clean", "threat") else ""
+                                c_obj = self.download_cards.get(_did)
+                                if c_obj is not None and c_obj.winfo_exists():
+                                    c_obj.set_security_status(ui_st)
+                                if hasattr(self, "browser_view"):
+                                    self.browser_view.update_download_security_status(_did, ui_st)
+                                if st == "threat":
+                                    self._notify(
+                                        title="NetDrop — Menace détectée",
+                                        message=f"Le fichier {t_name} a été signalé par Windows Defender. L'ouverture est bloquée.",
+                                    )
+                                elif st == "clean" and _auto_open and Path(_sp).is_file():
+                                    open_file_default(_sp)
+
+                            scan_file_async(saved_path, lambda r: self.after(0, lambda rr=r: _apply_scan_res(rr)))
+                    except Exception as exc_sc:
+                        logger.debug("Analyse Defender ignorée : %s", exc_sc)
+                if not deferred_open and comp_opts.get("open_file") and Path(saved_path).is_file():
                     open_file_default(saved_path)
                 if comp_opts.get("open_folder"):
                     open_in_explorer(saved_path)
@@ -7704,6 +7818,8 @@ class NetDropApp(_BaseWindow):
         self.config_data["remote_access_enabled"] = bool(self.var_remote_access.get())
         self.config_data["remote_allow_delete"] = bool(self.var_remote_delete.get())
         self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
+        if hasattr(self, "var_defender_scan"):
+            self.config_data["defender_scan_enabled"] = bool(self.var_defender_scan.get())
         save_config(self.config_data)
         self.engine.update_config(
             remote_access_enabled=bool(self.var_remote_access.get()),

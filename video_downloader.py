@@ -3931,6 +3931,11 @@ class DownloadManager:
                 "error": "",
                 "mode": mode,
             })
+            try:
+                from security_shield import apply_mark_of_the_web
+                apply_mark_of_the_web(saved, host_url=url, referrer_url=str((http_headers or {}).get("Referer") or ""))
+            except Exception:
+                pass
             self._emit({
                 "type": "download_completed",
                 "download_id": download_id,
@@ -6733,6 +6738,11 @@ class DownloadManager:
                     raise RuntimeError(f"Segment {s['id']} incomplet ({s['done']}/{s_len} o).")
             os.replace(ndpart_path, final_path)
             try:
+                from security_shield import apply_mark_of_the_web
+                apply_mark_of_the_web(final_path, host_url=url, referrer_url=str((http_headers or {}).get("Referer") or ""))
+            except Exception:
+                pass
+            try:
                 if meta_path.is_file():
                     meta_path.unlink()
             except OSError:
@@ -6939,6 +6949,11 @@ class DownloadManager:
                         raise _DownloadPaused()
 
             os.replace(ndpart_path, final_path)
+            try:
+                from security_shield import apply_mark_of_the_web
+                apply_mark_of_the_web(final_path, host_url=url, referrer_url=str((http_headers or {}).get("Referer") or ""))
+            except Exception:
+                pass
             try:
                 if meta_path.is_file():
                     meta_path.unlink()

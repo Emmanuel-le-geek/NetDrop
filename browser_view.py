@@ -63,6 +63,13 @@ from browser_adblock import (
     is_whatsapp_host_url,
     sanitize_bookmark_url,
 )
+from security_shield import (
+    SecurityThreatShield,
+    build_threat_warning_html,
+    is_safe_whitelisted_url,
+    is_tracker_request,
+    strip_tracking_params,
+)
 
 # Arguments Chromium uniques (jamais deux flags --disable-features séparés).
 # AsyncDns est désactivé pour utiliser le résolveur DNS système Windows et éviter les caches NXDOMAIN figés.
@@ -2288,6 +2295,8 @@ def run_browser_worker(argv: list[str]) -> int:
         enabled=store.get_adblock_enabled(),
         whitelist=store.get_whitelist(),
     )
+    threat_shield = SecurityThreatShield()
+    threat_shield.refresh_async()
     profile_dir = get_browser_profile_dir()
     profile_key = str(profile_dir.resolve()).lower()
     accumulated_cookies = _load_existing_netscape_cookies(get_browser_cookies_txt_path())
@@ -2360,14 +2369,38 @@ def run_browser_worker(argv: list[str]) -> int:
                 tmr.daemon = True
                 tmr.start()
 
-    def _bump_blocked(tab: Optional[dict[str, Any]], blocked_url: str) -> None:
+    def _emit_security_stats(tab: Optional[dict[str, Any]]) -> None:
         if tab is None:
             return
-        tab["blocked_count"] = int(tab.get("blocked_count") or 0) + 1
+        _emit_ipc({
+            "event": "security_stats",
+            "tab_id": tab["id"],
+            "ads": int(tab.get("ads_blocked") or 0),
+            "trackers": int(tab.get("trackers_blocked") or 0),
+            "threats": int(tab.get("threats_blocked") or 0),
+        })
+
+    def _bump_blocked(tab: Optional[dict[str, Any]], blocked_url: str, category: str = "ads") -> None:
+        if tab is None:
+            return
+        if category == "trackers":
+            tab["trackers_blocked"] = int(tab.get("trackers_blocked") or 0) + 1
+        elif category == "threats":
+            tab["threats_blocked"] = int(tab.get("threats_blocked") or 0) + 1
+        else:
+            tab["ads_blocked"] = int(tab.get("ads_blocked") or 0) + 1
+        tab["blocked_count"] = (
+            int(tab.get("ads_blocked") or 0)
+            + int(tab.get("trackers_blocked") or 0)
+            + int(tab.get("threats_blocked") or 0)
+        )
         _emit_ipc({
             "event": "ad_blocked",
             "tab_id": tab["id"],
             "count": tab["blocked_count"],
+            "ads": int(tab.get("ads_blocked") or 0),
+            "trackers": int(tab.get("trackers_blocked") or 0),
+            "threats": int(tab.get("threats_blocked") or 0),
             "url": str(blocked_url or "")[:180],
         })
 
@@ -2953,14 +2986,27 @@ def run_browser_worker(argv: list[str]) -> int:
                         or is_builtin_safe_url(req_uri)
                         or is_builtin_safe_url(page_url)
                         or is_whatsapp_allowed_resource(req_uri, page_url, req_ref)
+                        or is_safe_whitelisted_url(req_uri)
                     ):
-                        if adblocker.is_ad_url(req_uri, page_url):
-                            resp = sender.Environment.CreateWebResourceResponse(
-                                None, 403, "Blocked", "Content-Type: text/plain"
-                            )
-                            args.Response = resp
-                            _bump_blocked(tab, req_uri)
-                            return
+                        if adblocker.is_enabled() and not adblocker.is_whitelisted(page_url):
+                            try:
+                                args.Request.Headers.SetHeader("Sec-GPC", "1")
+                            except Exception:
+                                pass
+                            if adblocker.is_ad_url(req_uri, page_url):
+                                resp = sender.Environment.CreateWebResourceResponse(
+                                    None, 403, "Blocked", "Content-Type: text/plain"
+                                )
+                                args.Response = resp
+                                _bump_blocked(tab, req_uri, category="ads")
+                                return
+                            if is_tracker_request(req_uri, page_url):
+                                resp = sender.Environment.CreateWebResourceResponse(
+                                    None, 403, "Blocked", "Content-Type: text/plain"
+                                )
+                                args.Response = resp
+                                _bump_blocked(tab, req_uri, category="trackers")
+                                return
                     is_dl_req = is_downloadable_file_url(req_uri) or (req_uri == tab.get("pending_nav_url"))
                     res_ctx = ""
                     try:
@@ -3111,6 +3157,30 @@ def run_browser_worker(argv: list[str]) -> int:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
                             u = str(getattr(nav_args, "Uri", "") or "")
+                            if u.lower().startswith("netdrop-security://back"):
+                                nav_args.Cancel = True
+                                tab["error_url"] = ""
+                                if getattr(cwv, "CanGoBack", False):
+                                    try:
+                                        cwv.GoBack()
+                                        return
+                                    except Exception:
+                                        pass
+                                _navigate_tab_home(tab)
+                                return
+                            if u.lower().startswith("netdrop-security://proceed"):
+                                nav_args.Cancel = True
+                                parsed_p = urllib.parse.urlparse(u)
+                                qs_p = urllib.parse.parse_qs(parsed_p.query)
+                                target_u = str((qs_p.get("url") or [""])[0] or "").strip()
+                                if target_u.lower().startswith(("http://", "https://")):
+                                    threat_shield.allow_host_for_session(target_u)
+                                    tab["error_url"] = ""
+                                    try:
+                                        cwv.Navigate(target_u)
+                                    except Exception:
+                                        pass
+                                return
                             if is_magnet_url(u):
                                 nav_args.Cancel = True
                                 tab["last_download_url"] = u
@@ -3147,6 +3217,29 @@ def run_browser_worker(argv: list[str]) -> int:
                                 nav_args.Cancel = True
                                 _bump_blocked(tab, u)
                                 return
+                            if u.lower().startswith(("http://", "https://")):
+                                is_bad, bad_dom = threat_shield.is_threat_url(u)
+                                if is_bad:
+                                    nav_args.Cancel = True
+                                    tab["error_url"] = u
+                                    _bump_blocked(tab, u, category="threats")
+                                    try:
+                                        cwv.NavigateToString(build_threat_warning_html(u, bad_dom))
+                                    except Exception:
+                                        pass
+                                    _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": u, "title": "Site dangereux bloqué"})
+                                    _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
+                                    return
+                                if adblocker.is_enabled() and not adblocker.is_whitelisted(u) and not is_safe_whitelisted_url(u):
+                                    clean_u, removed_cnt = strip_tracking_params(u)
+                                    if removed_cnt > 0 and clean_u != u:
+                                        nav_args.Cancel = True
+                                        _bump_blocked(tab, u, category="trackers")
+                                        try:
+                                            cwv.Navigate(clean_u)
+                                        except Exception:
+                                            pass
+                                        return
                             nav_id = getattr(nav_args, "NavigationId", None)
                             is_local = (not u) or u.startswith(("data:", "about:"))
                             if is_local and (tab.get("error_url") or tab.get("download_status_shown")):
@@ -3170,7 +3263,10 @@ def run_browser_worker(argv: list[str]) -> int:
                                             nav_urls.pop(old_k, None)
                             tab["tracker"].reset_for_page("" if is_local else u)
                             tab["blocked_count"] = 0
-                            _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "url": ""})
+                            tab["ads_blocked"] = 0
+                            tab["trackers_blocked"] = 0
+                            tab["threats_blocked"] = 0
+                            _emit_ipc({"event": "ad_blocked", "tab_id": tab["id"], "count": 0, "ads": 0, "trackers": 0, "threats": 0, "url": ""})
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": not is_local, "url": "" if is_local else u})
                         except Exception:
                             logger.error("Callback _on_nav_start erreur :\n%s", traceback.format_exc())
@@ -4941,11 +5037,28 @@ def describe_bubble_card_state(rec: dict[str, Any], *, file_exists: bool) -> dic
     is_paused = bool(rec.get("is_paused"))
     pct = int(round(max(0.0, min(1.0, float(rec.get("progress") or 0.0))) * 100))
     if status == "completed":
-        if file_exists:
+        sec_st = str(rec.get("security_status") or "").strip().lower()
+        if sec_st == "threat":
             return {
                 "status": "completed",
-                "badge_text": "Terminé",
-                "badge_color": GREEN_LIGHT,
+                "badge_text": "Menace détectée",
+                "badge_color": RED,
+                "show_progress": False,
+                "progress": 1.0,
+                "actions": ["delete_threat", "dismiss"],
+                "can_drag": False,
+            }
+        if file_exists:
+            if sec_st == "scanning":
+                b_txt, b_col = "Analyse de sécurité...", ORANGE
+            elif sec_st == "clean":
+                b_txt, b_col = "Vérifié ✓", GREEN_LIGHT
+            else:
+                b_txt, b_col = "Terminé", GREEN_LIGHT
+            return {
+                "status": "completed",
+                "badge_text": b_txt,
+                "badge_color": b_col,
                 "show_progress": False,
                 "progress": 1.0,
                 "actions": ["open", "folder"],
@@ -5223,7 +5336,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             nav, text="ON", image=get_accent_icon("shield", 14, glow=False), compound="left",
             width=76, height=30, corner_radius=8,
             fg_color=GREEN_SUBTLE, hover_color="#11382C", border_width=1, border_color="#1D5D48",
-            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), command=self._toggle_adblock,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._show_adblock_menu_from_click,
         )
         self.btn_adblock.grid(row=0, column=7, padx=2)
         self.btn_adblock.bind("<Button-3>", self._show_adblock_menu)
@@ -6236,13 +6350,30 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 "is_direct_download": is_downloadable_file_url(raw),
             })
 
+    def _show_adblock_menu_from_click(self) -> None:
+        try:
+            x = int(self.btn_adblock.winfo_rootx())
+            y = int(self.btn_adblock.winfo_rooty()) + int(self.btn_adblock.winfo_height()) + 2
+        except Exception:
+            x, y = 100, 100
+        self._open_shield_menu_at(x, y)
+
     def _show_adblock_menu(self, event: Any) -> None:
+        self._open_shield_menu_at(int(event.x_root), int(event.y_root))
+
+    def _open_shield_menu_at(self, x_root: int, y_root: int) -> None:
         t = self._tabs.get(self._active_tab_id)
         url = str(t.get("url") or "") if t else ""
+        ads_cnt = int((t or {}).get("ads_blocked") or 0)
+        trk_cnt = int((t or {}).get("trackers_blocked") or 0)
+        thr_cnt = int((t or {}).get("threats_blocked") or 0)
         menu = Menu(self, tearoff=0)
         en = self.adblocker.is_enabled()
-        mode_lbl = "uBlock Origin Lite (actif)" if self._ubol_loaded else f"Filtres officiels ({self.adblocker.domain_count} domaines)"
+        mode_lbl = "uBlock Origin Lite (actif)" if self._ubol_loaded else f"Bouclier NetDrop ({self.adblocker.domain_count} domaines)"
         menu.add_command(label=mode_lbl, state="disabled")
+        menu.add_command(label=f"Pubs bloquées : {ads_cnt}", state="disabled")
+        menu.add_command(label=f"Traqueurs bloqués : {trk_cnt}", state="disabled")
+        menu.add_command(label=f"Menaces bloquées : {thr_cnt}", state="disabled")
         menu.add_separator()
         menu.add_command(label="Désactiver le bouclier" if en else "Activer le bouclier", command=self._toggle_adblock)
         if url.startswith(("http://", "https://")):
@@ -6261,7 +6392,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             label="Mettre à jour uBlock Origin Lite & filtres",
             command=lambda: self._send_to_proc(self._proc, {"cmd": "update_ubol_and_filters"}),
         )
-        menu.tk_popup(event.x_root, event.y_root)
+        menu.tk_popup(x_root, y_root)
 
     def _toggle_whitelist(self, url: str) -> None:
         self.adblocker.toggle_whitelist(url)
@@ -6667,9 +6798,34 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 int(it.get("downloaded_bytes") or 0),
                 int(it.get("total_bytes") or 0),
                 it.get("title"),
+                it.get("security_status", ""),
                 exists,
             ))
         return tuple(sig)
+
+    def update_download_security_status(self, download_id: str, security_status: str) -> None:
+        """Met à jour le badge de sécurité (scanning / clean / threat) d'un téléchargement dans la bulle."""
+        if self._destroyed or not download_id:
+            return
+        for it in self._recent_downloads:
+            if it.get("download_id") == download_id:
+                it["security_status"] = str(security_status or "").strip().lower()
+                break
+        if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
+            self._render_download_bubble_items()
+            self.reposition_download_bubble()
+
+    def _delete_threat_file(self, download_id: str, path: str) -> None:
+        import shutil
+        try:
+            if path and os.path.exists(path):
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+        except Exception:
+            pass
+        self.dismiss_recent_download(download_id)
 
     def dismiss_recent_download(self, download_id: str) -> None:
         before = len(self._recent_downloads)
@@ -6994,6 +7150,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
                     command=lambda d=did: self._on_retry_download(d) if self._on_retry_download else None,
                 ).pack(side="right")
+            if "delete_threat" in actions:
+                ctk.CTkButton(
+                    bot_r, text="Supprimer", width=74, height=22, corner_radius=6,
+                    fg_color="#991B1B", hover_color="#B91C1C",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    text_color="#FFFFFF",
+                    command=lambda d=did, p=saved_path: self._delete_threat_file(d, p),
+                ).pack(side="right")
             if "folder" in actions:
                 btn_dir = ctk.CTkButton(
                     bot_r, text="Dossier", width=62, height=22, corner_radius=6,
@@ -7295,6 +7459,19 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 )
         elif ev == "ad_blocked" and tab:
             tab["blocked"] = int(msg.get("count") or 0)
+            if "ads" in msg:
+                tab["ads_blocked"] = int(msg.get("ads") or 0)
+            if "trackers" in msg:
+                tab["trackers_blocked"] = int(msg.get("trackers") or 0)
+            if "threats" in msg:
+                tab["threats_blocked"] = int(msg.get("threats") or 0)
+            if tid == self._active_tab_id:
+                self._refresh_adblock_ui()
+        elif ev == "security_stats" and tab:
+            tab["ads_blocked"] = int(msg.get("ads") or 0)
+            tab["trackers_blocked"] = int(msg.get("trackers") or 0)
+            tab["threats_blocked"] = int(msg.get("threats") or 0)
+            tab["blocked"] = tab["ads_blocked"] + tab["trackers_blocked"] + tab["threats_blocked"]
             if tid == self._active_tab_id:
                 self._refresh_adblock_ui()
         elif ev == "ubol_status":

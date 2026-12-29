@@ -95,6 +95,7 @@ jobs:
             --collect-all webview \
             --hidden-import browser_view \
             --hidden-import browser_adblock \
+            --hidden-import security_shield \
             --hidden-import ubol_manager \
             --hidden-import filter_lists \
             --hidden-import ui_icons \
