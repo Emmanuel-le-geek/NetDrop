@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import ctypes
 import email.utils
+import hashlib
 from http.cookies import SimpleCookie
+import io
 import json
 import logging
 import os
@@ -140,6 +142,229 @@ def get_pinned_tabs_path() -> Path:
     else:
         base = Path.home() / ".netdrop"
     return base / "pinned_tabs.json"
+
+
+def get_favicons_dir() -> Path:
+    """Dossier de cache disque des favicons (`%APPDATA%\\NetDrop\\favicons`)."""
+    return get_pinned_tabs_path().parent / "favicons"
+
+
+def compute_tab_strip_layout(
+    available_width: int,
+    pinned_count: int,
+    normal_count: int,
+    pinned_width: int = 38,
+    normal_max: int = 180,
+    normal_min: int = 68,
+    gap: int = 4,
+    divider_width: int = 9,
+) -> dict[str, Any]:
+    """Calcule les largeurs élastiques de la barre d'onglets sans jamais pousser les boutons de droite."""
+    avail = max(0, int(available_width))
+    p_cnt = max(0, int(pinned_count))
+    n_cnt = max(0, int(normal_count))
+    div_w = divider_width if (p_cnt > 0 and n_cnt > 0) else 0
+    pinned_block = p_cnt * (pinned_width + gap) + div_w
+    rem = max(0, avail - pinned_block)
+    if n_cnt > 0:
+        raw_w = (rem // n_cnt) - gap
+        normal_width = max(normal_min, min(normal_max, raw_w))
+    else:
+        normal_width = normal_max
+    total_content_width = pinned_block + n_cnt * (normal_width + gap)
+    overflow = total_content_width > max(1, avail)
+    show_close_inactive = normal_width >= 105
+    return {
+        "pinned_width": pinned_width,
+        "normal_width": normal_width,
+        "total_content_width": total_content_width,
+        "overflow": overflow,
+        "show_close_inactive": show_close_inactive,
+    }
+
+
+def _normalize_favicon_host(url_or_host: str) -> str:
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            host = (urllib.parse.urlparse(raw).hostname or "").strip().lower()
+        except Exception:
+            host = ""
+    else:
+        host = raw.lower().split("/")[0].split(":")[0].strip()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+_FAVICON_PALETTE: tuple[str, ...] = (
+    "#2563EB", "#10B981", "#8B5CF6", "#F59E0B",
+    "#EF4444", "#06B6D4", "#EC4899", "#14B8A6",
+)
+
+
+class FaviconCache:
+    """Cache disque + mémoire des favicons (PNG 18×18) avec badges initiaux de repli."""
+
+    def __init__(self, cache_dir: Optional[Path] = None, size: int = 18) -> None:
+        self._dir = Path(cache_dir) if cache_dir is not None else get_favicons_dir()
+        self._size = int(size)
+        self._mem_images: dict[str, Any] = {}
+        self._fallback_images: dict[str, Any] = {}
+        self._in_flight: set[str] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def cache_dir(self) -> Path:
+        return self._dir
+
+    def host_path(self, url_or_host: str) -> Optional[Path]:
+        host = _normalize_favicon_host(url_or_host)
+        if not host:
+            return None
+        digest = hashlib.sha1(host.encode("utf-8")).hexdigest()[:16]
+        return self._dir / f"{digest}.png"
+
+    def _badge_letter_and_color(self, host: str) -> tuple[str, str]:
+        clean = host
+        for prefix in ("web.", "m.", "app."):
+            if clean.startswith(prefix) and len(clean) > len(prefix):
+                clean = clean[len(prefix):]
+        letter = (clean[:1] or "?").upper()
+        idx = int(hashlib.sha1(host.encode("utf-8")).hexdigest()[:4], 16) % len(_FAVICON_PALETTE)
+        return letter, _FAVICON_PALETTE[idx]
+
+    def build_fallback_pil(self, url_or_host: str) -> Any:
+        from PIL import Image, ImageDraw, ImageFont
+
+        host = _normalize_favicon_host(url_or_host) or "?"
+        letter, bg_hex = self._badge_letter_and_color(host)
+        scale = 2
+        s = self._size * scale
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((0, 0, s - 1, s - 1), radius=max(4, s // 4), fill=bg_hex)
+        font: Any = None
+        for fpath in ("arialbd.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"):
+            try:
+                font = ImageFont.truetype(fpath, int(s * 0.58))
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+        try:
+            bbox = draw.textbbox((0, 0), letter, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            tx = (s - tw) / 2 - bbox[0]
+            ty = (s - th) / 2 - bbox[1]
+        except Exception:
+            tx, ty = s * 0.3, s * 0.18
+        draw.text((tx, ty), letter, fill="#FFFFFF", font=font)
+        return img.resize((self._size, self._size), Image.LANCZOS)
+
+    def get_fallback_badge(self, url_or_host: str) -> Any:
+        host = _normalize_favicon_host(url_or_host) or "?"
+        if host in self._fallback_images:
+            return self._fallback_images[host]
+        pil_img = self.build_fallback_pil(host)
+        if ctk is not None:
+            ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(self._size, self._size))
+            self._fallback_images[host] = ctk_img
+            return ctk_img
+        return pil_img
+
+    def get_icon(self, url_or_host: str) -> Any:
+        host = _normalize_favicon_host(url_or_host)
+        if not host:
+            return None
+        if host in self._mem_images:
+            return self._mem_images[host]
+        p = self.host_path(host)
+        if p is not None and p.is_file():
+            try:
+                from PIL import Image
+
+                with Image.open(p) as im:
+                    rgba = im.convert("RGBA").resize((self._size, self._size), Image.LANCZOS)
+                if ctk is not None:
+                    ctk_img = ctk.CTkImage(light_image=rgba, dark_image=rgba, size=(self._size, self._size))
+                    self._mem_images[host] = ctk_img
+                    return ctk_img
+                return rgba
+            except Exception:
+                pass
+        return self.get_fallback_badge(host)
+
+    def has_cached_file(self, url_or_host: str) -> bool:
+        p = self.host_path(url_or_host)
+        return bool(p is not None and p.is_file())
+
+    def fetch_async(
+        self,
+        url_or_host: str,
+        favicon_uri: str = "",
+        on_ready: Optional[Callable[[str], None]] = None,
+        force: bool = False,
+    ) -> None:
+        host = _normalize_favicon_host(url_or_host)
+        if not host:
+            return
+        p = self.host_path(host)
+        if p is None:
+            return
+        if not force and p.is_file():
+            return
+        with self._lock:
+            if host in self._in_flight:
+                return
+            self._in_flight.add(host)
+
+        def _worker() -> None:
+            import urllib.request
+
+            candidates: list[str] = []
+            if favicon_uri and str(favicon_uri).lower().startswith(("http://", "https://")):
+                candidates.append(str(favicon_uri).strip())
+            candidates.append(f"https://www.google.com/s2/favicons?sz=32&domain={urllib.parse.quote(host)}")
+            saved = False
+            try:
+                from PIL import Image
+
+                for cand in candidates:
+                    try:
+                        req = urllib.request.Request(
+                            cand,
+                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            data = resp.read(262144)
+                        if not data:
+                            continue
+                        with Image.open(io.BytesIO(data)) as im:
+                            rgba = im.convert("RGBA").resize((self._size, self._size), Image.LANCZOS)
+                            self._dir.mkdir(parents=True, exist_ok=True)
+                            tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
+                            rgba.save(tmp, format="PNG")
+                            os.replace(tmp, p)
+                        self._mem_images.pop(host, None)
+                        saved = True
+                        break
+                    except Exception:
+                        continue
+            finally:
+                with self._lock:
+                    self._in_flight.discard(host)
+            if saved and on_ready is not None:
+                try:
+                    on_ready(host)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_worker, name=f"nd-fav-{host[:12]}", daemon=True)
+        t.start()
 
 
 class PinnedTabsStore:
@@ -3094,6 +3319,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                 if final_title:
                                     tab["tracker"].set_page_title(final_title)
                                 _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": cur_src, "title": tab["tracker"].page_title})
+                                try:
+                                    fav_u = str(getattr(cwv, "FaviconUri", "") or "").strip()
+                                    if fav_u:
+                                        _emit_ipc({"event": "favicon_changed", "tab_id": tab["id"], "url": cur_src, "favicon_uri": fav_u})
+                                except Exception:
+                                    pass
                             _sync_worker_tab_bounds(tab, schedule_catchup=True)
                             _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                         except Exception:
@@ -3639,9 +3870,26 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["handlers"].append((cwv, "NavigationStarting", _on_nav_start))
                     cwv.NavigationCompleted += _on_nav_done
                     tab["handlers"].append((cwv, "NavigationCompleted", _on_nav_done))
+                    def _on_favicon_changed(_s: Any, _a: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            cur_src = str(getattr(cwv, "Source", "") or "")
+                            fav_u = str(getattr(cwv, "FaviconUri", "") or "").strip()
+                            if cur_src and fav_u:
+                                _emit_ipc({"event": "favicon_changed", "tab_id": tab["id"], "url": cur_src, "favicon_uri": fav_u})
+                        except Exception:
+                            pass
+
                     if hasattr(cwv, "DocumentTitleChanged"):
                         cwv.DocumentTitleChanged += _on_title_changed
                         tab["handlers"].append((cwv, "DocumentTitleChanged", _on_title_changed))
+                    if hasattr(cwv, "FaviconChanged"):
+                        try:
+                            cwv.FaviconChanged += _on_favicon_changed
+                            tab["handlers"].append((cwv, "FaviconChanged", _on_favicon_changed))
+                        except Exception:
+                            pass
                     if hasattr(cwv, "SourceChanged"):
                         cwv.SourceChanged += _on_source_changed
                         tab["handlers"].append((cwv, "SourceChanged", _on_source_changed))
@@ -4775,6 +5023,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._on_retry_download = on_retry_download
         self.data_store = BrowserDataStore()
         self.pinned_store = PinnedTabsStore(path=pinned_tabs_path)
+        self.favicon_cache = FaviconCache()
         self.adblocker = AdBlocker(
             enabled=self.data_store.get_adblock_enabled(),
             whitelist=self.data_store.get_whitelist(),
@@ -4822,22 +5071,58 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._ubol_enabled = bool(self.adblocker.is_enabled())
         self._adblock_mode = "filter_lists"
         self._link_refresh_session: Optional[dict[str, Any]] = None
+        self._tab_strip_resize_job: Optional[str] = None
+        self._tab_strip_overflow = False
+        self._tab_tooltip_win: Optional[Any] = None
+        self._tab_tooltip_job: Optional[str] = None
+        self._tab_drag_state: Optional[dict[str, Any]] = None
+        self._tab_drop_indicator: Optional[Any] = None
+        self._bm_drag_state: Optional[dict[str, Any]] = None
+        self._bm_drop_indicator: Optional[Any] = None
+        self._bm_resize_job: Optional[str] = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
 
-        # Ligne 0 : Barre d'onglets strictement figée (height=38px)
+        # Ligne 0 : Barre d'onglets strictement figée (height=38px), 2 zones (gauche élastique clippée | droite fixe)
         self.tab_strip = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0, height=38)
         self.tab_strip.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
         self.tab_strip.grid_propagate(False)
         self.tab_strip.grid_columnconfigure(0, weight=1)
+        self.tab_strip.grid_columnconfigure(1, weight=0)
+        self.tab_strip.grid_columnconfigure(2, weight=0)
         self.tab_strip.grid_rowconfigure(0, weight=1)
 
-        self.tab_buttons_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent", height=32)
-        self.tab_buttons_frame.grid(row=0, column=0, sticky="w", padx=(4, 4))
+        self.tab_canvas = tk.Canvas(
+            self.tab_strip, bg=BG_DARK, height=34, bd=0, highlightthickness=0,
+        )
+        self.tab_canvas.grid(row=0, column=0, sticky="nsew", padx=(4, 2), pady=2)
+        self.tab_buttons_frame = tk.Frame(self.tab_canvas, bg=BG_DARK, bd=0, highlightthickness=0)
+        self._tab_canvas_win = self.tab_canvas.create_window((0, 0), window=self.tab_buttons_frame, anchor="nw")
+        self.tab_canvas.bind("<Configure>", self._on_tab_strip_configure, add="+")
+        self.tab_canvas.bind("<MouseWheel>", self._on_tab_strip_mousewheel, add="+")
+        self.tab_canvas.bind("<Shift-MouseWheel>", self._on_tab_strip_mousewheel, add="+")
+
+        self.tab_scroll_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=48, height=30)
+        self.btn_tab_scroll_left = ctk.CTkButton(
+            self.tab_scroll_frame, text="‹", width=22, height=26, corner_radius=6,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            command=lambda: self._scroll_tab_strip(-1),
+        )
+        self.btn_tab_scroll_left.pack(side="left", padx=(0, 2))
+        self.btn_tab_scroll_right = ctk.CTkButton(
+            self.tab_scroll_frame, text="›", width=22, height=26, corner_radius=6,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            command=lambda: self._scroll_tab_strip(1),
+        )
+        self.btn_tab_scroll_right.pack(side="left")
+        self.tab_scroll_frame.grid(row=0, column=1, sticky="e", padx=(0, 2))
+        self.tab_scroll_frame.grid_remove()
 
         strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=76, height=30)
-        strip_actions.grid(row=0, column=1, sticky="e", padx=4)
+        strip_actions.grid(row=0, column=2, sticky="e", padx=4)
         strip_actions.pack_propagate(False)
 
         self.btn_new_tab = ctk.CTkButton(
@@ -4860,7 +5145,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         nav = ctk.CTkFrame(self, fg_color=CARD_TOP, corner_radius=12, border_width=1, border_color=BORDER, height=44)
         nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(2, 0))
         nav.grid_propagate(False)
-        nav.grid_columnconfigure(5, weight=1)
+        nav.grid_columnconfigure(5, weight=1, minsize=140)
         nav.grid_rowconfigure(0, weight=1)
         self.nav_bar = nav
 
@@ -4984,10 +5269,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.loading_bar.set(0.0)
         self.loading_bar.place(relx=0.0, rely=1.0, relwidth=0.98, x=6, y=-2, anchor="sw")
 
-        # Ligne 2 : Barre de favoris strictement figée (height=30px)
+        # Ligne 2 : Barre de favoris strictement figée (height=30px) avec débordement « » et réorganisation
         self.bookmarks_bar = ctk.CTkFrame(self, fg_color="transparent", height=30)
         self.bookmarks_bar.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 2))
         self.bookmarks_bar.pack_propagate(False)
+        self.bookmarks_bar.bind("<Configure>", self._on_bookmarks_configure, add="+")
         self._render_bookmarks_bar()
 
         # Ligne 3 : Barre Ctrl+F (masquée par défaut)
@@ -5169,6 +5455,124 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             return ""
         return self.new_tab(str(t.get("url") or ""), private=bool(t.get("private")), bypass_debounce=True)
 
+    def close_other_tabs(self, keep_tab_id: str) -> int:
+        """Ferme tous les onglets non épinglés autres que keep_tab_id."""
+        to_close = [
+            tid for tid in list(self._tab_order)
+            if tid != keep_tab_id and not self._tabs.get(tid, {}).get("pinned") and not self._tabs.get(tid, {}).get("closing")
+        ]
+        for tid in to_close:
+            self.close_tab(tid, record_closed=True, switch_target=keep_tab_id)
+        if keep_tab_id in self._tabs and self._active_tab_id != keep_tab_id:
+            self.switch_tab(keep_tab_id)
+        return len(to_close)
+
+    def reorder_tab(self, tab_id: str, target_index: int) -> bool:
+        """Réorganise un onglet à l'intérieur de sa zone (épinglés entre eux, normaux entre eux) sans recharger."""
+        if tab_id not in self._tabs or tab_id not in self._tab_order:
+            return False
+        self._sort_tab_order()
+        pinned_ids = [tid for tid in self._tab_order if self._tabs.get(tid, {}).get("pinned")]
+        normal_ids = [tid for tid in self._tab_order if not self._tabs.get(tid, {}).get("pinned")]
+        is_pin = bool(self._tabs[tab_id].get("pinned"))
+        if is_pin:
+            if len(pinned_ids) < 2:
+                return False
+            src = pinned_ids.index(tab_id)
+            dst = max(0, min(len(pinned_ids) - 1, int(target_index)))
+            if src == dst:
+                return False
+            pinned_ids.pop(src)
+            pinned_ids.insert(dst, tab_id)
+        else:
+            if len(normal_ids) < 2:
+                return False
+            src = normal_ids.index(tab_id)
+            local_target = int(target_index) - len(pinned_ids)
+            dst = max(0, min(len(normal_ids) - 1, local_target))
+            if src == dst:
+                return False
+            normal_ids.pop(src)
+            normal_ids.insert(dst, tab_id)
+        self._tab_order = pinned_ids + normal_ids
+        if is_pin:
+            self._save_pinned_tabs()
+        self._render_tab_strip()
+        return True
+
+    def _on_tab_strip_configure(self, _event: Any = None) -> None:
+        if self._destroyed:
+            return
+        if self._tab_strip_resize_job is not None:
+            try:
+                self.after_cancel(self._tab_strip_resize_job)
+            except Exception:
+                pass
+        self._tab_strip_resize_job = self.after(50, self._render_tab_strip)
+
+    def _on_tab_strip_mousewheel(self, event: Any) -> None:
+        if not self._tab_strip_overflow:
+            return
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return
+        units = -1 if delta > 0 else 1
+        try:
+            self.tab_canvas.xview_scroll(units * 2, "units")
+        except Exception:
+            pass
+
+    def _scroll_tab_strip(self, direction: int) -> None:
+        try:
+            self.tab_canvas.xview_scroll(int(direction) * 4, "units")
+        except Exception:
+            pass
+
+    def _show_tab_tooltip(self, widget: Any, text: str) -> None:
+        self._hide_tab_tooltip()
+        clean = str(text or "").strip()
+        if not clean or self._destroyed:
+            return
+
+        def _spawn() -> None:
+            if self._destroyed:
+                return
+            try:
+                x = int(widget.winfo_rootx()) + 4
+                y = int(widget.winfo_rooty()) + int(widget.winfo_height()) + 4
+                tip = tk.Toplevel(self)
+                tip.wm_overrideredirect(True)
+                tip.wm_geometry(f"+{x}+{y}")
+                try:
+                    tip.attributes("-topmost", True)
+                except Exception:
+                    pass
+                lbl = tk.Label(
+                    tip, text=clean[:80], bg="#0F172A", fg=TEXT_PRIMARY,
+                    font=(FONT_FAMILY, 9), padx=8, pady=4,
+                    highlightthickness=1, highlightbackground=BORDER,
+                )
+                lbl.pack()
+                self._tab_tooltip_win = tip
+            except Exception:
+                pass
+
+        self._tab_tooltip_job = self.after(280, _spawn)
+
+    def _hide_tab_tooltip(self) -> None:
+        if self._tab_tooltip_job is not None:
+            try:
+                self.after_cancel(self._tab_tooltip_job)
+            except Exception:
+                pass
+            self._tab_tooltip_job = None
+        if self._tab_tooltip_win is not None:
+            try:
+                self._tab_tooltip_win.destroy()
+            except Exception:
+                pass
+            self._tab_tooltip_win = None
+
     def _show_tab_context_menu(self, event: Any, tab_id: str) -> None:
         t = self._tabs.get(tab_id)
         if t is None:
@@ -5185,6 +5589,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 state="normal" if can_pin else "disabled",
                 command=lambda x=tab_id: self.pin_tab(x),
             )
+        menu.add_command(label="Recharger", command=lambda x=tab_id: (self.switch_tab(x), self._send_active({"cmd": "reload"})))
         can_reload_site = str(t.get("url") or "").lower().startswith(("http://", "https://"))
         menu.add_command(label="Dupliquer l'onglet", command=lambda x=tab_id: self.duplicate_tab(x))
         menu.add_command(
@@ -5193,10 +5598,19 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             command=lambda x=tab_id: self.clear_site_cache_and_reload(x),
         )
         menu.add_separator()
+        other_closable = any(
+            tid != tab_id and not self._tabs.get(tid, {}).get("pinned")
+            for tid in self._tab_order
+        )
         menu.add_command(
             label="Fermer l'onglet",
             state="disabled" if is_pin else "normal",
             command=lambda x=tab_id: self.close_tab(x),
+        )
+        menu.add_command(
+            label="Fermer les autres onglets",
+            state="normal" if other_closable else "disabled",
+            command=lambda x=tab_id: self.close_other_tabs(x),
         )
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -5217,7 +5631,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             "id": tab_id, "url": url, "title": title, "private": private,
             "pinned": bool(pinned and not private),
             "materialized": bool(materialized),
-            "loading": False, "blocked": 0, "stream": None,
+            "loading": False, "blocked": 0, "ads_blocked": 0, "trackers_blocked": 0, "threats_blocked": 0,
+            "stream": None, "favicon_uri": "",
             "playing_audio": False, "muted": False, "zoom": 1.0,
             "repair_needed": False, "repair_reason": "",
         }
@@ -5226,98 +5641,379 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._sort_tab_order()
         if activate:
             self._active_tab_id = tab_id
+        if url and str(url).lower().startswith(("http://", "https://")) and not self.favicon_cache.has_cached_file(url):
+            self.favicon_cache.fetch_async(url, on_ready=lambda _h: self.after(0, self._render_tab_strip) if not self._destroyed else None)
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
 
+    def _bind_tab_drag(self, widgets: list[Any], tab_id: str) -> None:
+        def _on_press(event: Any) -> None:
+            self._hide_tab_tooltip()
+            self._tab_drag_state = {
+                "tab_id": tab_id,
+                "start_x": int(getattr(event, "x_root", 0)),
+                "dragging": False,
+                "target_idx": self._tab_order.index(tab_id) if tab_id in self._tab_order else 0,
+            }
+
+        def _on_motion(event: Any) -> None:
+            st = self._tab_drag_state
+            if not st or st.get("tab_id") != tab_id:
+                return
+            cur_x = int(getattr(event, "x_root", 0))
+            if not st["dragging"] and abs(cur_x - st["start_x"]) > 6:
+                st["dragging"] = True
+            if not st["dragging"]:
+                return
+            t_obj = self._tabs.get(tab_id)
+            if not t_obj:
+                return
+            is_pin = bool(t_obj.get("pinned"))
+            local_x = cur_x - self.tab_buttons_frame.winfo_rootx()
+            best_idx = st["target_idx"]
+            indicator_x = 0
+            pinned_cnt = sum(1 for x in self._tab_order if self._tabs.get(x, {}).get("pinned"))
+            lo = 0 if is_pin else pinned_cnt
+            hi = (pinned_cnt - 1) if is_pin else (len(self._tab_order) - 1)
+            for idx, (tid_i, px0, px1) in enumerate(self._tab_slot_bounds):
+                if idx < lo or idx > hi:
+                    continue
+                mid = (px0 + px1) // 2
+                if local_x >= mid:
+                    best_idx = idx
+                    indicator_x = px1 + 1
+                elif idx == lo:
+                    best_idx = lo
+                    indicator_x = max(0, px0 - 2)
+                    break
+                else:
+                    indicator_x = max(0, px0 - 2)
+                    break
+            st["target_idx"] = best_idx
+            if self._tab_drop_indicator is None or not self._tab_drop_indicator.winfo_exists():
+                self._tab_drop_indicator = tk.Frame(self.tab_buttons_frame, bg="#3B82F6", width=2, height=28, bd=0, highlightthickness=0)
+            self._tab_drop_indicator.place(x=indicator_x, y=2, width=2, height=28)
+            self._tab_drop_indicator.lift()
+
+        def _on_release(_event: Any) -> None:
+            st = self._tab_drag_state
+            self._tab_drag_state = None
+            if self._tab_drop_indicator is not None:
+                try:
+                    self._tab_drop_indicator.place_forget()
+                except Exception:
+                    pass
+            if not st or st.get("tab_id") != tab_id:
+                return
+            if st.get("dragging"):
+                self.reorder_tab(tab_id, int(st.get("target_idx", 0)))
+            else:
+                self.switch_tab(tab_id)
+
+        for w in widgets:
+            try:
+                w.bind("<ButtonPress-1>", _on_press, add="+")
+                w.bind("<B1-Motion>", _on_motion, add="+")
+                w.bind("<ButtonRelease-1>", _on_release, add="+")
+                w.bind("<MouseWheel>", self._on_tab_strip_mousewheel, add="+")
+            except Exception:
+                pass
+
     def _render_tab_strip(self) -> None:
+        self._tab_strip_resize_job = None
+        self._hide_tab_tooltip()
         for child in self.tab_buttons_frame.winfo_children():
             child.destroy()
+        self._tab_drop_indicator = None
         self._sort_tab_order()
-        for tid in self._tab_order:
-            t = self._tabs.get(tid)
-            if not t:
-                continue
-            is_act = (tid == self._active_tab_id)
-            is_pin = bool(t.get("pinned"))
-            if is_pin:
-                bg = ACCENT_SUBTLE if is_act else "#152036"
-                border = ACCENT_LIGHT if is_act else "#28426B"
-                pill_w = 120
-            else:
-                bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
-                border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
-                pill_w = 184
-            pill = ctk.CTkFrame(
-                self.tab_buttons_frame, fg_color=bg, corner_radius=9,
-                border_width=1, border_color=border, width=pill_w, height=30,
-            )
-            pill.pack(side="left", padx=(0, 4), pady=1)
-            pill.pack_propagate(False)
-            pill.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
-            pill.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
+        self._tab_slot_bounds: list[tuple[str, int, int]] = []
 
-            ico_name = "pin" if is_pin else ("incognito" if t["private"] else "globe")
-            ico_size = 12 if is_pin else 13
-            lbl_icon = ctk.CTkLabel(
-                pill, text="",
-                image=get_accent_icon(ico_name, ico_size, glow=False) if (is_act or is_pin) else get_icon(ico_name, ico_size, TEXT_SECONDARY),
-                width=18,
-            )
-            lbl_icon.pack(side="left", padx=(7, 2))
-            lbl_icon.bind("<Button-1>", lambda _e, x=tid: self.switch_tab(x))
-            lbl_icon.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
-            lbl_icon.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
+        pinned_ids = [tid for tid in self._tab_order if self._tabs.get(tid, {}).get("pinned")]
+        normal_ids = [tid for tid in self._tab_order if not self._tabs.get(tid, {}).get("pinned")]
+        try:
+            avail_w = int(self.tab_canvas.winfo_width())
+        except Exception:
+            avail_w = 0
+        if avail_w < 80:
+            avail_w = max(480, int(self.winfo_width() or 1000) - 140)
+        layout = compute_tab_strip_layout(avail_w, len(pinned_ids), len(normal_ids))
+        self._tab_strip_overflow = bool(layout["overflow"])
+        if self._tab_strip_overflow:
+            self.tab_scroll_frame.grid()
+        else:
+            self.tab_scroll_frame.grid_remove()
+            try:
+                self.tab_canvas.xview_moveto(0.0)
+            except Exception:
+                pass
 
-            raw_t = (t["title"] or "Nouvel onglet").strip()
-            if is_pin:
-                short_t = (raw_t[:10] + "…") if len(raw_t) > 11 else raw_t
-                btn_w = 78 if not (t["playing_audio"] or t["muted"]) else 58
-            else:
-                short_t = (raw_t[:17] + "…") if len(raw_t) > 18 else raw_t
-                btn_w = 106 if not (t["playing_audio"] or t["muted"]) else 84
-            btn_t = ctk.CTkButton(
-                pill, text=short_t, width=btn_w, height=24,
-                fg_color="transparent", hover_color=HOVER_BG,
-                text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold" if is_act else "normal"),
-                anchor="w", command=lambda x=tid: self.switch_tab(x),
-            )
-            btn_t.pack(side="left", fill="x", expand=True, padx=(0, 4 if is_pin else 0))
-            btn_t.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
-            btn_t.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
+        x_cursor = 0
+        for group_idx, group_ids in enumerate((pinned_ids, normal_ids)):
+            if group_idx == 1 and pinned_ids and normal_ids:
+                div = tk.Frame(self.tab_buttons_frame, bg="#2D3A4F", width=1, height=20, bd=0, highlightthickness=0)
+                div.pack(side="left", padx=(3, 5), pady=6)
+                x_cursor += 9
 
-            if t["playing_audio"] or t["muted"]:
-                a_ico = "volume_x" if t["muted"] else "volume"
-                a_col = TEXT_SECONDARY if t["muted"] else ACCENT_LIGHT
-                ctk.CTkButton(
-                    pill, text="", image=get_icon(a_ico, 12, a_col), width=22, height=22, fg_color="transparent",
-                    hover_color=HOVER_BG,
-                    command=lambda x=tid: self.toggle_mute_tab(x),
-                ).pack(side="left")
+            for tid in group_ids:
+                t = self._tabs.get(tid)
+                if not t:
+                    continue
+                is_act = (tid == self._active_tab_id)
+                is_pin = bool(t.get("pinned"))
+                if is_pin:
+                    bg = ACCENT_SUBTLE if is_act else "#152036"
+                    border = ACCENT_LIGHT if is_act else "#28426B"
+                    pill_w = int(layout["pinned_width"])
+                    pill = ctk.CTkFrame(
+                        self.tab_buttons_frame, fg_color=bg, corner_radius=9,
+                        border_width=1, border_color=border, width=pill_w, height=30,
+                    )
+                    pill.pack(side="left", padx=(0, 4), pady=1)
+                    pill.pack_propagate(False)
+                    self._tab_slot_bounds.append((tid, x_cursor, x_cursor + pill_w))
+                    x_cursor += pill_w + 4
 
-            if not is_pin:
-                ctk.CTkButton(
-                    pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=22, height=22, fg_color="transparent",
-                    hover_color="#2B1418",
-                    command=lambda x=tid: self.close_tab(x),
-                ).pack(side="right", padx=(0, 3))
+                    url_str = str(t.get("url") or "")
+                    fav_img = self.favicon_cache.get_icon(url_str)
+                    if fav_img is None:
+                        fav_img = get_accent_icon("globe", 14, glow=False)
+                    lbl_fav = ctk.CTkLabel(pill, text="", image=fav_img, width=22, height=22)
+                    lbl_fav.place(relx=0.5, rely=0.5, anchor="center")
+
+                    tip_text = (str(t.get("title") or "").strip() or _domain_fallback_title(url_str) or "Onglet épinglé")
+                    for w in (pill, lbl_fav):
+                        w.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+                        w.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
+                        w.bind("<Enter>", lambda _e, ww=pill, tx=tip_text: self._show_tab_tooltip(ww, tx), add="+")
+                        w.bind("<Leave>", lambda _e: self._hide_tab_tooltip(), add="+")
+                    self._bind_tab_drag([pill, lbl_fav], tid)
+                else:
+                    bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
+                    border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
+                    pill_w = int(layout["normal_width"])
+                    show_close = bool(is_act or layout["show_close_inactive"])
+                    pill = ctk.CTkFrame(
+                        self.tab_buttons_frame, fg_color=bg, corner_radius=9,
+                        border_width=1, border_color=border, width=pill_w, height=30,
+                    )
+                    pill.pack(side="left", padx=(0, 4), pady=1)
+                    pill.pack_propagate(False)
+                    self._tab_slot_bounds.append((tid, x_cursor, x_cursor + pill_w))
+                    x_cursor += pill_w + 4
+
+                    ico_name = "incognito" if t["private"] else "globe"
+                    url_str = str(t.get("url") or "")
+                    use_fav = (not t["private"]) and url_str.lower().startswith(("http://", "https://")) and self.favicon_cache.has_cached_file(url_str)
+                    tab_img = self.favicon_cache.get_icon(url_str) if use_fav else (
+                        get_accent_icon(ico_name, 13, glow=False) if is_act else get_icon(ico_name, 13, TEXT_SECONDARY)
+                    )
+                    lbl_icon = ctk.CTkLabel(pill, text="", image=tab_img, width=18)
+                    lbl_icon.pack(side="left", padx=(6, 2))
+
+                    reserve_w = 24 + (22 if (t["playing_audio"] or t["muted"]) else 0) + (24 if show_close else 6)
+                    txt_space = max(20, pill_w - reserve_w)
+                    max_chars = max(3, int(txt_space / 6.7))
+                    raw_t = (t["title"] or "Nouvel onglet").strip()
+                    short_t = (raw_t[: max_chars - 1] + "…") if len(raw_t) > max_chars else raw_t
+                    lbl_t = ctk.CTkLabel(
+                        pill, text=short_t,
+                        text_color=TEXT_PRIMARY if is_act else TEXT_SECONDARY,
+                        font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold" if is_act else "normal"),
+                        anchor="w",
+                    )
+                    lbl_t.pack(side="left", fill="x", expand=True, padx=(0, 2))
+
+                    if t["playing_audio"] or t["muted"]:
+                        a_ico = "volume_x" if t["muted"] else "volume"
+                        a_col = TEXT_SECONDARY if t["muted"] else ACCENT_LIGHT
+                        ctk.CTkButton(
+                            pill, text="", image=get_icon(a_ico, 12, a_col), width=20, height=22, fg_color="transparent",
+                            hover_color=HOVER_BG,
+                            command=lambda x=tid: self.toggle_mute_tab(x),
+                        ).pack(side="left")
+
+                    if show_close:
+                        ctk.CTkButton(
+                            pill, text="", image=get_icon("x", 11, TEXT_SECONDARY), width=20, height=22, fg_color="transparent",
+                            hover_color="#2B1418",
+                            command=lambda x=tid: self.close_tab(x),
+                        ).pack(side="right", padx=(0, 3))
+
+                    for w in (pill, lbl_icon, lbl_t):
+                        w.bind("<Button-2>", lambda _e, x=tid: self.close_tab(x))
+                        w.bind("<Button-3>", lambda e, x=tid: self._show_tab_context_menu(e, x))
+                    self._bind_tab_drag([pill, lbl_icon, lbl_t], tid)
+
+        try:
+            self.tab_buttons_frame.update_idletasks()
+            total_w = max(x_cursor, self.tab_buttons_frame.winfo_reqwidth())
+            self.tab_canvas.configure(scrollregion=(0, 0, total_w, 34))
+        except Exception:
+            pass
+
+    def _on_bookmarks_configure(self, _event: Any = None) -> None:
+        if self._destroyed:
+            return
+        if self._bm_resize_job is not None:
+            try:
+                self.after_cancel(self._bm_resize_job)
+            except Exception:
+                pass
+        self._bm_resize_job = self.after(60, self._render_bookmarks_bar)
+
+    def _show_bookmark_context_menu(self, event: Any, url: str, title: str) -> None:
+        menu = Menu(self, tearoff=0)
+        menu.add_command(
+            label="Ouvrir dans un nouvel onglet",
+            command=lambda u=url: self.new_tab(u, bypass_debounce=True),
+        )
+
+        def _rename() -> None:
+            try:
+                dlg = ctk.CTkInputDialog(title="Renommer le favori", text=f"Nouveau nom pour « {title} » :")
+                new_name = dlg.get_input()
+                if new_name and str(new_name).strip():
+                    self.data_store.rename_bookmark(url, str(new_name).strip())
+                    self._render_bookmarks_bar()
+            except Exception:
+                pass
+
+        menu.add_command(label="Renommer", command=_rename)
+        menu.add_separator()
+        menu.add_command(
+            label="Supprimer",
+            command=lambda u=url: (self.data_store.remove_bookmark(u), self._render_bookmarks_bar(), self._sync_toolbar_to_active_tab()),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+
+    def _show_bookmarks_overflow_menu(self, widget: Any, overflow_items: list[dict[str, str]]) -> None:
+        menu = Menu(self, tearoff=0)
+        for item in overflow_items:
+            u = item["url"]
+            t = item["title"]
+            menu.add_command(label=t, command=lambda target=u: self.navigate(target))
+        try:
+            menu.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+        except Exception:
+            pass
 
     def _render_bookmarks_bar(self) -> None:
+        self._bm_resize_job = None
         for child in self.bookmarks_bar.winfo_children():
             child.destroy()
-        for bm in self.data_store.get_bookmarks()[:10]:
+        self._bm_drop_indicator = None
+        bms = self.data_store.get_bookmarks()
+        try:
+            bar_w = int(self.bookmarks_bar.winfo_width())
+        except Exception:
+            bar_w = 0
+        if bar_w < 120:
+            bar_w = max(500, int(self.winfo_width() or 1000) - 24)
+        reserve_overflow = 36
+        used_w = 0
+        visible: list[tuple[int, dict[str, str], int]] = []
+        overflow: list[dict[str, str]] = []
+        for idx, bm in enumerate(bms):
             u = sanitize_bookmark_url(str(bm.get("url") or ""))
             if not u:
                 continue
-            t = INVISIBLE_URL_CHARS_RE.sub("", str(bm.get("title") or u)).strip()[:20] or u[:20]
+            t = INVISIBLE_URL_CHARS_RE.sub("", str(bm.get("title") or u)).strip()[:22] or u[:22]
+            est_w = max(56, min(176, int(len(t) * 7.6) + 26))
+            if used_w + est_w + 5 <= max(100, bar_w - reserve_overflow):
+                visible.append((idx, {"url": u, "title": t}, est_w))
+                used_w += est_w + 5
+            else:
+                overflow.append({"url": u, "title": t})
+
+        bm_slots: list[tuple[int, int, int]] = []
+        x_cur = 0
+        for orig_idx, item, est_w in visible:
+            u = item["url"]
+            t = item["title"]
             b = ctk.CTkButton(
-                self.bookmarks_bar, text=t, height=24, corner_radius=12,
+                self.bookmarks_bar, text=t, width=est_w, height=24, corner_radius=12,
                 fg_color=CARD_BG, hover_color=CARD_ALT, border_width=1, border_color=BORDER,
                 font=ctk.CTkFont(size=11, weight="bold"),
-                command=lambda target=u: self.navigate(target),
+                command=lambda: None,
             )
             b.pack(side="left", padx=(0, 5), pady=1)
-            b.bind("<Button-3>", lambda _e, target=u: (self.data_store.remove_bookmark(target), self._render_bookmarks_bar(), self._sync_toolbar_to_active_tab()))
+            bm_slots.append((orig_idx, x_cur, x_cur + est_w))
+            x_cur += est_w + 5
+
+            def _bind_bm(btn_w: Any, b_idx: int, target_u: str, target_t: str) -> None:
+                def _on_p(ev: Any) -> None:
+                    self._bm_drag_state = {"idx": b_idx, "start_x": int(getattr(ev, "x_root", 0)), "dragging": False, "target_idx": b_idx}
+
+                def _on_m(ev: Any) -> None:
+                    st = self._bm_drag_state
+                    if not st or st.get("idx") != b_idx:
+                        return
+                    cx = int(getattr(ev, "x_root", 0))
+                    if not st["dragging"] and abs(cx - st["start_x"]) > 6:
+                        st["dragging"] = True
+                    if not st["dragging"]:
+                        return
+                    lx = cx - self.bookmarks_bar.winfo_rootx()
+                    best = b_idx
+                    ind_x = 0
+                    for s_idx, sx0, sx1 in bm_slots:
+                        if lx >= (sx0 + sx1) // 2:
+                            best = s_idx
+                            ind_x = sx1 + 1
+                        elif s_idx == bm_slots[0][0]:
+                            best = s_idx
+                            ind_x = max(0, sx0 - 2)
+                            break
+                        else:
+                            ind_x = max(0, sx0 - 2)
+                            break
+                    st["target_idx"] = best
+                    if self._bm_drop_indicator is None or not self._bm_drop_indicator.winfo_exists():
+                        self._bm_drop_indicator = tk.Frame(self.bookmarks_bar, bg="#3B82F6", width=2, height=22, bd=0, highlightthickness=0)
+                    self._bm_drop_indicator.place(x=ind_x, y=3, width=2, height=22)
+                    self._bm_drop_indicator.lift()
+
+                def _on_r(_ev: Any) -> None:
+                    st = self._bm_drag_state
+                    self._bm_drag_state = None
+                    if self._bm_drop_indicator is not None:
+                        try:
+                            self._bm_drop_indicator.place_forget()
+                        except Exception:
+                            pass
+                    if not st or st.get("idx") != b_idx:
+                        return
+                    if st.get("dragging"):
+                        if self.data_store.reorder_bookmark(b_idx, int(st.get("target_idx", b_idx))):
+                            self._render_bookmarks_bar()
+                    else:
+                        self.navigate(target_u)
+
+                for sub in (btn_w, getattr(btn_w, "_canvas", None), getattr(btn_w, "_text_label", None)):
+                    if sub is None:
+                        continue
+                    try:
+                        sub.bind("<ButtonPress-1>", _on_p, add="+")
+                        sub.bind("<B1-Motion>", _on_m, add="+")
+                        sub.bind("<ButtonRelease-1>", _on_r, add="+")
+                        sub.bind("<Button-3>", lambda e, uu=target_u, tt=target_t: self._show_bookmark_context_menu(e, uu, tt), add="+")
+                    except Exception:
+                        pass
+
+            _bind_bm(b, orig_idx, u, t)
+
+        if overflow:
+            btn_more = ctk.CTkButton(
+                self.bookmarks_bar, text="»", width=28, height=24, corner_radius=12,
+                fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                command=lambda: None,
+            )
+            btn_more.pack(side="right", padx=(4, 0), pady=1)
+            btn_more.configure(command=lambda w=btn_more, items=overflow: self._show_bookmarks_overflow_menu(w, items))
 
     def _on_url_click(self, _event: Any = None) -> None:
         inner = getattr(self.entry_url, "_entry", self.entry_url)
@@ -6586,6 +7282,17 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     self._sync_active_webview_bounds(schedule_catchup=True)
                 self.btn_reload_stop.configure(image=get_icon("x" if loading else "refresh", 14, TEXT_PRIMARY), text="")
                 self._start_progress_anim() if loading else self._stop_progress_anim()
+        elif ev == "favicon_changed" and tab:
+            fav_u = str(msg.get("favicon_uri") or "").strip()
+            src_u = str(msg.get("url") or tab.get("url") or "")
+            if fav_u:
+                tab["favicon_uri"] = fav_u
+            if src_u.lower().startswith(("http://", "https://")):
+                self.favicon_cache.fetch_async(
+                    src_u,
+                    favicon_uri=fav_u,
+                    on_ready=lambda _h: self.after(0, self._render_tab_strip) if not self._destroyed else None,
+                )
         elif ev == "ad_blocked" and tab:
             tab["blocked"] = int(msg.get("count") or 0)
             if tid == self._active_tab_id:

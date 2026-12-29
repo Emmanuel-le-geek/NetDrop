@@ -631,6 +631,44 @@ class BrowserDataStore:
             ]
         self.save()
 
+    def reorder_bookmark(self, from_index: int, to_index: int) -> bool:
+        """Déplace un favori de from_index vers to_index et sauvegarde immédiatement."""
+        with self._lock:
+            bms = list(self._data.get("bookmarks") or [])
+            n = len(bms)
+            if n < 2:
+                return False
+            src = int(from_index)
+            dst = max(0, min(n - 1, int(to_index)))
+            if src < 0 or src >= n or src == dst:
+                return False
+            item = bms.pop(src)
+            bms.insert(dst, item)
+            self._data["bookmarks"] = bms
+        self.save()
+        return True
+
+    def rename_bookmark(self, url: str, new_title: str) -> bool:
+        """Renomme un favori existant (URL normalisée) et sauvegarde immédiatement."""
+        norm = sanitize_bookmark_url(url).rstrip("/")
+        clean_title = INVISIBLE_URL_CHARS_RE.sub("", str(new_title or "")).strip()[:48]
+        if not norm or not clean_title:
+            return False
+        changed = False
+        with self._lock:
+            bms = list(self._data.get("bookmarks") or [])
+            for b in bms:
+                if sanitize_bookmark_url(str(b.get("url") or "")).rstrip("/") == norm:
+                    if str(b.get("title") or "") != clean_title:
+                        b["title"] = clean_title
+                        changed = True
+                    break
+            if changed:
+                self._data["bookmarks"] = bms
+        if changed:
+            self.save()
+        return changed
+
     def get_history(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(h) for h in (self._data.get("history") or [])[:limit]]
