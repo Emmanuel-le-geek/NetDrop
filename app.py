@@ -146,13 +146,22 @@ from ui_icons import (
     set_scrollbar_visible,
     style_scrollable_frame,
 )
+from ui_motion import (
+    animate_hover_color,
+    animate_progress,
+    animate_slide_indicator,
+    apply_windows11_dwm,
+    fade_in_window,
+    fade_out_window,
+    set_animations_enabled,
+)
 
 logger = logging.getLogger("netdrop.app")
 
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.22"
+APP_VERSION = "2.11.23"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -545,6 +554,7 @@ def load_config() -> dict[str, Any]:
         "torrent_stop_seeding": True,
         "torrent_listen_port": 0,
         "defender_scan_enabled": True,
+        "ui_animations_enabled": True,
         "last_engine_update_check": 0.0,
         "peers": [],
     }
@@ -835,7 +845,7 @@ class TransferCard(ctk.CTkFrame):
         if saved:
             self.saved_path = saved
 
-        self.progress.set(max(0.0, min(1.0, progress)))
+        animate_progress(self.progress, max(0.0, min(1.0, progress)), duration_ms=180)
         pct = int(round(progress * 100))
 
         if status == "queued":
@@ -1512,6 +1522,8 @@ class UpdateDialog(ctk.CTkToplevel):
         self.minsize(460, 360)
         self.configure(fg_color=SURFACE)
         self.transient(master)
+        apply_windows11_dwm(self)
+        fade_in_window(self, duration_ms=140)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
@@ -1640,10 +1652,14 @@ class SidebarTabView:
         self._tab_dict: dict[str, ctk.CTkFrame] = {}
         self._items: dict[str, tuple[ctk.CTkFrame, ctk.CTkFrame, ctk.CTkButton, str]] = {}
         self._visible_nav_names: list[str] = []
+        self._nav_row_indices: dict[str, int] = {}
         self._hidden_tabs: set[str] = set()
         self._current: str = ""
         self._command: Optional[Any] = None
         self._row_idx = 0
+        self._slide_indicator = ctk.CTkFrame(
+            self._nav_parent, width=3, height=24, corner_radius=2, fg_color=ACCENT_LIGHT
+        )
 
     def get_visible_nav_names(self) -> list[str]:
         return list(self._visible_nav_names)
@@ -1666,6 +1682,7 @@ class SidebarTabView:
             row_box.pack(fill="x", padx=12, pady=(0, 6))
         else:
             row_box.grid(row=self._row_idx, column=0, sticky="ew", padx=12, pady=2)
+            self._nav_row_indices[name] = self._row_idx
             self._row_idx += 1
             self._visible_nav_names.append(name)
         row_box.grid_columnconfigure(1, weight=1)
@@ -1689,6 +1706,13 @@ class SidebarTabView:
             command=lambda n=name: self.set(n),
         )
         btn.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=1)
+        animate_hover_color(
+            row_box,
+            SIDEBAR_BG,
+            HOVER_BG,
+            duration_ms=140,
+            is_active_cb=lambda n=name: self._current == n,
+        )
 
         self._items[name] = (row_box, indicator, btn, icon_name)
         if not self._current:
@@ -1707,6 +1731,7 @@ class SidebarTabView:
             return
         self._current = name
         highlight_name = "Envoyer" if (name in self._hidden_tabs and "Envoyer" in self._items) else name
+        slide_target_y: Optional[float] = None
         for tname, frame in self._tab_dict.items():
             if tname == name:
                 frame.grid(row=0, column=0, sticky="nsew")
@@ -1716,9 +1741,19 @@ class SidebarTabView:
             if item is None:
                 continue
             row_box, indicator, btn, icon_name = item
+            is_nav_item = tname in self._nav_row_indices
             if tname == highlight_name:
                 row_box.configure(fg_color=ACCENT_SUBTLE, border_width=1, border_color=BORDER_LIGHT_TOP)
-                indicator.configure(fg_color=ACCENT_LIGHT)
+                if is_nav_item:
+                    indicator.configure(fg_color="transparent")
+                    try:
+                        mapped_y = int(row_box.winfo_y())
+                    except Exception:
+                        mapped_y = 0
+                    row_idx = self._nav_row_indices[tname]
+                    slide_target_y = float(mapped_y + 8 if mapped_y > 0 else (row_idx * 44 + 10))
+                else:
+                    indicator.configure(fg_color=ACCENT_LIGHT)
                 btn.configure(
                     fg_color="transparent",
                     hover_color=ACCENT_SUBTLE,
@@ -1736,6 +1771,13 @@ class SidebarTabView:
                     image=get_icon(icon_name, 17, TEXT_SECONDARY),
                     font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="normal"),
                 )
+        if slide_target_y is not None:
+            animate_slide_indicator(self._slide_indicator, slide_target_y, duration_ms=180, x=15)
+        else:
+            try:
+                self._slide_indicator.place_forget()
+            except Exception:
+                pass
         if trigger and self._command is not None:
             try:
                 self._command()
@@ -1754,6 +1796,7 @@ class NetDropApp(_BaseWindow):
         ensure_permanent_ca_bundle()
 
         self.config_data = load_config()
+        set_animations_enabled(bool(self.config_data.get("ui_animations_enabled", True)))
         self._start_hidden = bool(start_minimized_cli or self.config_data.get("start_minimized", False))
         if self._start_hidden and sys.platform == "win32":
             # Masquer immédiatement avant la construction pour éviter tout flash de fenêtre au démarrage
@@ -1831,6 +1874,8 @@ class NetDropApp(_BaseWindow):
         self._build_ui()
         self._refresh_peer_lists()
         self._refresh_license_ui()
+        if sys.platform == "win32":
+            self.after(20, lambda: apply_windows11_dwm(self, border_hex=BORDER))
 
         # Démarrage du moteur P2P WebRTC
         peer_ids = [p["id"] for p in self.config_data.get("peers", []) if isinstance(p, dict) and p.get("id")]
@@ -3701,11 +3746,20 @@ class NetDropApp(_BaseWindow):
             ),
             variable=self.var_notifications,
             progress_color=ACCENT,
-        ).grid(row=9, column=0, columnspan=3, sticky="w", padx=18, pady=(6, 16))
+        ).grid(row=9, column=0, columnspan=3, sticky="w", padx=18, pady=6)
+
+        self.var_ui_animations = tk.BooleanVar(value=bool(self.config_data.get("ui_animations_enabled", True)))
+        ctk.CTkSwitch(
+            card,
+            text="Animations fluides de l'interface",
+            variable=self.var_ui_animations,
+            progress_color=ACCENT,
+            command=self._on_ui_animations_toggled,
+        ).grid(row=10, column=0, columnspan=3, sticky="w", padx=18, pady=(6, 16))
 
         # Enregistrer
         save_row = ctk.CTkFrame(card, fg_color="transparent")
-        save_row.grid(row=10, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 18))
+        save_row.grid(row=11, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 18))
         save_row.grid_columnconfigure(0, weight=1)
 
         self.lbl_settings_feedback = ctk.CTkLabel(
@@ -3717,16 +3771,19 @@ class NetDropApp(_BaseWindow):
         )
         self.lbl_settings_feedback.grid(row=0, column=0, sticky="w")
 
-        ctk.CTkButton(
+        btn_save_settings = ctk.CTkButton(
             save_row,
             text="Enregistrer les paramètres",
             width=200,
             height=38,
+            corner_radius=8,
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._save_settings,
-        ).grid(row=0, column=1, sticky="e")
+        )
+        btn_save_settings.grid(row=0, column=1, sticky="e")
+        animate_hover_color(btn_save_settings, ACCENT, ACCENT_HOVER, duration_ms=140)
 
         # Carte Téléchargements & Maintenance
         dl_settings_card = ctk.CTkFrame(
@@ -7106,6 +7163,12 @@ class NetDropApp(_BaseWindow):
             self.downloader.set_direct_connections(n)
         save_config(self.config_data)
 
+    def _on_ui_animations_toggled(self) -> None:
+        enabled = bool(self.var_ui_animations.get())
+        self.config_data["ui_animations_enabled"] = enabled
+        set_animations_enabled(enabled)
+        save_config(self.config_data)
+
     def _save_settings(self) -> None:
         receive_dir = self.entry_receive_dir.get().strip()
         device_name = self.entry_device_name.get().strip() or socket.gethostname()
@@ -7129,6 +7192,10 @@ class NetDropApp(_BaseWindow):
         self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
         if hasattr(self, "var_defender_scan"):
             self.config_data["defender_scan_enabled"] = bool(self.var_defender_scan.get())
+        if hasattr(self, "var_ui_animations"):
+            anim_on = bool(self.var_ui_animations.get())
+            self.config_data["ui_animations_enabled"] = anim_on
+            set_animations_enabled(anim_on)
         save_config(self.config_data)
 
         set_autostart(bool(self.var_launch_startup.get()))
@@ -7835,6 +7902,10 @@ class NetDropApp(_BaseWindow):
         self.config_data["remote_notify_access"] = bool(self.var_remote_notify.get())
         if hasattr(self, "var_defender_scan"):
             self.config_data["defender_scan_enabled"] = bool(self.var_defender_scan.get())
+        if hasattr(self, "var_ui_animations"):
+            anim_on = bool(self.var_ui_animations.get())
+            self.config_data["ui_animations_enabled"] = anim_on
+            set_animations_enabled(anim_on)
         save_config(self.config_data)
         self.engine.update_config(
             remote_access_enabled=bool(self.var_remote_access.get()),
@@ -8904,15 +8975,16 @@ class NetDropApp(_BaseWindow):
         except Exception:
             pass
         try:
-            win = ctk.CTkToplevel(self)
+            win = tk.Toplevel(self)
+            win.withdraw()
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            win.configure(fg_color="#121826")
+            win.configure(bg=CARD_BG, bd=0, highlightthickness=0)
             w, h = 330, 88
             sw = int(win.winfo_screenwidth() or 1280)
             sh = int(win.winfo_screenheight() or 720)
             win.geometry(f"{w}x{h}+{max(12, sw - w - 18)}+{max(12, sh - h - 54)}")
-            card = ctk.CTkFrame(win, fg_color="#121826", corner_radius=12, border_width=1, border_color="#3B82F6")
+            card = ctk.CTkFrame(win, fg_color=CARD_BG, corner_radius=12, border_width=1, border_color=ACCENT_LIGHT)
             card.pack(fill="both", expand=True)
             display_title = str(title or site_name or "Notification")[:48]
             display_body = (str(body or "").strip() or "Appel entrant ou nouveau message")[:90]
@@ -8927,17 +8999,24 @@ class NetDropApp(_BaseWindow):
             )
             lbl_msg.pack(fill="x", padx=12, pady=(0, 10))
 
-            def _open(_e: Any = None) -> None:
+            def _destroy_toast() -> None:
                 try:
-                    win.destroy()
+                    if win.winfo_exists():
+                        win.destroy()
                 except Exception:
                     pass
+
+            def _open(_e: Any = None) -> None:
+                fade_out_window(win, duration_ms=110, on_complete=_destroy_toast)
                 self._focus_browser_tab_from_notification(tab_id)
 
             for widget in (card, lbl_hdr, lbl_msg):
                 widget.bind("<Button-1>", _open)
             self._web_notif_toast = win
-            win.after(8000, lambda: win.destroy() if win.winfo_exists() else None)
+            win.deiconify()
+            apply_windows11_dwm(win, border_hex=ACCENT_LIGHT)
+            fade_in_window(win, duration_ms=140)
+            win.after(8000, lambda: fade_out_window(win, duration_ms=110, on_complete=_destroy_toast) if win.winfo_exists() else None)
         except Exception as exc:
             logger.debug("Toast notification web échoué : %s", exc)
 

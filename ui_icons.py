@@ -7,6 +7,7 @@ sans dépendance externe et sans emoji dépendant de la police système.
 from __future__ import annotations
 
 import math
+import os
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -16,28 +17,28 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFilter
 
 # ---------------------------------------------------------------------------
-# Palette commune PC / Mac / Android (Glass 3D / Neumorphic Dark)
+# Palette commune PC / Mac / Android (Windows 11 Depth / Glass 3D Dark)
 # ---------------------------------------------------------------------------
-BG_DARK = "#0B0F17"
-SURFACE = "#121826"
-SIDEBAR_BG = "#0D1424"
-CARD_BG = "#121826"
-CARD_TOP = "#0F172A"
-CARD_BOTTOM = "#0B1120"
-CARD_ALT = "#161E2E"
-HOVER_BG = "#1C2538"
-INPUT_BG = "#0E1420"
-BORDER = "#1E293B"
-BORDER_HOVER = "#243047"
-BORDER_LIGHT_TOP = "#2A3A54"
+BG_DARK = "#0A0F1C"
+SURFACE = "#131C2E"
+SIDEBAR_BG = "#0E1525"
+CARD_BG = "#131C2E"
+CARD_TOP = "#101828"
+CARD_BOTTOM = "#0A0F1C"
+CARD_ALT = "#182236"
+HOVER_BG = "#1E2B44"
+INPUT_BG = "#0D1422"
+BORDER = "#1F2D46"
+BORDER_HOVER = "#2D4369"
+BORDER_LIGHT_TOP = "#2D4369"
 BORDER_DARK_BOT = "#060911"
 SCROLLBAR = "#243047"
 SCROLLBAR_HOVER = "#334155"
 
-ACCENT = "#3B82F6"
-ACCENT_LIGHT = "#60A5FA"
-ACCENT_HOVER = "#2563EB"
-ACCENT_SUBTLE = "#16223A"
+ACCENT = "#2563EB"
+ACCENT_LIGHT = "#3B82F6"
+ACCENT_HOVER = "#3B82F6"
+ACCENT_SUBTLE = "#152340"
 CYAN = "#38BDF8"
 
 GREEN = "#10B981"
@@ -92,7 +93,18 @@ ICON_GRADIENTS: dict[str, tuple[str, str]] = {
     "pin": ("#60A5FA", "#3B82F6"),
 }
 
-FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else ("SF Pro Display" if sys.platform == "darwin" else "Helvetica")
+def _resolve_ui_font_family() -> str:
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR") or r"C:\Windows"
+        if (Path(windir) / "Fonts" / "SegUIVar.ttf").is_file():
+            return "Segoe UI Variable"
+        return "Segoe UI"
+    if sys.platform == "darwin":
+        return "SF Pro Display"
+    return "Helvetica"
+
+
+FONT_FAMILY = _resolve_ui_font_family()
 MONO_FAMILY = "Consolas" if sys.platform == "win32" else ("SF Mono" if sys.platform == "darwin" else "monospace")
 
 # Cache des images : _PIL_CACHE indépendant du root Tk.

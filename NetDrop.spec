@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('assets', 'assets'), ('browser-extension', 'browser-extension')]
 binaries = []
-hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'security_shield', 'ubol_manager', 'filter_lists', 'ui_icons', 'license_manager', 'license_dialog', 'win_drag_drop', 'torrent_engine', 'libtorrent', 'ifaddr', 'dns', 'dns.resolver', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'cryptography.hazmat.primitives.asymmetric.ec', 'cryptography.hazmat.primitives.asymmetric.rsa', 'websockets.asyncio.server', 'websockets.asyncio.client']
+hiddenimports = ['certifi', 'browser_view', 'browser_adblock', 'security_shield', 'ubol_manager', 'filter_lists', 'ui_icons', 'ui_motion', 'license_manager', 'license_dialog', 'win_drag_drop', 'torrent_engine', 'libtorrent', 'ifaddr', 'dns', 'dns.resolver', 'cryptography.hazmat.primitives.asymmetric.ed25519', 'cryptography.hazmat.primitives.asymmetric.ec', 'cryptography.hazmat.primitives.asymmetric.rsa', 'websockets.asyncio.server', 'websockets.asyncio.client']
 datas += collect_data_files('customtkinter')
 datas += collect_data_files('certifi')
 binaries += collect_dynamic_libs('av')

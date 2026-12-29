@@ -71,6 +71,23 @@ from security_shield import (
     is_youtube_essential_url,
     strip_tracking_params,
 )
+try:
+    from ui_motion import (
+        animate_hover_color,
+        apply_windows11_dwm,
+        fade_in_window,
+        fade_out_window,
+    )
+except Exception:  # pragma: no cover - fallback standalone
+    def animate_hover_color(*_a: Any, **_k: Any) -> None:
+        return None
+    def apply_windows11_dwm(*_a: Any, **_k: Any) -> bool:
+        return False
+    def fade_in_window(*_a: Any, **_k: Any) -> None:
+        return None
+    def fade_out_window(_w: Any, _d: int = 110, *, on_complete: Optional[Callable[[], None]] = None) -> None:
+        if on_complete is not None:
+            on_complete()
 
 # Arguments Chromium uniques (jamais deux flags --disable-features séparés).
 # AsyncDns est désactivé pour utiliser le résolveur DNS système Windows et éviter les caches NXDOMAIN figés.
@@ -1389,7 +1406,9 @@ def build_home_html(private: bool = False) -> str:
         if private
         else '<div class="subtitle">Bouclier AdBlock actif • Blocage pop-ups externe • Détection vidéo automatique</div>'
     )
-    bg = "#0E0D1A" if private else "#0B0F17"
+    bg = "#0D0B1A" if private else "#0A0F1C"
+    glow = "rgba(139, 92, 246, 0.22)" if private else "rgba(59, 130, 246, 0.18)"
+    glow_alt = "rgba(99, 102, 241, 0.12)" if private else "rgba(99, 102, 241, 0.10)"
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -1398,51 +1417,78 @@ def build_home_html(private: bool = False) -> str:
 <title>{"Onglet privé" if private else "Nouvel onglet"}</title>
 <style>
   * {{ box-sizing: border-box; }}
+  @keyframes ndFadeIn {{
+    from {{ opacity: 0; transform: translateY(8px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
+  }}
   html, body {{
     margin: 0; padding: 0; width: 100%; height: 100%; min-height: 100%;
     overflow-x: clip; overflow-y: auto;
-    background: {bg}; color: #f8fafc;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(64% 44% at 50% -6%, {glow} 0%, {glow_alt} 42%, transparent 78%),
+      {bg};
+    color: #f8fafc;
+    font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
   .wrap {{
     width: 100%; max-width: 820px; min-height: 100vh; margin: 0 auto;
     padding: 40px 24px 36px; text-align: center;
     display: flex; flex-direction: column; justify-content: center;
+    animation: ndFadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }}
-  h1 {{ margin: 0 0 8px; font-size: 30px; letter-spacing: -0.5px; }}
+  h1 {{ margin: 0 0 8px; font-size: 32px; letter-spacing: -0.6px; font-weight: 700; }}
   .subtitle {{ color: #94a3b8; font-size: 13.5px; margin-bottom: 26px; }}
   .priv-badge {{
     display: inline-block; margin-bottom: 26px; padding: 7px 14px; border-radius: 999px;
-    background: rgba(139, 92, 246, 0.16); border: 1px solid #8b5cf6; color: #ddd6fe; font-size: 12.5px;
+    background: rgba(139, 92, 246, 0.16); border: 1px solid rgba(167, 139, 250, 0.45);
+    color: #ddd6fe; font-size: 12.5px; backdrop-filter: blur(8px);
   }}
   form {{ display: flex; gap: 10px; width: 100%; max-width: 600px; margin: 0 auto 34px; }}
   input {{
     flex: 1; padding: 13px 16px; border-radius: 12px;
-    border: 1px solid #263653; background: #111a2e; color: #f8fafc; font-size: 14px; outline: none;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(19, 28, 46, 0.78);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    color: #f8fafc; font-size: 14px; outline: none;
+    transition: border-color 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
   }}
-  input:focus {{ border-color: #38bdf8; }}
+  input:focus {{
+    border-color: #3B82F6;
+    background: rgba(19, 28, 46, 0.94);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }}
   button {{
     padding: 0 22px; border: 1px solid rgba(147,197,253,0.45); border-radius: 12px;
-    background: linear-gradient(180deg, #60A5FA 0%, #3B82F6 45%, #2563EB 100%);
+    background: linear-gradient(180deg, #3B82F6 0%, #2563EB 100%);
     color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
-    box-shadow: 0 6px 18px rgba(59,130,246,0.32), inset 0 1px 0 rgba(255,255,255,0.28);
-    transition: transform .12s ease, filter .15s ease;
+    box-shadow: 0 6px 18px rgba(37,99,235,0.34), inset 0 1px 0 rgba(255,255,255,0.28);
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease, box-shadow 160ms ease;
   }}
-  button:hover {{ filter: brightness(1.06); }}
+  button:hover {{ filter: brightness(1.08); box-shadow: 0 8px 22px rgba(59,130,246,0.42); }}
   button:active {{ transform: translateY(1px); }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 14px; }}
   .card {{
     display: block; text-decoration: none; color: #f1f5f9;
-    background: linear-gradient(180deg, #131D31 0%, #0B1120 100%);
-    border: 1px solid #1E293B; border-top-color: rgba(255,255,255,0.09); border-radius: 14px;
-    padding: 20px 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.06);
-    transition: transform .14s ease, border-color .14s ease;
+    background: rgba(19, 28, 46, 0.72);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-top-color: rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    padding: 20px 12px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: all 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }}
-  .card:hover {{ transform: translateY(-2px); border-color: #3B82F6; }}
+  .card:hover {{
+    transform: translateY(-3px);
+    background: rgba(26, 38, 62, 0.86);
+    border-color: rgba(59, 130, 246, 0.65);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5), 0 0 18px rgba(59, 130, 246, 0.18);
+  }}
   .icon {{
     width: 44px; height: 44px; border-radius: 12px; margin: 0 auto 9px;
     display: flex; align-items: center; justify-content: center;
-    background: #1c2b45; color: #38bdf8; font-size: 20px; font-weight: 800;
+    background: rgba(37, 99, 235, 0.18); border: 1px solid rgba(96, 165, 250, 0.25);
+    color: #60a5fa; font-size: 20px; font-weight: 800;
   }}
   .label {{ font-weight: 700; font-size: 14px; }}
   .sub {{ margin-top: 4px; color: #94a3b8; font-size: 11px; }}
@@ -5839,6 +5885,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._pulse_job: Optional[str] = None
         self._pulse_phase = False
         self._suggest_win: Optional[tk.Toplevel] = None
+        self._site_perm_win: Optional[tk.Toplevel] = None
+        self._shield_win: Optional[tk.Toplevel] = None
         self._outside_click_bind_id: Optional[str] = None
         self._active_dl_count = 0
         self._unread_completed_count = 0
@@ -5968,8 +6016,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     pass
         ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4))
 
-        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 14, glow=False), width=24)
+        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 14, glow=False), width=24, cursor="hand2")
         self.lbl_sec.grid(row=0, column=4, padx=(2, 2))
+        self.lbl_sec.bind("<Button-1>", lambda _e: self._toggle_site_permissions_popup(), add="+")
+        if hasattr(self.lbl_sec, "_image_label") and self.lbl_sec._image_label is not None:
+            try:
+                self.lbl_sec._image_label.bind("<Button-1>", lambda _e: self._toggle_site_permissions_popup(), add="+")
+            except Exception:
+                pass
 
         self.entry_url = ctk.CTkEntry(
             nav, height=32, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
@@ -6968,6 +7022,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     command=lambda: None,
                 )
                 b.pack(side="left", padx=(0, 5), pady=1)
+                animate_hover_color(
+                    b, CARD_BG, HOVER_BG, duration_ms=140,
+                    border_normal=BORDER, border_hover=BORDER_HOVER,
+                )
                 bm_slots.append((orig_idx, x_cur, x_cur + est_w))
                 x_cur += est_w + 5
 
@@ -7278,38 +7336,241 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def _show_adblock_menu(self, event: Any) -> None:
         self._open_shield_menu_at(int(event.x_root), int(event.y_root))
 
+    def _hide_shield_popup(self) -> None:
+        win = self._shield_win
+        self._shield_win = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    def _hide_site_permissions_popup(self) -> None:
+        win = self._site_perm_win
+        self._site_perm_win = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    def _toggle_site_permissions_popup(self) -> None:
+        if self._site_perm_win is not None and self._site_perm_win.winfo_exists():
+            self._hide_site_permissions_popup()
+            return
+        self._hide_suggestions()
+        self._hide_shield_popup()
+        self.hide_download_bubble()
+        t = self._tabs.get(self._active_tab_id) or {}
+        url = str(t.get("url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return
+        try:
+            parsed = urllib.parse.urlparse(url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            domain = parsed.hostname or parsed.netloc
+        except Exception:
+            return
+        top = self.winfo_toplevel()
+        win = tk.Toplevel(top)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.transient(top)
+        except Exception:
+            pass
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        win.configure(bg=SURFACE, bd=0, highlightthickness=0)
+        card = ctk.CTkFrame(win, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER_LIGHT_TOP)
+        card.pack(fill="both", expand=True)
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 4))
+        is_https = url.lower().startswith("https://")
+        ctk.CTkLabel(
+            hdr, text="Permissions du site",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(side="left")
+        ctk.CTkButton(
+            hdr, text="", image=get_icon("x", 12, TEXT_SECONDARY),
+            width=22, height=22, corner_radius=6, fg_color="transparent", hover_color=HOVER_BG,
+            command=self._hide_site_permissions_popup,
+        ).pack(side="right")
+
+        ctk.CTkLabel(
+            card,
+            text=f"{domain}  •  {'Connexion sécurisée (HTTPS)' if is_https else 'Non sécurisé (HTTP)'}",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=GREEN_LIGHT if is_https else ORANGE,
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(0, 8))
+
+        def _set_perm(kind_key: str, decision: str) -> None:
+            self.site_permissions.set(origin, kind_key, decision)
+            self._send_all({"cmd": "reload_site_permissions"})
+            self._hide_site_permissions_popup()
+
+        for kind_key, label_fr in PERMISSION_KIND_LABELS_FR.items():
+            cur = self.site_permissions.get(origin, kind_key)
+            row = ctk.CTkFrame(card, fg_color=CARD_ALT, corner_radius=8, border_width=1, border_color=BORDER)
+            row.pack(fill="x", padx=10, pady=3)
+            ctk.CTkLabel(
+                row, text=label_fr,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color=TEXT_PRIMARY, anchor="w",
+            ).pack(side="left", padx=(10, 6), pady=6)
+            state_txt = "Autorisé" if cur == "allow" else ("Bloqué" if cur == "deny" else "Demander")
+            next_val = "deny" if cur == "allow" else "allow"
+            btn_perm = ctk.CTkButton(
+                row, text=state_txt, width=78, height=24, corner_radius=7,
+                fg_color=GREEN_SUBTLE if cur == "allow" else (RED_SUBTLE if cur == "deny" else CARD_TOP),
+                hover_color=HOVER_BG, border_width=1,
+                border_color=GREEN if cur == "allow" else (RED if cur == "deny" else BORDER),
+                text_color=GREEN_LIGHT if cur == "allow" else (TEXT_PRIMARY if cur == "deny" else TEXT_SECONDARY),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                command=lambda k=kind_key, v=next_val: _set_perm(k, v),
+            )
+            btn_perm.pack(side="right", padx=8, pady=5)
+
+        try:
+            px = max(8, int(self.lbl_sec.winfo_rootx()))
+            py = max(8, int(self.lbl_sec.winfo_rooty()) + int(self.lbl_sec.winfo_height()) + 6)
+            pw = 308
+            ph = 68 + len(PERMISSION_KIND_LABELS_FR) * 42 + 12
+            win.geometry(f"{pw}x{ph}+{px}+{py}")
+            self._site_perm_win = win
+            win.deiconify()
+            win.lift()
+            apply_windows11_dwm(win, border_hex=BORDER_LIGHT_TOP)
+            fade_in_window(win, duration_ms=140)
+        except Exception:
+            self._hide_site_permissions_popup()
+
     def _open_shield_menu_at(self, x_root: int, y_root: int) -> None:
+        if self._shield_win is not None and self._shield_win.winfo_exists():
+            self._hide_shield_popup()
+            return
+        self._hide_suggestions()
+        self._hide_site_permissions_popup()
+        self.hide_download_bubble()
         t = self._tabs.get(self._active_tab_id)
         url = str(t.get("url") or "") if t else ""
         ads_cnt = int((t or {}).get("ads_blocked") or 0)
         trk_cnt = int((t or {}).get("trackers_blocked") or 0)
         thr_cnt = int((t or {}).get("threats_blocked") or 0)
-        menu = Menu(self, tearoff=0)
         en = self.adblocker.is_enabled()
         mode_lbl = "uBlock Origin Lite (actif)" if self._ubol_loaded else f"Bouclier NetDrop ({self.adblocker.domain_count} domaines)"
-        menu.add_command(label=mode_lbl, state="disabled")
-        menu.add_command(label=f"Pubs bloquées : {ads_cnt}", state="disabled")
-        menu.add_command(label=f"Traqueurs bloqués : {trk_cnt}", state="disabled")
-        menu.add_command(label=f"Menaces bloquées : {thr_cnt}", state="disabled")
-        menu.add_separator()
-        menu.add_command(label="Désactiver le bouclier" if en else "Activer le bouclier", command=self._toggle_adblock)
+
+        top = self.winfo_toplevel()
+        win = tk.Toplevel(top)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.transient(top)
+        except Exception:
+            pass
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        win.configure(bg=SURFACE, bd=0, highlightthickness=0)
+        card = ctk.CTkFrame(win, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=BORDER_LIGHT_TOP)
+        card.pack(fill="both", expand=True)
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            hdr, text="Bouclier NetDrop",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(side="left")
+        ctk.CTkButton(
+            hdr, text="", image=get_icon("x", 12, TEXT_SECONDARY),
+            width=22, height=22, corner_radius=6, fg_color="transparent", hover_color=HOVER_BG,
+            command=self._hide_shield_popup,
+        ).pack(side="right")
+
+        ctk.CTkLabel(
+            card, text=mode_lbl,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=GREEN_LIGHT if en else TEXT_SECONDARY, anchor="w",
+        ).pack(fill="x", padx=12, pady=(0, 8))
+
+        stats = ctk.CTkFrame(card, fg_color=CARD_ALT, corner_radius=9, border_width=1, border_color=BORDER)
+        stats.pack(fill="x", padx=10, pady=(0, 8))
+        for col_i, (lbl_s, val_s, col_s) in enumerate((
+            ("Pubs", ads_cnt, ACCENT_LIGHT),
+            ("Traqueurs", trk_cnt, ORANGE),
+            ("Menaces", thr_cnt, RED),
+        )):
+            stats.grid_columnconfigure(col_i, weight=1)
+            box = ctk.CTkFrame(stats, fg_color="transparent")
+            box.grid(row=0, column=col_i, pady=8)
+            ctk.CTkLabel(box, text=str(val_s), font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"), text_color=col_s).pack()
+            ctk.CTkLabel(box, text=lbl_s, font=ctk.CTkFont(family=FONT_FAMILY, size=10), text_color=TEXT_SECONDARY).pack()
+
+        btn_toggle = ctk.CTkButton(
+            card, text="Désactiver le bouclier" if en else "Activer le bouclier",
+            height=30, corner_radius=8,
+            fg_color=ACCENT if not en else CARD_ALT,
+            hover_color=ACCENT_HOVER if not en else HOVER_BG,
+            border_width=1, border_color=BORDER_HOVER if en else ACCENT,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=lambda: (self._hide_shield_popup(), self._toggle_adblock()),
+        )
+        btn_toggle.pack(fill="x", padx=10, pady=3)
+        rows_h = 152
+
         if url.startswith(("http://", "https://")):
             wl = self.adblocker.is_whitelisted(url)
-            menu.add_command(
-                label="Retirer ce site de la liste blanche" if wl else "Autoriser les pubs sur ce site",
-                command=lambda: self._toggle_whitelist(url),
-            )
+            ctk.CTkButton(
+                card,
+                text="Retirer ce site de la liste blanche" if wl else "Autoriser les pubs sur ce site",
+                height=28, corner_radius=8,
+                fg_color="transparent", hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                command=lambda u=url: (self._hide_shield_popup(), self._toggle_whitelist(u)),
+            ).pack(fill="x", padx=10, pady=3)
+            rows_h += 34
+
         if self._ubol_loaded and self._ubol_id:
-            menu.add_separator()
-            menu.add_command(
-                label="Réglages uBlock Origin Lite (Optimal / Complet)",
-                command=lambda: self._send_to_proc(self._proc, {"cmd": "open_ubol_settings"}),
-            )
-        menu.add_command(
-            label="Mettre à jour uBlock Origin Lite & filtres",
-            command=lambda: self._send_to_proc(self._proc, {"cmd": "update_ubol_and_filters"}),
-        )
-        menu.tk_popup(x_root, y_root)
+            ctk.CTkButton(
+                card, text="Réglages uBlock Origin Lite",
+                height=28, corner_radius=8,
+                fg_color="transparent", hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                command=lambda: (self._hide_shield_popup(), self._send_to_proc(self._proc, {"cmd": "open_ubol_settings"})),
+            ).pack(fill="x", padx=10, pady=3)
+            rows_h += 34
+
+        ctk.CTkButton(
+            card, text="Mettre à jour les filtres",
+            height=28, corner_radius=8,
+            fg_color="transparent", hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            command=lambda: (self._hide_shield_popup(), self._send_to_proc(self._proc, {"cmd": "update_ubol_and_filters"})),
+        ).pack(fill="x", padx=10, pady=(3, 10))
+        rows_h += 42
+
+        try:
+            sw = 290
+            scr_w = int(top.winfo_screenwidth() or 1280)
+            px = max(8, min(scr_w - sw - 8, int(x_root) - sw + 76))
+            py = max(8, int(y_root))
+            win.geometry(f"{sw}x{rows_h}+{px}+{py}")
+            self._shield_win = win
+            win.deiconify()
+            win.lift()
+            apply_windows11_dwm(win, border_hex=BORDER_LIGHT_TOP)
+            fade_in_window(win, duration_ms=140)
+        except Exception:
+            self._hide_shield_popup()
 
     def _toggle_whitelist(self, url: str) -> None:
         self.adblocker.toggle_whitelist(url)
@@ -7332,6 +7593,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
     def _on_host_unmap(self, _event: Any = None) -> None:
         if not self._dl_bubble_dragging:
             self.hide_download_bubble()
+        self._hide_site_permissions_popup()
+        self._hide_shield_popup()
         self._hide_floating_download_button()
 
     def _on_host_map(self, _event: Any = None) -> None:
@@ -7471,6 +7734,32 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
     def _on_global_click(self, event: Any) -> None:
         widget = getattr(event, "widget", None)
+        if self._site_perm_win is not None and self._site_perm_win.winfo_exists():
+            keep_perm = False
+            cur_p = widget
+            allowed_p = {self._site_perm_win, self.lbl_sec, getattr(self.lbl_sec, "_image_label", None)}
+            while cur_p is not None:
+                if cur_p in allowed_p:
+                    keep_perm = True
+                    break
+                cur_p = getattr(cur_p, "master", None)
+            if not keep_perm:
+                self._hide_site_permissions_popup()
+        if self._shield_win is not None and self._shield_win.winfo_exists():
+            keep_sh = False
+            cur_s = widget
+            allowed_s = {self._shield_win, self.btn_adblock}
+            for attr in ("_canvas", "_text_label", "_image_label"):
+                sub = getattr(self.btn_adblock, attr, None)
+                if sub is not None:
+                    allowed_s.add(sub)
+            while cur_s is not None:
+                if cur_s in allowed_s:
+                    keep_sh = True
+                    break
+                cur_s = getattr(cur_s, "master", None)
+            if not keep_sh:
+                self._hide_shield_popup()
         # Fermer la bulle de téléchargement sur clic extérieur
         if self._dl_bubble_win is not None and self._dl_bubble_win.winfo_exists():
             keep_bubble = False
@@ -8047,6 +8336,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.reposition_download_bubble()
             win.deiconify()
             win.lift()
+            apply_windows11_dwm(win, border_hex=BORDER_LIGHT_TOP)
+            fade_in_window(win, duration_ms=140)
         except Exception:
             pass
         if auto_close_ms is not None and auto_close_ms > 0:
@@ -9054,6 +9345,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._stop_hls_pulse()
         self._cancel_bounds_catchups()
         self.hide_download_bubble()
+        self._hide_site_permissions_popup()
+        self._hide_shield_popup()
         self._destroy_floating_download_button()
         for jattr in (
             "_resize_after_id",

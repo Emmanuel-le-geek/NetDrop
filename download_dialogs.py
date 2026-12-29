@@ -60,6 +60,7 @@ from ui_icons import (
     make_3d_button_kwargs,
     style_scrollable_frame,
 )
+from ui_motion import apply_windows11_dwm, fade_in_window
 
 DEFAULT_CATEGORIES = list(UNIVERSAL_CATEGORIES)
 ANALYZING_QUALITY_LABEL = "Analyse des qualités..."
@@ -213,6 +214,8 @@ class DownloadInfoDialog(ctk.CTkToplevel):
                 except Exception:
                     pass
             self.after(450, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+            apply_windows11_dwm(self, border_hex=BORDER)
+            fade_in_window(self, duration_ms=140)
         except Exception:
             pass
 
@@ -776,6 +779,8 @@ class DownloadProgressDialog(ctk.CTkToplevel):
             self.lift()
             self.focus_force()
             self.after(350, lambda: self.attributes("-topmost", False) if self.winfo_exists() else None)
+            apply_windows11_dwm(self, border_hex=BORDER)
+            fade_in_window(self, duration_ms=140)
         except Exception:
             pass
 
