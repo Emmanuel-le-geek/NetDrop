@@ -554,16 +554,16 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 120" in map_js
 
     import app
-    assert app.APP_VERSION == "2.11.8"
-    assert '#define AppVersion "2.11.8"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.11.9"
+    assert '#define AppVersion "2.11.9"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.11.8"' in gradle
+    assert '?: "2.11.9"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.11.8"
+    assert pkg["version"] == "2.11.9"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.11.8"
-    assert "v2.11.8" in html
-    assert 'APP_VERSION = "2.11.8"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert ext_manifest["version"] == "2.11.9"
+    assert "v2.11.9" in html
+    assert 'APP_VERSION = "2.11.9"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
     assert (2 * 10000) + (11 * 100) + 5 == 21105
     print("  OK")
 
@@ -2415,6 +2415,263 @@ console.log("PASS_V2113_FIELD_FIXES");
     print("  OK -> ETA vitesse réelle (8 km/h -> ~7,5 min), Ralenti/Bouchon, coloration segments, hystérésis, 3e sortie & toast bas")
 
 
+def test_16_avorbam_pk5_field_fixes() -> None:
+    print("[Test 16] Correctifs terrain Avorbam -> PK5 (ETA urbain, badge trafic persistant, verrouillage boulevard)...")
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const mapMod = require("./web-mobile/map_nav.js");
+
+function makeEl() {
+  const cls = new Set();
+  return {
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    disabled: false,
+    className: "",
+    style: {},
+    classList: {
+      add: (c) => String(c).split(/\s+/).filter(Boolean).forEach(k => cls.add(k)),
+      remove: (c) => String(c).split(/\s+/).filter(Boolean).forEach(k => cls.delete(k)),
+      toggle: (c, force) => { if (force === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (force) cls.add(c); else cls.delete(c); },
+      contains: (c) => cls.has(c)
+    },
+    addEventListener: () => {},
+    setAttribute: () => {},
+    removeAttribute: () => {},
+    getAttribute: () => "",
+    appendChild: () => {},
+    getBoundingClientRect: () => ({ width: 360, height: 640 })
+  };
+}
+
+// (a) Calibrage ETA urbain réaliste sur OSRM brut (fin des 15,4 km en 10 min et 2,3 km en 1 min)
+assert.strictEqual(mapMod.URBAN_FREE_FLOW_MAX_KMH, 38);
+const dur154 = mapMod.calibrateUrbanDurationS(15400, 616, { provider: "osrm", trafficLive: false });
+assert.ok(dur154 >= 22 * 60 && dur154 <= 28 * 60, "15,4 km urbain attendu 22..28 min, obtenu: " + dur154 + " s");
+const dur23 = mapMod.calibrateUrbanDurationS(2300, 60, { provider: "osrm", trafficLive: false });
+assert.ok(dur23 >= 3 * 60 && dur23 <= 5 * 60, "2,3 km urbain attendu 3..5 min, obtenu: " + dur23 + " s");
+// Les durées trafic temps réel explicites TomTom ne sont pas écrasées
+assert.strictEqual(mapMod.calibrateUrbanDurationS(15400, 900, { provider: "tomtom", trafficLive: true }), 900);
+
+// (b) Ralentissement bref 7 km/h pendant 40 s sur un trajet de 6 km -> hausse modérée (+3 à +6 min), jamais 25 min
+assert.strictEqual(mapMod.LOCAL_CONGESTION_ZONE_M, 1000);
+assert.ok(mapMod.LIVE_CONGESTION_OVERLAY_AHEAD_M >= 300 && mapMod.LIVE_CONGESTION_OVERLAY_AHEAD_M <= 600);
+const route6k = {
+  provider: "osrm",
+  trafficLive: false,
+  trafficDelay: null,
+  distance: 6000,
+  duration: mapMod.calibrateUrbanDurationS(6000, 240, { provider: "osrm", trafficLive: false }),
+  coords: [[9.40300, 0.48000], [9.40300, 0.42610]]
+};
+const base6kS = route6k.duration;
+let curSmoothed = base6kS;
+let sustained = 0;
+let lastDyn = null;
+for (let t = 1; t <= 40; t++) {
+  sustained += 1;
+  lastDyn = mapMod.computeDynamicEtaAndTraffic(route6k, 6000, base6kS, {
+    emaSpeedKmh: 7,
+    sustainedSlowSec: sustained,
+    prevSmoothedDurS: curSmoothed,
+    routeChanged: false,
+    isSimulation: false
+  });
+  curSmoothed = lastDyn.durationS;
+}
+const deltaMin = (curSmoothed - base6kS) / 60;
+assert.ok(deltaMin >= 3 && deltaMin <= 6, "Hausse ETA attendue +3..+6 min sur 6 km après 40 s à 7 km/h, obtenu: +" + deltaMin.toFixed(2) + " min");
+assert.ok(curSmoothed < 20 * 60, "L'ETA ne doit jamais sauter vers 25 min, obtenu: " + (curSmoothed / 60).toFixed(2) + " min");
+
+// Coloration live limitée à <= 600 m devant le véhicule
+const geom6k = mapMod.prepareRouteGeometry(route6k);
+const liveFeats = mapMod.buildRouteTrafficOverlayFeatures(route6k, geom6k, { segIdx: 0, alongDist: 1000, projLng: 9.40300, projLat: 0.47100 }, [], "heavy");
+assert.strictEqual(liveFeats.length, 1);
+const firstPt = liveFeats[0].geometry.coordinates[0];
+const lastPt = liveFeats[0].geometry.coordinates[liveFeats[0].geometry.coordinates.length - 1];
+const overlaySpanM = mapMod.haversineMeters(firstPt[1], firstPt[0], lastPt[1], lastPt[0]);
+assert.ok(overlaySpanM >= 300 && overlaySpanM <= 600, "Overlay congestion live attendu 300..600 m, obtenu: " + Math.round(overlaySpanM) + " m");
+
+// (c) Badge trafic persistant (y compris route nulle ou TomTom vide pendant navigation)
+assert.deepStrictEqual(
+  mapMod.resolvePersistentTrafficBadge(null, {}, { text: "Fluide", tone: "free" }, true),
+  { text: "Fluide", tone: "free" }
+);
+assert.deepStrictEqual(
+  mapMod.resolvePersistentTrafficBadge(null, {}, null, true),
+  { text: "Estimation", tone: "estimate" }
+);
+assert.strictEqual(mapMod.resolvePersistentTrafficBadge(null, {}, null, false), null);
+
+// CSS compact : overflow visible pour que le badge ne soit jamais tronqué
+const css = fs.readFileSync("./web-mobile/styles.css", "utf8");
+assert.ok(
+  /\.map-route-panel\.is-nav-compact\s+\.map-route-head\s*\{[^}]*overflow:\s*visible;/.test(css),
+  ".map-route-panel.is-nav-compact .map-route-head doit avoir overflow: visible"
+);
+
+// (d) Verrouillage map-matching voie rapide / boulevard (40 m & cap < 35°) + bretelle parasite filtrée
+assert.strictEqual(mapMod.HIGHWAY_LOCK_DIST_METERS, 40);
+assert.strictEqual(mapMod.HIGHWAY_LOCK_MAX_HEADING_DIFF_DEG, 35);
+const mLocked = mapMod.evaluateHighwayMapMatch({ perpDist: 38, segBearing: 180 }, 195, 14, 35);
+assert.strictEqual(mLocked.locked, true, "38 m avec écart de cap 15° doit rester verrouillé");
+assert.strictEqual(mLocked.highwayLocked, true);
+const mFar = mapMod.evaluateHighwayMapMatch({ perpDist: 45, segBearing: 180 }, 180, 14, 35);
+assert.strictEqual(mFar.locked, false, "45 m doit déclencher le hors-itinéraire");
+const mWrongHeading = mapMod.evaluateHighwayMapMatch({ perpDist: 38, segBearing: 180 }, 240, 14, 35);
+assert.strictEqual(mWrongHeading.locked, false, "38 m avec écart de cap 60° doit décrocher");
+
+// Test contrôleur complet : fetchOsrmRoutes calibré, badge persistant après TomTom vide/recalcul, et 5 fixes à 38 m cap cohérent sans reroute ni recul
+(async () => {
+  const osrmRes = await mapMod.fetchOsrmRoutes(
+    { lat: 0.48000, lng: 9.40300 },
+    { lat: 0.34140, lng: 9.40300 },
+    {
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          code: "Ok",
+          routes: [{
+            distance: 15400,
+            duration: 616,
+            geometry: { coordinates: [[9.40300, 0.48000], [9.40300, 0.34140]] },
+            legs: [{ summary: "Boulevard des Bantu", steps: [] }]
+          }]
+        })
+      })
+    }
+  );
+  assert.ok(osrmRes.routes[0].duration >= 22 * 60 && osrmRes.routes[0].duration <= 28 * 60);
+  assert.strictEqual(osrmRes.routes[0].rawOsrmDuration, 616);
+
+  const blvdCoords = [
+    [9.40300, 0.48000],
+    [9.40300, 0.47000],
+    [9.40300, 0.46000],
+    [9.40300, 0.45000],
+    [9.40300, 0.43800]
+  ];
+  const blvdSteps = [
+    { distance: 4670, duration: 420, name: "Boulevard des Bantu", maneuver: { type: "depart", location: [9.40300, 0.48000] } },
+    { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40300, 0.43800] } }
+  ];
+  let nowMs = 1000000;
+  let tomtomEmpty = false;
+  const el = {
+    lockedView: makeEl(), activeView: makeEl(), canvas: makeEl(),
+    navBanner: makeEl(), navBannerIcon: makeEl(), navInstruction: makeEl(), navStepDist: makeEl(),
+    locationPill: makeEl(), overviewPill: makeEl(), btnOverview: makeEl(), btnOpenGmaps: makeEl(),
+    altRouteBanner: makeEl(), altRouteText: makeEl(), btnAltSwitch: makeEl(), btnAltDismiss: makeEl(),
+    routePanel: makeEl(), routeActions: makeEl(), routeDuration: makeEl(), routeDistance: makeEl(),
+    routeEta: makeEl(), routeDestLabel: makeEl(), routeAltHint: makeEl(), trafficBadge: makeEl(),
+    btnStartNav: makeEl(), btnToggle3d: makeEl(), btnTraffic: makeEl(), btnVoice: makeEl(),
+    btnSimulate: makeEl(), simBadge: makeEl(), speedBadge: makeEl(), speedVal: makeEl(),
+    btnReport: makeEl(), reportSheet: makeEl(), btnReportClose: makeEl(),
+    voteCard: makeEl(), voteText: makeEl(), btnVoteYes: makeEl(), btnVoteNo: makeEl(),
+    voiceIconOn: makeEl(), voiceIconOff: makeEl(), statusBanner: makeEl(), gpsWeakBadge: makeEl()
+  };
+
+  const ctrl = mapMod.createMapController({
+    el,
+    getLicenseStatus: () => ({ is_pro: true, tier: "pro" }),
+    nowFn: () => nowMs,
+    fetchFn: async (url) => {
+      if (url.includes("/api/traffic/route")) {
+        if (tomtomEmpty) {
+          return { ok: true, json: async () => ({ available: false, routes: [] }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            routes: [{
+              distance_m: 4670,
+              duration_s: 450,
+              free_flow_duration_s: 420,
+              traffic_delay_s: 30,
+              traffic_live: true,
+              geometry: { coordinates: blvdCoords },
+              traffic_segments: [],
+              summary: "Boulevard des Bantu",
+              instructions: []
+            }]
+          })
+        };
+      }
+      if (url.includes("/api/traffic/")) {
+        return { ok: true, json: async () => ({ incidents: [], reports: [], slow_cells: [] }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          code: "Ok",
+          routes: [{ distance: 4670, duration: 240, geometry: { coordinates: blvdCoords }, legs: [{ steps: blvdSteps, summary: "Boulevard des Bantu" }] }]
+        })
+      };
+    },
+    onToast: () => {}
+  });
+
+  ctrl.ingestPosition({ latitude: 0.48000, longitude: 9.40300, accuracy: 6, speed: 12, heading: 180 });
+  ctrl.chooseDestination({ name: "PK5", lat: 0.43800, lng: 9.40300 });
+  await new Promise(r => setTimeout(r, 60));
+  ctrl.startNavigation();
+  assert.ok(el.trafficBadge.textContent.length > 0 && !el.trafficBadge.className.includes("hidden"), "Badge trafic initial visible");
+
+  // Simuler 5 fixes fiables décalés de ~38 m latéralement (0.00034 deg lon à l'équateur ≈ 37,8 m) avec cap 195° (écart 15°)
+  let prevDistText = el.routeDistance.textContent;
+  const lats = [0.4792, 0.4784, 0.4776, 0.4768, 0.4760];
+  for (let i = 0; i < lats.length; i++) {
+    nowMs += 1500;
+    ctrl.ingestPosition({ latitude: lats[i], longitude: 9.40334, accuracy: 6, speed: 14, heading: 195 });
+  }
+  let snap = ctrl.getStateSnapshot();
+  assert.strictEqual(snap.rerouteCount, 0, "Aucun recalcul ne doit se déclencher à 38 m avec cap cohérent");
+  // Vérifier qu'un léger fix en arrière à 38 m (même cap) ne fait pas reculer la distance restante
+  const distBeforeBack = el.routeDistance.textContent;
+  nowMs += 1000;
+  ctrl.ingestPosition({ latitude: 0.4768, longitude: 9.40334, accuracy: 6, speed: 14, heading: 195 });
+  assert.strictEqual(el.routeDistance.textContent, distBeforeBack, "La distance restante ne doit pas reculer sous verrouillage boulevard");
+
+  // Basculer TomTom en réponse vide et vérifier que le badge trafic ne disparaît pas
+  tomtomEmpty = true;
+  await ctrl.refreshLiveEtaAndTraffic();
+  assert.ok(el.trafficBadge.textContent.length > 0 && !el.trafficBadge.className.includes("hidden"), "Badge trafic doit rester visible après réponse TomTom vide");
+
+  // Vérifier filtre anti-bretelle parasite (contre-allée parallèle slight right)
+  const rampGeom = mapMod.prepareRouteGeometry({
+    distance: 400,
+    duration: 40,
+    coords: [[9.40300, 0.48000], [9.40300, 0.47800], [9.40305, 0.47600]],
+    steps: [
+      { distance: 200, duration: 20, name: "Boulevard des Bantu", maneuver: { type: "depart", location: [9.40300, 0.48000] } },
+      { distance: 50, duration: 5, name: "Avenue Jean Pierre Ambourouet Demba", maneuver: { type: "off ramp", modifier: "slight right", location: [9.40300, 0.47800] } },
+      { distance: 0, duration: 0, name: "", maneuver: { type: "arrive", location: [9.40305, 0.47600] } }
+    ]
+  });
+  assert.strictEqual(
+    mapMod.isParasiticSameStreetTurn(
+      { name: "Boulevard des Bantu" },
+      { distance: 50, name: "Avenue Jean Pierre Ambourouet Demba", maneuver: { type: "off ramp", modifier: "slight right" } },
+      rampGeom,
+      1,
+      "Boulevard des Bantu"
+    ),
+    true,
+    "Micro-bretelle parallèle <= 22° et <= 80 m doit être filtrée"
+  );
+
+  ctrl.destroy();
+  console.log("PASS_V2119_AVORBAM_PK5");
+})();
+"""
+    out = _run_node(script)
+    assert "PASS_V2119_AVORBAM_PK5" in out
+    print("  OK -> ETA urbain calibré (15,4 km ~24 min, 2,3 km ~4 min), anti-yoyo (+3..6 min), badge persistant & verrouillage boulevard 40 m / 35°")
+
+
 def main() -> None:
     test_1_js_syntax()
     test_2_license_gate_and_non_interruption()
@@ -2431,7 +2688,8 @@ def main() -> None:
     test_13_v299_roundabout_overview_and_avorbam_sabliere()
     test_14_all_gabon_international_and_traffic_lock()
     test_15_gue_gue_avorbam_field_fixes()
-    print("\nALL V2.11.8 MAP NAVIGATION TESTS PASSED!")
+    test_16_avorbam_pk5_field_fixes()
+    print("\nALL V2.11.9 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":
