@@ -133,27 +133,45 @@ def _host_matches_domain(host: str, domain: str) -> bool:
     return h == d or h.endswith("." + d)
 
 
+CHALLENGE_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "challenges.cloudflare.com",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "newassets.hcaptcha.com",
+    "js.stripe.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+)
+
 CAPTCHA_CHALLENGE_HOST_RE = re.compile(
-    r"(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com)$",
+    r"(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com|js\.stripe\.com|arkoselabs\.com|funcaptcha\.com)$",
     re.IGNORECASE,
 )
+CLOUDFLARE_HOST_RE = re.compile(r"(?:^|\.)cloudflare\.com$", re.IGNORECASE)
+CLOUDFLARE_CDN_CGI_PATH_RE = re.compile(r"^/cdn-cgi(?:/|$)", re.IGNORECASE)
+CLOUDFLARE_SITE_CHALLENGE_PATH_RE = re.compile(r"^/cdn-cgi/(?:challenge-platform|bm)(?:/|$)", re.IGNORECASE)
 GOOGLE_HOST_RE = re.compile(r"(?:^|\.)google\.[a-z.]+$", re.IGNORECASE)
 GOOGLE_CAPTCHA_PATH_RE = re.compile(r"^/(?:sorry|recaptcha)(?:/|$|\?)", re.IGNORECASE)
 
 
 def is_captcha_or_challenge_url(url: str) -> bool:
-    """Retourne True pour les pages/scripts CAPTCHA et anti-bot (Google /sorry, reCAPTCHA, Cloudflare, hCaptcha)."""
+    """Retourne True pour les pages/scripts CAPTCHA et anti-bot (Google /sorry, reCAPTCHA, Cloudflare, hCaptcha, Stripe, Arkose/FunCaptcha)."""
     raw = (url or "").strip()
     if not raw or not re.match(r"^https?://", raw, re.IGNORECASE):
         return False
     try:
         parsed = urllib.parse.urlparse(raw)
         host = (parsed.hostname or "").strip().lower()
+        path = parsed.path or ""
         if not host:
             return False
         if CAPTCHA_CHALLENGE_HOST_RE.search(host):
             return True
-        if GOOGLE_HOST_RE.search(host) and GOOGLE_CAPTCHA_PATH_RE.search(parsed.path or ""):
+        if CLOUDFLARE_HOST_RE.search(host) and CLOUDFLARE_CDN_CGI_PATH_RE.search(path):
+            return True
+        if CLOUDFLARE_SITE_CHALLENGE_PATH_RE.search(path):
+            return True
+        if GOOGLE_HOST_RE.search(host) and GOOGLE_CAPTCHA_PATH_RE.search(path):
             return True
     except Exception:
         return False
@@ -201,7 +219,11 @@ class AdBlocker:
                 if norm:
                     merged_domains.add(norm)
             exc_domains = {str(d).strip().lower().strip(".") for d in (snap.get("exceptions") or []) if str(d).strip()}
-            merged_domains -= exc_domains
+            exc_domains.update(CHALLENGE_WHITELIST_DOMAINS)
+            merged_domains = {
+                d for d in merged_domains
+                if d not in exc_domains and not any(_host_matches_domain(d, wd) for wd in CHALLENGE_WHITELIST_DOMAINS)
+            }
             path_tokens = tuple(str(t).strip().lower() for t in (snap.get("path_tokens") or []) if str(t).strip())
             cosmetics = tuple(str(s).strip() for s in (snap.get("cosmetic_selectors") or []) if str(s).strip())
             with self._lock:
@@ -345,11 +367,31 @@ class AdBlocker:
             pass
         rules: list[dict[str, Any]] = []
         for dom in domains_ordered[:max_rules]:
+            if any(_host_matches_domain(dom, wd) for wd in CHALLENGE_WHITELIST_DOMAINS):
+                continue
             esc = re.escape(dom)
             rules.append({
                 "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc}(/|$|:)"},
                 "action": {"type": "block"},
             })
+        for wd in CHALLENGE_WHITELIST_DOMAINS:
+            esc_w = re.escape(wd)
+            rules.append({
+                "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc_w}(/|$|:)"},
+                "action": {"type": "ignore-previous-rules"},
+            })
+        rules.append({
+            "trigger": {"url-filter": r"^https?://([a-z0-9-]+\.)*cloudflare\.com/cdn-cgi/"},
+            "action": {"type": "ignore-previous-rules"},
+        })
+        rules.append({
+            "trigger": {"url-filter": r"^https?://([a-z0-9-]+\.)*google\.[a-z.]+/(?:sorry|recaptcha)(?:/|$|\?)"},
+            "action": {"type": "ignore-previous-rules"},
+        })
+        rules.append({
+            "trigger": {"url-filter": r"^https?://[^/]+/cdn-cgi/(?:challenge-platform|bm)(?:/|$)"},
+            "action": {"type": "ignore-previous-rules"},
+        })
         return json.dumps(rules, ensure_ascii=False)
 
 
@@ -520,17 +562,23 @@ DOCUMENT_START_SHIELD_JS = r"""
   var AD_HOST_RE = /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|popads\.net|popcash\.net|exoclick\.com|exosrv\.com|realsrv\.com|propellerads\.com|propellerclick\.com|adsterra\.com|highcpmgate\.com|highperformanceformat\.com|profitablegatecpm\.com|topcreativeformat\.com|juicyads\.com|trafficjunky\.net|clickadu\.com|hilltopads\.(?:net|com)|ad-?maven\.com|mgid\.com|taboola\.com|outbrain\.com|revcontent\.com|monetag\.com|alwingulla\.com|onclickalgo\.com|tsyndicate\.com|magsrv\.com|pemsrv\.com|adf\.ly|ouo\.io|shrinkme\.io)/i;
   var AD_QUERY_RE = /(?:[?&])(?:zoneid|clickid|popunder|aff_id|banner_id|pubid|click_id)=/i;
   var EXT_SCHEME_RE = /^(?:intent|market|chrome|microsoft-edge|ms-windows-store):/i;
-  var CAPTCHA_HOST_RE = /(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com)$/i;
+  var CAPTCHA_HOST_RE = /(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com|js\.stripe\.com|arkoselabs\.com|funcaptcha\.com)$/i;
 
   function isCaptchaPage() {
     try {
       var h = (location.hostname || "").toLowerCase();
       var p = (location.pathname || "").toLowerCase();
       if (CAPTCHA_HOST_RE.test(h)) return true;
+      if (/(?:^|\.)cloudflare\.com$/i.test(h) && /^\/cdn-cgi(?:\/|$)/i.test(p)) return true;
+      if (/^\/cdn-cgi\/(?:challenge-platform|bm)(?:\/|$)/i.test(p)) return true;
       if (/(?:^|\.)google\.[a-z.]+$/i.test(h) && /^\/(?:sorry|recaptcha)(?:\/|$|\?)/i.test(p)) return true;
     } catch (_e) {}
     return false;
   }
+
+  // Sortie immédiate sur les pages/iframes de vérification (Cloudflare, reCAPTCHA, hCaptcha, Stripe, Arkose/FunCaptcha)
+  // afin de préserver toutes les APIs JS natives ([native code]) sans interférence.
+  if (isCaptchaPage()) return;
 
   function isAdPopupUrl(u) {
     if (!u || typeof u !== "string") return true;

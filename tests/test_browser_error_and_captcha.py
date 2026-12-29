@@ -123,10 +123,24 @@ def test_1_unit_error_classification_and_captcha_exemptions() -> None:
         "https://www.gstatic.com/recaptcha/releases/xyz/recaptcha__fr.js",
         "https://www.recaptcha.net/recaptcha/api2/anchor",
         "https://challenges.cloudflare.com/turnstile/v0/api.js",
+        "https://www.cloudflare.com/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1",
+        "https://dash.cloudflare.com/cdn-cgi/bm/cv/result",
+        "https://filecrypt.example/cdn-cgi/challenge-platform/scripts/jsd/main.js",
+        "https://hcaptcha.com/1/api.js",
         "https://js.hcaptcha.com/1/api.js",
+        "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html",
+        "https://js.stripe.com/v3/",
+        "https://arkoselabs.com/fc/api/",
+        "https://client-api.arkoselabs.com/v2/abc/api.js",
+        "https://funcaptcha.com/fc/api/",
+        "https://api.funcaptcha.com/fc/gc/",
     ]
     ab = ba.AdBlocker(enabled=True)
-    ab._blocked_domains.update({"gstatic.com", "recaptcha.net", "challenges.cloudflare.com", "hcaptcha.com", "google.com"})
+    ab._blocked_domains.update({
+        "gstatic.com", "recaptcha.net", "challenges.cloudflare.com", "cloudflare.com",
+        "hcaptcha.com", "newassets.hcaptcha.com", "js.stripe.com",
+        "arkoselabs.com", "funcaptcha.com", "google.com",
+    })
     for cu in captcha_urls:
         assert ba.is_captcha_or_challenge_url(cu) is True, f"Non reconnu comme CAPTCHA : {cu}"
         assert ab.is_ad_domain(cu) is False, f"Domaine CAPTCHA bloqué : {cu}"
@@ -135,8 +149,24 @@ def test_1_unit_error_classification_and_captcha_exemptions() -> None:
 
     assert ba.is_captcha_or_challenge_url("https://doubleclick.net/ads.js") is False
     assert ba.is_captcha_or_challenge_url("https://www.google.com/search?q=test") is False
-    assert "isCaptchaPage()" in ba.DOCUMENT_START_SHIELD_JS
+    assert ba.is_captcha_or_challenge_url("https://www.cloudflare.com/fr-fr/") is False
+    assert "if (isCaptchaPage()) return;" in ba.DOCUMENT_START_SHIELD_JS
+    assert "challenges\\.cloudflare\\.com" in ba.DOCUMENT_START_SHIELD_JS
+    assert "newassets" not in ba.ADBLOCK_DOMAINS
+    assert "arkoselabs" in bv.INJECTED_DETECTOR_JS and "funcaptcha" in bv.INJECTED_DETECTOR_JS
+    assert "cdn-cgi" in bv.INJECTED_DETECTOR_JS
     assert "retry_navigation" in bv.build_error_html("https://example.invalid", "Adresse introuvable")
+    # Aucun flag d'automatisation dans browser_view.py
+    bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+    assert "--enable-automation" not in bv_src
+    assert "DeleteAllCookies" not in bv_src
+    assert "ClearBrowsingData" not in bv_src
+    # Vérifier que filter_lists exclut les domaines de vérification
+    import filter_lists as fl
+    snap = fl.load_filter_snapshot()
+    snap_doms = set(snap.get("domains") or [])
+    for wd in ba.CHALLENGE_WHITELIST_DOMAINS:
+        assert wd not in snap_doms, f"Domaine challenge présent dans le snapshot bloqué : {wd}"
     print("  OK")
 
 
@@ -177,6 +207,48 @@ class _LocalChallengeHandler(http.server.BaseHTTPRequestHandler):
                 "<div id='ok'>RETRY_OK</div></body></html>"
             ).encode("utf-8")
             self.send_response(200)
+        elif path == "/cdn-cgi/challenge-platform/check":
+            cookie_hdr = str(self.headers.get("Cookie") or "")
+            body = (
+                "<!DOCTYPE html><html lang='fr'><head><meta charset='UTF-8'>"
+                "<title>Challenge Check</title></head><body>"
+                "<div id='cookie-seen'>" + cookie_hdr + "</div>"
+                "<div id='fetch-res'>WAIT</div>"
+                "<script>fetch('/cdn-cgi/challenge-platform/ok').then(r=>r.text()).then(t=>{document.getElementById('fetch-res').textContent=t;}).catch(()=>{document.getElementById('fetch-res').textContent='ERR';});</script>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif path == "/cdn-cgi/challenge-platform/ok":
+            body = b"CHALLENGE_XHR_OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif path == "/set-clearance":
+            body = b"<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Clearance</title></head><body>CLEARANCE_SET</body></html>"
+            self.send_response(200)
+            self.send_header("Set-Cookie", "cf_clearance=nd_test_ok; Path=/; Max-Age=3600; SameSite=Lax")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif path == "/check-clearance":
+            cookie_hdr = str(self.headers.get("Cookie") or "")
+            body = f"<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Check</title></head><body><div id='ck'>{cookie_hdr}</div></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         else:
             body = b"<!DOCTYPE html><html><body>NOT_FOUND</body></html>"
             self.send_response(404)
@@ -315,6 +387,32 @@ def test_2_compiled_exe_http_errors_google_and_dns_retry() -> None:
         assert wd is False, f"navigator.webdriver doit être false (reçu {wd!r})"
         print(f"  OK Onglet privé prêt, UA propre ({ua}), webdriver={wd}")
 
+        # (0) Page challenge (/cdn-cgi/challenge-platform/check) : Client Hints alignés + APIs natives intactes ([native code]) en privé ET normal
+        import re as _re
+        m_ua = _re.search(r"Chrome/(\d+)", ua)
+        for tid in ("tab_priv", "tab_1"):
+            idx = len(events)
+            _send({"cmd": "navigate", "tab_id": tid, "url": f"{base}/cdn-cgi/challenge-platform/check"})
+            assert _wait_ev(
+                lambda e, _t=tid: e.get("event") == "loading_changed" and e.get("tab_id") == _t and e.get("loading") is False,
+                start_idx=idx,
+                timeout=15.0,
+            ) is not None, f"Chargement challenge échoué sur {tid}"
+            time.sleep(0.4)
+            native_check = _eval(
+                tid,
+                "JSON.stringify({brands: (navigator.userAgentData && navigator.userAgentData.brands) || [], fetch: Function.prototype.toString.call(window.fetch), xhr: Function.prototype.toString.call(XMLHttpRequest.prototype.open), open: Function.prototype.toString.call(window.open), res: (document.getElementById('fetch-res')||{}).textContent || ''})",
+            )
+            nc = json.loads(str(native_check or "{}"))
+            assert m_ua and m_ua.group(1) in json.dumps(nc.get("brands") or []), (
+                f"Désalignement UA <-> Client Hints sur {tid} : ua={ua!r} brands={nc.get('brands')!r}"
+            )
+            assert "[native code]" in nc.get("fetch", ""), f"window.fetch altéré sur {tid} : {nc}"
+            assert "[native code]" in nc.get("xhr", ""), f"XHR.open altéré sur {tid} : {nc}"
+            assert "[native code]" in nc.get("open", ""), f"window.open altéré sur {tid} : {nc}"
+            assert nc.get("res") == "CHALLENGE_XHR_OK", f"Requête challenge bloquée sur {tid} : {nc}"
+        print(f"  OK Client Hints alignés (Chrome/{m_ua.group(1)}) + /cdn-cgi/challenge-platform/ : fetch/XHR/open [native code] + XHR OK (normal & privé)")
+
         # (1) HTTP 429, 403, 503 locaux -> affichés tels quels
         for path, marker in (
             ("/sorry/index", "GOOGLE_429_CAPTCHA_VISIBLE"),
@@ -430,8 +528,132 @@ def test_2_compiled_exe_http_errors_google_and_dns_retry() -> None:
             pass
 
 
+def test_3_normal_profile_cf_clearance_persistence() -> None:
+    print("[Test 3] Persistance cookie cf_clearance entre 2 redémarrages du worker normal (et isolation onglet privé)...")
+    assert DIST_EXE.is_file(), f"Binaire compilé introuvable : {DIST_EXE}"
+    server = _ReusableTCPServer(("127.0.0.1", 0), _LocalChallengeHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _run_session(url: str, *, check_private: bool = False) -> tuple[str, str]:
+        root = tk.Tk()
+        root.withdraw()
+        host = tk.Frame(root, bg="#0B0F17")
+        host.pack(fill="both", expand=True)
+        root.update()
+        host_hwnd = int(host.winfo_id())
+        proc = subprocess.Popen(
+            [
+                str(DIST_EXE), "--browser-worker",
+                "--parent-hwnd", str(host_hwnd),
+                "--width", "800", "--height", "600",
+                "--tab-id", "tab_1",
+                "--url", url,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        events: list[dict[str, Any]] = []
+        ev_lock = threading.Lock()
+
+        def _read_out() -> None:
+            assert proc.stdout is not None
+            for ln in proc.stdout:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    with ev_lock:
+                        events.append(json.loads(ln))
+                except Exception:
+                    continue
+
+        threading.Thread(target=_read_out, daemon=True).start()
+
+        def _send(payload: dict[str, Any]) -> None:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+        def _wait_ev(pred: Any, start_idx: int = 0, timeout: float = 20.0) -> dict[str, Any] | None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                root.update()
+                with ev_lock:
+                    for ev in events[start_idx:]:
+                        if pred(ev):
+                            return ev
+                time.sleep(0.05)
+            return None
+
+        req_seq = 0
+
+        def _eval(tab_id: str, js: str) -> str:
+            nonlocal req_seq
+            req_seq += 1
+            rid = req_seq
+            idx = len(events)
+            _send({"cmd": "eval_js", "tab_id": tab_id, "req_id": rid, "js": js})
+            ev = _wait_ev(lambda e: e.get("event") == "eval_result" and e.get("req_id") == rid, start_idx=idx, timeout=12.0)
+            assert ev is not None
+            return str(ev.get("result") or "")
+
+        try:
+            assert _wait_ev(lambda e: e.get("event") == "ready" and e.get("tab_id") == "tab_1", timeout=25.0) is not None
+            assert _wait_ev(lambda e: e.get("event") == "loading_changed" and e.get("tab_id") == "tab_1" and e.get("loading") is False, timeout=15.0) is not None
+            time.sleep(0.35)
+            normal_txt = _eval("tab_1", "(document.body && document.body.innerText) || ''")
+            priv_txt = ""
+            if check_private:
+                idx_p = len(events)
+                _send({"cmd": "create_tab", "tab_id": "tab_p2", "url": url, "private": True, "activate": True})
+                assert _wait_ev(lambda e: e.get("event") == "loading_changed" and e.get("tab_id") == "tab_p2" and e.get("loading") is False, start_idx=idx_p, timeout=20.0) is not None
+                time.sleep(0.3)
+                priv_txt = _eval("tab_p2", "(document.body && document.body.innerText) || ''")
+            return normal_txt, priv_txt
+        finally:
+            try:
+                _send({"cmd": "quit"})
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=6.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    try:
+        # Session 1 : reçoit cf_clearance=nd_test_ok puis ferme proprement le worker
+        s1_txt, _ = _run_session(f"{base}/set-clearance")
+        assert "CLEARANCE_SET" in s1_txt, f"Cookie non défini : {s1_txt!r}"
+        time.sleep(0.5)
+
+        # Session 2 : redémarre un nouveau worker sur le même profil normal -> cf_clearance doit persister !
+        # Note : utilise un même port localhost (127.0.0.1:<port>) -> cookie partagé sur 127.0.0.1
+        n_txt, p_txt = _run_session(f"{base}/check-clearance", check_private=True)
+        assert "cf_clearance=nd_test_ok" in n_txt, f"cf_clearance non persisté après redémarrage ! reçu={n_txt!r}"
+        assert "cf_clearance=nd_test_ok" not in p_txt, f"L'onglet privé ne doit PAS voir cf_clearance du profil normal ! reçu={p_txt!r}"
+        print("  OK cf_clearance persisté après redémarrage (profil normal) & invisible en onglet privé")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
     test_1_unit_error_classification_and_captcha_exemptions()
     if "--unit-only" not in sys.argv:
         test_2_compiled_exe_http_errors_google_and_dns_retry()
+        test_3_normal_profile_cf_clearance_persistence()
     print("\nALL BROWSER ERROR & CAPTCHA TESTS PASSED!")

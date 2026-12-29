@@ -1185,6 +1185,19 @@ class StreamTracker:
 INJECTED_DETECTOR_JS = r"""
 (function() {
   if (window.__netdropInAppInstalled) return;
+  // Ne jamais modifier fetch / XMLHttpRequest ni injecter de DOM sur les contextes de vérification / CAPTCHA
+  try {
+    var _ch = (location.hostname || "").toLowerCase();
+    var _cp = (location.pathname || "").toLowerCase();
+    if (
+      /(?:^|\.)(?:gstatic\.com|recaptcha\.net|challenges\.cloudflare\.com|hcaptcha\.com|js\.stripe\.com|arkoselabs\.com|funcaptcha\.com)$/i.test(_ch) ||
+      (/(?:^|\.)cloudflare\.com$/i.test(_ch) && /^\/cdn-cgi(?:\/|$)/i.test(_cp)) ||
+      /^\/cdn-cgi\/(?:challenge-platform|bm)(?:\/|$)/i.test(_cp) ||
+      (/(?:^|\.)google\.[a-z.]+$/i.test(_ch) && /^\/(?:sorry|recaptcha)(?:\/|$|\?)/i.test(_cp))
+    ) {
+      return;
+    }
+  } catch (_e) {}
   window.__netdropInAppInstalled = true;
 
   var BTN_ID = "netdrop-inapp-float-btn";
@@ -2611,11 +2624,24 @@ def run_browser_worker(argv: list[str]) -> int:
                     s_obj = getattr(cwv, "Settings", None)
                     if s_obj is not None:
                         try:
+                            if hasattr(s_obj, "AreDefaultScriptDialogsEnabled"):
+                                s_obj.AreDefaultScriptDialogsEnabled = True
+                            if hasattr(s_obj, "IsScriptEnabled"):
+                                s_obj.IsScriptEnabled = True
+                            if hasattr(s_obj, "IsWebMessageEnabled"):
+                                s_obj.IsWebMessageEnabled = True
+                        except Exception as exc_dlg:
+                            logger.debug("Settings scripts/dialogs : %s", exc_dlg)
+                        try:
                             raw_ua = str(getattr(s_obj, "UserAgent", "") or "")
-                            clean_ua = sanitize_webview_user_agent(raw_ua)
-                            if clean_ua and clean_ua != raw_ua:
-                                s_obj.UserAgent = clean_ua
-                            tab["user_agent"] = clean_ua or raw_ua
+                            # Ne jamais écraser un UA natif propre ni injecter une version figée divergente des Client Hints
+                            if "Mozilla/5.0" in raw_ua and "Chrome/" in raw_ua:
+                                clean_ua = sanitize_webview_user_agent(raw_ua)
+                                if clean_ua and clean_ua != raw_ua:
+                                    s_obj.UserAgent = clean_ua
+                                tab["user_agent"] = clean_ua or raw_ua
+                            else:
+                                tab["user_agent"] = raw_ua
                         except Exception as exc_ua:
                             logger.debug("Settings UserAgent : %s", exc_ua)
                     is_priv_tab = bool(tab.get("private"))
@@ -2639,6 +2665,13 @@ def run_browser_worker(argv: list[str]) -> int:
                         tab["in_private_enabled"] = in_priv_actual
                     else:
                         tab["in_private_enabled"] = False
+                        try:
+                            prof = getattr(cwv, "Profile", None)
+                            if prof is not None and hasattr(prof, "PreferredTrackingPreventionLevel"):
+                                from Microsoft.Web.WebView2.Core import CoreWebView2TrackingPreventionLevel  # type: ignore
+                                prof.PreferredTrackingPreventionLevel = getattr(CoreWebView2TrackingPreventionLevel, "None")
+                        except Exception as exc_tp:
+                            logger.debug("PreferredTrackingPreventionLevel : %s", exc_tp)
                         _ensure_ubol_loaded(cwv, self_ec)
                     try:
                         shield_js = (

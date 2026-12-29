@@ -107,6 +107,23 @@ BASELINE_DOMAINS: tuple[str, ...] = (
     "ads-twitter.com",
 )
 
+# Domaines de vérification / CAPTCHA toujours exclus du blocage
+CHALLENGE_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "challenges.cloudflare.com",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "newassets.hcaptcha.com",
+    "js.stripe.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+)
+
+
+def _is_challenge_whitelisted_domain(dom: str) -> bool:
+    d = (dom or "").strip().lower().strip(".")
+    return any(d == wd or d.endswith("." + wd) for wd in CHALLENGE_WHITELIST_DOMAINS)
+
+
 # Protection stricte : jamais d'exclusion cosmétique ni de règle chemin touchant la vidéo ou NetDrop
 _PROTECTED_TOKEN_RE = re.compile(
     r"(?:m3u8|mpd|mp4|webm|hls|dash|video|stream|player|control|netdrop|youtube|googlevideo)",
@@ -248,8 +265,9 @@ def parse_filter_lists(texts: dict[str, str], max_paths: int = 400, max_cosmetic
                     seen_paths.add(tok)
                     path_tokens.append(tok)
 
-    # Les exceptions explicites l'emportent toujours pour limiter les faux positifs
-    domains -= exceptions
+    # Les exceptions explicites et domaines de vérification l'emportent toujours pour limiter les faux positifs
+    exceptions.update(CHALLENGE_WHITELIST_DOMAINS)
+    domains = {d for d in (domains - exceptions) if not _is_challenge_whitelisted_domain(d)}
 
     now_ts = int(time.time())
     version = datetime.datetime.utcfromtimestamp(now_ts).strftime("%Y%m%d")
@@ -298,17 +316,32 @@ def is_snapshot_stale(snapshot: Optional[dict[str, Any]], max_age_days: int = 7)
     return (time.time() - ts) >= (max_age_days * 86400)
 
 
+def _sanitize_loaded_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    excs = {str(d).strip().lower().strip(".") for d in (snap.get("exceptions") or []) if str(d).strip()}
+    excs.update(CHALLENGE_WHITELIST_DOMAINS)
+    doms = [
+        d for d in (snap.get("domains") or [])
+        if str(d).strip().lower().strip(".") not in excs
+        and not _is_challenge_whitelisted_domain(str(d))
+    ]
+    out = dict(snap)
+    out["domains"] = doms
+    out["exceptions"] = sorted(excs)
+    return out
+
+
 def load_filter_snapshot() -> dict[str, Any]:
     """Charge immédiatement le snapshot le plus récent (cache utilisateur ou embarqué)."""
     cached = _read_snapshot_file(get_cache_snapshot_path())
     bundled = _read_snapshot_file(get_bundled_snapshot_path())
     if cached and bundled:
-        return cached if float(cached.get("timestamp") or 0) >= float(bundled.get("timestamp") or 0) else bundled
+        chosen = cached if float(cached.get("timestamp") or 0) >= float(bundled.get("timestamp") or 0) else bundled
+        return _sanitize_loaded_snapshot(chosen)
     if cached:
-        return cached
+        return _sanitize_loaded_snapshot(cached)
     if bundled:
-        return bundled
-    return {
+        return _sanitize_loaded_snapshot(bundled)
+    return _sanitize_loaded_snapshot({
         "version": "baseline",
         "timestamp": 0,
         "sources": ["baseline"],
@@ -316,7 +349,7 @@ def load_filter_snapshot() -> dict[str, Any]:
         "exceptions": [],
         "path_tokens": [],
         "cosmetic_selectors": [],
-    }
+    })
 
 
 def download_all_sources(timeout: int = 20) -> dict[str, str]:
