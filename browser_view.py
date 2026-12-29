@@ -157,6 +157,175 @@ def get_favicons_dir() -> Path:
     return get_pinned_tabs_path().parent / "favicons"
 
 
+def get_site_permissions_path() -> Path:
+    """Chemin permanent du fichier de permissions par site (`%APPDATA%\\NetDrop\\site_permissions.json`)."""
+    return get_pinned_tabs_path().parent / "site_permissions.json"
+
+
+PERMISSION_KIND_LABELS_FR: dict[str, str] = {
+    "Notifications": "Notifications",
+    "Microphone": "Microphone",
+    "Camera": "Caméra",
+    "ClipboardRead": "Presse-papiers",
+}
+
+
+def normalize_site_origin(url: str) -> str:
+    """Normalise une URL en origine `scheme://host[:port]` (ex. `https://web.whatsapp.com`)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{scheme}://{host}{port}"
+
+
+def normalize_permission_kind(raw_kind: Any) -> str:
+    """Convertit un enum CoreWebView2PermissionKind (ou nom) vers une clé canonique."""
+    s = str(raw_kind or "").strip()
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    low = s.lower()
+    if low == "notifications":
+        return "Notifications"
+    if low == "microphone":
+        return "Microphone"
+    if low == "camera":
+        return "Camera"
+    if low == "clipboardread":
+        return "ClipboardRead"
+    return ""
+
+
+class SitePermissionsStore:
+    """Persistance atomique des permissions web par origine (Notifications, Microphone, Caméra, Presse-papiers)."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self._path = Path(path) if path is not None else get_site_permissions_path()
+        self._lock = threading.Lock()
+        self._data: dict[str, dict[str, str]] = {}
+        self.reload()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def reload(self) -> None:
+        if not self._path.is_file():
+            with self._lock:
+                self._data = {}
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("site_permissions.json illisible (%s), réinitialisation vide.", exc)
+            with self._lock:
+                self._data = {}
+            return
+        clean: dict[str, dict[str, str]] = {}
+        if isinstance(raw, dict):
+            for orig, perms in raw.items():
+                norm_orig = normalize_site_origin(str(orig))
+                if not norm_orig or not isinstance(perms, dict):
+                    continue
+                entry: dict[str, str] = {}
+                for k, v in perms.items():
+                    nk = normalize_permission_kind(k)
+                    dv = str(v or "").strip().lower()
+                    if nk and dv in ("allow", "deny"):
+                        entry[nk] = dv
+                if entry:
+                    clean[norm_orig] = entry
+        with self._lock:
+            self._data = clean
+
+    def _save_locked(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(f"{self._path.name}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            logger.warning("Impossible d'enregistrer site_permissions.json : %s", exc)
+
+    def get(self, origin: str, kind: str) -> Optional[str]:
+        norm_orig = normalize_site_origin(origin)
+        nk = normalize_permission_kind(kind)
+        if not norm_orig or not nk:
+            return None
+        with self._lock:
+            return (self._data.get(norm_orig) or {}).get(nk)
+
+    def set(self, origin: str, kind: str, decision: str) -> bool:
+        norm_orig = normalize_site_origin(origin)
+        nk = normalize_permission_kind(kind)
+        dec = str(decision or "").strip().lower()
+        if not norm_orig or not nk or dec not in ("allow", "deny"):
+            return False
+        with self._lock:
+            self._data.setdefault(norm_orig, {})[nk] = dec
+            self._save_locked()
+        return True
+
+    def list_all(self) -> dict[str, dict[str, str]]:
+        with self._lock:
+            return {orig: dict(perms) for orig, perms in sorted(self._data.items())}
+
+    def remove_origin(self, origin: str) -> bool:
+        norm_orig = normalize_site_origin(origin) or str(origin or "").strip()
+        with self._lock:
+            if norm_orig not in self._data:
+                return False
+            self._data.pop(norm_orig, None)
+            self._save_locked()
+        return True
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._data = {}
+            self._save_locked()
+
+
+def flash_window_taskbar(hwnd: int, count: int = 5) -> bool:
+    """Fait clignoter l'icône NetDrop dans la barre des tâches Windows (FlashWindowEx)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        class _FLASHWINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint),
+                ("hwnd", ctypes.c_void_p),
+                ("dwFlags", ctypes.c_uint32),
+                ("uCount", ctypes.c_uint),
+                ("dwTimeout", ctypes.c_uint32),
+            ]
+
+        user32 = ctypes.windll.user32
+        GA_ROOT = 2
+        root_hwnd = int(user32.GetAncestor(int(hwnd), GA_ROOT) or hwnd)
+        FLASHW_ALL = 0x00000003
+        FLASHW_TIMERNOFG = 0x0000000C
+        info = _FLASHWINFO(
+            cbSize=ctypes.sizeof(_FLASHWINFO),
+            hwnd=ctypes.c_void_p(root_hwnd),
+            dwFlags=FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount=max(1, int(count)),
+            dwTimeout=0,
+        )
+        return bool(user32.FlashWindowEx(ctypes.byref(info)))
+    except Exception:
+        return False
+
+
 def compute_tab_strip_layout(
     available_width: int,
     pinned_count: int,
@@ -2056,6 +2225,29 @@ INJECTED_DETECTOR_JS = r"""
   window.addEventListener("yt-navigate-start", function() { dismissed = false; setButtonState("idle"); setTimeout(ensureButton, 120); });
   window.addEventListener("yt-navigate-finish", _notifySpaNav);
   window.addEventListener("popstate", _notifySpaNav);
+  // Pont JS léger de fallback pour notifications web (WhatsApp Web, Discord, Gmail, Messenger)
+  try {
+    if (typeof window.Notification === "function" && !window.Notification.__ndWrapped) {
+      var _OrigNotif = window.Notification;
+      function _NDNotif(title, options) {
+        try {
+          sendToNative("web_notification", {
+            title: String(title || ""),
+            body: String((options && options.body) || ""),
+            page_url: location.href
+          });
+        } catch (_e) {}
+        return new _OrigNotif(title, options);
+      }
+      _NDNotif.prototype = _OrigNotif.prototype;
+      try {
+        Object.defineProperty(_NDNotif, "permission", { get: function() { return _OrigNotif.permission; } });
+        _NDNotif.requestPermission = function(cb) { return _OrigNotif.requestPermission(cb); };
+      } catch (_e) {}
+      _NDNotif.__ndWrapped = true;
+      window.Notification = _NDNotif;
+    }
+  } catch (_e) {}
   window.addEventListener("resize", scheduleEnsure, { passive: true });
   setInterval(ensureButton, 1600);
   try { new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true }); } catch (_e) {}
@@ -2447,6 +2639,35 @@ def run_browser_worker(argv: list[str]) -> int:
     )
     threat_shield = SecurityThreatShield()
     threat_shield.refresh_async()
+    perm_store = SitePermissionsStore()
+    pending_permissions: dict[str, tuple[Any, Any, str, str, str, Any]] = {}
+    recent_notifs: dict[tuple[str, str, str], float] = {}
+    recent_notifs_lock = threading.Lock()
+
+    def _emit_web_notification_dedup(tab_id: str, origin: str, title: str, body: str) -> None:
+        clean_title = str(title or "").strip()[:160]
+        clean_body = str(body or "").strip()[:280]
+        norm_orig = normalize_site_origin(origin)
+        host = (urllib.parse.urlparse(norm_orig).hostname or "").strip().lower() if norm_orig else ""
+        if host.startswith("www."):
+            host = host[4:]
+        key = (tab_id, clean_title, clean_body)
+        now_m = time.monotonic()
+        with recent_notifs_lock:
+            for k in list(recent_notifs.keys()):
+                if (now_m - recent_notifs[k]) > 10.0:
+                    recent_notifs.pop(k, None)
+            if key in recent_notifs and (now_m - recent_notifs[key]) < 2.0:
+                return
+            recent_notifs[key] = now_m
+        _emit_ipc({
+            "event": "web_notification",
+            "tab_id": tab_id,
+            "origin": norm_orig,
+            "domain": host or clean_title or "Site web",
+            "title": clean_title or host or "Notification",
+            "body": clean_body,
+        })
     profile_dir = get_browser_profile_dir()
     profile_key = str(profile_dir.resolve()).lower()
     accumulated_cookies = _load_existing_netscape_cookies(get_browser_cookies_txt_path())
@@ -3274,6 +3495,12 @@ def run_browser_worker(argv: list[str]) -> int:
                     else:
                         tab["in_private_enabled"] = False
                         try:
+                            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel  # type: ignore
+                            if hasattr(cwv, "MemoryUsageTargetLevel"):
+                                cwv.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
+                        except Exception:
+                            pass
+                        try:
                             prof = getattr(cwv, "Profile", None)
                             if prof is not None and hasattr(prof, "PreferredTrackingPreventionLevel"):
                                 from Microsoft.Web.WebView2.Core import CoreWebView2TrackingPreventionLevel  # type: ignore
@@ -3995,6 +4222,14 @@ def run_browser_worker(argv: list[str]) -> int:
                                     tab["window"].load_url(retry_url)
                             elif mtype == "report_ad_blocked":
                                 _bump_blocked(tab, str(data.get("url") or ""))
+                            elif mtype == "web_notification":
+                                n_url = str(data.get("page_url") or tab["tracker"].page_url or "")
+                                _emit_web_notification_dedup(
+                                    tab["id"],
+                                    n_url,
+                                    str(data.get("title") or ""),
+                                    str(data.get("body") or ""),
+                                )
                             elif mtype == "request_new_tab":
                                 u_new = str(data.get("url") or "").strip()
                                 if u_new and not adblocker.should_block_popup(u_new, tab["tracker"].page_url):
@@ -4134,6 +4369,69 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             pass
 
+                    def _on_permission_requested(_s: Any, perm_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            kind = normalize_permission_kind(getattr(perm_args, "PermissionKind", ""))
+                            if not kind:
+                                return
+                            orig = normalize_site_origin(str(getattr(perm_args, "Uri", "") or tab["tracker"].page_url or ""))
+                            if not orig:
+                                return
+                            saved = perm_store.get(orig, kind)
+                            from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
+                            if saved == "allow":
+                                perm_args.State = CoreWebView2PermissionState.Allow
+                                return
+                            if saved == "deny":
+                                perm_args.State = CoreWebView2PermissionState.Deny
+                                return
+                            deferral = perm_args.GetDeferral()
+                            req_id = f"perm_{uuid.uuid4().hex[:10]}"
+                            pending_permissions[req_id] = (perm_args, deferral, orig, kind, tab["id"], getattr(self_ec, "form", None))
+                            host = (urllib.parse.urlparse(orig).hostname or orig).strip().lower()
+                            if host.startswith("www."):
+                                host = host[4:]
+                            _emit_ipc({
+                                "event": "permission_requested",
+                                "req_id": req_id,
+                                "tab_id": tab["id"],
+                                "origin": orig,
+                                "domain": host,
+                                "kind": kind,
+                            })
+                        except Exception:
+                            logger.error("Callback _on_permission_requested erreur :\n%s", traceback.format_exc())
+
+                    def _on_notification_received(_s: Any, notif_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            notif_obj = getattr(notif_args, "Notification", None)
+                            sender_uri = str(getattr(notif_args, "SenderOrigin", "") or tab["tracker"].page_url or "")
+                            title_n = str(getattr(notif_obj, "Title", "") or "") if notif_obj is not None else ""
+                            body_n = str(getattr(notif_obj, "Body", "") or "") if notif_obj is not None else ""
+                            try:
+                                notif_args.Handled = True
+                            except Exception:
+                                pass
+                            _emit_web_notification_dedup(tab["id"], sender_uri, title_n, body_n)
+                        except Exception:
+                            logger.error("Callback _on_notification_received erreur :\n%s", traceback.format_exc())
+
+                    if hasattr(cwv, "PermissionRequested"):
+                        try:
+                            cwv.PermissionRequested += _on_permission_requested
+                            tab["handlers"].append((cwv, "PermissionRequested", _on_permission_requested))
+                        except Exception:
+                            pass
+                    if hasattr(cwv, "NotificationReceived"):
+                        try:
+                            cwv.NotificationReceived += _on_notification_received
+                            tab["handlers"].append((cwv, "NotificationReceived", _on_notification_received))
+                        except Exception:
+                            pass
                     if hasattr(cwv, "DocumentTitleChanged"):
                         cwv.DocumentTitleChanged += _on_title_changed
                         tab["handlers"].append((cwv, "DocumentTitleChanged", _on_title_changed))
@@ -4975,6 +5273,36 @@ def run_browser_worker(argv: list[str]) -> int:
                     with tabs_lock:
                         _act_tab = tabs.get(state["active_tab_id"])
                     _sync_worker_tab_bounds(_act_tab, schedule_catchup=False)
+                elif action == "permission_response":
+                    req_id = str(cmd.get("req_id") or "")
+                    decision = str(cmd.get("decision") or "deny").strip().lower()
+                    remember = bool(cmd.get("remember", True))
+                    entry = pending_permissions.pop(req_id, None)
+                    if entry is not None:
+                        perm_args, deferral, orig, kind, _tid_p, form_p = entry
+                        if remember:
+                            perm_store.set(orig, kind, "allow" if decision == "allow" else "deny")
+
+                        def _finish_perm(pa: Any = perm_args, df: Any = deferral, dec: str = decision) -> None:
+                            try:
+                                from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
+                                pa.State = CoreWebView2PermissionState.Allow if dec == "allow" else CoreWebView2PermissionState.Deny
+                            except Exception:
+                                pass
+                            try:
+                                df.Complete()
+                            except Exception:
+                                pass
+
+                        if form_p is not None:
+                            try:
+                                form_p.Invoke(Action(_finish_perm))
+                            except Exception:
+                                _finish_perm()
+                        else:
+                            _finish_perm()
+                elif action == "reload_site_permissions":
+                    perm_store.reload()
                 elif action == "set_native_float_overlay":
                     en_ov = bool(cmd.get("enabled", True))
                     state["native_float_overlay"] = en_ov
@@ -5296,6 +5624,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         on_resume_download: Optional[Callable[[str], None]] = None,
         on_cancel_download: Optional[Callable[[str], None]] = None,
         on_retry_download: Optional[Callable[[str], None]] = None,
+        on_web_notification: Optional[Callable[[str, str, str, str], None]] = None,
         pinned_tabs_path: Optional[Path] = None,
     ) -> None:
         super().__init__(master, fg_color=BG_DARK, corner_radius=0)
@@ -5310,8 +5639,10 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._on_resume_download = on_resume_download
         self._on_cancel_download = on_cancel_download
         self._on_retry_download = on_retry_download
+        self._on_web_notification = on_web_notification
         self.data_store = BrowserDataStore()
         self.pinned_store = PinnedTabsStore(path=pinned_tabs_path)
+        self.site_permissions = SitePermissionsStore()
         self.favicon_cache = FaviconCache()
         self.adblocker = AdBlocker(
             enabled=self.data_store.get_adblock_enabled(),
@@ -5930,7 +6261,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             "pinned": bool(pinned and not private),
             "materialized": bool(materialized),
             "loading": False, "blocked": 0, "ads_blocked": 0, "trackers_blocked": 0, "threats_blocked": 0,
-            "stream": None, "favicon_uri": "",
+            "stream": None, "favicon_uri": "", "has_unread_notif": False,
             "playing_audio": False, "muted": False, "zoom": 1.0,
             "repair_needed": False, "repair_reason": "",
         }
@@ -6077,6 +6408,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                         fav_img = get_accent_icon("globe", 14, glow=False)
                     lbl_fav = ctk.CTkLabel(pill, text="", image=fav_img, width=22, height=22)
                     lbl_fav.place(relx=0.5, rely=0.5, anchor="center")
+                    if t.get("has_unread_notif"):
+                        dot_p = tk.Frame(pill, bg="#3B82F6", width=7, height=7, bd=0, highlightthickness=0)
+                        dot_p.place(relx=1.0, rely=0.0, x=-4, y=4, anchor="ne")
 
                     tip_text = (str(t.get("title") or "").strip() or _domain_fallback_title(url_str) or "Onglet épinglé")
                     for w in (pill, lbl_fav):
@@ -6107,6 +6441,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     )
                     lbl_icon = ctk.CTkLabel(pill, text="", image=tab_img, width=18)
                     lbl_icon.pack(side="left", padx=(6, 2))
+                    if t.get("has_unread_notif"):
+                        dot_n = tk.Frame(pill, bg="#3B82F6", width=7, height=7, bd=0, highlightthickness=0)
+                        dot_n.pack(side="left", padx=(0, 3))
 
                     reserve_w = 24 + (22 if (t["playing_audio"] or t["muted"]) else 0) + (24 if show_close else 6)
                     txt_space = max(20, pill_w - reserve_w)
@@ -7803,6 +8140,25 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 tab["threats_blocked"] = int(msg.get("threats") or 0)
             if tid == self._active_tab_id:
                 self._refresh_adblock_ui()
+        elif ev == "permission_requested":
+            req_id = str(msg.get("req_id") or "")
+            orig = str(msg.get("origin") or "")
+            dom = str(msg.get("domain") or orig or "Ce site")
+            kind = normalize_permission_kind(msg.get("kind"))
+            if req_id and kind:
+                self._show_permission_prompt_dialog(req_id, orig, dom, kind)
+        elif ev == "web_notification":
+            dom = str(msg.get("domain") or "Site web")
+            title_n = str(msg.get("title") or dom)
+            body_n = str(msg.get("body") or "")
+            if tab and (tid != self._active_tab_id or not self._effective_visible() or not self._is_host_window_foreground()):
+                tab["has_unread_notif"] = True
+                self._render_tab_strip()
+            if self._on_web_notification is not None:
+                try:
+                    self._on_web_notification(tid, dom, title_n, body_n)
+                except Exception:
+                    pass
         elif ev == "security_stats" and tab:
             tab["ads_blocked"] = int(msg.get("ads") or 0)
             tab["trackers_blocked"] = int(msg.get("trackers") or 0)
@@ -7957,12 +8313,71 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._sync_active_webview_bounds(schedule_catchup=True)
         return tid
 
+    def reload_site_permissions(self) -> None:
+        self.site_permissions.reload()
+        self._send_all({"cmd": "reload_site_permissions"})
+
+    def _show_permission_prompt_dialog(self, req_id: str, origin: str, domain: str, kind: str) -> None:
+        if self._destroyed:
+            return
+        label_fr = PERMISSION_KIND_LABELS_FR.get(kind, kind)
+        top = self.winfo_toplevel()
+        dlg = ctk.CTkToplevel(top)
+        dlg.title("Permission demandée")
+        dlg.geometry("410x168")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=SURFACE)
+        try:
+            dlg.transient(top)
+            dlg.attributes("-topmost", True)
+        except Exception:
+            pass
+        answered = {"done": False}
+
+        def _reply(dec: str) -> None:
+            if answered["done"]:
+                return
+            answered["done"] = True
+            self.site_permissions.set(origin, kind, dec)
+            self._send_all({"cmd": "permission_response", "req_id": req_id, "decision": dec, "remember": True})
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _reply("deny"))
+        ctk.CTkLabel(
+            dlg, text=f"{domain} souhaite accéder à : {label_fr}",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            text_color=TEXT_PRIMARY, wraplength=370, justify="left",
+        ).pack(anchor="w", padx=20, pady=(22, 6))
+        ctk.CTkLabel(
+            dlg, text="Votre choix sera mémorisé et pourra être réinitialisé dans Paramètres → Permissions des sites.",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=TEXT_SECONDARY, wraplength=370, justify="left",
+        ).pack(anchor="w", padx=20, pady=(0, 18))
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=20, pady=(0, 16))
+        ctk.CTkButton(
+            btns, text="Bloquer", width=110, height=34, corner_radius=8,
+            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            command=lambda: _reply("deny"),
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            btns, text="Autoriser", width=110, height=34, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=lambda: _reply("allow"),
+        ).pack(side="right")
+
     def switch_tab(self, tab_id: str) -> None:
         t = self._tabs.get(tab_id)
         if t is None or t.get("closing"):
             return
         self._hide_suggestions()
         self._active_tab_id = tab_id
+        if self._effective_visible():
+            t["has_unread_notif"] = False
         self._render_tab_strip()
         self._sync_toolbar_to_active_tab()
         self._sync_repair_banner_for_active_tab()

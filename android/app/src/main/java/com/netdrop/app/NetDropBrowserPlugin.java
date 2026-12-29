@@ -276,6 +276,7 @@ public class NetDropBrowserPlugin extends Plugin {
         final AtomicInteger adsBlocked = new AtomicInteger(0);
         final AtomicInteger trackersBlocked = new AtomicInteger(0);
         final AtomicInteger threatsBlocked = new AtomicInteger(0);
+        volatile long lastAppFallbackMs = 0L;
         final ConcurrentHashMap<String, StreamEntry> streams = new ConcurrentHashMap<>();
 
         BrowserTab(int id, boolean isPrivate, String startUrl) {
@@ -466,12 +467,55 @@ public class NetDropBrowserPlugin extends Plugin {
         String host = extractHost(url);
         if (host.isEmpty()) return false;
         String[] safeHosts = new String[]{
-            "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "byteoversea.com"
+            "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+            "tiktokv.com", "ttwstatic.com", "byteoversea.com", "ibytedtos.com"
         };
         for (String sh : safeHosts) {
             if (host.equals(sh) || host.endsWith("." + sh)) return true;
         }
         return false;
+    }
+
+    private static boolean shouldAllowThirdPartyCookiesForUrl(String url) {
+        if (isTikTokOrSafeMediaHost(url)) return true;
+        String host = extractHost(url);
+        if (host.isEmpty()) return false;
+        String[] cookieHosts = new String[]{
+            "whatsapp.com", "whatsapp.net", "youtube.com", "youtu.be"
+        };
+        for (String ch : cookieHosts) {
+            if (host.equals(ch) || host.endsWith("." + ch)) return true;
+        }
+        return false;
+    }
+
+    private static String normalizeUrlForLoopCheck(String url) {
+        if (url == null) return "";
+        String s = url.trim();
+        int hashIdx = s.indexOf('#');
+        if (hashIdx >= 0) s = s.substring(0, hashIdx);
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean shouldLoadAppSchemeFallback(String currentUrl, String fallbackUrl, long lastFallbackMs, long nowMs) {
+        if (isTikTokOrSafeMediaHost(currentUrl)) {
+            return false;
+        }
+        if (fallbackUrl == null || fallbackUrl.isEmpty()) {
+            return false;
+        }
+        String low = fallbackUrl.trim().toLowerCase(Locale.ROOT);
+        if (!low.startsWith("http://") && !low.startsWith("https://")) {
+            return false;
+        }
+        if (normalizeUrlForLoopCheck(currentUrl).equals(normalizeUrlForLoopCheck(fallbackUrl))) {
+            return false;
+        }
+        if (lastFallbackMs > 0L && (nowMs - lastFallbackMs) < 3000L) {
+            return false;
+        }
+        return true;
     }
 
     private static String resolveAppSchemeFallback(String url) {
@@ -979,7 +1023,7 @@ public class NetDropBrowserPlugin extends Plugin {
                 boolean adOn = adblockEnabled && !isWhitelisted(t.url);
                 t.webView.evaluateJavascript("if(window.__ndSetAdblock)window.__ndSetAdblock(" + adOn + ");", null);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    cm.setAcceptThirdPartyCookies(t.webView, !t.isPrivate && !adOn);
+                    cm.setAcceptThirdPartyCookies(t.webView, !t.isPrivate && (!adOn || shouldAllowThirdPartyCookiesForUrl(t.url)));
                 }
             }
         }
@@ -1121,7 +1165,7 @@ public class NetDropBrowserPlugin extends Plugin {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(!isPrivate);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            cm.setAcceptThirdPartyCookies(wv, !isPrivate && !adblockEnabled);
+            cm.setAcceptThirdPartyCookies(wv, !isPrivate && (!adblockEnabled || shouldAllowThirdPartyCookiesForUrl(norm)));
         }
 
         wv.addJavascriptInterface(new Object() {
@@ -1225,7 +1269,9 @@ public class NetDropBrowserPlugin extends Plugin {
                         String u = req != null && req.getUrl() != null ? req.getUrl().toString() : "";
                         String appFallback = resolveAppSchemeFallback(u);
                         if (appFallback != null) {
-                            if (!appFallback.isEmpty()) {
+                            long nowMs = System.currentTimeMillis();
+                            if (shouldLoadAppSchemeFallback(tab.url, appFallback, tab.lastAppFallbackMs, nowMs)) {
+                                tab.lastAppFallbackMs = nowMs;
                                 handlePopupUrl(tab, appFallback);
                             }
                             try { v.destroy(); } catch (Exception ignored) {}
@@ -1240,7 +1286,9 @@ public class NetDropBrowserPlugin extends Plugin {
                     public boolean shouldOverrideUrlLoading(WebView v, String u) {
                         String appFallback = resolveAppSchemeFallback(u);
                         if (appFallback != null) {
-                            if (!appFallback.isEmpty()) {
+                            long nowMs = System.currentTimeMillis();
+                            if (shouldLoadAppSchemeFallback(tab.url, appFallback, tab.lastAppFallbackMs, nowMs)) {
+                                tab.lastAppFallbackMs = nowMs;
                                 handlePopupUrl(tab, appFallback);
                             }
                             try { v.destroy(); } catch (Exception ignored) {}
@@ -1291,7 +1339,10 @@ public class NetDropBrowserPlugin extends Plugin {
                 }
                 String appFallback = resolveAppSchemeFallback(u);
                 if (appFallback != null) {
-                    if (!appFallback.isEmpty()) {
+                    long nowMs = System.currentTimeMillis();
+                    String curTabUrl = !TextUtils.isEmpty(view.getUrl()) ? view.getUrl() : tab.url;
+                    if (shouldLoadAppSchemeFallback(curTabUrl, appFallback, tab.lastAppFallbackMs, nowMs)) {
+                        tab.lastAppFallbackMs = nowMs;
                         view.loadUrl(appFallback);
                     }
                     return true;
@@ -1312,7 +1363,7 @@ public class NetDropBrowserPlugin extends Plugin {
                         );
                         return true;
                     }
-                    if (adblockEnabled && !isWhitelisted(u) && !SecurityShield.isSafeWhitelistedHost(u)) {
+                    if (adblockEnabled && !isWhitelisted(u) && !SecurityShield.isSafeWhitelistedHost(u) && !isTikTokOrSafeMediaHost(u)) {
                         String cleaned = SecurityShield.stripTrackingParams(u);
                         if (!cleaned.equals(u)) {
                             tab.trackersBlocked.incrementAndGet();
@@ -1386,6 +1437,10 @@ public class NetDropBrowserPlugin extends Plugin {
                 tab.threatsBlocked.set(0);
                 tab.streams.clear();
                 tab.url = url == null ? "" : url;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    boolean adOn = adblockEnabled && !isWhitelisted(tab.url);
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.isPrivate && (!adOn || shouldAllowThirdPartyCookiesForUrl(tab.url)));
+                }
                 if (tab == activeTab) {
                     syncToolbarToActiveTab();
                 }
@@ -1403,6 +1458,9 @@ public class NetDropBrowserPlugin extends Plugin {
                     try { CookieManager.getInstance().flush(); } catch (Exception ignored) {}
                 }
                 boolean adOn = adblockEnabled && !isWhitelisted(tab.url);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.isPrivate && (!adOn || shouldAllowThirdPartyCookiesForUrl(tab.url)));
+                }
                 view.evaluateJavascript("window.__ndAdblock=" + adOn + ";" + INJECT_JS, null);
                 if (adOn && filterEngine != null) {
                     String extraCss = filterEngine.getCosmeticCss();

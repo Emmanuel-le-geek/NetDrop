@@ -115,7 +115,7 @@ class TestAndroidSecurityShield(unittest.TestCase):
         self.assertIn("MIXED_CONTENT_COMPATIBILITY_MODE", src)
         self.assertIn("ws.setAllowFileAccessFromFileURLs(false);", src)
         self.assertIn("ws.setAllowUniversalAccessFromFileURLs(false);", src)
-        self.assertIn("cm.setAcceptThirdPartyCookies(wv, !isPrivate && !adblockEnabled);", src)
+        self.assertIn("cm.setAcceptThirdPartyCookies(wv, !isPrivate && (!adblockEnabled || shouldAllowThirdPartyCookiesForUrl(norm)));", src)
         self.assertIn("Téléchargement bloqué : source signalée comme dangereuse", src)
         self.assertIn("N'installez ce fichier que si vous faites confiance à ", src)
         self.assertIn("Pubs bloquées : ", src)

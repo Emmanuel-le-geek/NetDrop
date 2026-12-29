@@ -152,7 +152,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.18"
+APP_VERSION = "2.11.19"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -2172,6 +2172,7 @@ class NetDropApp(_BaseWindow):
             on_resume_download=self._dl_resume,
             on_cancel_download=self._dl_cancel,
             on_retry_download=self._dl_retry_from_bubble,
+            on_web_notification=self._on_browser_web_notification,
         )
         self.browser_view.grid(row=0, column=0, sticky="nsew")
         self._bind_browser_shortcuts()
@@ -3874,6 +3875,20 @@ class NetDropApp(_BaseWindow):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_apply_torrent_port,
         ).pack(side="left")
+
+        ctk.CTkButton(
+            tor_port_row,
+            text="Permissions des sites",
+            width=168,
+            height=30,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_site_permissions_dialog,
+        ).pack(side="right")
 
         # Carte Réseau, Pare-feu & Anti-blocage P2P
         net_card = ctk.CTkFrame(
@@ -8868,6 +8883,142 @@ class NetDropApp(_BaseWindow):
         except Exception as exc:
             logger.warning("Impossible de créer l'icône System Tray: %s", exc)
             self._tray_icon = None
+
+    def _focus_browser_tab_from_notification(self, tab_id: str) -> None:
+        self._show_window()
+        try:
+            self.tabs.set("Navigateur")
+        except Exception:
+            pass
+        if hasattr(self, "browser_view") and tab_id:
+            try:
+                self.browser_view.switch_tab(tab_id)
+            except Exception:
+                pass
+
+    def _show_clickable_web_toast(self, tab_id: str, site_name: str, title: str, body: str) -> None:
+        try:
+            prev = getattr(self, "_web_notif_toast", None)
+            if prev is not None and prev.winfo_exists():
+                prev.destroy()
+        except Exception:
+            pass
+        try:
+            win = ctk.CTkToplevel(self)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(fg_color="#121826")
+            w, h = 330, 88
+            sw = int(win.winfo_screenwidth() or 1280)
+            sh = int(win.winfo_screenheight() or 720)
+            win.geometry(f"{w}x{h}+{max(12, sw - w - 18)}+{max(12, sh - h - 54)}")
+            card = ctk.CTkFrame(win, fg_color="#121826", corner_radius=12, border_width=1, border_color="#3B82F6")
+            card.pack(fill="both", expand=True)
+            display_title = str(title or site_name or "Notification")[:48]
+            display_body = (str(body or "").strip() or "Appel entrant ou nouveau message")[:90]
+            lbl_hdr = ctk.CTkLabel(
+                card, text=f"{site_name}  •  {display_title}", anchor="w",
+                font=ctk.CTkFont(size=12, weight="bold"), text_color="#FFFFFF",
+            )
+            lbl_hdr.pack(fill="x", padx=12, pady=(12, 2))
+            lbl_msg = ctk.CTkLabel(
+                card, text=display_body, anchor="w", justify="left", wraplength=300,
+                font=ctk.CTkFont(size=11), text_color="#CBD5E1",
+            )
+            lbl_msg.pack(fill="x", padx=12, pady=(0, 10))
+
+            def _open(_e: Any = None) -> None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                self._focus_browser_tab_from_notification(tab_id)
+
+            for widget in (card, lbl_hdr, lbl_msg):
+                widget.bind("<Button-1>", _open)
+            self._web_notif_toast = win
+            win.after(8000, lambda: win.destroy() if win.winfo_exists() else None)
+        except Exception as exc:
+            logger.debug("Toast notification web échoué : %s", exc)
+
+    def _on_browser_web_notification(self, tab_id: str, domain: str, title: str, body: str) -> None:
+        if self._quitting:
+            return
+        is_fg = False
+        try:
+            is_fg = (self.state() != "withdrawn") and (self.focus_displayof() is not None)
+        except Exception:
+            is_fg = False
+        if not is_fg:
+            try:
+                from browser_view import flash_window_taskbar
+                flash_window_taskbar(int(self.winfo_id()), count=5)
+            except Exception:
+                pass
+        notif_title = f"{domain} — {title}" if (title and title.lower() != domain.lower()) else (title or domain)
+        notif_body = body.strip() if body.strip() else "Appel entrant ou nouvelle notification"
+        self._notify(title=notif_title, message=notif_body)
+        self._show_clickable_web_toast(tab_id, domain, title, notif_body)
+
+    def _open_site_permissions_dialog(self) -> None:
+        from browser_view import PERMISSION_KIND_LABELS_FR
+        if not hasattr(self, "browser_view"):
+            return
+        store = self.browser_view.site_permissions
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Permissions des sites")
+        dlg.geometry("540x380")
+        dlg.configure(fg_color=SURFACE if "SURFACE" in globals() else "#0F172A")
+        try:
+            dlg.transient(self)
+            dlg.grab_set()
+        except Exception:
+            pass
+        if hasattr(self, "browser_view"):
+            self.browser_view.track_modal(dlg)
+        hdr = ctk.CTkFrame(dlg, fg_color="transparent")
+        hdr.pack(fill="x", padx=18, pady=(16, 8))
+        ctk.CTkLabel(
+            hdr, text="Permissions des sites",
+            font=ctk.CTkFont(size=16, weight="bold"), text_color=TEXT_PRIMARY,
+        ).pack(side="left")
+
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=14, pady=6)
+
+        def _refresh() -> None:
+            for w in scroll.winfo_children():
+                w.destroy()
+            all_perms = store.list_all()
+            if not all_perms:
+                ctk.CTkLabel(
+                    scroll, text="Aucune permission enregistrée pour le moment.",
+                    font=ctk.CTkFont(size=12), text_color=TEXT_SECONDARY,
+                ).pack(pady=24)
+                return
+            for origin, perms in all_perms.items():
+                row = ctk.CTkFrame(scroll, fg_color=CARD_ALT, corner_radius=10, border_width=1, border_color=BORDER)
+                row.pack(fill="x", padx=4, pady=4)
+                txt_parts = [
+                    f"{PERMISSION_KIND_LABELS_FR.get(k, k)} : {'Autorisé' if v == 'allow' else 'Bloqué'}"
+                    for k, v in sorted(perms.items())
+                ]
+                left = ctk.CTkFrame(row, fg_color="transparent")
+                left.pack(side="left", fill="x", expand=True, padx=12, pady=8)
+                ctk.CTkLabel(left, text=origin, font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_PRIMARY, anchor="w").pack(anchor="w")
+                ctk.CTkLabel(left, text="  •  ".join(txt_parts), font=ctk.CTkFont(size=11), text_color=TEXT_SECONDARY, anchor="w").pack(anchor="w")
+                ctk.CTkButton(
+                    row, text="Réinitialiser", width=96, height=28, corner_radius=8,
+                    fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                    command=lambda o=origin: (store.remove_origin(o), self.browser_view.reload_site_permissions(), _refresh()),
+                ).pack(side="right", padx=12, pady=8)
+
+        ctk.CTkButton(
+            hdr, text="Tout réinitialiser", width=128, height=28, corner_radius=8,
+            fg_color="#7F1D1D", hover_color="#991B1B",
+            command=lambda: (store.clear_all(), self.browser_view.reload_site_permissions(), _refresh()),
+        ).pack(side="right")
+        _refresh()
 
     def _notify(self, title: str, message: str) -> None:
         if self._tray_icon is not None:

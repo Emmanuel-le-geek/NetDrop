@@ -57,8 +57,11 @@ public final class SecurityShield {
         "tiktok.com",
         "tiktokcdn.com",
         "tiktokcdn-us.com",
+        "tiktokcdn-eu.com",
         "tiktokv.com",
+        "ttwstatic.com",
         "byteoversea.com",
+        "ibytedtos.com",
         "netdrop-signaling.onrender.com"
     )));
 
@@ -195,6 +198,7 @@ public final class SecurityShield {
 
     public static String stripTrackingParams(String url) {
         if (url == null || url.isEmpty() || !url.contains("?")) return url == null ? "" : url;
+        if (isSafeWhitelistedHost(url)) return url;
         String low = url.toLowerCase(Locale.ROOT);
         if (!low.startsWith("http://") && !low.startsWith("https://")) return url;
         try {
