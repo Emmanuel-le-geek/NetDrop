@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "2.11.12"
+  #define AppVersion "2.11.13"
 #endif
 
 [Setup]
@@ -35,7 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Lancer NetDrop automatiquement au démarrage de Windows (réduit près de l'horloge)"; GroupDescription: "Démarrage"; Flags: unchecked
-Name: "firewall"; Description: "Autoriser NetDrop dans le pare-feu Windows (recommandé pour les transferts P2P)"; GroupDescription: "Réseau";
+Name: "firewall"; Description: "Autoriser NetDrop dans le pare-feu Windows (recommandé pour les transferts P2P et téléchargements directs)"; GroupDescription: "Réseau";
 
 [Files]
 Source: "dist\NetDrop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -121,14 +121,21 @@ begin
     'netsh advfirewall firewall delete rule name=''NetDrop Découverte (UDP 47892 Sortant)'' | Out-Null; ' +
     'netsh advfirewall firewall delete rule name=''NetDrop LAN (TCP 47891 Entrant)'' | Out-Null; ' +
     'netsh advfirewall firewall delete rule name=''NetDrop LAN (UDP 47890 Entrant)'' | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Entrant)'' dir=in action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Sortant)'' dir=out action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Entrant)'' dir=in action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Sortant)'' dir=out action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Entrant)'' dir=in action=allow protocol=UDP localport=47892 enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Sortant)'' dir=out action=allow protocol=UDP localport=47892 enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop LAN (TCP 47891 Entrant)'' dir=in action=allow protocol=TCP localport=47891 enable=yes profile=private,public | Out-Null; ' +
-    'netsh advfirewall firewall add rule name=''NetDrop LAN (UDP 47890 Entrant)'' dir=in action=allow protocol=UDP localport=47890 enable=yes profile=private,public | Out-Null"';
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Entrant)'' dir=in action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Sortant)'' dir=out action=allow protocol=TCP program=''' + ExePath + ''' enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Entrant)'' dir=in action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Sortant)'' dir=out action=allow protocol=UDP program=''' + ExePath + ''' enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Entrant)'' dir=in action=allow protocol=UDP localport=47892 enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop Découverte (UDP 47892 Sortant)'' dir=out action=allow protocol=UDP localport=47892 enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop LAN (TCP 47891 Entrant)'' dir=in action=allow protocol=TCP localport=47891 enable=yes profile=domain,private,public | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''NetDrop LAN (UDP 47890 Entrant)'' dir=in action=allow protocol=UDP localport=47890 enable=yes profile=domain,private,public | Out-Null; ' +
+    '$aria = Join-Path (Split-Path ''' + ExePath + ''') ''aria2c.exe''; ' +
+    'if (Test-Path $aria) { ' +
+      'netsh advfirewall firewall delete rule name=''NetDrop Aria2 (Entrant)'' | Out-Null; ' +
+      'netsh advfirewall firewall delete rule name=''NetDrop Aria2 (Sortant)'' | Out-Null; ' +
+      'netsh advfirewall firewall add rule name=''NetDrop Aria2 (Entrant)'' dir=in action=allow program=$aria enable=yes profile=domain,private,public | Out-Null; ' +
+      'netsh advfirewall firewall add rule name=''NetDrop Aria2 (Sortant)'' dir=out action=allow program=$aria enable=yes profile=domain,private,public | Out-Null ' +
+    '}"';
 
   if IsAdminInstallMode or IsAdmin then
     Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)

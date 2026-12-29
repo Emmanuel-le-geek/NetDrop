@@ -24,13 +24,87 @@ DHT_BOOTSTRAP_NODES = (
     "router.bittorrent.com:6881",
     "router.utorrent.com:6881",
     "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "dht.aelitis.com:6881",
 )
-DEFAULT_MAX_CONNECTIONS_PER_TORRENT = 200
-DEFAULT_MAX_UPLOADS_PER_TORRENT = 8
-DEFAULT_SESSION_CONNECTIONS_LIMIT = 400
-DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS = 128 * 1024  # 128 Ko/s pour ne pas étrangler le download
+PUBLIC_TRACKERS: tuple[str, ...] = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://bt1.archive.org:6969/announce",
+    "udp://bt2.archive.org:6969/announce",
+    "udp://tracker.internetwarriors.net:1337/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "http://tracker.openbittorrent.com:80/announce",
+    "https://tracker.renfei.net:443/announce",
+    "https://tracker.lilithraws.org:443/announce",
+)
+DEFAULT_MAX_CONNECTIONS_PER_TORRENT = 300
+DEFAULT_MAX_UPLOADS_PER_TORRENT = 12
+DEFAULT_SESSION_CONNECTIONS_LIMIT = 500
+DEFAULT_CONNECTION_SPEED = 80
+DEFAULT_MAX_OUT_REQUEST_QUEUE = 1500
+DEFAULT_MAX_ALLOWED_IN_REQUEST_QUEUE = 2000
+DEFAULT_RECV_SOCKET_BUFFER_SIZE = 2 * 1024 * 1024
+DEFAULT_SEND_BUFFER_WATERMARK = 2 * 1024 * 1024
+DEFAULT_CACHE_SIZE_BLOCKS = 4096  # 64 Mo en blocs de 16 Ko
+DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS = 150 * 1024  # 150 Ko/s pour préserver les ACK TCP du download
 POLL_INTERVAL_SECONDS = 0.5
 RESUME_SAVE_INTERVAL_SECONDS = 10.0
+
+
+def build_high_perf_session_settings(lt: Any, upload_limit_bps: int = DEFAULT_DOWNLOADING_UPLOAD_LIMIT_BPS) -> dict[str, Any]:
+    """Construit un profil de session haute latence (Libreville <-> Europe/US) compatible multi-versions."""
+    defaults = lt.default_settings()
+    settings: dict[str, Any] = {
+        "user_agent": "NetDrop/2.11",
+        "enable_dht": True,
+        "enable_lsd": True,
+        "enable_upnp": True,
+        "enable_natpmp": True,
+        "announce_to_all_trackers": True,
+        "announce_to_all_tiers": True,
+        "enable_incoming_utp": True,
+        "enable_outgoing_utp": True,
+        "enable_incoming_tcp": True,
+        "enable_outgoing_tcp": True,
+        "in_enc_policy": lt.enc_policy.enabled,
+        "out_enc_policy": lt.enc_policy.enabled,
+        "allowed_enc_level": lt.enc_level.both,
+        "dht_bootstrap_nodes": ",".join(DHT_BOOTSTRAP_NODES),
+        "connections_limit": DEFAULT_SESSION_CONNECTIONS_LIMIT,
+        "connection_speed": DEFAULT_CONNECTION_SPEED,
+        "max_out_request_queue": DEFAULT_MAX_OUT_REQUEST_QUEUE,
+        "max_allowed_in_request_queue": DEFAULT_MAX_ALLOWED_IN_REQUEST_QUEUE,
+        "mixed_mode_algorithm": 0,  # prefer_tcp : évite l'étranglement uTP face aux pairs TCP
+        "recv_socket_buffer_size": DEFAULT_RECV_SOCKET_BUFFER_SIZE,
+        "send_buffer_watermark": DEFAULT_SEND_BUFFER_WATERMARK,
+        "allow_multiple_connections_per_ip": True,
+        "rate_limit_ip_overhead": False,
+        "upload_rate_limit": max(0, int(upload_limit_bps)),
+        "download_rate_limit": 0,
+        "active_downloads": 8,
+        "active_seeds": 4,
+        "active_limit": 12,
+        "alert_mask": (
+            lt.alert.category_t.status_notification
+            | lt.alert.category_t.error_notification
+            | lt.alert.category_t.storage_notification
+        ),
+    }
+    if "cache_size" in defaults:
+        settings["cache_size"] = DEFAULT_CACHE_SIZE_BLOCKS
+    return {k: v for k, v in settings.items() if k in defaults}
 
 _MAGNET_RE = re.compile(r"^magnet:\?", re.IGNORECASE)
 _TORRENT_EXT_RE = re.compile(r"\.torrent(?:[?#]|$)", re.IGNORECASE)
@@ -246,32 +320,7 @@ class TorrentEngine:
             if self._session is not None:
                 return self._session
             lt = _import_lt()
-            settings: dict[str, Any] = {
-                "user_agent": "NetDrop/2.11",
-                "enable_dht": True,
-                "enable_lsd": True,
-                "enable_upnp": True,
-                "enable_natpmp": True,
-                "enable_incoming_utp": True,
-                "enable_outgoing_utp": True,
-                "enable_incoming_tcp": True,
-                "enable_outgoing_tcp": True,
-                "in_enc_policy": lt.enc_policy.enabled,
-                "out_enc_policy": lt.enc_policy.enabled,
-                "allowed_enc_level": lt.enc_level.both,
-                "dht_bootstrap_nodes": ",".join(DHT_BOOTSTRAP_NODES),
-                "connections_limit": DEFAULT_SESSION_CONNECTIONS_LIMIT,
-                "upload_rate_limit": self._upload_limit_bps,
-                "download_rate_limit": 0,
-                "active_downloads": 8,
-                "active_seeds": 4,
-                "active_limit": 12,
-                "alert_mask": (
-                    lt.alert.category_t.status_notification
-                    | lt.alert.category_t.error_notification
-                    | lt.alert.category_t.storage_notification
-                ),
-            }
+            settings = build_high_perf_session_settings(lt, self._upload_limit_bps)
             self._session = lt.session(settings)
             self._stop_ev.clear()
             self._poll_thread = threading.Thread(
@@ -282,12 +331,26 @@ class TorrentEngine:
             self._poll_thread.start()
             return self._session
 
+    def get_live_session_settings(self) -> dict[str, Any]:
+        """Retourne les réglages actifs de la session moteur pour vérification."""
+        sess = self._ensure_session()
+        return dict(sess.get_settings())
+
     def get_settings_summary(self) -> dict[str, Any]:
         return {
             "available": is_torrent_engine_available(),
             "stop_seeding_on_complete": self._stop_seeding_on_complete,
             "upload_limit_bps": self._upload_limit_bps,
             "bootstrap_nodes": list(DHT_BOOTSTRAP_NODES),
+            "public_trackers_count": len(PUBLIC_TRACKERS),
+            "connections_limit": DEFAULT_SESSION_CONNECTIONS_LIMIT,
+            "connection_speed": DEFAULT_CONNECTION_SPEED,
+            "announce_to_all_trackers": True,
+            "announce_to_all_tiers": True,
+            "mixed_mode_algorithm": 0,
+            "recv_socket_buffer_size": DEFAULT_RECV_SOCKET_BUFFER_SIZE,
+            "send_buffer_watermark": DEFAULT_SEND_BUFFER_WATERMARK,
+            "cache_size": DEFAULT_CACHE_SIZE_BLOCKS,
             "max_connections_per_torrent": DEFAULT_MAX_CONNECTIONS_PER_TORRENT,
             "max_uploads_per_torrent": DEFAULT_MAX_UPLOADS_PER_TORRENT,
         }
@@ -364,6 +427,51 @@ class TorrentEngine:
             return str(dest / name), is_multi
         return str(dest), is_multi
 
+    def _inject_public_trackers(self, handle: Any, params: Any) -> int:
+        """Ajoute les trackers publics rapides sur les torrents non privés sans dupliquer."""
+        is_private = False
+        try:
+            ti = getattr(params, "ti", None)
+            if ti is not None and bool(ti.priv()):
+                is_private = True
+        except Exception:
+            pass
+        if is_private:
+            return 0
+        existing: set[str] = set()
+        try:
+            for t in handle.trackers():
+                u = str(t.get("url") if isinstance(t, dict) else getattr(t, "url", "") or "").strip()
+                if u:
+                    existing.add(u)
+        except Exception:
+            pass
+        added = 0
+        for tr in PUBLIC_TRACKERS:
+            if tr in existing:
+                continue
+            try:
+                handle.add_tracker({"url": tr, "tier": 1})
+                existing.add(tr)
+                added += 1
+            except Exception:
+                pass
+        return added
+
+    @staticmethod
+    def _trigger_fast_announce(handle: Any) -> None:
+        """Force une annonce immédiate auprès de tous les trackers et du DHT."""
+        try:
+            if handle is not None and handle.is_valid():
+                handle.force_reannounce(0, -1, 1)
+        except Exception:
+            pass
+        try:
+            if handle is not None and handle.is_valid():
+                handle.force_dht_announce()
+        except Exception:
+            pass
+
     def _add_handle(
         self,
         *,
@@ -389,11 +497,14 @@ class TorrentEngine:
             params.flags |= lt.torrent_flags.auto_managed
 
         h = sess.add_torrent(params)
+        self._inject_public_trackers(h, params)
         try:
             h.set_max_connections(DEFAULT_MAX_CONNECTIONS_PER_TORRENT)
             h.set_max_uploads(DEFAULT_MAX_UPLOADS_PER_TORRENT)
         except Exception:
             pass
+        if not paused:
+            self._trigger_fast_announce(h)
         ih = info_hash
         try:
             st0 = h.status()
@@ -613,6 +724,7 @@ class TorrentEngine:
             if h is not None and h.is_valid():
                 h.set_flags(lt.torrent_flags.auto_managed)
                 h.resume()
+                self._trigger_fast_announce(h)
         except Exception:
             pass
         self._save_state()

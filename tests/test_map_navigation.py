@@ -554,16 +554,16 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 120" in map_js
 
     import app
-    assert app.APP_VERSION == "2.11.12"
-    assert '#define AppVersion "2.11.12"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.11.13"
+    assert '#define AppVersion "2.11.13"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.11.12"' in gradle
+    assert '?: "2.11.13"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.11.12"
+    assert pkg["version"] == "2.11.13"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.11.12"
-    assert "v2.11.12" in html
-    assert 'APP_VERSION = "2.11.12"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert ext_manifest["version"] == "2.11.13"
+    assert "v2.11.13" in html
+    assert 'APP_VERSION = "2.11.13"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
     assert (2 * 10000) + (11 * 100) + 5 == 21105
     print("  OK")
 
@@ -2689,7 +2689,7 @@ def main() -> None:
     test_14_all_gabon_international_and_traffic_lock()
     test_15_gue_gue_avorbam_field_fixes()
     test_16_avorbam_pk5_field_fixes()
-    print("\nALL V2.11.12 MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.11.13 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

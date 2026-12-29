@@ -78,7 +78,10 @@ def test_2_engine_lifecycle_pause_resume_cancel() -> None:
             summary = eng.get_settings_summary()
             assert summary["available"] is True
             assert summary["stop_seeding_on_complete"] is True
-            assert summary["max_connections_per_torrent"] == 200
+            assert summary["max_connections_per_torrent"] == 300
+            assert summary["connections_limit"] == 500
+            assert summary["connection_speed"] == 80
+            assert summary["public_trackers_count"] >= 15
             assert "router.bittorrent.com:6881" in summary["bootstrap_nodes"]
 
             raw_tor = _make_valid_torrent_bytes("NetDropSample.iso", 32768)
@@ -150,11 +153,102 @@ def test_4_ui_wiring_and_no_internal_leaks() -> None:
     print("  OK")
 
 
+def test_5_high_perf_tuning_and_public_trackers() -> None:
+    print("[Test 5] Trackers publics (15+), announce_to_all_tiers, tuning haute latence & pare-feu...")
+    import libtorrent as lt  # type: ignore
+
+    assert 15 <= len(te.PUBLIC_TRACKERS) <= 25
+    assert any(t.startswith("udp://") for t in te.PUBLIC_TRACKERS)
+    assert any(t.startswith(("http://", "https://")) for t in te.PUBLIC_TRACKERS)
+
+    events: list[dict[str, object]] = []
+    with tempfile.TemporaryDirectory() as tmp_res, tempfile.TemporaryDirectory() as tmp_dest:
+        eng = te.TorrentEngine(
+            on_event=events.append,
+            resume_dir=Path(tmp_res),
+            default_dest_dir=Path(tmp_dest),
+            stop_seeding_on_complete=True,
+        )
+        try:
+            gs = eng.get_live_session_settings()
+            assert gs["announce_to_all_trackers"] is True
+            assert gs["announce_to_all_tiers"] is True
+            assert gs["enable_dht"] is True
+            assert gs["enable_lsd"] is True
+            assert gs["enable_upnp"] is True
+            assert gs["enable_natpmp"] is True
+            assert gs["connections_limit"] == 500
+            assert gs["connection_speed"] == 80
+            assert gs["max_out_request_queue"] == 1500
+            assert gs["max_allowed_in_request_queue"] == 2000
+            assert gs["mixed_mode_algorithm"] == 0
+            assert gs["recv_socket_buffer_size"] == 2 * 1024 * 1024
+            assert gs["send_buffer_watermark"] == 2 * 1024 * 1024
+            assert gs["allow_multiple_connections_per_ip"] is True
+            assert gs["rate_limit_ip_overhead"] is False
+            assert gs["upload_rate_limit"] == 150 * 1024
+            if "cache_size" in lt.default_settings():
+                assert gs["cache_size"] == 4096
+
+            # 1) .torrent public -> trackers publics ajoutés en plus du tracker d'origine
+            raw_tor = _make_valid_torrent_bytes("PublicRepack.bin", 32768)
+            tor_path = Path(tmp_res) / "PublicRepack.torrent"
+            tor_path.write_bytes(raw_tor)
+            did_pub = eng.start_torrent_file(tor_path, dest_dir=tmp_dest, paused=True)
+            h_pub = eng._items[did_pub]["handle"]
+            urls_pub = [t["url"] for t in h_pub.trackers()]
+            assert "http://127.0.0.1:6969/announce" in urls_pub
+            for tr in te.PUBLIC_TRACKERS:
+                assert tr in urls_pub, f"Tracker public manquant dans .torrent: {tr}"
+            assert len(urls_pub) == len(set(urls_pub)), "Doublons de trackers détectés"
+            eng.cancel(did_pub)
+
+            # 2) magnet:? -> trackers publics ajoutés en plus du tracker d'origine
+            mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=FastRepack&tr=http%3A%2F%2F127.0.0.1%3A7070%2Fannounce"
+            did_mag = eng.start_magnet(mag, dest_dir=tmp_dest, paused=True)
+            h_mag = eng._items[did_mag]["handle"]
+            urls_mag = [t["url"] for t in h_mag.trackers()]
+            assert "http://127.0.0.1:7070/announce" in urls_mag
+            for tr in te.PUBLIC_TRACKERS:
+                assert tr in urls_mag, f"Tracker public manquant dans magnet: {tr}"
+            eng.cancel(did_mag)
+
+            # 3) .torrent privé -> aucun tracker public injecté
+            piece_len = 16384
+            data = b"PX" * 16384
+            pieces = b"".join(hashlib.sha1(data[i : i + piece_len]).digest() for i in range(0, len(data), piece_len))
+            priv_meta = {
+                b"announce": b"http://127.0.0.1:6969/announce",
+                b"info": {
+                    b"name": b"PrivateSample.bin",
+                    b"piece length": piece_len,
+                    b"pieces": pieces,
+                    b"length": len(data),
+                    b"private": 1,
+                },
+            }
+            priv_path = Path(tmp_res) / "PrivateSample.torrent"
+            priv_path.write_bytes(bytes(lt.bencode(priv_meta)))
+            did_priv = eng.start_torrent_file(priv_path, dest_dir=tmp_dest, paused=True)
+            urls_priv = [t["url"] for t in eng._items[did_priv]["handle"].trackers()]
+            assert urls_priv == ["http://127.0.0.1:6969/announce"], f"Tracker public injecté sur torrent privé: {urls_priv}"
+            eng.cancel(did_priv)
+        finally:
+            eng.shutdown()
+
+    iss_src = (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert "netsh advfirewall firewall add rule name=''NetDrop P2P (TCP Entrant)''" in iss_src
+    assert "netsh advfirewall firewall add rule name=''NetDrop P2P (UDP Entrant)''" in iss_src
+    assert "profile=domain,private,public" in iss_src
+    print("  OK")
+
+
 def main() -> None:
     test_1_helpers_and_parsing()
     test_2_engine_lifecycle_pause_resume_cancel()
     test_3_webview2_magnet_and_torrent_interception()
     test_4_ui_wiring_and_no_internal_leaks()
+    test_5_high_perf_tuning_and_public_trackers()
     print("\nALL BITTORRENT & MAGNET ENGINE TESTS PASSED!")
 
 
