@@ -2323,6 +2323,33 @@ body.map-nav-fullscreen .map-search-wrap {
   display: none !important;
 }
 
+/* Mode saisie recherche Carte (clavier ouvert : zéro chevauchement 3D / barre basse) */
+body.map-search-focused .tab-bar {
+  display: none !important;
+}
+
+body.map-search-focused .map-fab-stack,
+body.map-search-focused .map-report-fab,
+body.map-search-focused .map-speed-badge {
+  opacity: 0;
+  pointer-events: none;
+}
+
+body.map-search-focused .map-search-results {
+  max-height: min(300px, calc(100vh - 132px));
+}
+
+@media (max-height: 480px) {
+  .map-fab-stack {
+    bottom: 14px;
+    gap: 4px;
+  }
+  .map-fab {
+    width: 34px;
+    height: 34px;
+  }
+}
+
 body.map-nav-fullscreen .map-nav-banner {
   border-radius: 16px;
   padding: 10px 14px;

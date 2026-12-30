@@ -1216,6 +1216,8 @@
     var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
     if (!fetchFn) return Promise.reject(new Error("Réseau indisponible."));
     var limit = Math.max(1, Math.min(10, Number(opts.limit || 6)));
+    var photonTimeoutMs = Math.max(50, Number(opts.searchTimeoutMs || 3500));
+    var nominatimTimeoutMs = Math.max(50, Number(opts.nominatimTimeoutMs || 4000));
     var hasGps = isFinite(Number(opts.lat)) && isFinite(Number(opts.lng));
     var lat = hasGps ? Number(opts.lat) : DEFAULT_CENTER.lat;
     var lng = hasGps ? Number(opts.lng) : DEFAULT_CENTER.lng;
@@ -1278,7 +1280,7 @@
         "?format=jsonv2&q=" + encodeURIComponent(q) +
         "&accept-language=fr&addressdetails=1&limit=" + fetchLimit +
         "&bounded=0&viewbox=" + encodeURIComponent(viewbox);
-      return fetchFn(nomUrl, { headers: { Accept: "application/json" } })
+      return fetchWithTimeout(fetchFn, nomUrl, { headers: { Accept: "application/json" } }, nominatimTimeoutMs)
         .then(function (resp) {
           if (!resp || !resp.ok) throw new Error("Recherche indisponible");
           return resp.json();
@@ -1299,7 +1301,7 @@
         });
     }
 
-    return fetchFn(photonUrl, { headers: { Accept: "application/json" } })
+    return fetchWithTimeout(fetchFn, photonUrl, { headers: { Accept: "application/json" } }, photonTimeoutMs)
       .then(function (resp) {
         if (!resp || !resp.ok) throw new Error("Photon indisponible");
         return resp.json();
@@ -1746,7 +1748,7 @@
   }
 
   function fetchWithTimeout(fetchFn, url, reqOpts, timeoutMs) {
-    var ms = Math.max(500, Number(timeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS));
+    var ms = Math.max(50, Number(timeoutMs || TRAFFIC_ROUTE_TIMEOUT_MS));
     var hasAbort = typeof AbortController === "function";
     var ctrl = hasAbort ? new AbortController() : null;
     var extSignal = reqOpts && reqOpts.signal;
@@ -2796,7 +2798,7 @@
     }
 
     function enterUserPan() {
-      if (!navigationActive) return;
+      if (!navigationActive && routes.length > 0) return;
       clearOverviewTimers();
       cameraState = CAMERA_STATE_USER_PAN;
       driveMode = false;
@@ -4109,6 +4111,25 @@
             padding: getDriveCameraPadding(),
             duration: simulationActive ? SIM_TICK_MS : 750
           });
+        } else if (!navigationActive && routes.length === 0 && cameraState === CAMERA_STATE_FOLLOW_3D) {
+          var isMovingFree = isFinite(fix.speed) && fix.speed >= 2.2 && reliableHeading !== null;
+          programmaticMoveUntilMs = nowFn() + 900;
+          if (is3DMode && isMovingFree) {
+            map.easeTo({
+              center: [visualLng, visualLat],
+              zoom: Math.max(map.getZoom(), 16.5),
+              pitch: 50,
+              bearing: cameraBearing,
+              padding: { top: 0, bottom: 90, left: 0, right: 0 },
+              duration: 700
+            });
+          } else {
+            map.easeTo({
+              center: [visualLng, visualLat],
+              pitch: is3DMode ? Math.max(map.getPitch(), 45) : 0,
+              duration: 700
+            });
+          }
         }
         syncCarMarkerVisual();
       } else {
@@ -4253,12 +4274,19 @@
             showStatus("", false);
             updateUserPosition(pos.coords);
             if (centerMap && map) {
-              map.easeTo({
+              var isMovingLocCap = Boolean(is3DMode && currentPos && isFinite(currentPos.speed) && currentPos.speed >= 2.2);
+              var locOptsCap = {
                 center: [pos.coords.longitude, pos.coords.latitude],
                 zoom: Math.max(map.getZoom(), is3DMode ? 16.5 : 16),
-                pitch: is3DMode ? 45 : 0,
+                pitch: is3DMode ? (isMovingLocCap ? 50 : 45) : 0,
                 duration: 450
-              });
+              };
+              if (isMovingLocCap) {
+                locOptsCap.bearing = cameraBearing;
+                locOptsCap.padding = { top: 0, bottom: 90, left: 0, right: 0 };
+              }
+              programmaticMoveUntilMs = nowFn() + 600;
+              map.easeTo(locOptsCap);
             }
             return currentPos;
           })
@@ -4275,12 +4303,19 @@
               showStatus("", false);
               updateUserPosition(pos.coords);
               if (centerMap && map) {
-                map.easeTo({
+                var isMovingLocWeb = Boolean(is3DMode && currentPos && isFinite(currentPos.speed) && currentPos.speed >= 2.2);
+                var locOptsWeb = {
                   center: [pos.coords.longitude, pos.coords.latitude],
                   zoom: Math.max(map.getZoom(), is3DMode ? 16.5 : 16),
-                  pitch: is3DMode ? 45 : 0,
+                  pitch: is3DMode ? (isMovingLocWeb ? 50 : 45) : 0,
                   duration: 450
-                });
+                };
+                if (isMovingLocWeb) {
+                  locOptsWeb.bearing = cameraBearing;
+                  locOptsWeb.padding = { top: 0, bottom: 90, left: 0, right: 0 };
+                }
+                programmaticMoveUntilMs = nowFn() + 600;
+                map.easeTo(locOptsWeb);
               }
               resolve(currentPos);
             },
@@ -5279,10 +5314,27 @@
       applyLicenseState();
     }
 
+    var searchBlurTimer = null;
+
+    function setSearchFocusedUi(focused) {
+      if (typeof document === "undefined" || !document.body || !document.body.classList) return;
+      document.body.classList.toggle("map-search-focused", Boolean(focused));
+    }
+
     function clearSearchResults() {
       if (!el.searchResults) return;
       el.searchResults.innerHTML = "";
       el.searchResults.classList.add("hidden");
+    }
+
+    function renderSearchLoading() {
+      if (!el.searchResults) return;
+      el.searchResults.innerHTML = "";
+      var loading = document.createElement("div");
+      loading.className = "map-search-empty";
+      loading.textContent = "Recherche en cours…";
+      el.searchResults.appendChild(loading);
+      el.searchResults.classList.remove("hidden");
     }
 
     function renderSearchResults(items) {
@@ -5322,9 +5374,13 @@
       if (!item) return;
       stopSimulation(false);
       destination = { name: item.name, subtitle: item.subtitle || "", lat: item.lat, lng: item.lng };
-      if (el.searchInput) el.searchInput.value = item.name;
+      if (el.searchInput) {
+        el.searchInput.value = item.name;
+        if (typeof el.searchInput.blur === "function") el.searchInput.blur();
+      }
       if (el.btnSearchClear) el.btnSearchClear.classList.remove("hidden");
       clearSearchResults();
+      setSearchFocusedUi(false);
       ensureMapInitialized();
       syncDestMarker();
       showStatus("Calcul de l'itinéraire…", false);
@@ -5394,6 +5450,7 @@
       if (el.searchInput) el.searchInput.value = "";
       if (el.btnSearchClear) el.btnSearchClear.classList.add("hidden");
       clearSearchResults();
+      setSearchFocusedUi(false);
       updateRoutePanel();
       showStatus("", false);
     }
@@ -5406,24 +5463,71 @@
       }
       var mySeq = ++searchSeq;
       var bias = currentPos || DEFAULT_CENTER;
-      searchDestinations(q, { lat: bias.lat, lng: bias.lng, fetchFn: fetchFn, limit: 6 })
+      var inLbvBias = isWithinLibrevilleZone(bias.lat, bias.lng);
+      var localInstant = (inLbvBias && !queryMentionsForeignCountry(q))
+        ? searchLocalLibrevillePlaces(q, 6).map(function (m) {
+            return Object.assign({ countryCode: "ga" }, m);
+          })
+        : [];
+      if (localInstant.length > 0) {
+        renderSearchResults(localInstant);
+      } else {
+        renderSearchLoading();
+      }
+      searchDestinations(q, {
+        lat: bias.lat,
+        lng: bias.lng,
+        fetchFn: fetchFn,
+        limit: 6,
+        searchTimeoutMs: cfg.searchTimeoutMs,
+        nominatimTimeoutMs: cfg.nominatimTimeoutMs
+      })
         .then(function (items) {
           if (mySeq !== searchSeq) return;
-          renderSearchResults(items);
+          if (Array.isArray(items) && items.length > 0) {
+            renderSearchResults(items);
+          } else if (localInstant.length === 0) {
+            renderSearchResults([]);
+          }
         })
         .catch(function () {
           if (mySeq !== searchSeq) return;
-          showStatus("Recherche impossible : vérifiez votre connexion internet.", true);
+          if (localInstant.length === 0) {
+            clearSearchResults();
+            showStatus("Recherche impossible : vérifiez votre connexion internet.", true);
+          }
         });
     }
 
     function bindEvents() {
       if (el.searchInput) {
+        el.searchInput.addEventListener("focus", function () {
+          if (searchBlurTimer) {
+            clearTimeout(searchBlurTimer);
+            searchBlurTimer = null;
+          }
+          setSearchFocusedUi(true);
+          var val = String(el.searchInput.value || "").trim();
+          if (val.length >= 2 && el.searchResults && el.searchResults.classList.contains("hidden")) {
+            runSearch(val);
+          }
+        });
+        el.searchInput.addEventListener("blur", function () {
+          if (searchBlurTimer) clearTimeout(searchBlurTimer);
+          searchBlurTimer = setTimeout(function () {
+            searchBlurTimer = null;
+            var activeEl = typeof document !== "undefined" ? document.activeElement : null;
+            var resultsHidden = !el.searchResults || el.searchResults.classList.contains("hidden");
+            if (activeEl !== el.searchInput && resultsHidden) {
+              setSearchFocusedUi(false);
+            }
+          }, 180);
+        });
         el.searchInput.addEventListener("input", function () {
           var val = el.searchInput.value;
           if (el.btnSearchClear) el.btnSearchClear.classList.toggle("hidden", !val.trim());
           if (searchTimer) clearTimeout(searchTimer);
-          searchTimer = setTimeout(function () { runSearch(val); }, 380);
+          searchTimer = setTimeout(function () { runSearch(val); }, 220);
         });
         el.searchInput.addEventListener("keydown", function (ev) {
           if (ev.key === "Enter") {
@@ -5432,6 +5536,16 @@
             runSearch(el.searchInput.value);
           }
         });
+      }
+      if (el.canvas) {
+        var dismissSearchFromMap = function () {
+          if (el.searchResults && !el.searchResults.classList.contains("hidden")) {
+            clearSearchResults();
+            if (el.searchInput && typeof el.searchInput.blur === "function") el.searchInput.blur();
+            setSearchFocusedUi(false);
+          }
+        };
+        el.canvas.addEventListener("pointerdown", dismissSearchFromMap);
       }
       if (el.btnSearchClear) {
         el.btnSearchClear.addEventListener("click", clearDestination);
@@ -5458,6 +5572,7 @@
             if (!st.granted) {
               showLocationModal(true);
             } else {
+              cameraState = CAMERA_STATE_FOLLOW_3D;
               locateUser(true);
             }
           });
@@ -5608,7 +5723,9 @@
       stopLiveTrafficTimers();
       cancelMarkerInterp();
       if (searchTimer) clearTimeout(searchTimer);
+      if (searchBlurTimer) clearTimeout(searchBlurTimer);
       if (moveTrafficDebounce) clearTimeout(moveTrafficDebounce);
+      setSearchFocusedUi(false);
       hideVotePrompt();
       clearIncidentMarkers();
       hideTurnMarker();
@@ -5690,6 +5807,7 @@
       locateUser: locateUser,
       ingestPosition: updateUserPosition,
       chooseDestination: chooseDestination,
+      runSearch: runSearch,
       startNavigation: startNavigation,
       stopNavigation: stopNavigation,
       startSimulation: startSimulation,
