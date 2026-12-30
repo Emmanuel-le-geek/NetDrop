@@ -116,6 +116,7 @@ Une question, un besoin d'aide ou une commande de licence ?
 
 - **E-mail officiel :** [netdropofficiel@gmail.com](mailto:netdropofficiel@gmail.com)
 - **Site officiel :** [https://emmanuel-le-geek.github.io/NetDrop/](https://emmanuel-le-geek.github.io/NetDrop/)
+- **TikTok officiel :** [@netdrop_officiel](https://www.tiktok.com/@netdrop_officiel)
 - **Dans l'application :** utilisez directement l'onglet intégré **Service client** (sur PC et Android) pour consulter la FAQ ou contacter l'équipe avec vos informations d'appareil pré-remplies.
 
 <div align="center">
