@@ -6,7 +6,7 @@
 
 ### **Transférez, téléchargez et naviguez. Plus vite, sans limite.**
 
-**[🌐 Visiter le site officiel → emmanuel-le-geek.github.io/NetDrop](https://emmanuel-le-geek.github.io/NetDrop/)**
+**[🌐 Visiter le site officiel → netdrop.pages.dev](https://netdrop.pages.dev/)**
 
 <br />
 
@@ -68,7 +68,7 @@ Au lieu de jongler entre quatre applications différentes, NetDrop regroupe vos 
 <div align="center">
   <img src="docs/assets/preview-pc.png" alt="Interface moderne de NetDrop" width="760" />
   <br /><br />
-  <sub>Retrouvez l'aperçu interactif et la détection automatique de votre appareil sur <a href="https://emmanuel-le-geek.github.io/NetDrop/"><strong>le site officiel NetDrop</strong></a>.</sub>
+  <sub>Retrouvez l'aperçu interactif et la détection automatique de votre appareil sur <a href="https://netdrop.pages.dev/"><strong>le site officiel NetDrop</strong></a>.</sub>
 </div>
 
 ---
@@ -115,7 +115,7 @@ Tous les liens ci-dessous pointent automatiquement vers la **dernière version o
 Une question, un besoin d'aide ou une commande de licence ?
 
 - **E-mail officiel :** [netdropofficiel@gmail.com](mailto:netdropofficiel@gmail.com)
-- **Site officiel :** [https://emmanuel-le-geek.github.io/NetDrop/](https://emmanuel-le-geek.github.io/NetDrop/)
+- **Site officiel :** [https://netdrop.pages.dev/](https://netdrop.pages.dev/)
 - **TikTok officiel :** [@netdrop_officiel](https://www.tiktok.com/@netdrop_officiel)
 - **Dans l'application :** utilisez directement l'onglet intégré **Service client** (sur PC et Android) pour consulter la FAQ ou contacter l'équipe avec vos informations d'appareil pré-remplies.
 
