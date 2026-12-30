@@ -268,6 +268,12 @@
     var activeXhr = null;
     var activeCtrl = null;
     var aborted = false;
+    var paused = false;
+    var pausedBy = "";
+    var pauseWaiters = [];
+    var currentOffset = 0;
+    var hashedBytes = 0;
+    var activeHasher = null;
     var cancelledEmitted = false;
     var initStarted = false;
     var startedAt = Date.now();
@@ -275,6 +281,45 @@
     var lastBytes = 0;
     var lastTime = Date.now();
     var emaBps = 0;
+
+    function waitForResume() {
+      if (!paused || aborted) return Promise.resolve();
+      return new Promise(function (resolve) {
+        pauseWaiters.push(resolve);
+      });
+    }
+
+    function wakePauseWaiters() {
+      while (pauseWaiters.length > 0) {
+        var w = pauseWaiters.shift();
+        try { w(); } catch (_e) {}
+      }
+    }
+
+    function rehashPrefix(limit) {
+      if (!Sha256Ctor) {
+        activeHasher = null;
+        hashedBytes = limit;
+        return Promise.resolve();
+      }
+      var h = new Sha256Ctor();
+      var p = 0;
+      function step() {
+        if (aborted) return Promise.resolve();
+        if (p >= limit) {
+          activeHasher = h;
+          hashedBytes = limit;
+          return Promise.resolve();
+        }
+        var e = Math.min(p + chunkSize, limit);
+        return readSliceAsUint8(file.slice(p, e)).then(function (u8) {
+          if (u8.byteLength > 0) h.update(u8);
+          p = e;
+          return step();
+        });
+      }
+      return step();
+    }
 
     function baseHeaders(extra) {
       var h = {
@@ -480,20 +525,30 @@
         lastTime = startedAt;
         emitState("transferring", { transferred_bytes: 0, progress: 0 });
 
-        var hasher = Sha256Ctor ? new Sha256Ctor() : null;
-        var offset = 0;
+        activeHasher = Sha256Ctor ? new Sha256Ctor() : null;
+        hashedBytes = 0;
+        currentOffset = 0;
 
         function pumpNextChunk() {
           if (aborted) throw makeCancelledError();
-          if (offset >= file.size) {
-            return Promise.resolve(hasher ? hasher.hex() : "");
+          if (paused) {
+            return waitForResume().then(function () {
+              return pumpNextChunk();
+            });
           }
-          var end = Math.min(offset + chunkSize, file.size);
-          var slice = file.slice(offset, end);
+          if (currentOffset >= file.size) {
+            return Promise.resolve(activeHasher ? activeHasher.hex() : "");
+          }
+          var sendOffset = currentOffset;
+          var end = Math.min(sendOffset + chunkSize, file.size);
+          var slice = file.slice(sendOffset, end);
           return readSliceAsUint8(slice).then(function (u8) {
             if (aborted) throw makeCancelledError();
-            if (hasher && u8.byteLength > 0) hasher.update(u8);
-            var sendOffset = offset;
+            if (paused) {
+              return waitForResume().then(function () {
+                return pumpNextChunk();
+              });
+            }
             return fetchWithTimeoutCtrl(
               baseUrl + "/upload/chunk",
               {
@@ -508,30 +563,47 @@
               function (c) { activeCtrl = c; }
             ).then(function (resp) {
               if (aborted) throw makeCancelledError();
+              if (paused) {
+                return waitForResume().then(function () {
+                  return pumpNextChunk();
+                });
+              }
               if (!resp || !resp.ok) {
                 throw new Error("Erreur envoi chunk LAN (HTTP " + (resp ? resp.status : "?") + ")");
               }
-              offset = end;
+              if (activeHasher && u8.byteLength > 0 && hashedBytes === sendOffset) {
+                activeHasher.update(u8);
+                hashedBytes += u8.byteLength;
+              }
+              currentOffset = end;
               var now = Date.now();
-              if (offset >= file.size || now - lastEmit >= LAN_PROGRESS_THROTTLE_MS) {
+              if (currentOffset >= file.size || now - lastEmit >= LAN_PROGRESS_THROTTLE_MS) {
                 var dt = (now - lastTime) / 1000;
                 if (dt >= 0.05) {
-                  var inst = Math.max(0, offset - lastBytes) / dt;
+                  var inst = Math.max(0, currentOffset - lastBytes) / dt;
                   emaBps = emaBps <= 0 ? inst : 0.35 * inst + 0.65 * emaBps;
                   lastTime = now;
-                  lastBytes = offset;
+                  lastBytes = currentOffset;
                 }
                 lastEmit = now;
                 var mbps = emaBps / (1024 * 1024);
-                var eta = emaBps > 1024 ? Math.max(0, file.size - offset) / emaBps : null;
+                var eta = emaBps > 1024 ? Math.max(0, file.size - currentOffset) / emaBps : null;
                 emitState("transferring", {
-                  transferred_bytes: offset,
-                  progress: file.size > 0 ? offset / file.size : 1,
+                  transferred_bytes: currentOffset,
+                  progress: file.size > 0 ? currentOffset / file.size : 1,
                   speed_mbps: mbps,
                   eta_seconds: eta
                 });
               }
               return pumpNextChunk();
+            }).catch(function (chunkErr) {
+              if (aborted) throw makeCancelledError();
+              if (paused) {
+                return waitForResume().then(function () {
+                  return pumpNextChunk();
+                });
+              }
+              throw chunkErr;
             });
           });
         }
@@ -600,9 +672,81 @@
 
     return {
       transferId: transferId,
+      pause: function () {
+        if (aborted || paused || !initStarted) return false;
+        paused = true;
+        pausedBy = "local";
+        if (activeCtrl) {
+          try { activeCtrl.abort(); } catch (_e) {}
+          activeCtrl = null;
+        }
+        emitState("paused", {
+          paused_by: pausedBy,
+          transferred_bytes: currentOffset,
+          progress: file.size > 0 ? currentOffset / file.size : 0,
+          speed_mbps: 0,
+          eta_seconds: null
+        });
+        fetch(baseUrl + "/upload/pause", {
+          method: "POST",
+          headers: baseHeaders()
+        }).catch(function () {});
+        return true;
+      },
+      resume: function () {
+        if (aborted || !paused) return Promise.resolve(false);
+        return fetch(baseUrl + "/upload/resume", {
+          method: "POST",
+          headers: baseHeaders()
+        })
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; });
+          })
+          .then(function (data) {
+            if (aborted) return false;
+            var srvOff = (data && typeof data.bytes_received === "number") ? data.bytes_received : currentOffset;
+            srvOff = Math.max(0, Math.min(file.size, Math.floor(srvOff)));
+            currentOffset = srvOff;
+            var prep = (srvOff !== hashedBytes) ? rehashPrefix(srvOff) : Promise.resolve();
+            return prep.then(function () {
+              if (aborted) return false;
+              paused = false;
+              pausedBy = "";
+              lastTime = Date.now();
+              lastBytes = currentOffset;
+              emaBps = 0;
+              emitState("transferring", {
+                transferred_bytes: currentOffset,
+                progress: file.size > 0 ? currentOffset / file.size : 0,
+                speed_mbps: 0,
+                eta_seconds: null
+              });
+              wakePauseWaiters();
+              return true;
+            });
+          })
+          .catch(function () {
+            if (aborted) return false;
+            paused = false;
+            pausedBy = "";
+            lastTime = Date.now();
+            lastBytes = currentOffset;
+            emaBps = 0;
+            emitState("transferring", {
+              transferred_bytes: currentOffset,
+              progress: file.size > 0 ? currentOffset / file.size : 0,
+              speed_mbps: 0,
+              eta_seconds: null
+            });
+            wakePauseWaiters();
+            return true;
+          });
+      },
       abort: function () {
         if (aborted) return;
         aborted = true;
+        paused = false;
+        wakePauseWaiters();
         if (activeCtrl) {
           try { activeCtrl.abort(); } catch (_e) {}
           activeCtrl = null;

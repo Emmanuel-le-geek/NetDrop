@@ -246,6 +246,7 @@ def _emit_progress(
     duration_seconds: Optional[float] = None,
     avg_speed_mbps: Optional[float] = None,
     cancelled_by: str = "",
+    paused_by: str = "",
 ) -> None:
     if on_event is None:
         return
@@ -278,6 +279,8 @@ def _emit_progress(
         payload["avg_speed_mbps"] = avg_speed_mbps
     if cancelled_by:
         payload["cancelled_by"] = cancelled_by
+    if paused_by:
+        payload["paused_by"] = paused_by
     try:
         on_event(payload)
     except Exception:
@@ -346,6 +349,12 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/upload/chunk":
             self._handle_upload_chunk()
+            return
+        if path == "/upload/pause":
+            self._handle_upload_pause()
+            return
+        if path == "/upload/resume":
+            self._handle_upload_resume()
             return
         if path == "/upload/finish":
             self._handle_upload_finish()
@@ -689,6 +698,7 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
             "started_at": time.monotonic(),
             "lock": threading.Lock(),
             "cancelled": False,
+            "paused": False,
         }
         with owner._chunked_lock:
             old = owner._chunked_sessions.pop(transfer_id, None)
@@ -731,6 +741,14 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "Session de transfert introuvable ou annulée."})
             return
 
+        raw_offset = self.headers.get("X-NetDrop-Offset")
+        req_offset: Optional[int] = None
+        if raw_offset is not None and str(raw_offset).strip() != "":
+            try:
+                req_offset = int(raw_offset)
+            except ValueError:
+                req_offset = None
+
         remaining = max(0, content_length)
         written_here = 0
         with sess["lock"]:
@@ -738,6 +756,20 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
                 self._drain_request_body()
                 self._send_json(409, {"ok": False, "error": "Transfert annulé."})
                 return
+            if sess.get("paused"):
+                self._drain_request_body()
+                self._send_json(409, {"ok": False, "paused": True, "bytes_received": int(sess["received"])})
+                return
+            if req_offset is not None:
+                cur_rec = int(sess["received"])
+                if req_offset < cur_rec:
+                    self._drain_request_body()
+                    self._send_json(200, {"ok": True, "received": cur_rec, "bytes_received": cur_rec, "skipped": True})
+                    return
+                if req_offset > cur_rec:
+                    self._drain_request_body()
+                    self._send_json(409, {"ok": False, "error": "Offset invalide", "bytes_received": cur_rec})
+                    return
             fh = sess["fh"]
             hasher = sess["hasher"]
             while remaining > 0:
@@ -904,6 +936,70 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
                 "avg_speed_mbps": round(avg_speed, 2),
             },
         )
+
+    def _handle_upload_pause(self) -> None:
+        self._drain_request_body()
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), "").strip()
+        with owner._chunked_lock:
+            sess = owner._chunked_sessions.get(transfer_id)
+        if sess is None or sess.get("cancelled"):
+            self._send_json(404, {"ok": False, "error": "Session introuvable ou annulée."})
+            return
+        with sess["lock"]:
+            sess["paused"] = True
+            try:
+                sess["fh"].flush()
+            except Exception:
+                pass
+            received = int(sess["received"])
+        _emit_progress(
+            owner.on_event,
+            transfer_id=transfer_id,
+            direction="receive",
+            peer_id=sess["sender_id"],
+            peer_name=sess["sender_name"],
+            item_name=sess["item_label"],
+            is_folder=sess["is_folder"],
+            total_bytes=int(sess["total_bytes"]),
+            transferred_bytes=received,
+            speed_mbps=0.0,
+            eta_seconds=None,
+            status="paused",
+            paused_by="remote",
+        )
+        self._send_json(200, {"ok": True, "paused": True, "bytes_received": received})
+
+    def _handle_upload_resume(self) -> None:
+        self._drain_request_body()
+        owner: LanHttpServer = self.server.owner  # type: ignore[attr-defined]
+        transfer_id = _decode_header(self.headers.get("X-NetDrop-Transfer-Id"), "").strip()
+        with owner._chunked_lock:
+            sess = owner._chunked_sessions.get(transfer_id)
+        if sess is None or sess.get("cancelled"):
+            self._send_json(404, {"ok": False, "error": "Session introuvable ou annulée."})
+            return
+        with sess["lock"]:
+            sess["paused"] = False
+            received = int(sess["received"])
+            tracker = _LanProgressTracker(int(sess["total_bytes"]))
+            tracker.last_bytes = received
+            sess["tracker"] = tracker
+        _emit_progress(
+            owner.on_event,
+            transfer_id=transfer_id,
+            direction="receive",
+            peer_id=sess["sender_id"],
+            peer_name=sess["sender_name"],
+            item_name=sess["item_label"],
+            is_folder=sess["is_folder"],
+            total_bytes=int(sess["total_bytes"]),
+            transferred_bytes=received,
+            speed_mbps=0.0,
+            eta_seconds=None,
+            status="transferring",
+        )
+        self._send_json(200, {"ok": True, "resumed": True, "bytes_received": received})
 
     def _handle_upload_cancel(self) -> None:
         self._drain_request_body()
@@ -1291,6 +1387,8 @@ def send_manifest_lan_http(
     transfer_id: str,
     target_dir: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    resume_event: Optional[threading.Event] = None,
     on_event: Optional[EventCallback] = None,
 ) -> dict[str, Any]:
     """Envoie tous les fichiers d'un manifeste en streaming direct TCP/HTTP avec SHA-256."""
@@ -1391,6 +1489,61 @@ def send_manifest_lan_http(
                             status="cancelled",
                         )
                         return {"ok": False, "cancelled": True}
+                    if pause_event is not None and pause_event.is_set():
+                        _emit_progress(
+                            on_event,
+                            transfer_id=transfer_id,
+                            direction="send",
+                            peer_id=peer.device_id,
+                            peer_name=peer.device_name,
+                            item_name=root_name,
+                            is_folder=is_folder,
+                            total_bytes=total_bytes,
+                            transferred_bytes=completed_bytes + sent_in_file,
+                            speed_mbps=0.0,
+                            eta_seconds=None,
+                            status="paused",
+                            paused_by="local",
+                        )
+                        while pause_event.is_set():
+                            if cancel_event is not None and cancel_event.is_set():
+                                break
+                            if resume_event is not None:
+                                resume_event.wait(timeout=0.2)
+                            else:
+                                time.sleep(0.2)
+                        if cancel_event is not None and cancel_event.is_set():
+                            _emit_progress(
+                                on_event,
+                                transfer_id=transfer_id,
+                                direction="send",
+                                peer_id=peer.device_id,
+                                peer_name=peer.device_name,
+                                item_name=root_name,
+                                is_folder=is_folder,
+                                total_bytes=total_bytes,
+                                transferred_bytes=completed_bytes + sent_in_file,
+                                speed_mbps=0.0,
+                                eta_seconds=None,
+                                status="cancelled",
+                            )
+                            return {"ok": False, "cancelled": True}
+                        tracker = _LanProgressTracker(total_bytes)
+                        tracker.last_bytes = completed_bytes + sent_in_file
+                        _emit_progress(
+                            on_event,
+                            transfer_id=transfer_id,
+                            direction="send",
+                            peer_id=peer.device_id,
+                            peer_name=peer.device_name,
+                            item_name=root_name,
+                            is_folder=is_folder,
+                            total_bytes=total_bytes,
+                            transferred_bytes=completed_bytes + sent_in_file,
+                            speed_mbps=0.0,
+                            eta_seconds=None,
+                            status="transferring",
+                        )
                     chunk = fh.read(LAN_STREAM_CHUNK)
                     if not chunk:
                         break
@@ -1518,6 +1671,8 @@ class LanService:
         self.discovery: Optional[LanDiscoveryService] = None
         self.discovery_port = discovery_port
         self._active_cancels: dict[str, threading.Event] = {}
+        self._active_pauses: dict[str, threading.Event] = {}
+        self._active_resumes: dict[str, threading.Event] = {}
         self._cancel_lock = threading.Lock()
 
     def start(self) -> dict[str, Any]:
@@ -1541,7 +1696,11 @@ class LanService:
         with self._cancel_lock:
             for ev in self._active_cancels.values():
                 ev.set()
+            for ev in self._active_resumes.values():
+                ev.set()
             self._active_cancels.clear()
+            self._active_pauses.clear()
+            self._active_resumes.clear()
         if self.discovery is not None:
             self.discovery.stop()
             self.discovery = None
@@ -1588,28 +1747,151 @@ class LanService:
 
     def track_cancel(self, transfer_id: str) -> threading.Event:
         ev = threading.Event()
+        p_ev = threading.Event()
+        r_ev = threading.Event()
+        r_ev.set()
         with self._cancel_lock:
             self._active_cancels[transfer_id] = ev
+            self._active_pauses[transfer_id] = p_ev
+            self._active_resumes[transfer_id] = r_ev
         return ev
 
     def untrack_cancel(self, transfer_id: str) -> None:
         with self._cancel_lock:
             self._active_cancels.pop(transfer_id, None)
+            self._active_pauses.pop(transfer_id, None)
+            self._active_resumes.pop(transfer_id, None)
+
+    def pause_transfer(self, transfer_id: str) -> bool:
+        with self._cancel_lock:
+            p_ev = self._active_pauses.get(transfer_id)
+            r_ev = self._active_resumes.get(transfer_id)
+        if p_ev is not None:
+            p_ev.set()
+            if r_ev is not None:
+                r_ev.clear()
+            return True
+        with self.http_server._chunked_lock:
+            sess = self.http_server._chunked_sessions.get(transfer_id)
+        if sess is not None and not sess.get("cancelled"):
+            with sess["lock"]:
+                sess["paused"] = True
+                try:
+                    sess["fh"].flush()
+                except Exception:
+                    pass
+                received = int(sess["received"])
+            _emit_progress(
+                self.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=int(sess["total_bytes"]),
+                transferred_bytes=received,
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="paused",
+                paused_by="local",
+            )
+            return True
+        return False
+
+    def resume_transfer(self, transfer_id: str) -> bool:
+        with self._cancel_lock:
+            p_ev = self._active_pauses.get(transfer_id)
+            r_ev = self._active_resumes.get(transfer_id)
+        if p_ev is not None:
+            p_ev.clear()
+            if r_ev is not None:
+                r_ev.set()
+            return True
+        with self.http_server._chunked_lock:
+            sess = self.http_server._chunked_sessions.get(transfer_id)
+        if sess is not None and not sess.get("cancelled"):
+            with sess["lock"]:
+                sess["paused"] = False
+                received = int(sess["received"])
+                tracker = _LanProgressTracker(int(sess["total_bytes"]))
+                tracker.last_bytes = received
+                sess["tracker"] = tracker
+            _emit_progress(
+                self.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=int(sess["total_bytes"]),
+                transferred_bytes=received,
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="transferring",
+            )
+            return True
+        return False
 
     def cancel_transfer(self, transfer_id: str) -> bool:
         with self._cancel_lock:
             ev = self._active_cancels.get(transfer_id)
+            p_ev = self._active_pauses.get(transfer_id)
+            r_ev = self._active_resumes.get(transfer_id)
         if ev is not None:
+            if p_ev is not None:
+                p_ev.clear()
+            if r_ev is not None:
+                r_ev.set()
             ev.set()
+            return True
+        with self.http_server._chunked_lock:
+            sess = self.http_server._chunked_sessions.pop(transfer_id, None)
+        if sess is not None:
+            with sess["lock"]:
+                sess["cancelled"] = True
+                try:
+                    sess["fh"].close()
+                except Exception:
+                    pass
+            shutil.rmtree(sess["partial_dir"], ignore_errors=True)
+            _emit_progress(
+                self.on_event,
+                transfer_id=transfer_id,
+                direction="receive",
+                peer_id=sess["sender_id"],
+                peer_name=sess["sender_name"],
+                item_name=sess["item_label"],
+                is_folder=sess["is_folder"],
+                total_bytes=int(sess["total_bytes"]),
+                transferred_bytes=int(sess["received"]),
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="cancelled",
+                cancelled_by="local",
+            )
             return True
         return False
 
     def cancel_all_transfers(self) -> int:
         with self._cancel_lock:
             evs = list(self._active_cancels.values())
+            p_evs = list(self._active_pauses.values())
+            r_evs = list(self._active_resumes.values())
+        for p in p_evs:
+            p.clear()
+        for r in r_evs:
+            r.set()
         for ev in evs:
             ev.set()
-        return len(evs)
+        count = len(evs)
+        with self.http_server._chunked_lock:
+            in_tids = list(self.http_server._chunked_sessions.keys())
+        for tid in in_tids:
+            if self.cancel_transfer(tid):
+                count += 1
+        return count
 
     def has_active_transfers(self) -> bool:
         with self._cancel_lock:
@@ -1624,6 +1906,9 @@ class LanService:
         target_dir: Optional[str] = None,
     ) -> dict[str, Any]:
         cancel_ev = self.track_cancel(transfer_id)
+        with self._cancel_lock:
+            pause_ev = self._active_pauses.get(transfer_id)
+            resume_ev = self._active_resumes.get(transfer_id)
         try:
             return send_manifest_lan_http(
                 manifest=manifest,
@@ -1633,6 +1918,8 @@ class LanService:
                 transfer_id=transfer_id,
                 target_dir=target_dir,
                 cancel_event=cancel_ev,
+                pause_event=pause_ev,
+                resume_event=resume_ev,
                 on_event=self.on_event,
             )
         finally:

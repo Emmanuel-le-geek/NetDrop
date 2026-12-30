@@ -733,6 +733,8 @@ class TransferCard(ctk.CTkFrame):
         total_bytes: int,
         on_cancel: Any,
         on_dismiss: Any,
+        on_pause: Any = None,
+        on_resume: Any = None,
     ) -> None:
         super().__init__(
             master,
@@ -749,9 +751,13 @@ class TransferCard(ctk.CTkFrame):
         self.saved_path = ""
         self._on_cancel = on_cancel
         self._on_dismiss = on_dismiss
+        self._on_pause = on_pause
+        self._on_resume = on_resume
         self._last_ui_update = 0.0
         self._last_status = ""
         self._cancelling = False
+        self._paused = False
+        self._toggle_busy = False
 
         self.grid_columnconfigure(0, weight=1)
 
@@ -813,6 +819,19 @@ class TransferCard(ctk.CTkFrame):
             command=lambda: open_in_explorer(self.saved_path),
         )
 
+        self.btn_pause_resume = ctk.CTkButton(
+            bottom,
+            text="⏸ Pause",
+            width=92,
+            height=26,
+            fg_color=CARD_BG,
+            hover_color="#25344f",
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._handle_pause_resume_click,
+        )
+
         self.btn_action = ctk.CTkButton(
             bottom,
             text="Annuler",
@@ -825,10 +844,36 @@ class TransferCard(ctk.CTkFrame):
         )
         self.btn_action.grid(row=0, column=2, padx=(6, 0))
 
+    def _unlock_pause_toggle(self) -> None:
+        self._toggle_busy = False
+        try:
+            if self.winfo_exists() and not self._cancelling and self._last_status in ("transferring", "paused"):
+                self.btn_pause_resume.configure(state="normal")
+        except Exception:
+            pass
+
+    def _handle_pause_resume_click(self) -> None:
+        if self._toggle_busy or self._cancelling or self._last_status in ("completed", "cancelled", "failed"):
+            return
+        self._toggle_busy = True
+        self.btn_pause_resume.configure(state="disabled")
+        try:
+            self.after(450, self._unlock_pause_toggle)
+        except Exception:
+            self._toggle_busy = False
+        if self._paused:
+            if self._on_resume is not None:
+                self._on_resume(self.transfer_id)
+        else:
+            if self._on_pause is not None:
+                self._on_pause(self.transfer_id)
+
     def _handle_cancel_click(self) -> None:
         if self._cancelling or self._last_status in ("completed", "cancelled", "failed"):
             return
         self._cancelling = True
+        self._paused = False
+        self.btn_pause_resume.grid_forget()
         self.lbl_status.configure(text="Annulation…", text_color=ORANGE)
         self.btn_action.configure(state="disabled", text="Annulation…")
         self._on_cancel(self.transfer_id)
@@ -861,21 +906,57 @@ class TransferCard(ctk.CTkFrame):
             self.lbl_status.configure(text="Annulation…", text_color=ORANGE)
             return
         if status == "queued":
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             self.lbl_status.configure(text="En file d'attente", text_color=TEXT_SECONDARY)
             self.progress.configure(progress_color=GRAY)
             self.lbl_meta.configure(text=f"En attente d'envoi  •  {format_bytes(total)}")
         elif status == "connecting":
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             self.lbl_status.configure(text="Connexion P2P...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             self.lbl_meta.configure(text=f"0%  •  0 o / {format_bytes(total)}")
         elif status == "transferring":
+            self._paused = False
             self.lbl_status.configure(text=f"{mode_prefix}En cours", text_color=CYAN)
             self.progress.configure(progress_color=CYAN if is_lan else ACCENT)
             self.lbl_meta.configure(
                 text=f"{pct}%  •  {format_bytes(transferred)} / {format_bytes(total)}  •  "
                 f"{speed:.2f} Mo/s  •  Restant : {format_eta(eta)}"
             )
+            if self._on_pause is not None:
+                self.btn_pause_resume.configure(
+                    text="⏸ Pause",
+                    fg_color=CARD_BG,
+                    hover_color="#25344f",
+                    border_width=1,
+                    border_color=BORDER,
+                    state=("disabled" if self._toggle_busy else "normal"),
+                )
+                self.btn_pause_resume.grid(row=0, column=1, padx=(6, 0))
+        elif status == "paused":
+            self._paused = True
+            paused_by = str(event.get("paused_by") or "local")
+            label_pause = "Mis en pause par l'autre appareil" if paused_by == "remote" else "En pause"
+            self.lbl_status.configure(text=label_pause, text_color=ORANGE)
+            self.progress.configure(progress_color=ORANGE)
+            self.progress.set(max(0.0, min(1.0, progress)))
+            self.lbl_meta.configure(
+                text=f"{pct}%  •  {format_bytes(transferred)} / {format_bytes(total)}  •  0 Ko/s"
+            )
+            if self._on_resume is not None:
+                self.btn_pause_resume.configure(
+                    text="▶ Reprendre",
+                    fg_color=ACCENT,
+                    hover_color=ACCENT_HOVER,
+                    border_width=0,
+                    state=("disabled" if self._toggle_busy else "normal"),
+                )
+                self.btn_pause_resume.grid(row=0, column=1, padx=(6, 0))
         elif status == "reconnecting":
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             self.lbl_status.configure(text="Reprise...", text_color=ORANGE)
             self.progress.configure(progress_color=ORANGE)
             msg = error or "Reconnexion automatique en cours..."
@@ -884,6 +965,8 @@ class TransferCard(ctk.CTkFrame):
             )
         elif status == "completed":
             self._cancelling = False
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             self.lbl_status.configure(
                 text=("Terminé ✓ (Local • SHA-256 OK)" if is_lan else "Terminé ✓ (SHA-256 OK)"),
                 text_color=GREEN,
@@ -909,6 +992,8 @@ class TransferCard(ctk.CTkFrame):
             )
         elif status == "cancelled":
             self._cancelling = False
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             cancelled_by = str(event.get("cancelled_by") or "")
             label_cancel = "Annulé par l'autre appareil" if cancelled_by == "remote" else "Transfert annulé"
             self.lbl_status.configure(text=label_cancel, text_color=GRAY)
@@ -923,6 +1008,8 @@ class TransferCard(ctk.CTkFrame):
             )
         elif status == "failed":
             self._cancelling = False
+            self._paused = False
+            self.btn_pause_resume.grid_forget()
             self.lbl_status.configure(text="Échec", text_color=RED)
             self.progress.configure(progress_color=RED)
             self.lbl_meta.configure(text=error or "Erreur lors du transfert.")
@@ -1856,6 +1943,7 @@ class NetDropApp(_BaseWindow):
         self._downloaded_update_path: Optional[Path] = None
         self._update_dialog: Optional[UpdateDialog] = None
         self._license_dialog: Optional[LicenseDialog] = None
+        self._trial_banner_dismissed: bool = False
         self.license_manager = LicenseManager(
             device_id=self.config_data["device_id"],
             device_name=str(self.config_data.get("device_name") or ""),
@@ -2124,7 +2212,7 @@ class NetDropApp(_BaseWindow):
         self.main_area = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0)
         self.main_area.grid(row=0, column=2, sticky="nsew")
         self.main_area.grid_columnconfigure(0, weight=1)
-        self.main_area.grid_rowconfigure(1, weight=1)
+        self.main_area.grid_rowconfigure(2, weight=1)
 
         # Bannière de mise à jour (masquée tant qu'aucune nouvelle version n'est détectée)
         self.update_banner = ctk.CTkFrame(
@@ -2193,9 +2281,67 @@ class NetDropApp(_BaseWindow):
         )
         self.banner_progress.set(0.0)
 
+        # Bandeau discret de fin d'essai (J-2 / J-1 ou resynchronisation) — fermable
+        self.trial_reminder_banner = ctk.CTkFrame(
+            self.main_area,
+            fg_color=ORANGE_SUBTLE,
+            corner_radius=12,
+            border_width=1,
+            border_color=ORANGE,
+        )
+        self.trial_reminder_banner.grid_columnconfigure(0, weight=1)
+
+        self.lbl_trial_reminder_text = ctk.CTkLabel(
+            self.trial_reminder_banner,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color="#FDE68A",
+            anchor="w",
+        )
+        self.lbl_trial_reminder_text.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
+
+        self.btn_trial_whatsapp = ctk.CTkButton(
+            self.trial_reminder_banner,
+            text="Activer sur WhatsApp",
+            width=158,
+            height=30,
+            corner_radius=9,
+            fg_color=GREEN,
+            hover_color="#059669",
+            text_color="#04130D",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=self._open_trial_reminder_whatsapp,
+        )
+        self.btn_trial_whatsapp.grid(row=0, column=1, padx=4, pady=6)
+
+        ctk.CTkButton(
+            self.trial_reminder_banner,
+            text="Voir les offres",
+            width=108,
+            height=30,
+            corner_radius=9,
+            fg_color=CARD_ALT,
+            hover_color=HOVER_BG,
+            border_width=1,
+            border_color=BORDER,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            command=lambda: self._open_license_dialog(""),
+        ).grid(row=0, column=2, padx=4, pady=6)
+
+        ctk.CTkButton(
+            self.trial_reminder_banner,
+            text="",
+            image=get_icon("x", 14, TEXT_SECONDARY),
+            width=28,
+            height=28,
+            fg_color="transparent",
+            hover_color=HOVER_BG,
+            command=self._dismiss_trial_reminder_banner,
+        ).grid(row=0, column=3, padx=(2, 8), pady=6)
+
         # Conteneur des vues contrôlé par SidebarTabView (compatible avec self.tabs)
         self.content_host = ctk.CTkFrame(self.main_area, fg_color=BG_DARK, corner_radius=0)
-        self.content_host.grid(row=1, column=0, sticky="nsew")
+        self.content_host.grid(row=2, column=0, sticky="nsew")
         self.content_host.grid_columnconfigure(0, weight=1)
         self.content_host.grid_rowconfigure(0, weight=1)
 
@@ -4841,6 +4987,10 @@ class NetDropApp(_BaseWindow):
         val = str(value or "").strip()
         if not val or not hasattr(self, "torrent_engine"):
             return False
+        allowed, reason = self.license_manager.can_start_download(kind="torrent")
+        if not allowed:
+            self._open_license_dialog(reason=reason)
+            return True
         target_dir = dest_dir or str(get_default_torrents_dir())
         try:
             if is_magnet_url(val):
@@ -4975,14 +5125,25 @@ class NetDropApp(_BaseWindow):
         def _on_start_payload(payload: dict[str, Any]) -> None:
             q_obj = dict(payload["quality"] or {})
             req_h = self._extract_requested_height(q_obj)
-            allowed, reason = self.license_manager.can_start_video_download(
-                requested_height=req_h,
-                active_downloads_count=self.downloader.get_active_download_count(),
+            dl_kind = self._classify_download_kind(str(payload.get("url") or ""), str(payload.get("mode") or ""))
+            active_dl = self.downloader.get_active_download_count()
+            allowed_dl, reason_dl = self.license_manager.can_start_download(
+                kind=dl_kind,
+                active_downloads_count=active_dl,
                 is_queue_or_batch=False,
             )
-            if not allowed:
-                self._open_license_dialog(reason=reason)
+            if not allowed_dl:
+                self._open_license_dialog(reason=reason_dl)
                 return
+            if dl_kind != "direct":
+                allowed, reason = self.license_manager.can_start_video_download(
+                    requested_height=req_h,
+                    active_downloads_count=active_dl,
+                    is_queue_or_batch=False,
+                )
+                if not allowed:
+                    self._open_license_dialog(reason=reason)
+                    return
             constraints = self.license_manager.get_video_download_constraints()
             if constraints.get("max_height") and not q_obj.get("is_audio") and str(q_obj.get("id") or "best") == "best":
                 q_obj["max_height"] = int(constraints["max_height"])
@@ -5000,18 +5161,20 @@ class NetDropApp(_BaseWindow):
                 max_workers_override=constraints.get("max_workers"),
                 page_url=payload.get("page_url") or page_url,
             )
-            self.license_manager.record_video_download()
+            if dl_kind != "direct":
+                self.license_manager.record_video_download()
             self._refresh_license_ui()
             self._open_progress_dialog(did, payload["url"], payload.get("custom_filename") or payload["title"])
 
         def _on_queue_payload(payload: dict[str, Any]) -> None:
-            allowed, reason = self.license_manager.can_start_video_download(
-                requested_height=self._extract_requested_height(payload.get("quality")),
+            dl_kind = self._classify_download_kind(str(payload.get("url") or ""), str(payload.get("mode") or ""))
+            allowed_q, reason_q = self.license_manager.can_start_download(
+                kind=dl_kind,
                 active_downloads_count=self.downloader.get_active_download_count(),
                 is_queue_or_batch=True,
             )
-            if not allowed:
-                self._open_license_dialog(reason=reason)
+            if not allowed_q:
+                self._open_license_dialog(reason=reason_q)
                 return
             self.downloader.queue_download(
                 url=payload["url"],
@@ -5440,14 +5603,25 @@ class NetDropApp(_BaseWindow):
         # Lancement depuis l'interface principale : progression intégrée dans l'onglet Télécharger
         # (les fenêtres pop-up IDM sont réservées aux requêtes venant de l'extension navigateur).
         q_obj = dict(quality or {})
-        allowed, reason = self.license_manager.can_start_video_download(
-            requested_height=self._extract_requested_height(q_obj),
-            active_downloads_count=self.downloader.get_active_download_count(),
+        dl_kind = self._classify_download_kind(url, mode)
+        active_dl = self.downloader.get_active_download_count()
+        allowed_dl, reason_dl = self.license_manager.can_start_download(
+            kind=dl_kind,
+            active_downloads_count=active_dl,
             is_queue_or_batch=False,
         )
-        if not allowed:
-            self._open_license_dialog(reason=reason)
+        if not allowed_dl:
+            self._open_license_dialog(reason=reason_dl)
             return
+        if dl_kind != "direct":
+            allowed, reason = self.license_manager.can_start_video_download(
+                requested_height=self._extract_requested_height(q_obj),
+                active_downloads_count=active_dl,
+                is_queue_or_batch=False,
+            )
+            if not allowed:
+                self._open_license_dialog(reason=reason)
+                return
         constraints = self.license_manager.get_video_download_constraints()
         if constraints.get("max_height") and not q_obj.get("is_audio") and str(q_obj.get("id") or "best") == "best":
             q_obj["max_height"] = int(constraints["max_height"])
@@ -5460,7 +5634,8 @@ class NetDropApp(_BaseWindow):
             direct_info=direct_info,
             max_workers_override=constraints.get("max_workers"),
         )
-        self.license_manager.record_video_download()
+        if dl_kind != "direct":
+            self.license_manager.record_video_download()
         self._refresh_license_ui()
 
     def _dl_cancel(self, download_id: str) -> None:
@@ -5991,7 +6166,10 @@ class NetDropApp(_BaseWindow):
                 f"Sélectionnez d'abord au moins un fichier à envoyer vers {name}.",
             )
             return
-        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.selected_paths))
+        allowed, reason = self.license_manager.can_send_p2p(
+            self._compute_paths_file_sizes(self.selected_paths),
+            active_transfers_count=self._count_active_p2p_transfers(),
+        )
         if not allowed:
             self._open_license_dialog(reason=reason)
             return
@@ -6564,7 +6742,10 @@ class NetDropApp(_BaseWindow):
         if not targets:
             messagebox.showwarning("Aucun téléphone", "Cochez au moins un téléphone destinataire.")
             return
-        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.phone_selected_paths))
+        allowed, reason = self.license_manager.can_send_p2p(
+            self._compute_paths_file_sizes(self.phone_selected_paths),
+            active_transfers_count=self._count_active_p2p_transfers(),
+        )
         if not allowed:
             self._open_license_dialog(reason=reason)
             return
@@ -7113,7 +7294,10 @@ class NetDropApp(_BaseWindow):
         if not targets:
             messagebox.showwarning("Aucun destinataire", "Cochez au moins un PC destinataire.")
             return
-        allowed, reason = self.license_manager.can_send_p2p(self._compute_paths_file_sizes(self.selected_paths))
+        allowed, reason = self.license_manager.can_send_p2p(
+            self._compute_paths_file_sizes(self.selected_paths),
+            active_transfers_count=self._count_active_p2p_transfers(),
+        )
         if not allowed:
             self._open_license_dialog(reason=reason)
             return
@@ -7141,12 +7325,20 @@ class NetDropApp(_BaseWindow):
         }
         self._check_vpn_async(pending_send=pending_send)
 
+    def _pause_transfer(self, transfer_id: str) -> None:
+        if hasattr(self.engine, "pause_transfer"):
+            self.engine.pause_transfer(transfer_id)
+
+    def _resume_transfer(self, transfer_id: str) -> None:
+        if hasattr(self.engine, "resume_transfer"):
+            self.engine.resume_transfer(transfer_id)
+
     def _cancel_transfer(self, transfer_id: str) -> None:
         self.engine.cancel_transfer(transfer_id)
 
     def _cancel_all_transfers(self) -> None:
         for card in list(self.transfer_cards.values()):
-            if card._last_status in ("queued", "connecting", "transferring", "reconnecting") and not card._cancelling:
+            if card._last_status in ("queued", "connecting", "transferring", "paused", "reconnecting") and not card._cancelling:
                 card._handle_cancel_click()
         if hasattr(self.engine, "cancel_all_transfers"):
             self.engine.cancel_all_transfers()
@@ -7158,7 +7350,7 @@ class NetDropApp(_BaseWindow):
             return
         active_cnt = sum(
             1 for c in self.transfer_cards.values()
-            if c._last_status in ("queued", "connecting", "transferring", "reconnecting")
+            if c._last_status in ("queued", "connecting", "transferring", "paused", "reconnecting")
         )
         if active_cnt >= 2:
             self.btn_cancel_all_transfers.grid()
@@ -7419,6 +7611,8 @@ class NetDropApp(_BaseWindow):
                     total_bytes=int(event.get("total_bytes") or 0),
                     on_cancel=self._cancel_transfer,
                     on_dismiss=self._dismiss_card,
+                    on_pause=self._pause_transfer,
+                    on_resume=self._resume_transfer,
                 )
                 card.pack(fill="x", padx=2, pady=4)
                 self.transfer_cards[tid] = card
@@ -7439,6 +7633,8 @@ class NetDropApp(_BaseWindow):
                         total_bytes=int(event.get("total_bytes") or 0),
                         on_cancel=self._cancel_transfer,
                         on_dismiss=self._dismiss_phone_card,
+                        on_pause=self._pause_transfer,
+                        on_resume=self._resume_transfer,
                     )
                     pcard.pack(fill="x", padx=2, pady=4)
                     self.phone_transfer_cards[tid] = pcard
@@ -7735,6 +7931,15 @@ class NetDropApp(_BaseWindow):
                 return
             q_opts = default_quality_options()
             chosen_q = dict(next((q for q in q_opts if q["id"] == quality_id), q_opts[0]))
+            dl_kind = self._classify_download_kind(url, "ytdlp")
+            allowed_dl, reason_dl = self.license_manager.can_start_download(
+                kind=dl_kind,
+                active_downloads_count=self.downloader.get_active_download_count(),
+                is_queue_or_batch=False,
+            )
+            if not allowed_dl:
+                self._open_license_dialog(reason=reason_dl)
+                return
             allowed, reason = self.license_manager.can_start_video_download(
                 requested_height=self._extract_requested_height(chosen_q),
                 active_downloads_count=self.downloader.get_active_download_count(),
@@ -8515,6 +8720,46 @@ class NetDropApp(_BaseWindow):
         q_id = str(quality.get("id") or "").lower()
         return {"2160p": 2160, "4k": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(q_id)
 
+    @staticmethod
+    def _classify_download_kind(url: str, mode: str = "") -> str:
+        low_url = str(url or "").strip().lower()
+        low_mode = str(mode or "").strip().lower()
+        if low_url.startswith("magnet:") or low_url.endswith(".torrent"):
+            return "torrent"
+        if re.search(r"\.(m3u8|mpd)(\?|$)", low_url):
+            return "hls"
+        if low_mode == "direct":
+            return "direct"
+        return "video"
+
+    def _count_active_p2p_transfers(self) -> int:
+        active_states = {"queued", "connecting", "transferring", "paused", "reconnecting"}
+        count = 0
+        for card in list(self.transfer_cards.values()):
+            if getattr(card, "_last_status", "") in active_states:
+                count += 1
+        for card in list(self.phone_transfer_cards.values()):
+            if getattr(card, "_last_status", "") in active_states:
+                count += 1
+        return count
+
+    def _dismiss_trial_reminder_banner(self) -> None:
+        self._trial_banner_dismissed = True
+        if hasattr(self, "trial_reminder_banner"):
+            try:
+                self.trial_reminder_banner.grid_forget()
+            except Exception:
+                pass
+
+    def _open_trial_reminder_whatsapp(self) -> None:
+        try:
+            url = self.license_manager.build_trial_reminder_whatsapp_url()
+            if url:
+                import webbrowser
+                webbrowser.open(url)
+        except Exception as exc:
+            logger.debug("Impossible d'ouvrir WhatsApp rappel essai : %s", exc)
+
     def _schedule_license_sync_startup(self) -> None:
         if self._quitting:
             return
@@ -8522,6 +8767,7 @@ class NetDropApp(_BaseWindow):
         def _worker() -> None:
             try:
                 self.license_manager.fetch_config()
+                self.license_manager.sync_trial_status()
                 self.license_manager.check()
             except Exception:
                 pass
@@ -8540,6 +8786,26 @@ class NetDropApp(_BaseWindow):
     def _refresh_license_ui(self, status: Optional[dict[str, Any]] = None) -> None:
         st = status if isinstance(status, dict) else self.license_manager.get_status()
         tier = st.get("tier")
+        if hasattr(self, "trial_reminder_banner") and hasattr(self, "lbl_trial_reminder_text"):
+            days_left = int(st.get("trial_days_left") or 0)
+            suspended = bool(st.get("trial_suspended"))
+            show_banner = False
+            banner_txt = ""
+            if not self._trial_banner_dismissed:
+                if suspended and tier != "pro":
+                    show_banner = True
+                    banner_txt = "Horloge système modifiée : reconnectez-vous à internet pour resynchroniser votre essai."
+                elif tier == "trial" and 1 <= days_left <= 2:
+                    show_banner = True
+                    if days_left == 1:
+                        banner_txt = "Dernier jour d'essai gratuit — activez votre licence pour garder toutes les fonctions."
+                    else:
+                        banner_txt = f"Plus que {days_left} jours d'essai gratuit — pensez à activer votre licence."
+            if show_banner:
+                self.lbl_trial_reminder_text.configure(text=banner_txt)
+                self.trial_reminder_banner.grid(row=1, column=0, sticky="ew", padx=20, pady=(10, 0))
+            else:
+                self.trial_reminder_banner.grid_forget()
         badge = str(st.get("badge_text") or "Abonnement")
         if hasattr(self, "btn_sidebar_license"):
             if tier == "pro":

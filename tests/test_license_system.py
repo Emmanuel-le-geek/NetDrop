@@ -218,8 +218,10 @@ def test_3_trial_quotas_offline_lifetime_and_clock_rollback() -> None:
         assert st["tier"] == "free" and st["is_pro"] is False
         assert st["free_limits"]["browser_unlimited"] is True
 
-        # Quotas P2P (5/j, 500 Mo max)
-        assert mgr.can_send_p2p([501 * 1024 * 1024])[0] is False
+        # Quotas P2P (5/j, 200 Mo max, 1 transfert à la fois)
+        assert mgr.can_send_p2p([201 * 1024 * 1024])[0] is False
+        assert mgr.can_send_p2p([10 * 1024 * 1024], active_transfers_count=1)[0] is False
+        assert mgr.can_send_p2p([1024, 1024])[0] is False
         for _ in range(5):
             assert mgr.can_send_p2p([100 * 1024 * 1024])[0] is True
             mgr.record_p2p_send()

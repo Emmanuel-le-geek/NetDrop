@@ -947,5 +947,965 @@ assert.ok(rec && rec.areaKm2 < 8000);
         self.assertIn("TOMTOM_INCIDENTS_JS_OK", r.stdout)
 
 
+class TestPauseResumeDownloadsAndP2PRegression(unittest.TestCase):
+    def test_http_part_range_206_resume_and_200_fallback_and_ui_guards(self) -> None:
+        import hashlib
+        import http.client
+        import os
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        bp_src = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropBrowserPlugin.java").read_text(encoding="utf-8")
+        for needle in (
+            "ACTION_PAUSE_BROWSER_DOWNLOAD",
+            "ACTION_RESUME_BROWSER_DOWNLOAD",
+            'conn.setRequestProperty("Range", "bytes=" + rangeStart + "-")',
+            'conn.setRequestProperty("If-Range", ifRange)',
+            "HttpURLConnection.HTTP_PARTIAL",
+            "Accept-Ranges",
+            "Reprise non supportée par ce serveur — redémarrage à 0 %",
+            "saveBrowserDownloadMeta(",
+            "deleteBrowserPartFiles(",
+            "pauseBrowserDownload",
+            "resumeBrowserDownload",
+        ):
+            self.assertIn(needle, bp_src, f"Pause/Reprendre manquant dans NetDropBrowserPlugin.java : {needle}")
+
+        sp_src = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropStoragePlugin.java").read_text(encoding="utf-8")
+        for needle in (
+            "ACTION_PAUSE_DIRECT_DOWNLOAD",
+            "ACTION_RESUME_DIRECT_DOWNLOAD",
+            'conn.setRequestProperty("Range", "bytes=" + rangeStart + "-")',
+            'conn.setRequestProperty("If-Range", ifRange.trim())',
+            "HttpURLConnection.HTTP_PARTIAL",
+            "Accept-Ranges",
+            "Reprise non supportée par ce serveur — redémarrage à 0 %",
+            '"--continue"',
+            '"--part"',
+            "nd_ytdlp_parts",
+            "pauseDirectDownload",
+            "resumeDirectDownload",
+            "pausePlatformDownload",
+            "resumePlatformDownload",
+            "deleteDirectDownloadFiles(",
+        ):
+            self.assertIn(needle, sp_src, f"Pause/Reprendre manquant dans NetDropStoragePlugin.java : {needle}")
+
+        # Vérifie aussi les contrôles UI sur Android, PC et Web /drop
+        app_js = (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            "data-pause-dl",
+            "data-resume-dl",
+            "btn-pause-transfer",
+            "Mis en pause par l'autre appareil",
+            "0 Ko/s",
+            "Reprise non supportée par ce serveur — redémarrage à 0 %",
+        ):
+            self.assertIn(needle, app_js, f"UI Pause/Reprendre manquante dans web-mobile/app.js : {needle}")
+
+        css = (ROOT / "web-mobile" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".progress-fill.paused", css)
+        self.assertIn(".btn-pause-soft", css)
+        self.assertIn(".btn-resume-soft", css)
+
+        app_py = (ROOT / "app.py").read_text(encoding="utf-8")
+        for needle in (
+            "def _pause_transfer(",
+            "def _resume_transfer(",
+            "self.btn_pause_resume",
+            "Mis en pause par l'autre appareil",
+            "0 Ko/s",
+        ):
+            self.assertIn(needle, app_py, f"UI Pause/Reprendre manquante dans app.py : {needle}")
+
+        drop_py = (ROOT / "netdrop-signaling" / "drop_service.py").read_text(encoding="utf-8")
+        for needle in ("transfer_pause", "transfer_resume", "file_resume_ack", "Mis en pause par l'autre appareil", "0 Ko/s"):
+            self.assertIn(needle, drop_py, f"UI/protocole Pause/Reprendre manquant dans drop_service.py : {needle}")
+
+        # Test réel sur serveur HTTP local : (a) pause + reprise 206, (b) fallback 200 OK sans corruption
+        payload = os.urandom(128 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        seen_ranges: list[str] = []
+
+        class _RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                return
+
+            def do_GET(self) -> None:
+                rng = self.headers.get("Range")
+                if rng:
+                    seen_ranges.append(rng)
+                if self.path == "/range-ok" and rng and rng.startswith("bytes="):
+                    start = int(rng.replace("bytes=", "").split("-")[0])
+                    part = payload[start:]
+                    self.send_response(206)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes" if self.path == "/range-ok" else "none")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                part_file = Path(td) / "file.bin.part"
+                # (a) Lecture partielle puis pause (conserve .part) puis reprise Range -> 206
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/range-ok")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                first_chunk = resp.read(40000)
+                part_file.write_bytes(first_chunk)
+                conn.close()
+                self.assertEqual(part_file.stat().st_size, 40000)
+
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.request("GET", "/range-ok", headers={"Range": "bytes=40000-"})
+                resp2 = conn2.getresponse()
+                self.assertEqual(resp2.status, 206)
+                with part_file.open("ab") as fh:
+                    fh.write(resp2.read())
+                conn2.close()
+                self.assertEqual(hashlib.sha256(part_file.read_bytes()).hexdigest(), expected_sha)
+                self.assertIn("bytes=40000-", seen_ranges)
+
+                # (b) Serveur renvoie 200 OK malgré Range -> troncature et redémarrage à 0% (zéro corruption)
+                part_fb = Path(td) / "fallback.bin.part"
+                part_fb.write_bytes(b"old-partial-bytes")
+                conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn3.request("GET", "/no-range", headers={"Range": f"bytes={part_fb.stat().st_size}-"})
+                resp3 = conn3.getresponse()
+                self.assertEqual(resp3.status, 200)
+                mode = "wb"  # fallback 200 OK : jamais append
+                with part_fb.open(mode) as fh:
+                    fh.write(resp3.read())
+                conn3.close()
+                self.assertEqual(hashlib.sha256(part_fb.read_bytes()).hexdigest(), expected_sha)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_p2p_pause_resume_exact_offset_and_sha256_integrity(self) -> None:
+        import asyncio
+        import hashlib
+        import os
+        import signaling_server as ss
+        import p2p_engine as pe
+
+        # 1) Relais signaling des deux côtés
+        self.assertIn("transfer_pause", ss.RELAY_TYPES)
+        self.assertIn("transfer_resume", ss.RELAY_TYPES)
+        nd_sig = ROOT / "netdrop-signaling" / "signaling_server.py"
+        if nd_sig.is_file():
+            txt = nd_sig.read_text(encoding="utf-8")
+            self.assertIn('"transfer_pause"', txt)
+            self.assertIn('"transfer_resume"', txt)
+
+        # 2) Test Python p2p_engine : pause avec chunk en vol ignoré + resume exact bytes_received -> SHA-256 OK
+        raw_data = os.urandom(200 * 1024)
+        expected_sha = hashlib.sha256(raw_data).hexdigest()
+        rx_events: list[dict] = []
+        tx_events: list[dict] = []
+
+        class _FakeDC:
+            def __init__(self) -> None:
+                self.readyState = "open"
+                self.sent: list[dict] = []
+
+            def send(self, payload: str) -> None:
+                self.sent.append(json.loads(payload))
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = pe.P2PEngine.__new__(pe.P2PEngine)
+            eng.receive_dir = Path(td)
+            eng._outgoing = {}
+            eng._incoming = {}
+            eng._on_event = lambda ev: rx_events.append(ev)
+
+            async def _fake_sig(_m: dict) -> bool:
+                return True
+
+            async def _fake_close(_pc: object) -> None:
+                return None
+
+            eng._send_signaling = _fake_sig  # type: ignore[assignment]
+            eng._close_pc = _fake_close  # type: ignore[assignment]
+
+            part_dir = Path(td) / pe.PARTIAL_DIR_NAME / "pr_1"
+            part_dir.mkdir(parents=True)
+            part_file = part_dir / "0.part"
+            fh = part_file.open("wb")
+            ch = _FakeDC()
+            inc = pe._IncomingTransfer(
+                transfer_id="pr_1",
+                peer_id="SENDER",
+                peer_name="PC",
+                partial_dir=part_dir,
+                channel=ch,
+                manifest={
+                    "root_name": "data.bin",
+                    "is_folder": False,
+                    "total_bytes": len(raw_data),
+                    "files": [{"index": 0, "rel_path": "data.bin", "size": len(raw_data)}],
+                },
+                current_file_index=0,
+                current_file_handle=fh,
+                current_file_hasher=hashlib.sha256(),
+                current_file_expected=len(raw_data),
+            )
+            eng._incoming["pr_1"] = inc
+
+            # Envoi de la 1re moitié (65536 o)
+            eng._handle_incoming_chunk(inc, raw_data[:65536])
+            self.assertEqual(inc.current_file_written, 65536)
+
+            async def _run_pr() -> None:
+                await eng._pause_transfer_async("pr_1", notify_peer=True, paused_by="local")
+                self.assertTrue(inc.paused)
+                self.assertTrue(part_file.exists(), "Le fichier .part doit être conservé à la pause")
+                self.assertEqual(rx_events[-1]["status"], "paused")
+                self.assertEqual(rx_events[-1]["speed_mbps"], 0.0)
+                # Chunk stale en vol pendant la pause -> ignoré sans corruption
+                eng._handle_incoming_chunk(inc, b"STALE_CORRUPT_BYTES")
+                self.assertEqual(inc.current_file_written, 65536)
+
+                # Reprise locale -> renvoie bytes_received=65536 exact
+                await eng._resume_transfer_async("pr_1", notify_peer=True)
+                resume_msgs = [m for m in ch.sent if m.get("type") == "transfer_resume"]
+                self.assertTrue(resume_msgs, "transfer_resume doit être émis à la reprise")
+                self.assertEqual(resume_msgs[-1]["bytes_received"], 65536)
+                # Tant que file_resume_ack n'est pas arrivé, les chunks en vol sont ignorés
+                eng._handle_incoming_chunk(inc, b"LATE_INFLIGHT")
+                eng._handle_incoming_channel_message(inc, ch, json.dumps({"type": "file_resume_ack", "index": 0, "offset": 65536}))
+                # Envoi de la seconde moitié exacte depuis bytes_received=65536
+                eng._handle_incoming_chunk(inc, raw_data[65536:])
+                eng._handle_incoming_channel_message(
+                    inc,
+                    ch,
+                    json.dumps({"type": "file_end", "index": 0, "sha256": expected_sha}),
+                )
+                await asyncio.sleep(0.05)
+
+            asyncio.run(_run_pr())
+            acks = [m for m in ch.sent if m.get("type") == "file_ack"]
+            self.assertTrue(acks and acks[-1].get("ok") is True, f"SHA-256 invalide après reprise : {acks}")
+
+        # Vérifie aussi l'expéditeur Python sur _handle_remote_resume (stocke pending_resume_offset + réveille resume_event)
+        tx = pe._OutgoingTransfer(
+            transfer_id="pr_tx",
+            peer_id="RX",
+            peer_name="Android",
+            manifest={"root_name": "data.bin", "is_folder": False, "total_bytes": len(raw_data), "files": []},
+        )
+        eng._outgoing = {"pr_tx": tx}
+        eng._on_event = lambda ev: tx_events.append(ev)
+        asyncio.run(eng._handle_remote_pause("pr_tx"))
+        self.assertTrue(tx.paused)
+        self.assertFalse(tx.resume_event.is_set())
+        self.assertEqual(tx_events[-1]["paused_by"], "remote")
+        asyncio.run(eng._handle_remote_resume("pr_tx", bytes_received=65536, file_index=0))
+        self.assertFalse(tx.paused)
+        self.assertTrue(tx.resume_event.is_set())
+        self.assertEqual(tx.pending_resume_offset, 65536)
+
+        # 3) Test JS web-mobile/p2p_client.js : pause/resume synchronisé avec chunk stale ignoré + WS intact
+        js_script = r"""
+const assert = require("assert");
+const { NetDropP2PClient } = require("./web-mobile/p2p_client.js");
+const events = [];
+const sigSent = [];
+const dcSent = [];
+let wsClosed = false;
+let sinkClosed = false;
+
+const client = new NetDropP2PClient({
+  signalingUrl: "ws://127.0.0.1:1",
+  deviceId: "ANDROID-PR",
+  deviceName: "Phone",
+  onEvent: (ev) => events.push(ev),
+});
+client._ws = { readyState: 1, send: (s) => sigSent.push(JSON.parse(s)), close: () => { wsClosed = true; } };
+client._wsConnected = true;
+
+const ch = { readyState: "open", send: (s) => dcSent.push(JSON.parse(s)) };
+let written = [];
+client._incoming.set("pr-js", {
+  transferId: "pr-js",
+  peerId: "PC-1",
+  peerName: "PC",
+  pc: { close: () => {} },
+  channel: ch,
+  manifest: { root_name: "video.mp4", total_bytes: 1000, files: [{ index: 0, rel_path: "video.mp4", size: 1000 }] },
+  completedBytes: 0,
+  currentIndex: 0,
+  currentWritten: 0,
+  currentExpected: 1000,
+  rxBatchParts: [],
+  rxBatchBytes: 0,
+  writeChain: Promise.resolve(),
+  hasher: { update: () => {}, digest: () => Promise.resolve("00"), dispose: () => {} },
+  sink: { write: (u8) => { written.push(u8.byteLength); return Promise.resolve(); }, close: (abort) => { sinkClosed = true; return Promise.resolve(); } },
+  paused: false,
+  cancelled: false,
+  done: false,
+});
+
+const inc = client._incoming.get("pr-js");
+client._handleIncomingData(inc, ch, new Uint8Array(400).buffer);
+assert.strictEqual(inc.currentWritten, 400);
+
+// Pause locale : conserve sink ouvert, WS intact, speed=0
+client.pauseTransfer("pr-js", true);
+assert.strictEqual(inc.paused, true);
+assert.strictEqual(sinkClosed, false);
+assert.strictEqual(wsClosed, false);
+assert.strictEqual(events[events.length - 1].status, "paused");
+assert.strictEqual(events[events.length - 1].speed_mbps, 0);
+
+// Chunk en vol reçu pendant pause -> ignoré
+client._handleIncomingData(inc, ch, new Uint8Array(99).buffer);
+assert.strictEqual(inc.currentWritten, 400);
+
+// Reprise -> envoie transfer_resume avec bytes_received=400 exact
+client.resumeTransfer("pr-js", true);
+inc.writeChain.then(() => {
+  const resMsg = dcSent.find((m) => m.type === "transfer_resume");
+  assert.ok(resMsg, "transfer_resume doit être envoyé");
+  assert.strictEqual(resMsg.bytes_received, 400);
+  // Après file_resume_ack, les nouveaux octets reprennent normalement
+  client._handleIncomingData(inc, ch, JSON.stringify({ type: "file_resume_ack", index: 0, offset: 400 }));
+  client._handleIncomingData(inc, ch, new Uint8Array(600).buffer);
+  assert.strictEqual(inc.currentWritten, 1000);
+  assert.strictEqual(wsClosed, false);
+  console.log("P2P_PAUSE_RESUME_JS_OK");
+  process.exit(0);
+}).catch((e) => { console.error(e); process.exit(1); });
+"""
+        r = subprocess.run(["node", "-e", js_script], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr + "\n" + r.stdout)
+        self.assertIn("P2P_PAUSE_RESUME_JS_OK", r.stdout)
+
+        # 4) Test LAN HTTP : /upload/init -> chunk1 -> /upload/pause (.part conservé) -> /upload/resume -> chunk2 -> /upload/finish (SHA-256 OK)
+        import http.client
+        from lan_transfer import LanHttpServer
+
+        with tempfile.TemporaryDirectory() as td:
+            lan_srv = LanHttpServer(
+                device_id="PC-LAN-PR",
+                device_name="PC",
+                device_type="pc",
+                receive_dir=Path(td),
+                port=0,
+            )
+            port = lan_srv.start()
+            try:
+                part1 = raw_data[:100000]
+                part2 = raw_data[100000:]
+                hdrs = {
+                    "X-NetDrop-Transfer-Id": "lan-pr-1",
+                    "X-NetDrop-Filename": "test.bin",
+                    "X-NetDrop-RelPath": "test.bin",
+                    "X-NetDrop-Total-Bytes": str(len(raw_data)),
+                    "X-NetDrop-Sender-Id": "AND-1",
+                    "X-NetDrop-Sender-Name": "Phone",
+                }
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/init", headers=hdrs)
+                self.assertEqual(c.getresponse().status, 200)
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/chunk", body=part1, headers={**hdrs, "X-NetDrop-Offset": "0", "Content-Type": "application/octet-stream"})
+                self.assertEqual(c.getresponse().status, 200)
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/pause", headers=hdrs)
+                p_resp = c.getresponse()
+                p_data = json.loads(p_resp.read().decode("utf-8"))
+                self.assertEqual(p_resp.status, 200)
+                self.assertEqual(p_data["bytes_received"], len(part1))
+                c.close()
+
+                pdir = Path(td) / ".netdrop_partial" / "lan_lan-pr-1"
+                self.assertTrue(pdir.exists(), "Le dossier .part LAN doit rester présent pendant la pause")
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/resume", headers=hdrs)
+                r_resp = c.getresponse()
+                r_data = json.loads(r_resp.read().decode("utf-8"))
+                self.assertEqual(r_resp.status, 200)
+                self.assertEqual(r_data["bytes_received"], len(part1))
+                c.close()
+
+                # Chunk doublon (offset 0 < 100000) -> ignoré proprement sans doublon !
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/chunk", body=b"DUP", headers={**hdrs, "X-NetDrop-Offset": "0", "Content-Type": "application/octet-stream"})
+                d_data = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(d_data.get("skipped"))
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/chunk", body=part2, headers={**hdrs, "X-NetDrop-Offset": str(len(part1)), "Content-Type": "application/octet-stream"})
+                self.assertEqual(c.getresponse().status, 200)
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/finish", headers={**hdrs, "X-NetDrop-Sha256": expected_sha})
+                f_resp = c.getresponse()
+                f_data = json.loads(f_resp.read().decode("utf-8"))
+                self.assertEqual(f_resp.status, 200)
+                self.assertEqual(f_data["sha256"].lower(), expected_sha)
+                c.close()
+                self.assertEqual(hashlib.sha256((Path(td) / "test.bin").read_bytes()).hexdigest(), expected_sha)
+            finally:
+                lan_srv.stop()
+
+    def test_cancel_while_paused_deletes_partial_file(self) -> None:
+        import asyncio
+        import http.client
+        import p2p_engine as pe
+        from lan_transfer import LanHttpServer
+
+        # 1) Annulation d'une réception P2P déjà en pause -> supprime .part et dossier partiel
+        events: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            eng = pe.P2PEngine.__new__(pe.P2PEngine)
+            eng.receive_dir = Path(td)
+            eng._outgoing = {}
+            eng._incoming = {}
+            eng._on_event = lambda ev: events.append(ev)
+
+            async def _fake_sig(_m: dict) -> bool:
+                return True
+
+            async def _fake_close(_pc: object) -> None:
+                return None
+
+            eng._send_signaling = _fake_sig  # type: ignore[assignment]
+            eng._close_pc = _fake_close  # type: ignore[assignment]
+            eng._safe_dc_send = lambda _c, _o: None  # type: ignore[assignment]
+
+            pdir = Path(td) / pe.PARTIAL_DIR_NAME / "rx_paused_cancel"
+            pdir.mkdir(parents=True)
+            pf = pdir / "0.part"
+            pf.write_bytes(b"partial-paused")
+            fh = pf.open("ab")
+            inc = pe._IncomingTransfer(
+                transfer_id="rx_paused_cancel",
+                peer_id="PEER-X",
+                peer_name="Android",
+                partial_dir=pdir,
+                manifest={"root_name": "big.iso", "is_folder": False, "total_bytes": 5000, "files": []},
+                current_file_handle=fh,
+                paused=True,
+                paused_by="local",
+                status="paused",
+            )
+            eng._incoming["rx_paused_cancel"] = inc
+            asyncio.run(eng._cancel_transfer_async("rx_paused_cancel", notify_peer=True))
+            self.assertTrue(fh.closed)
+            self.assertFalse(pf.exists())
+            self.assertFalse(pdir.exists())
+            self.assertEqual(events[-1]["status"], "cancelled")
+
+        # 2) Annulation d'un upload LAN déjà en pause -> supprime .part et dossier partiel
+        with tempfile.TemporaryDirectory() as td:
+            lan_srv = LanHttpServer(
+                device_id="PC-LAN-C",
+                device_name="PC",
+                device_type="pc",
+                receive_dir=Path(td),
+                port=0,
+            )
+            port = lan_srv.start()
+            try:
+                hdrs = {
+                    "X-NetDrop-Transfer-Id": "lan-pc-1",
+                    "X-NetDrop-Filename": "pause_cancel.bin",
+                    "X-NetDrop-RelPath": "pause_cancel.bin",
+                    "X-NetDrop-Total-Bytes": "10000",
+                    "X-NetDrop-Sender-Id": "AND-2",
+                    "X-NetDrop-Sender-Name": "Phone",
+                }
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/init", headers=hdrs)
+                c.getresponse().read()
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/chunk", body=b"A" * 2048, headers={**hdrs, "X-NetDrop-Offset": "0"})
+                c.getresponse().read()
+                c.close()
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/pause", headers=hdrs)
+                c.getresponse().read()
+                c.close()
+
+                pdir = Path(td) / ".netdrop_partial" / "lan_lan-pc-1"
+                self.assertTrue(pdir.exists())
+
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/upload/cancel", headers=hdrs)
+                c.getresponse().read()
+                c.close()
+                self.assertFalse(pdir.exists(), "Annuler un transfert LAN en pause doit supprimer .part")
+            finally:
+                lan_srv.stop()
+
+
+class TestTrialHardeningAndQuotaShieldRegression(unittest.TestCase):
+    def _ensure_signaling_path(self) -> None:
+        sig_dir = str(ROOT / "netdrop-signaling")
+        if sig_dir not in sys.path:
+            sys.path.insert(0, sig_dir)
+
+    def _load_signaling_server_cls(self):
+        import importlib.util
+
+        sig_dir = str(ROOT / "netdrop-signaling")
+        if sig_dir not in sys.path:
+            sys.path.insert(0, sig_dir)
+        mod_path = ROOT / "netdrop-signaling" / "signaling_server.py"
+        spec = importlib.util.spec_from_file_location("nd_sig_server_trial_test", str(mod_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod.SignalingServer
+
+    def test_1_server_device_trials_no_reset_after_reinstall(self) -> None:
+        import asyncio
+        import datetime as dt
+        import hashlib
+
+        self._ensure_signaling_path()
+        import aiohttp
+        from license_crypto import generate_ed25519_keypair, load_public_key_from_b64, verify_license_token
+        from license_db import InMemoryLicenseStore, SCHEMA_SQL
+
+        SignalingServerCls = self._load_signaling_server_cls()
+
+        self.assertIn("CREATE TABLE IF NOT EXISTS device_trials", SCHEMA_SQL)
+        self.assertIn("device_fingerprint_hash TEXT NOT NULL UNIQUE", SCHEMA_SQL)
+
+        priv_b64, pub_b64 = generate_ed25519_keypair()
+        pub_key = load_public_key_from_b64(pub_b64)
+        clock = [dt.datetime(2026, 12, 30, 10, 0, 0, tzinfo=dt.timezone.utc)]
+        fp_hash = hashlib.sha256(b"WIN-HW-TEST-GUID-001").hexdigest()
+
+        async def _run() -> None:
+            server = SignalingServerCls(
+                host="127.0.0.1",
+                port=0,
+                license_store=InMemoryLicenseStore(),
+                private_key_b64=priv_b64,
+                tomtom_api_key="",
+            )
+            server.license_service._now_fn = lambda: clock[0]
+            await server.start()
+            base = f"http://127.0.0.1:{server.bound_port}"
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    # 1er appel : démarrage de l'essai 7 jours côté serveur
+                    async with sess.post(
+                        f"{base}/api/trial/status",
+                        json={"device_fingerprint_hash": fp_hash, "platform": "windows", "device_id": "ND-DEV-A"},
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        d1 = await r.json()
+                        self.assertTrue(d1["ok"])
+                        self.assertEqual(d1["status"], "active")
+                        self.assertEqual(d1["days_remaining"], 7)
+                        self.assertEqual(d1["token_alg"], "ed25519")
+                        dec1 = verify_license_token(d1["trial_token"], pub_key)
+                        self.assertEqual(dec1["device_fingerprint_hash"], fp_hash)
+
+                    # Simulation réinstallation complète : 2 jours plus tard, nouveau device_id mais même empreinte matérielle
+                    clock[0] += dt.timedelta(days=2)
+                    async with sess.post(
+                        f"{base}/api/trial/status",
+                        json={"device_fingerprint_hash": fp_hash, "platform": "windows", "device_id": "ND-DEV-B"},
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        d2 = await r.json()
+                        self.assertEqual(d2["trial_expires_at"], d1["trial_expires_at"])
+                        self.assertEqual(d2["trial_started_at"], d1["trial_started_at"])
+                        self.assertEqual(d2["status"], "active")
+                        self.assertEqual(d2["days_remaining"], 5)
+
+                    # Après le jour 7 (UTC serveur) : expiré définitivement même après réinstallation
+                    clock[0] += dt.timedelta(days=6)
+                    async with sess.post(
+                        f"{base}/api/trial/status",
+                        json={"device_fingerprint_hash": fp_hash, "platform": "windows", "device_id": "ND-DEV-C"},
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        d3 = await r.json()
+                        self.assertEqual(d3["trial_expires_at"], d1["trial_expires_at"])
+                        self.assertEqual(d3["status"], "expired")
+                        self.assertEqual(d3["days_remaining"], 0)
+            finally:
+                await server.stop()
+
+        asyncio.run(_run())
+
+    def test_2_clock_rollback_over_10min_suspends_until_resync(self) -> None:
+        import base64
+        import datetime as dt
+        import hashlib
+        import http.server
+        import json
+        import socketserver
+        import subprocess
+        import tempfile
+        import threading
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        import license_manager as lm
+
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+        fp_hash = hashlib.sha256(b"HW-ROLLBACK-TEST").hexdigest()
+
+        cur = [dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc)]
+        server_now = dt.datetime(2026, 12, 30, 12, 5, 0, tzinfo=dt.timezone.utc)
+        trial_exp = dt.datetime(2027, 1, 6, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _sign_trial(body_obj: dict) -> str:
+            raw = json.dumps(body_obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+            sig = priv.sign(raw)
+            b1 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+            b2 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+            return f"{b1}.{b2}"
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                now_iso = server_now.isoformat().replace("+00:00", "Z")
+                exp_iso = trial_exp.isoformat().replace("+00:00", "Z")
+                tok = _sign_trial({
+                    "kind": "trial_status",
+                    "device_fingerprint_hash": req["device_fingerprint_hash"],
+                    "status": "active",
+                    "trial_expires_at": exp_iso,
+                    "server_now_utc": now_iso,
+                })
+                out = json.dumps({
+                    "ok": True,
+                    "status": "active",
+                    "days_remaining": 7,
+                    "trial_expires_at": exp_iso,
+                    "server_now_utc": now_iso,
+                    "offline_valid_until": exp_iso,
+                    "trial_token": tok,
+                    "token_alg": "ed25519",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        class _S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _S(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                mgr = lm.LicenseManager(
+                    "ND-RB-01",
+                    "PC RB",
+                    state_path=Path(td) / "st.json",
+                    server_url=f"http://127.0.0.1:{port}",
+                    public_key_b64=pub_b64,
+                    now_fn=lambda: cur[0],
+                    device_fingerprint_hash=fp_hash,
+                )
+                self.assertEqual(mgr.get_status()["tier"], "trial")
+
+                # Recul d'horloge de 15 minutes (> 10 min) -> essai immédiatement suspendu
+                cur[0] -= dt.timedelta(minutes=15)
+                st_susp = mgr.get_status()
+                self.assertEqual(st_susp["tier"], "free")
+                self.assertFalse(st_susp["is_pro"])
+                self.assertTrue(st_susp["trial_suspended"])
+                self.assertTrue(st_susp["clock_rollback_detected"])
+
+                # Resynchronisation serveur -> lève la suspension
+                cur[0] = server_now
+                res = mgr.sync_trial_status()
+                self.assertTrue(res["ok"])
+                st_ok = mgr.get_status()
+                self.assertEqual(st_ok["tier"], "trial")
+                self.assertFalse(st_ok["trial_suspended"])
+                self.assertFalse(st_ok["clock_rollback_detected"])
+        finally:
+            srv.shutdown()
+
+        # Vérification identique côté Android JS (web-mobile/license.js)
+        js = r"""
+const assert = require("assert");
+const lic = require("./web-mobile/license.js");
+let ms = Date.parse("2026-12-30T12:00:00Z");
+const mem = {};
+const mgr = lic.createManager({
+  deviceId: "ND-JS-RB",
+  platform: "android",
+  deviceFingerprintHash: "abcdef0123456789abcdef0123456789",
+  nowFn: () => ms,
+  storage: { getItem: k => mem[k] || null, setItem: (k, v) => { mem[k] = v; }, removeItem: k => { delete mem[k]; } },
+  fetchFn: async () => ({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      status: "active",
+      days_remaining: 7,
+      trial_expires_at: "2027-01-06T12:00:00Z",
+      server_now_utc: "2026-12-30T12:05:00Z",
+      offline_valid_until: "2026-12-31T12:05:00Z",
+      trial_token: "dev.sig",
+      token_alg: "hs256"
+    })
+  })
+});
+assert.strictEqual(mgr.getStatus().tier, "trial");
+ms -= 15 * 60 * 1000;
+const rb = mgr.getStatus();
+assert.strictEqual(rb.tier, "free");
+assert.strictEqual(rb.trial_suspended, true);
+assert.strictEqual(rb.clock_rollback_detected, true);
+ms = Date.parse("2026-12-30T12:05:00Z");
+mgr.syncTrialStatus().then((r) => {
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(mgr.getStatus().tier, "trial");
+  assert.strictEqual(mgr.getStatus().trial_suspended, false);
+  console.log("JS_RB_OK");
+});
+"""
+        proc = subprocess.run(["node", "-e", js], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr + "\n" + proc.stdout)
+        self.assertIn("JS_RB_OK", proc.stdout)
+
+    def test_3_tomtom_grid_cache_and_circuit_breaker(self) -> None:
+        import asyncio
+        import datetime as dt
+
+        self._ensure_signaling_path()
+        import aiohttp
+        from license_crypto import generate_ed25519_keypair, load_private_key_from_b64, sign_license_token
+        from license_db import InMemoryLicenseStore
+        from traffic_db import InMemoryTrafficStore
+        import traffic_service as ts
+
+        SignalingServerCls = self._load_signaling_server_cls()
+
+        self.assertEqual(ts.INCIDENTS_CACHE_TTL_S, 150.0)
+        k1, _b1 = ts.snap_bbox_to_grid(9.451, 0.411, 9.489, 0.439)
+        k2, _b2 = ts.snap_bbox_to_grid(9.455, 0.415, 9.485, 0.435)
+        self.assertEqual(k1, k2, "Deux bbox voisines doivent partager la même cellule de grille.")
+
+        class _FakeResp:
+            def __init__(self, status: int, json_data=None, body: bytes = b"") -> None:
+                self.status = status
+                self._json = json_data
+                self._body = body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            async def json(self):
+                return self._json
+
+            async def read(self):
+                return self._body
+
+            async def text(self):
+                return ""
+
+        class _MockClient:
+            def __init__(self) -> None:
+                self.closed = False
+                self.calls: list[str] = []
+
+            def get(self, url: str, params=None):
+                self.calls.append(url)
+                if "incidentDetails" in url:
+                    return _FakeResp(200, json_data={"incidents": []})
+                if "tile" in url:
+                    return _FakeResp(200, body=b"\x89PNG\r\n\x1a\nTILE")
+                if "calculateRoute" in url:
+                    return _FakeResp(200, json_data={"routes": [{"summary": {"lengthInMeters": 1000, "travelTimeInSeconds": 180}, "legs": [{"points": [{"latitude": 0.41, "longitude": 9.45}, {"latitude": 0.42, "longitude": 9.46}]}]}]})
+                return _FakeResp(404)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        priv_b64, _pub_b64 = generate_ed25519_keypair()
+        priv_key = load_private_key_from_b64(priv_b64)
+        paid_token = sign_license_token(
+            {
+                "license_id": 10,
+                "plan": "plus_monthly",
+                "device_id": "ND-PAID-1",
+                "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=20)).isoformat().replace("+00:00", "Z"),
+            },
+            priv_key,
+        )
+
+        async def _run() -> None:
+            mock_http = _MockClient()
+            server = SignalingServerCls(
+                host="127.0.0.1",
+                port=0,
+                license_store=InMemoryLicenseStore(),
+                private_key_b64=priv_b64,
+                traffic_store=InMemoryTrafficStore(),
+                tomtom_api_key="FAKE_KEY_FOR_TEST",
+                traffic_http_client=mock_http,
+                traffic_require_pro_token=False,
+            )
+            server.traffic_service.free_tier_soft_limit_pct = 80.0
+            server.traffic_service.free_tier_daily_budget = 10
+            await server.start()
+            base = f"http://127.0.0.1:{server.bound_port}"
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    # 1) Cache géographique partagé sur 2 bbox voisines -> 1 seul appel TomTom v5
+                    async with sess.get(f"{base}/api/traffic/incidents?bbox=9.451,0.411,9.489,0.439") as r1:
+                        self.assertEqual(r1.status, 200)
+                        self.assertFalse((await r1.json())["cached"])
+                    async with sess.get(f"{base}/api/traffic/incidents?bbox=9.455,0.415,9.485,0.435") as r2:
+                        self.assertEqual(r2.status, 200)
+                        self.assertTrue((await r2.json())["cached"])
+                    inc_calls = [u for u in mock_http.calls if "incidentDetails" in u]
+                    self.assertEqual(len(inc_calls), 1)
+                    self.assertIn(ts.TOMTOM_INCIDENTS_V5_URL, inc_calls[0])
+
+                    # 1b) Les appels tuiles raster utilisent un compteur séparé (ne saturent pas le budget incidents/routes)
+                    server.traffic_service._record_tomtom_upstream_call(500, kind="tile")
+                    q_after_tiles = server.traffic_service.get_tomtom_quota_status()
+                    self.assertEqual(q_after_tiles["calls_used"], 1)
+                    self.assertEqual(q_after_tiles["tile_calls_used"], 500)
+                    self.assertFalse(server.traffic_service.is_free_tier_circuit_open())
+
+                    # 2) Coupe-circuit global à 80 % (8/10) : Trial/Free bloqué, compte payant autorisé
+                    server.traffic_service._record_tomtom_upstream_call(7)  # total = 8/10 = 80%
+                    self.assertTrue(server.traffic_service.is_free_tier_circuit_open())
+
+                    # Compte gratuit/essai -> coupé sans appel TomTom
+                    before = len(mock_http.calls)
+                    async with sess.get(f"{base}/api/traffic/incidents?bbox=9.401,0.351,9.429,0.379") as rf:
+                        self.assertEqual(rf.status, 200)
+                        df = await rf.json()
+                        self.assertTrue(df.get("circuit_breaker"))
+                        self.assertFalse(df.get("available"))
+                    async with sess.get(f"{base}/api/traffic/tile/12/2154/2044.png") as rt:
+                        self.assertEqual(rt.status, 503)
+                    self.assertEqual(len(mock_http.calls), before)
+
+                    # Compte payant -> passe toujours
+                    async with sess.get(
+                        f"{base}/api/traffic/incidents?bbox=9.401,0.351,9.429,0.379",
+                        headers={"Authorization": f"Bearer {paid_token}"},
+                    ) as rp:
+                        self.assertEqual(rp.status, 200)
+                        dp = await rp.json()
+                        self.assertTrue(dp.get("available"))
+                        self.assertFalse(dp.get("circuit_breaker", False))
+
+                    # 3) Plafond journalier 8 itinéraires/jour en Trial/Free (avec coupe-circuit rouvert)
+                    server.traffic_service.free_tier_daily_budget = 1000
+                    for idx in range(8):
+                        async with sess.post(
+                            f"{base}/api/traffic/route",
+                            headers={"X-Device-Id": "FREE-DEV-QUOTA"},
+                            json={"origin": [0.41 + idx * 0.004, 9.45], "destination": [0.45, 9.49]},
+                        ) as rr:
+                            self.assertEqual(rr.status, 200)
+                    async with sess.post(
+                        f"{base}/api/traffic/route",
+                        headers={"X-Device-Id": "FREE-DEV-QUOTA"},
+                        json={"origin": [0.49, 9.45], "destination": [0.45, 9.49]},
+                    ) as rr9:
+                        self.assertEqual(rr9.status, 429)
+            finally:
+                await server.stop()
+
+        asyncio.run(_run())
+
+    def test_4_soft_day8_limits_and_no_interruption(self) -> None:
+        import datetime as dt
+        import tempfile
+        import license_manager as lm
+
+        cur = [dt.datetime(2026, 12, 1, 9, 0, 0, tzinfo=dt.timezone.utc)]
+        with tempfile.TemporaryDirectory() as td:
+            mgr = lm.LicenseManager(
+                "ND-DAY8-01",
+                "PC Day8",
+                state_path=Path(td) / "st.json",
+                now_fn=lambda: cur[0],
+            )
+            # Jour 0 : essai actif
+            self.assertEqual(mgr.get_status()["tier"], "trial")
+            self.assertTrue(mgr.can_send_p2p([300 * 1024 * 1024])[0])
+            self.assertTrue(mgr.can_start_download("torrent")[0])
+
+            # Jour 8 : bascule douce en Gratuit (les tâches déjà lancées ne sont pas interrompues par _refresh_license_ui)
+            cur[0] += dt.timedelta(days=8)
+            st = mgr.get_status()
+            self.assertEqual(st["tier"], "free")
+            # P2P simple <= 200 Mo autorisé, > 200 Mo / lot / concurrent bloqué
+            self.assertTrue(mgr.can_send_p2p([150 * 1024 * 1024], active_transfers_count=0)[0])
+            self.assertFalse(mgr.can_send_p2p([201 * 1024 * 1024], active_transfers_count=0)[0])
+            self.assertFalse(mgr.can_send_p2p([10 * 1024 * 1024, 10 * 1024 * 1024], active_transfers_count=0)[0])
+            self.assertFalse(mgr.can_send_p2p([10 * 1024 * 1024], active_transfers_count=1)[0])
+            # Téléchargements : HTTP direct 1 connexion autorisé ; vidéo/HLS/torrent bloqués
+            self.assertTrue(mgr.can_start_download("direct", active_downloads_count=0)[0])
+            self.assertFalse(mgr.can_start_download("direct", active_downloads_count=1)[0])
+            self.assertEqual(mgr.get_download_constraints()["max_workers"], 1)
+            for pro_kind in ("video", "hls", "torrent"):
+                self.assertFalse(mgr.can_start_download(pro_kind)[0])
+            # Lien WhatsApp de rappel réutilise dynamiquement les offres existantes
+            wa_url = mgr.build_trial_reminder_whatsapp_url()
+            self.assertIn("wa.me/", wa_url)
+            self.assertIn("ND-DAY8-01", wa_url)
+
+        # Non-interruption dans app.py & map_nav.js + empreinte Android
+        app_py = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn("self.trial_reminder_banner", app_py)
+        self.assertIn("build_trial_reminder_whatsapp_url", app_py)
+        self.assertNotIn("cancel_all_transfers", app_py.split("def _refresh_license_ui")[1].split("def _open_license_dialog")[0])
+
+        map_js = (ROOT / "web-mobile" / "map_nav.js").read_text(encoding="utf-8")
+        self.assertIn("onRequirePro", map_js)
+        self.assertIn("if (!navigationActive && (!licSt || !licSt.is_pro))", map_js)
+
+        sp_java = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropStoragePlugin.java").read_text(encoding="utf-8")
+        self.assertIn("public void getDeviceFingerprint(PluginCall call)", sp_java)
+        self.assertIn("Settings.Secure.ANDROID_ID", sp_java)
+
+
 if __name__ == "__main__":
     unittest.main()

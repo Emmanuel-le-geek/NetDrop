@@ -24,7 +24,7 @@ from websockets.http11 import Request, Response
 
 logger = logging.getLogger("netdrop.signaling")
 
-RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "ice-candidate", "candidate", "cancel", "transfer_cancel"})
+RELAY_TYPES = frozenset({"offer", "answer", "ice_candidate", "ice-candidate", "candidate", "cancel", "transfer_cancel", "transfer_pause", "transfer_resume"})
 
 
 @dataclass
@@ -392,6 +392,12 @@ class SignalingServer:
                         "transfer_id": transfer_id,
                         "payload": data.get("payload"),
                     }
+                    if "bytes_received" in data:
+                        relay_msg["bytes_received"] = data.get("bytes_received")
+                    if "file_index" in data:
+                        relay_msg["file_index"] = data.get("file_index")
+                    if "request_offset" in data:
+                        relay_msg["request_offset"] = bool(data.get("request_offset"))
                     sent = await self._safe_send(target.websocket, relay_msg)
                     if not sent:
                         await self._safe_send(

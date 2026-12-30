@@ -304,8 +304,22 @@ public class NetDropBrowserPlugin extends Plugin {
         volatile String sourceDomain = "";
         volatile boolean isAndroidApp = false;
         volatile String error = "";
+        volatile String referer = "";
+        volatile String userAgent = "";
+        volatile String cookie = "";
+        volatile String contentDisposition = "";
+        volatile String etag = "";
+        volatile String lastModified = "";
+        volatile boolean acceptsRanges = true;
+        volatile boolean isHttp = false;
+        volatile boolean rangeFallback = false;
+        volatile String notice = "";
+        volatile File partFile;
+        volatile File metaFile;
         final long createdAt;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean paused = new AtomicBoolean(false);
+        final AtomicBoolean running = new AtomicBoolean(false);
         volatile HttpURLConnection activeConn;
         volatile Thread workerThread;
         final int notifId;
@@ -391,7 +405,115 @@ public class NetDropBrowserPlugin extends Plugin {
     };
 
     private static final String ACTION_CANCEL_BROWSER_DOWNLOAD = "com.netdrop.app.ACTION_CANCEL_BROWSER_DOWNLOAD";
+    private static final String ACTION_PAUSE_BROWSER_DOWNLOAD = "com.netdrop.app.ACTION_PAUSE_BROWSER_DOWNLOAD";
+    private static final String ACTION_RESUME_BROWSER_DOWNLOAD = "com.netdrop.app.ACTION_RESUME_BROWSER_DOWNLOAD";
     private BroadcastReceiver cancelDownloadReceiver;
+
+    private File getBrowserPartsDir() {
+        File dir = new File(getContext().getFilesDir(), "nd_browser_parts");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private void saveBrowserDownloadMeta(BrowserDownloadItem item) {
+        if (item == null || item.metaFile == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("id", item.id);
+            obj.put("url", item.url);
+            obj.put("fileName", item.fileName);
+            obj.put("mimeType", item.mimeType);
+            obj.put("status", item.status);
+            obj.put("total", item.total);
+            obj.put("downloaded", item.downloaded);
+            obj.put("pct", item.pct);
+            obj.put("referer", item.referer);
+            obj.put("userAgent", item.userAgent);
+            obj.put("cookie", item.cookie);
+            obj.put("contentDisposition", item.contentDisposition);
+            obj.put("etag", item.etag);
+            obj.put("lastModified", item.lastModified);
+            obj.put("acceptsRanges", item.acceptsRanges);
+            obj.put("sourceDomain", item.sourceDomain);
+            obj.put("isAndroidApp", item.isAndroidApp);
+            obj.put("partPath", item.partFile != null ? item.partFile.getAbsolutePath() : "");
+            try (FileOutputStream fos = new FileOutputStream(item.metaFile)) {
+                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void deleteBrowserPartFiles(BrowserDownloadItem item) {
+        if (item == null) return;
+        try {
+            if (item.partFile != null && item.partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                item.partFile.delete();
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (item.metaFile != null && item.metaFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                item.metaFile.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void restorePersistedBrowserDownloads() {
+        try {
+            File dir = getBrowserPartsDir();
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            for (File f : files) {
+                if (!f.isFile() || !f.getName().endsWith(".meta.json")) continue;
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    byte[] raw = new byte[(int) Math.min(64 * 1024, f.length())];
+                    int n = fis.read(raw);
+                    if (n <= 0) continue;
+                    JSONObject obj = new JSONObject(new String(raw, 0, n, StandardCharsets.UTF_8));
+                    String id = obj.optString("id", "").trim();
+                    if (id.isEmpty() || browserDownloads.containsKey(id)) continue;
+                    String partPath = obj.optString("partPath", "");
+                    File pf = !TextUtils.isEmpty(partPath) ? new File(partPath) : new File(dir, sanitizeFileName(id) + ".part");
+                    if (!pf.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                        continue;
+                    }
+                    String url = obj.optString("url", "");
+                    String fn = obj.optString("fileName", "fichier");
+                    String mt = obj.optString("mimeType", "application/octet-stream");
+                    long tot = obj.optLong("total", 0L);
+                    BrowserDownloadItem item = new BrowserDownloadItem(id, url, fn, mt, tot, nextNotifId.incrementAndGet());
+                    item.isHttp = true;
+                    item.referer = obj.optString("referer", "");
+                    item.userAgent = obj.optString("userAgent", "");
+                    item.cookie = obj.optString("cookie", "");
+                    item.contentDisposition = obj.optString("contentDisposition", "");
+                    item.etag = obj.optString("etag", "");
+                    item.lastModified = obj.optString("lastModified", "");
+                    item.acceptsRanges = obj.optBoolean("acceptsRanges", true);
+                    item.sourceDomain = obj.optString("sourceDomain", "");
+                    item.isAndroidApp = obj.optBoolean("isAndroidApp", false);
+                    item.partFile = pf;
+                    item.metaFile = f;
+                    item.downloaded = pf.length();
+                    item.pct = tot > 0 ? (int) Math.min(99, Math.round((item.downloaded * 100.0) / tot)) : obj.optInt("pct", 0);
+                    item.status = "paused";
+                    item.paused.set(true);
+                    browserDownloads.put(id, item);
+                    browserDownloadOrder.add(id);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     @Override
     public void load() {
@@ -399,22 +521,33 @@ public class NetDropBrowserPlugin extends Plugin {
         filterEngine = NetDropFilterEngine.getInstance(getContext());
         securityShield = new SecurityShield(getContext());
         securityShield.refreshAsync();
+        restorePersistedBrowserDownloads();
         if (cancelDownloadReceiver == null) {
             cancelDownloadReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    if (intent == null || !ACTION_CANCEL_BROWSER_DOWNLOAD.equals(intent.getAction())) return;
+                    if (intent == null || intent.getAction() == null) return;
+                    String action = intent.getAction();
                     String did = intent.getStringExtra("downloadId");
-                    if (!TextUtils.isEmpty(did)) {
+                    if (TextUtils.isEmpty(did)) return;
+                    if (ACTION_CANCEL_BROWSER_DOWNLOAD.equals(action)) {
                         cancelBrowserDownloadInternal(did);
+                    } else if (ACTION_PAUSE_BROWSER_DOWNLOAD.equals(action)) {
+                        pauseBrowserDownloadInternal(did);
+                    } else if (ACTION_RESUME_BROWSER_DOWNLOAD.equals(action)) {
+                        resumeBrowserDownloadInternal(did);
                     }
                 }
             };
             try {
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(ACTION_CANCEL_BROWSER_DOWNLOAD);
+                filter.addAction(ACTION_PAUSE_BROWSER_DOWNLOAD);
+                filter.addAction(ACTION_RESUME_BROWSER_DOWNLOAD);
                 ContextCompat.registerReceiver(
                     getContext(),
                     cancelDownloadReceiver,
-                    new IntentFilter(ACTION_CANCEL_BROWSER_DOWNLOAD),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 );
             } catch (Exception ignored) {
@@ -1733,6 +1866,9 @@ public class NetDropBrowserPlugin extends Plugin {
         o.put("contentUri", item.contentUri);
         o.put("sourceDomain", item.sourceDomain);
         o.put("isAndroidApp", item.isAndroidApp);
+        o.put("acceptsRanges", item.acceptsRanges);
+        o.put("rangeFallback", item.rangeFallback);
+        o.put("notice", item.notice);
         o.put("error", item.error);
         o.put("createdAt", item.createdAt);
         return o;
@@ -1792,16 +1928,41 @@ public class NetDropBrowserPlugin extends Plugin {
             } else if (failed) {
                 b.setContentText(TextUtils.isEmpty(item.error) ? "Téléchargement interrompu" : item.error)
                     .setOngoing(false).setProgress(0, 0, false);
-            } else {
-                String txt = item.total > 0 ? (item.pct + " %") : "Téléchargement…";
-                b.setContentText(txt).setOngoing(true).setProgress(100, item.pct, item.total <= 0);
-                Intent cancelIntent = new Intent(ACTION_CANCEL_BROWSER_DOWNLOAD);
-                cancelIntent.setPackage(getContext().getPackageName());
-                cancelIntent.putExtra("downloadId", item.id);
+            } else if ("paused".equals(item.status)) {
+                String pTxt = item.total > 0 ? ("En pause • " + item.pct + " % • 0 Ko/s") : "En pause • 0 Ko/s";
+                b.setContentText(pTxt).setOngoing(false).setProgress(100, item.pct, item.total <= 0);
                 int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     cFlags |= PendingIntent.FLAG_IMMUTABLE;
                 }
+                Intent resumeIntent = new Intent(ACTION_RESUME_BROWSER_DOWNLOAD);
+                resumeIntent.setPackage(getContext().getPackageName());
+                resumeIntent.putExtra("downloadId", item.id);
+                PendingIntent resumePi = PendingIntent.getBroadcast(getContext(), item.notifId + 20000, resumeIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_play, "Reprendre", resumePi));
+
+                Intent cancelIntent = new Intent(ACTION_CANCEL_BROWSER_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", item.id);
+                PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), item.notifId + 10000, cancelIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
+            } else {
+                String txt = item.total > 0 ? (item.pct + " %") : "Téléchargement…";
+                b.setContentText(txt).setOngoing(true).setProgress(100, item.pct, item.total <= 0);
+                int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    cFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                if (item.isHttp && item.acceptsRanges) {
+                    Intent pauseIntent = new Intent(ACTION_PAUSE_BROWSER_DOWNLOAD);
+                    pauseIntent.setPackage(getContext().getPackageName());
+                    pauseIntent.putExtra("downloadId", item.id);
+                    PendingIntent pausePi = PendingIntent.getBroadcast(getContext(), item.notifId + 20000, pauseIntent, cFlags);
+                    b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_pause, "Pause", pausePi));
+                }
+                Intent cancelIntent = new Intent(ACTION_CANCEL_BROWSER_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", item.id);
                 PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), item.notifId + 10000, cancelIntent, cFlags);
                 b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
             }
@@ -2016,11 +2177,18 @@ public class NetDropBrowserPlugin extends Plugin {
     }
 
     private HttpURLConnection openHttpWithRedirects(String startUrl, String referer, String userAgent, String initialCookie, BrowserDownloadItem item) throws Exception {
+        return openHttpWithRedirects(startUrl, referer, userAgent, initialCookie, item, 0L, "");
+    }
+
+    private HttpURLConnection openHttpWithRedirects(String startUrl, String referer, String userAgent, String initialCookie, BrowserDownloadItem item, long rangeStart, String ifRange) throws Exception {
         String currentUrl = startUrl;
         String currentReferer = referer;
         for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
             if (item != null && item.cancelled.get()) {
                 throw new Exception("CANCELLED");
+            }
+            if (item != null && item.paused.get()) {
+                throw new Exception("PAUSED");
             }
             URL u = new URL(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) u.openConnection();
@@ -2028,6 +2196,12 @@ public class NetDropBrowserPlugin extends Plugin {
             conn.setConnectTimeout(20000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("Accept", "*/*");
+            if (rangeStart > 0L) {
+                conn.setRequestProperty("Range", "bytes=" + rangeStart + "-");
+                if (!TextUtils.isEmpty(ifRange)) {
+                    conn.setRequestProperty("If-Range", ifRange);
+                }
+            }
             if (!TextUtils.isEmpty(userAgent)) {
                 conn.setRequestProperty("User-Agent", userAgent);
             }
@@ -2044,6 +2218,10 @@ public class NetDropBrowserPlugin extends Plugin {
                 if (item.cancelled.get()) {
                     conn.disconnect();
                     throw new Exception("CANCELLED");
+                }
+                if (item.paused.get()) {
+                    conn.disconnect();
+                    throw new Exception("PAUSED");
                 }
             }
             int code = conn.getResponseCode();
@@ -2066,97 +2244,245 @@ public class NetDropBrowserPlugin extends Plugin {
         throw new Exception("Trop de redirections HTTP.");
     }
 
+    private static long parseContentRangeStart(String contentRange) {
+        if (TextUtils.isEmpty(contentRange)) return -1L;
+        Matcher m = Pattern.compile("bytes\\s+(\\d+)-(\\d+|\\*)/(\\d+|\\*)", Pattern.CASE_INSENSITIVE).matcher(contentRange.trim());
+        if (!m.find()) return -1L;
+        try { return Long.parseLong(m.group(1)); } catch (Exception ignored) { return -1L; }
+    }
+
+    private static long parseContentRangeTotal(String contentRange) {
+        if (TextUtils.isEmpty(contentRange)) return -1L;
+        Matcher m = Pattern.compile("bytes\\s+(?:\\d+-\\d+|\\*)/(\\d+)", Pattern.CASE_INSENSITIVE).matcher(contentRange.trim());
+        if (!m.find()) return -1L;
+        try { return Long.parseLong(m.group(1)); } catch (Exception ignored) { return -1L; }
+    }
+
     private void startNativeHttpDownload(String url, String referer, String userAgent, String cookie,
                                          String initialCd, String initialName, String initialMime, long initialLen,
                                          String sourceDomain) {
         BrowserDownloadItem item = registerDownloadItem(url, initialName, initialMime, initialLen);
+        item.isHttp = true;
+        item.acceptsRanges = true;
+        item.referer = referer != null ? referer : "";
+        item.userAgent = userAgent != null ? userAgent : "";
+        item.cookie = cookie != null ? cookie : "";
+        item.contentDisposition = initialCd != null ? initialCd : "";
         item.sourceDomain = sourceDomain != null ? sourceDomain : "";
+        File partsDir = getBrowserPartsDir();
+        String safeId = sanitizeFileName(item.id);
+        item.partFile = new File(partsDir, safeId + ".part");
+        item.metaFile = new File(partsDir, safeId + ".meta.json");
         String fnLow = (initialName == null ? "" : initialName.toLowerCase(Locale.ROOT));
         item.isAndroidApp = fnLow.endsWith(".apk") || fnLow.endsWith(".xapk")
             || "application/vnd.android.package-archive".equals(initialMime);
+        saveBrowserDownloadMeta(item);
         emitBrowserDownloadEvent(item);
         mainHandler.post(() -> Toast.makeText(getContext(), "Téléchargement lancé : " + item.fileName, Toast.LENGTH_SHORT).show());
         updateDownloadNotification(item, false, false);
+        runNativeHttpDownload(item);
+    }
+
+    private void runNativeHttpDownload(BrowserDownloadItem item) {
+        if (item == null || item.cancelled.get()) return;
+        if (!item.running.compareAndSet(false, true)) return;
+        item.paused.set(false);
+        item.status = "downloading";
+        item.rangeFallback = false;
+        item.notice = "";
+        item.error = "";
 
         browserDownloadExecutor.execute(() -> {
             item.workerThread = Thread.currentThread();
             HttpURLConnection conn = null;
+            OutputStream partOs = null;
             DownloadTarget target = null;
             try {
-                if (item.cancelled.get()) {
-                    throw new Exception("CANCELLED");
-                }
-                conn = openHttpWithRedirects(url, referer, userAgent, cookie, item);
-                item.activeConn = conn;
-                if (item.cancelled.get()) {
-                    throw new Exception("CANCELLED");
-                }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    throw new Exception("Erreur HTTP " + code);
-                }
-                String finalUrl = conn.getURL() != null ? conn.getURL().toString() : url;
-                String cd = conn.getHeaderField("Content-Disposition");
-                if (TextUtils.isEmpty(cd)) cd = initialCd;
-                String ct = conn.getContentType();
-                String refinedName = guessCleanFileName(finalUrl, cd, !TextUtils.isEmpty(ct) ? ct : initialMime);
-                if (!TextUtils.isEmpty(refinedName)) {
-                    item.fileName = refinedName;
-                }
-                item.mimeType = normalizeMimeType(!TextUtils.isEmpty(ct) ? ct : initialMime, item.fileName);
-                long contentLen = conn.getContentLengthLong();
-                if (contentLen > 0) {
-                    item.total = contentLen;
+                if (item.cancelled.get()) throw new Exception("CANCELLED");
+                if (item.paused.get()) throw new Exception("PAUSED");
+
+                if (item.partFile == null) {
+                    File partsDir = getBrowserPartsDir();
+                    String safeId = sanitizeFileName(item.id);
+                    item.partFile = new File(partsDir, safeId + ".part");
+                    item.metaFile = new File(partsDir, safeId + ".meta.json");
                 }
 
+                long existingBytes = item.partFile.isFile() ? item.partFile.length() : 0L;
+                String ifRange = !TextUtils.isEmpty(item.etag) ? item.etag : item.lastModified;
+                boolean retried416 = false;
+                int code = -1;
+                boolean appendMode = false;
+
+                while (true) {
+                    conn = openHttpWithRedirects(item.url, item.referer, item.userAgent, item.cookie, item, existingBytes, ifRange);
+                    item.activeConn = conn;
+                    if (item.cancelled.get()) throw new Exception("CANCELLED");
+                    if (item.paused.get()) throw new Exception("PAUSED");
+                    code = conn.getResponseCode();
+                    if (code == 416 && existingBytes > 0L && !retried416) {
+                        long rangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        conn.disconnect();
+                        if (rangeTotal > 0L && existingBytes == rangeTotal) {
+                            item.total = rangeTotal;
+                            item.downloaded = existingBytes;
+                            code = HttpURLConnection.HTTP_PARTIAL;
+                            conn = null;
+                            break;
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        item.partFile.delete();
+                        existingBytes = 0L;
+                        retried416 = true;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn != null) {
+                    if (code == HttpURLConnection.HTTP_PARTIAL) {
+                        long crStart = parseContentRangeStart(conn.getHeaderField("Content-Range"));
+                        long crTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        if (existingBytes > 0L && crStart >= 0L && crStart != existingBytes) {
+                            // Décalage serveur : redémarrage propre sans corruption
+                            appendMode = false;
+                            existingBytes = 0L;
+                            item.downloaded = 0L;
+                            item.pct = 0;
+                            item.acceptsRanges = false;
+                            item.rangeFallback = true;
+                            item.notice = "Reprise non supportée par ce serveur — redémarrage à 0 %";
+                        } else {
+                            appendMode = existingBytes > 0L;
+                            item.downloaded = existingBytes;
+                            item.acceptsRanges = true;
+                            if (crTotal > 0L) item.total = crTotal;
+                        }
+                    } else if (code == HttpURLConnection.HTTP_OK) {
+                        String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                        if ("none".equalsIgnoreCase(acceptRanges != null ? acceptRanges.trim() : "")) {
+                            item.acceptsRanges = false;
+                        } else {
+                            item.acceptsRanges = true;
+                        }
+                        if (existingBytes > 0L) {
+                            // Serveur a renvoyé 200 OK au lieu de 206 : on tronque et redémarre proprement à 0 %
+                            item.acceptsRanges = false;
+                            item.rangeFallback = true;
+                            item.notice = "Reprise non supportée par ce serveur — redémarrage à 0 %";
+                            item.downloaded = 0L;
+                            item.pct = 0;
+                            existingBytes = 0L;
+                            appendMode = false;
+                        }
+                        long contentLen = conn.getContentLengthLong();
+                        if (contentLen > 0L) item.total = contentLen;
+                    } else {
+                        throw new Exception("Erreur HTTP " + code);
+                    }
+
+                    String etag = conn.getHeaderField("ETag");
+                    String lm = conn.getHeaderField("Last-Modified");
+                    if (!TextUtils.isEmpty(etag)) item.etag = etag.trim();
+                    if (!TextUtils.isEmpty(lm)) item.lastModified = lm.trim();
+
+                    String finalUrl = conn.getURL() != null ? conn.getURL().toString() : item.url;
+                    String cd = conn.getHeaderField("Content-Disposition");
+                    if (TextUtils.isEmpty(cd)) cd = item.contentDisposition;
+                    String ct = conn.getContentType();
+                    String refinedName = guessCleanFileName(finalUrl, cd, !TextUtils.isEmpty(ct) ? ct : item.mimeType);
+                    if (!TextUtils.isEmpty(refinedName)) item.fileName = refinedName;
+                    item.mimeType = normalizeMimeType(!TextUtils.isEmpty(ct) ? ct : item.mimeType, item.fileName);
+
+                    saveBrowserDownloadMeta(item);
+                    emitBrowserDownloadEvent(item);
+                    updateDownloadNotification(item, false, false);
+
+                    partOs = new BufferedOutputStream(new FileOutputStream(item.partFile, appendMode), 64 * 1024);
+                    long sessionStartBytes = item.downloaded;
+                    long startedAt = System.currentTimeMillis();
+                    long lastEmit = 0L;
+                    byte[] buf = new byte[64 * 1024];
+                    try (InputStream is = conn.getInputStream()) {
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            if (item.cancelled.get()) throw new Exception("CANCELLED");
+                            if (item.paused.get()) throw new Exception("PAUSED");
+                            partOs.write(buf, 0, n);
+                            item.downloaded += n;
+                            long now = System.currentTimeMillis();
+                            if (now - lastEmit >= 250) {
+                                lastEmit = now;
+                                double elapsed = Math.max(0.001, (now - startedAt) / 1000.0);
+                                long delta = Math.max(0L, item.downloaded - sessionStartBytes);
+                                item.speedMbps = (delta / (1024.0 * 1024.0)) / elapsed;
+                                item.pct = item.total > 0 ? (int) Math.min(99, Math.round((item.downloaded * 100.0) / item.total)) : 0;
+                                emitBrowserDownloadEvent(item);
+                                updateDownloadNotification(item, false, false);
+                            }
+                        }
+                    }
+                    partOs.flush();
+                    partOs.close();
+                    partOs = null;
+                }
+
+                if (item.cancelled.get()) throw new Exception("CANCELLED");
+                if (item.paused.get()) throw new Exception("PAUSED");
+
                 target = openDownloadStorageTarget(item.fileName, item.mimeType);
-                long startedAt = System.currentTimeMillis();
-                long lastEmit = 0L;
-                byte[] buf = new byte[64 * 1024];
-                try (InputStream is = conn.getInputStream()) {
-                    int n;
-                    while ((n = is.read(buf)) != -1) {
-                        if (item.cancelled.get()) {
-                            throw new Exception("CANCELLED");
-                        }
-                        target.stream.write(buf, 0, n);
-                        item.downloaded += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastEmit >= 250) {
-                            lastEmit = now;
-                            double elapsed = Math.max(0.001, (now - startedAt) / 1000.0);
-                            item.speedMbps = (item.downloaded / (1024.0 * 1024.0)) / elapsed;
-                            item.pct = item.total > 0 ? (int) Math.min(99, Math.round((item.downloaded * 100.0) / item.total)) : 0;
-                            emitBrowserDownloadEvent(item);
-                            updateDownloadNotification(item, false, false);
-                        }
+                try (InputStream fis = new FileInputStream(item.partFile)) {
+                    byte[] cbuf = new byte[64 * 1024];
+                    int m;
+                    while ((m = fis.read(cbuf)) != -1) {
+                        if (item.cancelled.get()) throw new Exception("CANCELLED");
+                        target.stream.write(cbuf, 0, m);
                     }
                 }
                 target.stream.flush();
                 target.stream.close();
-                if (item.cancelled.get()) {
-                    throw new Exception("CANCELLED");
-                }
+                if (item.cancelled.get()) throw new Exception("CANCELLED");
                 markDownloadCompleted(item, target);
                 target = null;
+                deleteBrowserPartFiles(item);
             } catch (Exception exc) {
+                if (partOs != null) {
+                    try { partOs.flush(); } catch (Exception ignored) {}
+                    try { partOs.close(); } catch (Exception ignored) {}
+                }
                 if (target != null) {
                     cleanupFailedDownloadTarget(target);
                 }
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur réseau";
                 if ("CANCELLED".equals(msg) || item.cancelled.get()) {
+                    deleteBrowserPartFiles(item);
+                    item.speedMbps = 0.0;
                     item.status = "cancelled";
                     item.error = "Téléchargement annulé.";
                     cancelDownloadNotification(item);
+                } else if ("PAUSED".equals(msg) || item.paused.get()) {
+                    if (item.partFile != null && item.partFile.isFile()) {
+                        item.downloaded = item.partFile.length();
+                    }
+                    if (item.total > 0L) {
+                        item.pct = (int) Math.min(99, Math.round((item.downloaded * 100.0) / item.total));
+                    }
+                    item.speedMbps = 0.0;
+                    item.status = "paused";
+                    saveBrowserDownloadMeta(item);
+                    updateDownloadNotification(item, false, false);
                 } else {
+                    item.speedMbps = 0.0;
                     item.status = "failed";
                     item.error = msg;
+                    saveBrowserDownloadMeta(item);
                     updateDownloadNotification(item, false, true);
                 }
                 emitBrowserDownloadEvent(item);
             } finally {
                 item.activeConn = null;
                 item.workerThread = null;
+                item.running.set(false);
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Exception ignored) {}
                 }
@@ -2987,11 +3313,65 @@ public class NetDropBrowserPlugin extends Plugin {
         call.resolve(res);
     }
 
+    private void pauseBrowserDownloadInternal(String downloadId) {
+        BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
+        if (item == null || !item.isHttp) return;
+        if (item.cancelled.get() || "completed".equals(item.status) || "cancelled".equals(item.status) || "failed".equals(item.status)) return;
+        boolean newlyPaused = item.paused.compareAndSet(false, true);
+        item.speedMbps = 0.0;
+        item.status = "paused";
+        saveBrowserDownloadMeta(item);
+        HttpURLConnection connToClose = item.activeConn;
+        item.activeConn = null;
+        if (connToClose != null) {
+            browserDownloadExecutor.execute(() -> {
+                try { connToClose.disconnect(); } catch (Exception ignored) {}
+            });
+        }
+        Thread wt = item.workerThread;
+        if (wt != null && wt != Thread.currentThread()) {
+            try { wt.interrupt(); } catch (Exception ignored) {}
+        }
+        if (newlyPaused) {
+            updateDownloadNotification(item, false, false);
+            emitBrowserDownloadEvent(item);
+        }
+    }
+
+    private void resumeBrowserDownloadInternal(String downloadId) {
+        BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
+        if (item == null || !item.isHttp) return;
+        if (item.cancelled.get() || "completed".equals(item.status) || "cancelled".equals(item.status)) return;
+        item.paused.set(false);
+        item.status = "downloading";
+        item.error = "";
+        saveBrowserDownloadMeta(item);
+        emitBrowserDownloadEvent(item);
+        updateDownloadNotification(item, false, false);
+        runNativeHttpDownload(item);
+    }
+
+    @PluginMethod
+    public void pauseBrowserDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        pauseBrowserDownloadInternal(downloadId);
+        call.resolve(new JSObject().put("ok", true));
+    }
+
+    @PluginMethod
+    public void resumeBrowserDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        resumeBrowserDownloadInternal(downloadId);
+        call.resolve(new JSObject().put("ok", true));
+    }
+
     private void cancelBrowserDownloadInternal(String downloadId) {
         BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
         if (item == null) return;
         if ("completed".equals(item.status) || "failed".equals(item.status)) return;
         boolean newlyCancelled = item.cancelled.compareAndSet(false, true);
+        item.paused.set(false);
+        item.speedMbps = 0.0;
         item.status = "cancelled";
         item.error = "Téléchargement annulé.";
         cancelDownloadNotification(item);
@@ -3010,6 +3390,7 @@ public class NetDropBrowserPlugin extends Plugin {
         if (wt != null && wt != Thread.currentThread()) {
             try { wt.interrupt(); } catch (Exception ignored) {}
         }
+        deleteBrowserPartFiles(item);
         if (newlyCancelled) {
             emitBrowserDownloadEvent(item);
         }

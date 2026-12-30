@@ -74,6 +74,7 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -121,7 +122,47 @@ public class NetDropStoragePlugin extends Plugin {
         }
     }
 
+    private static class DirectDownloadState {
+        final String downloadId;
+        final String url;
+        final String referer;
+        final String userAgent;
+        final String cookie;
+        final String quality;
+        final boolean isPlatform;
+        volatile String fileName = "Téléchargement";
+        volatile String mimeType = "application/octet-stream";
+        volatile long total = 0L;
+        volatile long downloaded = 0L;
+        volatile int pct = 0;
+        volatile int fragCurrent = 0;
+        volatile int fragTotal = 0;
+        volatile String etag = "";
+        volatile String lastModified = "";
+        volatile boolean acceptsRanges = true;
+        volatile boolean rangeFallback = false;
+        volatile String notice = "";
+        volatile File partFile;
+        volatile File metaFile;
+        volatile File stagingDir;
+        final AtomicBoolean paused = new AtomicBoolean(false);
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean running = new AtomicBoolean(false);
+        volatile Thread workerThread;
+
+        DirectDownloadState(String downloadId, String url, String referer, String userAgent, String cookie, String quality, boolean isPlatform) {
+            this.downloadId = downloadId;
+            this.url = url;
+            this.referer = referer != null ? referer : "";
+            this.userAgent = userAgent != null ? userAgent : "";
+            this.cookie = cookie != null ? cookie : "";
+            this.quality = quality != null ? quality : "best";
+            this.isPlatform = isPlatform;
+        }
+    }
+
     private final Map<String, OpenHandle> handles = new ConcurrentHashMap<>();
+    private final Map<String, DirectDownloadState> directDownloads = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> directDownloadCancels = new ConcurrentHashMap<>();
     private final Map<String, HttpURLConnection> directDownloadConns = new ConcurrentHashMap<>();
     private final Map<String, Integer> directDownloadNotifIds = new ConcurrentHashMap<>();
@@ -129,6 +170,8 @@ public class NetDropStoragePlugin extends Plugin {
     private BroadcastReceiver cancelDirectDownloadReceiver;
     private static final String DIRECT_DOWNLOAD_NOTIF_CHANNEL_ID = "netdrop_direct_downloads";
     private static final String ACTION_CANCEL_DIRECT_DOWNLOAD = "com.netdrop.app.ACTION_CANCEL_DIRECT_DOWNLOAD";
+    private static final String ACTION_PAUSE_DIRECT_DOWNLOAD = "com.netdrop.app.ACTION_PAUSE_DIRECT_DOWNLOAD";
+    private static final String ACTION_RESUME_DIRECT_DOWNLOAD = "com.netdrop.app.ACTION_RESUME_DIRECT_DOWNLOAD";
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private final Object ytDlLock = new Object();
@@ -582,18 +625,33 @@ public class NetDropStoragePlugin extends Plugin {
             cancelDirectDownloadReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    if (intent == null || !ACTION_CANCEL_DIRECT_DOWNLOAD.equals(intent.getAction())) return;
+                    if (intent == null || intent.getAction() == null) return;
+                    String action = intent.getAction();
                     String did = intent.getStringExtra("downloadId");
-                    if (did != null && !did.isEmpty()) {
+                    if (did == null || did.isEmpty()) return;
+                    if (ACTION_CANCEL_DIRECT_DOWNLOAD.equals(action)) {
                         cancelDirectDownloadInternal(did);
+                    } else if (ACTION_PAUSE_DIRECT_DOWNLOAD.equals(action)) {
+                        pauseDirectDownloadInternal(did);
+                    } else if (ACTION_RESUME_DIRECT_DOWNLOAD.equals(action)) {
+                        DirectDownloadState st = directDownloads.get(did);
+                        if (st != null && st.isPlatform) {
+                            runPlatformDownload(st, null, true);
+                        } else if (st != null) {
+                            runDirectHttpDownload(st, null, true);
+                        }
                     }
                 }
             };
             try {
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(ACTION_CANCEL_DIRECT_DOWNLOAD);
+                filter.addAction(ACTION_PAUSE_DIRECT_DOWNLOAD);
+                filter.addAction(ACTION_RESUME_DIRECT_DOWNLOAD);
                 ContextCompat.registerReceiver(
                     getContext(),
                     cancelDirectDownloadReceiver,
-                    new IntentFilter(ACTION_CANCEL_DIRECT_DOWNLOAD),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 );
             } catch (Exception ignored) {
@@ -837,6 +895,76 @@ public class NetDropStoragePlugin extends Plugin {
         return next;
     }
 
+    private File getDirectPartsDir() {
+        File dir = new File(getContext().getFilesDir(), "nd_direct_parts");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private File getPlatformPartsRootDir() {
+        File dir = new File(getContext().getFilesDir(), "nd_ytdlp_parts");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private void saveDirectDownloadMeta(DirectDownloadState st) {
+        if (st == null || st.metaFile == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("downloadId", st.downloadId);
+            obj.put("url", st.url);
+            obj.put("referer", st.referer);
+            obj.put("userAgent", st.userAgent);
+            obj.put("cookie", st.cookie);
+            obj.put("quality", st.quality);
+            obj.put("isPlatform", st.isPlatform);
+            obj.put("fileName", st.fileName);
+            obj.put("mimeType", st.mimeType);
+            obj.put("total", st.total);
+            obj.put("downloaded", st.downloaded);
+            obj.put("pct", st.pct);
+            obj.put("fragCurrent", st.fragCurrent);
+            obj.put("fragTotal", st.fragTotal);
+            obj.put("etag", st.etag);
+            obj.put("lastModified", st.lastModified);
+            obj.put("acceptsRanges", st.acceptsRanges);
+            obj.put("partPath", st.partFile != null ? st.partFile.getAbsolutePath() : "");
+            obj.put("stagingPath", st.stagingDir != null ? st.stagingDir.getAbsolutePath() : "");
+            try (FileOutputStream fos = new FileOutputStream(st.metaFile)) {
+                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void deleteDirectDownloadFiles(DirectDownloadState st) {
+        if (st == null) return;
+        try {
+            if (st.partFile != null && st.partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                st.partFile.delete();
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (st.metaFile != null && st.metaFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                st.metaFile.delete();
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (st.stagingDir != null && st.stagingDir.exists()) {
+                deleteRecursive(st.stagingDir);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void updateDirectDownloadNotification(
         String downloadId,
         String fileName,
@@ -846,13 +974,27 @@ public class NetDropStoragePlugin extends Plugin {
         boolean failed,
         String errorText
     ) {
+        updateDirectDownloadNotification(downloadId, fileName, pct, indeterminate, finished, failed, false, errorText);
+    }
+
+    private void updateDirectDownloadNotification(
+        String downloadId,
+        String fileName,
+        int pct,
+        boolean indeterminate,
+        boolean finished,
+        boolean failed,
+        boolean paused,
+        String errorText
+    ) {
         if (downloadId == null || downloadId.isEmpty() || !canPostDirectNotifications()) return;
         try {
             ensureDirectDownloadNotifChannel();
             NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
             int notifId = getOrCreateDirectNotifId(downloadId);
-            String title = (fileName != null && !fileName.trim().isEmpty()) ? fileName : "Téléchargement NetDrop";
+            DirectDownloadState st = directDownloads.get(downloadId);
+            String title = (fileName != null && !fileName.trim().isEmpty()) ? fileName : (st != null ? st.fileName : "Téléchargement NetDrop");
             NotificationCompat.Builder b = new NotificationCompat.Builder(getContext(), DIRECT_DOWNLOAD_NOTIF_CHANNEL_ID)
                 .setSmallIcon(finished ? android.R.drawable.stat_sys_download_done : android.R.drawable.stat_sys_download)
                 .setContentTitle(finished ? ("Téléchargé : " + title) : (failed ? ("Échec : " + title) : title))
@@ -863,16 +1005,41 @@ public class NetDropStoragePlugin extends Plugin {
             } else if (failed) {
                 b.setContentText((errorText != null && !errorText.isEmpty()) ? errorText : "Téléchargement interrompu")
                     .setOngoing(false).setProgress(0, 0, false);
-            } else {
-                String txt = indeterminate ? "Téléchargement…" : (pct + " %");
-                b.setContentText(txt).setOngoing(true).setProgress(100, Math.max(0, Math.min(100, pct)), indeterminate);
-                Intent cancelIntent = new Intent(ACTION_CANCEL_DIRECT_DOWNLOAD);
-                cancelIntent.setPackage(getContext().getPackageName());
-                cancelIntent.putExtra("downloadId", downloadId);
+            } else if (paused) {
+                String pTxt = indeterminate ? "En pause • 0 Ko/s" : ("En pause • " + pct + " % • 0 Ko/s");
+                b.setContentText(pTxt).setOngoing(false).setProgress(100, Math.max(0, Math.min(100, pct)), indeterminate);
                 int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     cFlags |= PendingIntent.FLAG_IMMUTABLE;
                 }
+                Intent resumeIntent = new Intent(ACTION_RESUME_DIRECT_DOWNLOAD);
+                resumeIntent.setPackage(getContext().getPackageName());
+                resumeIntent.putExtra("downloadId", downloadId);
+                PendingIntent resumePi = PendingIntent.getBroadcast(getContext(), notifId + 20000, resumeIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_play, "Reprendre", resumePi));
+
+                Intent cancelIntent = new Intent(ACTION_CANCEL_DIRECT_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", downloadId);
+                PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), notifId + 10000, cancelIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
+            } else {
+                String txt = indeterminate ? "Téléchargement…" : (pct + " %");
+                b.setContentText(txt).setOngoing(true).setProgress(100, Math.max(0, Math.min(100, pct)), indeterminate);
+                int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    cFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                if (st == null || st.isPlatform || st.acceptsRanges) {
+                    Intent pauseIntent = new Intent(ACTION_PAUSE_DIRECT_DOWNLOAD);
+                    pauseIntent.setPackage(getContext().getPackageName());
+                    pauseIntent.putExtra("downloadId", downloadId);
+                    PendingIntent pausePi = PendingIntent.getBroadcast(getContext(), notifId + 20000, pauseIntent, cFlags);
+                    b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_pause, "Pause", pausePi));
+                }
+                Intent cancelIntent = new Intent(ACTION_CANCEL_DIRECT_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", downloadId);
                 PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), notifId + 10000, cancelIntent, cFlags);
                 b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
             }
@@ -893,8 +1060,62 @@ public class NetDropStoragePlugin extends Plugin {
         }
     }
 
+    private void pauseDirectDownloadInternal(String downloadId) {
+        if (downloadId == null || downloadId.trim().isEmpty()) return;
+        DirectDownloadState st = directDownloads.get(downloadId);
+        if (st == null || st.cancelled.get()) return;
+        boolean newlyPaused = st.paused.compareAndSet(false, true);
+        if (st.partFile != null && st.partFile.isFile()) {
+            st.downloaded = st.partFile.length();
+            if (st.total > 0L) {
+                st.pct = (int) Math.min(99, Math.round((st.downloaded * 100.0) / st.total));
+            }
+        }
+        saveDirectDownloadMeta(st);
+        HttpURLConnection activeConn = directDownloadConns.remove(downloadId);
+        if (activeConn != null) {
+            downloadExecutor.execute(() -> {
+                try { activeConn.disconnect(); } catch (Exception ignored) {}
+            });
+        }
+        try {
+            YoutubeDL.getInstance().destroyProcessById(downloadId);
+        } catch (Exception ignored) {
+        }
+        Thread wt = st.workerThread;
+        if (wt != null && wt != Thread.currentThread()) {
+            try { wt.interrupt(); } catch (Exception ignored) {}
+        }
+        if (newlyPaused) {
+            updateDirectDownloadNotification(downloadId, st.fileName, st.pct, st.total <= 0, false, false, true, "");
+            JSObject ev = new JSObject();
+            ev.put("downloadId", downloadId);
+            ev.put("fileName", st.fileName);
+            ev.put("downloaded", st.downloaded);
+            ev.put("total", Math.max(0L, st.total));
+            ev.put("pct", st.pct);
+            ev.put("speedMbps", 0.0);
+            ev.put("acceptsRanges", st.acceptsRanges);
+            ev.put("status", "paused");
+            if (st.fragTotal > 0) {
+                ev.put("fragCurrent", st.fragCurrent);
+                ev.put("fragTotal", st.fragTotal);
+            }
+            notifyListeners("directDownloadProgress", ev);
+        }
+    }
+
     private void cancelDirectDownloadInternal(String downloadId) {
         if (downloadId == null || downloadId.trim().isEmpty()) return;
+        DirectDownloadState st = directDownloads.remove(downloadId);
+        if (st != null) {
+            st.paused.set(false);
+            st.cancelled.set(true);
+            Thread wt = st.workerThread;
+            if (wt != null && wt != Thread.currentThread()) {
+                try { wt.interrupt(); } catch (Exception ignored) {}
+            }
+        }
         AtomicBoolean flag = directDownloadCancels.get(downloadId);
         if (flag != null) {
             flag.set(true);
@@ -911,12 +1132,63 @@ public class NetDropStoragePlugin extends Plugin {
             YoutubeDL.getInstance().destroyProcessById(downloadId);
         } catch (Exception ignored) {
         }
+        if (st != null) {
+            deleteDirectDownloadFiles(st);
+        } else {
+            String safeId = sanitizeName(downloadId);
+            try {
+                File pf = new File(getDirectPartsDir(), safeId + ".part");
+                if (pf.exists()) pf.delete();
+                File mf = new File(getDirectPartsDir(), safeId + ".meta.json");
+                if (mf.exists()) mf.delete();
+                File sd = new File(getPlatformPartsRootDir(), safeId);
+                if (sd.exists()) deleteRecursive(sd);
+            } catch (Exception ignored) {}
+        }
         cancelDirectDownloadNotification(downloadId);
         JSObject ev = new JSObject();
         ev.put("downloadId", downloadId);
         ev.put("status", "cancelled");
         ev.put("statusText", "Téléchargement annulé.");
         notifyListeners("directDownloadProgress", ev);
+    }
+
+    @PluginMethod
+    public void pauseDirectDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        pauseDirectDownloadInternal(downloadId);
+        call.resolve(new JSObject().put("ok", true));
+    }
+
+    @PluginMethod
+    public void resumeDirectDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        DirectDownloadState st = directDownloads.get(downloadId);
+        if (st == null) {
+            call.reject("Téléchargement introuvable pour la reprise.");
+            return;
+        }
+        if (st.isPlatform) {
+            runPlatformDownload(st, call, true);
+        } else {
+            runDirectHttpDownload(st, call, true);
+        }
+    }
+
+    @PluginMethod
+    public void pausePlatformDownload(PluginCall call) {
+        pauseDirectDownload(call);
+    }
+
+    @PluginMethod
+    public void resumePlatformDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        DirectDownloadState st = directDownloads.get(downloadId);
+        if (st == null) {
+            call.reject("Téléchargement vidéo introuvable pour la reprise.");
+            return;
+        }
+        runPlatformDownload(st, call, true);
     }
 
     @PluginMethod
@@ -1639,27 +1911,59 @@ public class NetDropStoragePlugin extends Plugin {
         }
         final String cleanUrl = urlStr.trim();
         final String effQuality = quality != null ? quality.trim().toLowerCase() : "best";
-        AtomicBoolean cancelled = new AtomicBoolean(false);
+        DirectDownloadState state = new DirectDownloadState(downloadId, cleanUrl, refererHdr, userAgentHdr, cookieHdr, effQuality, true);
+        String safeId = sanitizeName(downloadId);
+        state.stagingDir = new File(getPlatformPartsRootDir(), safeId);
+        state.metaFile = new File(getDirectPartsDir(), safeId + ".meta.json");
+        directDownloads.put(downloadId, state);
+        saveDirectDownloadMeta(state);
+        runPlatformDownload(state, call, false);
+    }
+
+    private void runPlatformDownload(DirectDownloadState state, PluginCall call, boolean isResume) {
+        if (state == null || state.cancelled.get()) {
+            if (call != null) call.reject("Téléchargement annulé.");
+            return;
+        }
+        if (!state.running.compareAndSet(false, true)) {
+            if (call != null) call.resolve(new JSObject().put("ok", false).put("alreadyRunning", true));
+            return;
+        }
+        final String downloadId = state.downloadId;
+        final String cleanUrl = state.url;
+        final String effQuality = state.quality;
+        final String refererHdr = state.referer;
+        final String userAgentHdr = state.userAgent;
+        final String cookieHdr = state.cookie;
+        state.paused.set(false);
+        AtomicBoolean cancelled = state.cancelled;
         directDownloadCancels.put(downloadId, cancelled);
 
         downloadExecutor.execute(() -> {
-            File stagingDir = new File(getContext().getCacheDir(), "nd_ytdlp_" + sanitizeName(downloadId));
+            state.workerThread = Thread.currentThread();
+            File stagingDir = state.stagingDir != null ? state.stagingDir : new File(getPlatformPartsRootDir(), sanitizeName(downloadId));
+            state.stagingDir = stagingDir;
+            boolean keepStagingOnExit = false;
             try {
                 JSObject initEv = new JSObject();
                 initEv.put("downloadId", downloadId);
-                initEv.put("fileName", "Initialisation du moteur vidéo…");
-                initEv.put("downloaded", 0L);
-                initEv.put("total", 0L);
-                initEv.put("pct", 2);
+                initEv.put("fileName", isResume ? state.fileName : "Initialisation du moteur vidéo…");
+                initEv.put("downloaded", state.downloaded);
+                initEv.put("total", state.total);
+                initEv.put("pct", isResume ? state.pct : 2);
                 initEv.put("speedMbps", 0.0);
+                initEv.put("status", "downloading");
                 notifyListeners("directDownloadProgress", initEv);
-                updateDirectDownloadNotification(downloadId, "Téléchargement vidéo", 0, true, false, false, "");
+                updateDirectDownloadNotification(downloadId, isResume ? state.fileName : "Téléchargement vidéo", isResume ? state.pct : 0, !isResume, false, false, false, "");
 
                 ensureYoutubeDlInit();
                 if (cancelled.get()) {
                     throw new Exception("CANCELLED");
                 }
-                if (stagingDir.exists()) {
+                if (state.paused.get()) {
+                    throw new Exception("PAUSED");
+                }
+                if (!isResume && stagingDir.exists()) {
                     deleteRecursive(stagingDir);
                 }
                 //noinspection ResultOfMethodCallIgnored
@@ -1683,10 +1987,15 @@ public class NetDropStoragePlugin extends Plugin {
                     if (cancelled.get()) {
                         throw new Exception("CANCELLED");
                     }
+                    if (state.paused.get()) {
+                        throw new Exception("PAUSED");
+                    }
                     YoutubeDLRequest req = new YoutubeDLRequest(cleanUrl);
                     req.addOption("--no-playlist");
                     req.addOption("--no-mtime");
                     req.addOption("--restrict-filenames");
+                    req.addOption("--continue");
+                    req.addOption("--part");
                     req.addOption("--concurrent-fragments", "6");
                     req.addOption("--retries", "10");
                     req.addOption("--fragment-retries", "10");
@@ -1724,7 +2033,7 @@ public class NetDropStoragePlugin extends Plugin {
                     }
 
                     Function3<Float, Long, String, Unit> cb = (progress, etaInSeconds, line) -> {
-                        if (cancelled.get()) {
+                        if (cancelled.get() || state.paused.get()) {
                             return Unit.INSTANCE;
                         }
                         long now = System.currentTimeMillis();
@@ -1733,11 +2042,11 @@ public class NetDropStoragePlugin extends Plugin {
                         }
                         lastEmitRef[0] = now;
                         int pct = progress != null ? Math.max(0, Math.min(99, Math.round(progress))) : 0;
-                        long totalBytes = 0L;
-                        long downloadedBytes = 0L;
+                        long totalBytes = state.total;
+                        long downloadedBytes = state.downloaded;
                         double speedMbps = 0.0;
-                        int fragCurrent = 0;
-                        int fragTotal = 0;
+                        int fragCurrent = state.fragCurrent;
+                        int fragTotal = state.fragTotal;
                         if (line != null && !line.isEmpty()) {
                             Matcher mf = YTDLP_FRAG_PATTERN.matcher(line);
                             if (mf.find()) {
@@ -1765,9 +2074,15 @@ public class NetDropStoragePlugin extends Plugin {
                                 speedMbps = bps / (1024.0 * 1024.0);
                             }
                         }
+                        pct = Math.max(state.pct, pct);
                         if (totalBytes > 0 && pct > 0) {
                             downloadedBytes = Math.round(totalBytes * (pct / 100.0));
                         }
+                        state.pct = pct;
+                        state.total = totalBytes;
+                        state.downloaded = downloadedBytes;
+                        state.fragCurrent = fragCurrent;
+                        state.fragTotal = fragTotal;
                         JSObject ev = new JSObject();
                         ev.put("downloadId", downloadId);
                         ev.put("pct", pct);
@@ -1775,12 +2090,13 @@ public class NetDropStoragePlugin extends Plugin {
                         ev.put("total", totalBytes);
                         ev.put("speedMbps", speedMbps);
                         ev.put("eta", etaInSeconds != null ? etaInSeconds : -1L);
+                        ev.put("status", "downloading");
                         if (fragTotal > 0) {
                             ev.put("fragCurrent", fragCurrent);
                             ev.put("fragTotal", fragTotal);
                         }
                         notifyListeners("directDownloadProgress", ev);
-                        updateDirectDownloadNotification(downloadId, "Téléchargement vidéo", pct, totalBytes <= 0, false, false, "");
+                        updateDirectDownloadNotification(downloadId, state.fileName, pct, totalBytes <= 0, false, false, false, "");
                         return Unit.INSTANCE;
                     };
 
@@ -1796,6 +2112,9 @@ public class NetDropStoragePlugin extends Plugin {
                         if (cancelled.get()) {
                             throw new Exception("CANCELLED");
                         }
+                        if (state.paused.get()) {
+                            throw new Exception("PAUSED");
+                        }
                         String msg = exc.getMessage() != null ? exc.getMessage() : "";
                         // Repli immédiat sans AV1/VP9 si le format demandé est indisponible
                         if ((msg.toLowerCase().contains("requested format is not available")
@@ -1806,6 +2125,8 @@ public class NetDropStoragePlugin extends Plugin {
                                 bestReq.addOption("--no-playlist");
                                 bestReq.addOption("--no-mtime");
                                 bestReq.addOption("--restrict-filenames");
+                                bestReq.addOption("--continue");
+                                bestReq.addOption("--part");
                                 bestReq.addOption("--concurrent-fragments", "6");
                                 bestReq.addOption("--retries", "10");
                                 bestReq.addOption("--fragment-retries", "10");
@@ -1838,6 +2159,9 @@ public class NetDropStoragePlugin extends Plugin {
                                 if (cancelled.get()) {
                                     throw new Exception("CANCELLED");
                                 }
+                                if (state.paused.get()) {
+                                    throw new Exception("PAUSED");
+                                }
                                 msg = bestExc.getMessage() != null ? bestExc.getMessage() : "";
                             }
                         }
@@ -1869,6 +2193,9 @@ public class NetDropStoragePlugin extends Plugin {
                 if (cancelled.get()) {
                     throw new Exception("CANCELLED");
                 }
+                if (state.paused.get()) {
+                    throw new Exception("PAUSED");
+                }
 
                 UniversalVideoResult univ = null;
                 if (!"mp3".equals(effQuality) && isVideoFile(resultFile.getName(), guessMimeFromName(resultFile.getName()))) {
@@ -1877,6 +2204,9 @@ public class NetDropStoragePlugin extends Plugin {
                 }
                 if (cancelled.get()) {
                     throw new Exception("CANCELLED");
+                }
+                if (state.paused.get()) {
+                    throw new Exception("PAUSED");
                 }
 
                 String finalName = sanitizeName(resultFile.getName());
@@ -1966,6 +2296,8 @@ public class NetDropStoragePlugin extends Plugin {
                 }
 
                 long fileSize = resultFile.length();
+                directDownloads.remove(downloadId);
+                deleteDirectDownloadFiles(state);
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("downloadId", downloadId);
@@ -1980,21 +2312,41 @@ public class NetDropStoragePlugin extends Plugin {
                     res.put("transcoded", univ.transcoded);
                     res.put("codecSummary", univ.summary);
                 }
-                call.resolve(res);
-                updateDirectDownloadNotification(downloadId, finalName, 100, false, true, false, "");
+                if (call != null) call.resolve(res);
+                updateDirectDownloadNotification(downloadId, finalName, 100, false, true, false, false, "");
             } catch (Exception exc) {
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur";
                 if ("CANCELLED".equals(msg) || cancelled.get()) {
+                    directDownloads.remove(downloadId);
+                    deleteDirectDownloadFiles(state);
                     cancelDirectDownloadNotification(downloadId);
-                    call.reject("Téléchargement annulé.");
+                    if (call != null) call.reject("Téléchargement annulé.");
+                } else if ("PAUSED".equals(msg) || state.paused.get()) {
+                    keepStagingOnExit = true;
+                    saveDirectDownloadMeta(state);
+                    updateDirectDownloadNotification(downloadId, state.fileName, state.pct, state.total <= 0, false, false, true, "");
+                    if (call != null) {
+                        JSObject pRes = new JSObject();
+                        pRes.put("ok", false);
+                        pRes.put("paused", true);
+                        pRes.put("downloadId", downloadId);
+                        pRes.put("pct", state.pct);
+                        pRes.put("downloaded", state.downloaded);
+                        pRes.put("total", state.total);
+                        call.resolve(pRes);
+                    }
                 } else {
-                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, msg);
-                    call.reject("Échec téléchargement : " + msg, exc);
+                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, false, msg);
+                    if (call != null) call.reject("Échec téléchargement : " + msg, exc);
                 }
             } finally {
+                state.workerThread = null;
+                state.running.set(false);
                 directDownloadConns.remove(downloadId);
-                directDownloadCancels.remove(downloadId);
-                deleteRecursive(stagingDir);
+                if (!keepStagingOnExit) {
+                    directDownloadCancels.remove(downloadId);
+                    deleteRecursive(stagingDir);
+                }
             }
         });
     }
@@ -2010,10 +2362,47 @@ public class NetDropStoragePlugin extends Plugin {
             call.reject("URL manquante.");
             return;
         }
-        AtomicBoolean cancelled = new AtomicBoolean(false);
+        DirectDownloadState state = new DirectDownloadState(downloadId, urlStr.trim(), refererHdr, userAgentHdr, cookieHdr, "best", false);
+        String safeId = sanitizeName(downloadId);
+        state.partFile = new File(getDirectPartsDir(), safeId + ".part");
+        state.metaFile = new File(getDirectPartsDir(), safeId + ".meta.json");
+        directDownloads.put(downloadId, state);
+        saveDirectDownloadMeta(state);
+        runDirectHttpDownload(state, call, false);
+    }
+
+    private static long parseDirectContentRangeStart(String contentRange) {
+        if (contentRange == null || contentRange.trim().isEmpty()) return -1L;
+        Matcher m = Pattern.compile("bytes\\s+(\\d+)-(\\d+|\\*)/(\\d+|\\*)", Pattern.CASE_INSENSITIVE).matcher(contentRange.trim());
+        if (!m.find()) return -1L;
+        try { return Long.parseLong(m.group(1)); } catch (Exception ignored) { return -1L; }
+    }
+
+    private static long parseDirectContentRangeTotal(String contentRange) {
+        if (contentRange == null || contentRange.trim().isEmpty()) return -1L;
+        Matcher m = Pattern.compile("bytes\\s+(?:\\d+-\\d+|\\*)/(\\d+)", Pattern.CASE_INSENSITIVE).matcher(contentRange.trim());
+        if (!m.find()) return -1L;
+        try { return Long.parseLong(m.group(1)); } catch (Exception ignored) { return -1L; }
+    }
+
+    private void runDirectHttpDownload(DirectDownloadState state, PluginCall call, boolean isResume) {
+        if (state == null || state.cancelled.get()) {
+            if (call != null) call.reject("Téléchargement annulé.");
+            return;
+        }
+        if (!state.running.compareAndSet(false, true)) {
+            if (call != null) call.resolve(new JSObject().put("ok", false).put("alreadyRunning", true));
+            return;
+        }
+        final String downloadId = state.downloadId;
+        state.paused.set(false);
+        state.rangeFallback = false;
+        state.notice = "";
+        AtomicBoolean cancelled = state.cancelled;
         directDownloadCancels.put(downloadId, cancelled);
 
         downloadExecutor.execute(() -> {
+            state.workerThread = Thread.currentThread();
             HttpURLConnection conn = null;
             OutputStream os = null;
             Uri mediaUri = null;
@@ -2022,171 +2411,237 @@ public class NetDropStoragePlugin extends Plugin {
             File stagedFile = null;
             ContentResolver resolver = getContext().getContentResolver();
             boolean isMediaStore = false;
+            boolean keepPartOnExit = false;
             String savedPath = "";
             UniversalVideoResult univ = null;
             try {
-                if (cancelled.get()) {
-                    throw new Exception("CANCELLED");
+                if (cancelled.get()) throw new Exception("CANCELLED");
+                if (state.paused.get()) throw new Exception("PAUSED");
+                if (state.partFile == null) {
+                    String safeId = sanitizeName(downloadId);
+                    state.partFile = new File(getDirectPartsDir(), safeId + ".part");
+                    state.metaFile = new File(getDirectPartsDir(), safeId + ".meta.json");
                 }
-                updateDirectDownloadNotification(downloadId, "Téléchargement…", 0, true, false, false, "");
-                conn = openWithRedirects(urlStr.trim(), 6, refererHdr, userAgentHdr, cookieHdr, downloadId, cancelled);
-                directDownloadConns.put(downloadId, conn);
-                if (cancelled.get()) {
-                    throw new Exception("CANCELLED");
+                if (!isResume && state.partFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    state.partFile.delete();
                 }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    throw new Exception("Erreur HTTP " + code);
-                }
-                long total = conn.getContentLengthLong();
-                String mimeType = conn.getContentType();
-                if (mimeType == null || mimeType.trim().isEmpty()) {
-                    mimeType = "application/octet-stream";
-                } else if (mimeType.contains(";")) {
-                    mimeType = mimeType.substring(0, mimeType.indexOf(';')).trim();
-                }
-                String fileName = extractFilenameFromHeaders(conn.getURL().toString(), conn);
-                boolean isDirectVideo = isVideoFile(fileName, mimeType);
 
+                long existingBytes = state.partFile.isFile() ? state.partFile.length() : 0L;
+                String ifRange = (state.etag != null && !state.etag.isEmpty()) ? state.etag : state.lastModified;
+                updateDirectDownloadNotification(downloadId, isResume ? state.fileName : "Téléchargement…", isResume ? state.pct : 0, !isResume, false, false, false, "");
+
+                boolean retried416 = false;
+                boolean appendMode = false;
+                int code = -1;
+                while (true) {
+                    conn = openWithRedirects(state.url, 6, state.referer, state.userAgent, state.cookie, downloadId, cancelled, existingBytes, ifRange);
+                    directDownloadConns.put(downloadId, conn);
+                    if (cancelled.get()) throw new Exception("CANCELLED");
+                    if (state.paused.get()) throw new Exception("PAUSED");
+                    code = conn.getResponseCode();
+                    if (code == 416 && existingBytes > 0L && !retried416) {
+                        long rangeTotal = parseDirectContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        conn.disconnect();
+                        if (rangeTotal > 0L && existingBytes == rangeTotal) {
+                            state.total = rangeTotal;
+                            state.downloaded = existingBytes;
+                            code = HttpURLConnection.HTTP_PARTIAL;
+                            conn = null;
+                            break;
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        state.partFile.delete();
+                        existingBytes = 0L;
+                        retried416 = true;
+                        continue;
+                    }
+                    break;
+                }
+
+                String mimeType = state.mimeType;
+                String fileName = state.fileName;
+                long total = state.total;
+                if (conn != null) {
+                    if (code == HttpURLConnection.HTTP_PARTIAL) {
+                        long crStart = parseDirectContentRangeStart(conn.getHeaderField("Content-Range"));
+                        long crTotal = parseDirectContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        if (existingBytes > 0L && crStart >= 0L && crStart != existingBytes) {
+                            appendMode = false;
+                            existingBytes = 0L;
+                            state.downloaded = 0L;
+                            state.pct = 0;
+                            state.acceptsRanges = false;
+                            state.rangeFallback = true;
+                            state.notice = "Reprise non supportée par ce serveur — redémarrage à 0 %";
+                        } else {
+                            appendMode = existingBytes > 0L;
+                            state.downloaded = existingBytes;
+                            state.acceptsRanges = true;
+                            if (crTotal > 0L) total = crTotal;
+                        }
+                    } else if (code == HttpURLConnection.HTTP_OK) {
+                        String ar = conn.getHeaderField("Accept-Ranges");
+                        state.acceptsRanges = !("none".equalsIgnoreCase(ar != null ? ar.trim() : ""));
+                        if (existingBytes > 0L) {
+                            state.acceptsRanges = false;
+                            state.rangeFallback = true;
+                            state.notice = "Reprise non supportée par ce serveur — redémarrage à 0 %";
+                            state.downloaded = 0L;
+                            state.pct = 0;
+                            existingBytes = 0L;
+                            appendMode = false;
+                        }
+                        long cl = conn.getContentLengthLong();
+                        if (cl > 0L) total = cl;
+                    } else {
+                        throw new Exception("Erreur HTTP " + code);
+                    }
+                    String etag = conn.getHeaderField("ETag");
+                    String lm = conn.getHeaderField("Last-Modified");
+                    if (etag != null && !etag.trim().isEmpty()) state.etag = etag.trim();
+                    if (lm != null && !lm.trim().isEmpty()) state.lastModified = lm.trim();
+                    mimeType = conn.getContentType();
+                    if (mimeType == null || mimeType.trim().isEmpty()) {
+                        mimeType = "application/octet-stream";
+                    } else if (mimeType.contains(";")) {
+                        mimeType = mimeType.substring(0, mimeType.indexOf(';')).trim();
+                    }
+                    fileName = extractFilenameFromHeaders(conn.getURL().toString(), conn);
+                    state.fileName = fileName;
+                    state.mimeType = mimeType;
+                    state.total = total;
+                    saveDirectDownloadMeta(state);
+
+                    JSObject startEv = new JSObject();
+                    startEv.put("downloadId", downloadId);
+                    startEv.put("fileName", fileName);
+                    startEv.put("downloaded", state.downloaded);
+                    startEv.put("total", Math.max(0L, total));
+                    startEv.put("pct", state.pct);
+                    startEv.put("speedMbps", 0.0);
+                    startEv.put("acceptsRanges", state.acceptsRanges);
+                    startEv.put("rangeFallback", state.rangeFallback);
+                    startEv.put("status", "downloading");
+                    if (!state.notice.isEmpty()) startEv.put("statusText", state.notice);
+                    notifyListeners("directDownloadProgress", startEv);
+
+                    boolean isDirectVideo = isVideoFile(fileName, mimeType);
+                    os = new BufferedOutputStream(new FileOutputStream(state.partFile, appendMode), 256 * 1024);
+                    long downloaded = state.downloaded;
+                    long sessionStartBytes = downloaded;
+                    long startedAt = System.currentTimeMillis();
+                    long lastEmit = 0L;
+                    byte[] buf = new byte[64 * 1024];
+                    try (InputStream is = conn.getInputStream()) {
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            if (cancelled.get()) throw new Exception("CANCELLED");
+                            if (state.paused.get()) throw new Exception("PAUSED");
+                            os.write(buf, 0, n);
+                            downloaded += n;
+                            state.downloaded = downloaded;
+                            long now = System.currentTimeMillis();
+                            if (now - lastEmit >= 200) {
+                                lastEmit = now;
+                                double elapsedSec = Math.max(0.001, (now - startedAt) / 1000.0);
+                                double speedMbps = (Math.max(0L, downloaded - sessionStartBytes) / (1024.0 * 1024.0)) / elapsedSec;
+                                int pct = total > 0 ? (int) Math.min(isDirectVideo ? 98 : 100, Math.round((downloaded * 100.0) / total)) : 0;
+                                state.pct = pct;
+                                JSObject ev = new JSObject();
+                                ev.put("downloadId", downloadId);
+                                ev.put("fileName", fileName);
+                                ev.put("downloaded", downloaded);
+                                ev.put("total", Math.max(0L, total));
+                                ev.put("pct", pct);
+                                ev.put("speedMbps", speedMbps);
+                                ev.put("acceptsRanges", state.acceptsRanges);
+                                ev.put("status", "downloading");
+                                notifyListeners("directDownloadProgress", ev);
+                                updateDirectDownloadNotification(downloadId, fileName, pct, total <= 0, false, false, false, "");
+                            }
+                        }
+                    }
+                    os.flush();
+                    os.close();
+                    os = null;
+                }
+
+                if (cancelled.get()) throw new Exception("CANCELLED");
+                if (state.paused.get()) throw new Exception("PAUSED");
+
+                long downloaded = state.partFile.length();
+                boolean isDirectVideo = isVideoFile(fileName, mimeType);
                 if (isDirectVideo) {
                     directStageDir = new File(getContext().getCacheDir(), "nd_direct_" + sanitizeName(downloadId));
-                    if (directStageDir.exists()) {
-                        deleteRecursive(directStageDir);
-                    }
+                    if (directStageDir.exists()) deleteRecursive(directStageDir);
                     //noinspection ResultOfMethodCallIgnored
                     directStageDir.mkdirs();
                     stagedFile = new File(directStageDir, sanitizeName(fileName));
-                    os = new BufferedOutputStream(new FileOutputStream(stagedFile), 256 * 1024);
-                } else {
-                    StringBuilder msError = new StringBuilder();
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msError);
-                        if (target != null) {
-                            mediaUri = target.uri;
-                            savedPath = target.displayPath;
-                            OutputStream rawOs = resolver.openOutputStream(mediaUri, "w");
-                            if (rawOs != null) {
-                                os = new BufferedOutputStream(rawOs, 256 * 1024);
-                                isMediaStore = true;
-                            } else {
-                                resolver.delete(mediaUri, null, null);
-                                mediaUri = null;
-                            }
+                    try (InputStream fis = new FileInputStream(state.partFile);
+                         OutputStream fos = new BufferedOutputStream(new FileOutputStream(stagedFile), 256 * 1024)) {
+                        byte[] cbuf = new byte[64 * 1024];
+                        int m;
+                        while ((m = fis.read(cbuf)) != -1) {
+                            if (cancelled.get()) throw new Exception("CANCELLED");
+                            fos.write(cbuf, 0, m);
                         }
-                        if (os == null) {
-                            String detail = msError.length() > 0 ? msError.toString() : "MediaStore inaccessible";
-                            throw new Exception(
-                                "Impossible d'enregistrer dans le stockage public (" + detail
-                                + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
-                            );
-                        }
-                    } else {
-                        if (!hasLegacyWritePermission()) {
-                            throw new Exception(
-                                "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
-                            );
-                        }
-                        File dir = getPublicFallbackDirForFile(fileName, mimeType);
-                        if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
-                            throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
-                        }
-                        fallbackFile = makeUniqueFile(dir, fileName);
-                        savedPath = fallbackFile.getAbsolutePath();
-                        os = new BufferedOutputStream(new FileOutputStream(fallbackFile), 256 * 1024);
+                        fos.flush();
                     }
-                }
-
-                long downloaded = 0L;
-                long startedAt = System.currentTimeMillis();
-                long lastEmit = 0L;
-                byte[] buf = new byte[64 * 1024];
-                try (InputStream is = conn.getInputStream()) {
-                    int n;
-                    while ((n = is.read(buf)) != -1) {
-                        if (cancelled.get()) {
-                            throw new Exception("CANCELLED");
-                        }
-                        os.write(buf, 0, n);
-                        downloaded += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastEmit >= 200) {
-                            lastEmit = now;
-                            double elapsedSec = Math.max(0.001, (now - startedAt) / 1000.0);
-                            double speedMbps = (downloaded / (1024.0 * 1024.0)) / elapsedSec;
-                            int pct = total > 0 ? (int) Math.min(isDirectVideo ? 98 : 100, Math.round((downloaded * 100.0) / total)) : 0;
-                            JSObject ev = new JSObject();
-                            ev.put("downloadId", downloadId);
-                            ev.put("fileName", fileName);
-                            ev.put("downloaded", downloaded);
-                            ev.put("total", Math.max(0L, total));
-                            ev.put("pct", pct);
-                            ev.put("speedMbps", speedMbps);
-                            notifyListeners("directDownloadProgress", ev);
-                            updateDirectDownloadNotification(downloadId, fileName, pct, total <= 0, false, false, "");
-                        }
-                    }
-                }
-                os.flush();
-                os.close();
-                os = null;
-                if (cancelled.get()) {
-                    throw new Exception("CANCELLED");
-                }
-
-                if (isDirectVideo && stagedFile != null && directStageDir != null) {
                     univ = ensureUniversalMp4(stagedFile, directStageDir, "", "", downloadId, cancelled);
-                    if (cancelled.get()) {
-                        throw new Exception("CANCELLED");
-                    }
+                    if (cancelled.get()) throw new Exception("CANCELLED");
                     stagedFile = univ.file;
                     fileName = sanitizeName(stagedFile.getName());
                     mimeType = guessMimeFromName(fileName);
                     downloaded = stagedFile.length();
-
-                    StringBuilder msErr = new StringBuilder();
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msErr);
-                        if (target != null) {
-                            mediaUri = target.uri;
-                            savedPath = target.displayPath;
-                            copyFileToMediaStoreUri(resolver, stagedFile, mediaUri);
-                            finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
-                            isMediaStore = true;
-                        } else {
-                            String detail = msErr.length() > 0 ? msErr.toString() : "MediaStore inaccessible";
-                            throw new Exception(
-                                "Impossible d'enregistrer dans Movies/NetDrop (" + detail
-                                + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
-                            );
-                        }
-                    } else {
-                        if (!hasLegacyWritePermission()) {
-                            throw new Exception(
-                                "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
-                            );
-                        }
-                        File dir = getPublicFallbackDirForFile(fileName, mimeType);
-                        if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
-                            throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
-                        }
-                        fallbackFile = makeUniqueFile(dir, fileName);
-                        try (InputStream fis = new FileInputStream(stagedFile);
-                             OutputStream fos = new FileOutputStream(fallbackFile)) {
-                            int m;
-                            while ((m = fis.read(buf)) != -1) {
-                                fos.write(buf, 0, m);
-                            }
-                            fos.flush();
-                        }
-                        scanFileForGallery(fallbackFile, mimeType);
-                        savedPath = fallbackFile.getAbsolutePath();
-                    }
-                } else if (isMediaStore && mediaUri != null) {
-                    finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
-                } else if (fallbackFile != null) {
-                    scanFileForGallery(fallbackFile, mimeType);
+                } else {
+                    stagedFile = state.partFile;
                 }
 
+                StringBuilder msErr = new StringBuilder();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaTarget target = insertMediaStoreForFile(resolver, fileName, mimeType, msErr);
+                    if (target != null) {
+                        mediaUri = target.uri;
+                        savedPath = target.displayPath;
+                        copyFileToMediaStoreUri(resolver, stagedFile, mediaUri);
+                        if (cancelled.get()) throw new Exception("CANCELLED");
+                        finalizeMediaStore(resolver, mediaUri, mimeType, savedPath);
+                        isMediaStore = true;
+                    } else {
+                        String detail = msErr.length() > 0 ? msErr.toString() : "MediaStore inaccessible";
+                        throw new Exception(
+                            "Impossible d'enregistrer dans le stockage public (" + detail
+                            + "). Vérifiez les autorisations Fichiers/Médias de NetDrop."
+                        );
+                    }
+                } else {
+                    if (!hasLegacyWritePermission()) {
+                        throw new Exception(
+                            "Permission d'écriture stockage refusée. Autorisez « Stockage » dans les paramètres Android."
+                        );
+                    }
+                    File dir = getPublicFallbackDirForFile(fileName, mimeType);
+                    if ((!dir.exists() && !dir.mkdirs()) || !dir.canWrite()) {
+                        throw new Exception("Impossible de créer ou écrire dans " + dir.getAbsolutePath());
+                    }
+                    fallbackFile = makeUniqueFile(dir, fileName);
+                    byte[] cbuf = new byte[64 * 1024];
+                    try (InputStream fis = new FileInputStream(stagedFile);
+                         OutputStream fos = new FileOutputStream(fallbackFile)) {
+                        int m;
+                        while ((m = fis.read(cbuf)) != -1) {
+                            if (cancelled.get()) throw new Exception("CANCELLED");
+                            fos.write(cbuf, 0, m);
+                        }
+                        fos.flush();
+                    }
+                    scanFileForGallery(fallbackFile, mimeType);
+                    savedPath = fallbackFile.getAbsolutePath();
+                }
+
+                directDownloads.remove(downloadId);
+                deleteDirectDownloadFiles(state);
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("downloadId", downloadId);
@@ -2201,10 +2656,11 @@ public class NetDropStoragePlugin extends Plugin {
                     res.put("transcoded", univ.transcoded);
                     res.put("codecSummary", univ.summary);
                 }
-                call.resolve(res);
-                updateDirectDownloadNotification(downloadId, fileName, 100, false, true, false, "");
+                if (call != null) call.resolve(res);
+                updateDirectDownloadNotification(downloadId, fileName, 100, false, true, false, false, "");
             } catch (Exception exc) {
                 if (os != null) {
+                    try { os.flush(); } catch (Exception ignored) {}
                     try { os.close(); } catch (Exception ignored) {}
                 }
                 if (isMediaStore && mediaUri != null) {
@@ -2216,15 +2672,42 @@ public class NetDropStoragePlugin extends Plugin {
                 }
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur de téléchargement";
                 if ("CANCELLED".equals(msg) || cancelled.get()) {
+                    directDownloads.remove(downloadId);
+                    deleteDirectDownloadFiles(state);
                     cancelDirectDownloadNotification(downloadId);
-                    call.reject("Téléchargement annulé.");
+                    if (call != null) call.reject("Téléchargement annulé.");
+                } else if ("PAUSED".equals(msg) || state.paused.get()) {
+                    keepPartOnExit = true;
+                    if (state.partFile != null && state.partFile.isFile()) {
+                        state.downloaded = state.partFile.length();
+                    }
+                    if (state.total > 0L) {
+                        state.pct = (int) Math.min(99, Math.round((state.downloaded * 100.0) / state.total));
+                    }
+                    saveDirectDownloadMeta(state);
+                    updateDirectDownloadNotification(downloadId, state.fileName, state.pct, state.total <= 0, false, false, true, "");
+                    if (call != null) {
+                        JSObject pRes = new JSObject();
+                        pRes.put("ok", false);
+                        pRes.put("paused", true);
+                        pRes.put("downloadId", downloadId);
+                        pRes.put("fileName", state.fileName);
+                        pRes.put("downloaded", state.downloaded);
+                        pRes.put("total", state.total);
+                        pRes.put("pct", state.pct);
+                        call.resolve(pRes);
+                    }
                 } else {
-                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, msg);
-                    call.reject("Échec téléchargement direct : " + msg, exc);
+                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, false, msg);
+                    if (call != null) call.reject("Échec téléchargement direct : " + msg, exc);
                 }
             } finally {
+                state.workerThread = null;
+                state.running.set(false);
                 directDownloadConns.remove(downloadId);
-                directDownloadCancels.remove(downloadId);
+                if (!keepPartOnExit) {
+                    directDownloadCancels.remove(downloadId);
+                }
                 if (directStageDir != null) {
                     deleteRecursive(directStageDir);
                 }
@@ -2758,10 +3241,28 @@ public class NetDropStoragePlugin extends Plugin {
         String downloadId,
         AtomicBoolean cancelled
     ) throws Exception {
+        return openWithRedirects(urlStr, maxRedirects, refererHdr, userAgentHdr, cookieHdr, downloadId, cancelled, 0L, "");
+    }
+
+    private HttpURLConnection openWithRedirects(
+        String urlStr,
+        int maxRedirects,
+        String refererHdr,
+        String userAgentHdr,
+        String cookieHdr,
+        String downloadId,
+        AtomicBoolean cancelled,
+        long rangeStart,
+        String ifRange
+    ) throws Exception {
         String current = urlStr;
         for (int i = 0; i <= maxRedirects; i++) {
             if (cancelled != null && cancelled.get()) {
                 throw new Exception("CANCELLED");
+            }
+            DirectDownloadState st = downloadId != null ? directDownloads.get(downloadId) : null;
+            if (st != null && st.paused.get()) {
+                throw new Exception("PAUSED");
             }
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
@@ -2769,6 +3270,12 @@ public class NetDropStoragePlugin extends Plugin {
             conn.setReadTimeout(60000);
             String ua = (userAgentHdr != null && !userAgentHdr.trim().isEmpty()) ? userAgentHdr.trim() : "NetDrop-Android";
             conn.setRequestProperty("User-Agent", ua);
+            if (rangeStart > 0L) {
+                conn.setRequestProperty("Range", "bytes=" + rangeStart + "-");
+                if (ifRange != null && !ifRange.trim().isEmpty()) {
+                    conn.setRequestProperty("If-Range", ifRange.trim());
+                }
+            }
             if (refererHdr != null && !refererHdr.trim().isEmpty()) {
                 conn.setRequestProperty("Referer", refererHdr.trim());
             }
@@ -2780,6 +3287,10 @@ public class NetDropStoragePlugin extends Plugin {
                 if (cancelled != null && cancelled.get()) {
                     conn.disconnect();
                     throw new Exception("CANCELLED");
+                }
+                if (st != null && st.paused.get()) {
+                    conn.disconnect();
+                    throw new Exception("PAUSED");
                 }
             }
             int code = conn.getResponseCode();
@@ -3230,6 +3741,42 @@ public class NetDropStoragePlugin extends Plugin {
                 }
             }
         });
+    }
+
+    @PluginMethod
+    public void getDeviceFingerprint(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            String androidId = "";
+            try {
+                String rawId = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+                if (rawId != null) {
+                    androidId = rawId.trim();
+                }
+            } catch (Exception ignored) {
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("aid=").append(androidId);
+            sb.append("|brand=").append(Build.BRAND != null ? Build.BRAND : "");
+            sb.append("|mfg=").append(Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+            sb.append("|model=").append(Build.MODEL != null ? Build.MODEL : "");
+            sb.append("|board=").append(Build.BOARD != null ? Build.BOARD : "");
+            sb.append("|hw=").append(Build.HARDWARE != null ? Build.HARDWARE : "");
+            sb.append("|dev=").append(Build.DEVICE != null ? Build.DEVICE : "");
+
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(sb.toString().getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format(Locale.US, "%02x", b & 0xff));
+            }
+            JSObject out = new JSObject();
+            out.put("ok", true);
+            out.put("fingerprint", hex.toString());
+            call.resolve(out);
+        } catch (Exception exc) {
+            call.reject("Impossible de calculer l'empreinte de l'appareil.", exc);
+        }
     }
 
     @PluginMethod

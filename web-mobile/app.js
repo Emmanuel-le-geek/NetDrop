@@ -203,6 +203,7 @@
   var peerOnline = new Map();
   var lanPeers = new Map();
   var activeLanTransfers = new Map();
+  var trialBannerDismissed = false;
   var signalingConnected = false;
   var lanModeEnabled = localStorage.getItem("netdrop_lan_mode") !== "0";
   var manualLanIps = [];
@@ -987,7 +988,16 @@
     }
     var filesToSend = selectedFiles.slice();
     if (licenseManager) {
-      var p2pCheck = licenseManager.canSendP2p(filesToSend.map(function (f) { return f.size || 0; }));
+      var activeP2pCount = activeLanTransfers.size;
+      transfers.forEach(function (tr) {
+        if (tr && (tr.status === "queued" || tr.status === "connecting" || tr.status === "transferring" || tr.status === "paused" || tr.status === "reconnecting")) {
+          activeP2pCount += 1;
+        }
+      });
+      var p2pCheck = licenseManager.canSendP2p(
+        filesToSend.map(function (f) { return f.size || 0; }),
+        activeP2pCount
+      );
       if (!p2pCheck.allowed) {
         openLicenseModal(p2pCheck.reason);
         return;
@@ -1108,6 +1118,7 @@
       queued: "En attente…",
       connecting: "Connexion…",
       transferring: "Transfert",
+      paused: "En pause",
       cancelling: "Annulation…",
       completed: "Terminé ✓",
       failed: "Échec",
@@ -1131,7 +1142,7 @@
     }
 
     var activeTransferCount = list.filter(function (x) {
-      return x.status === "queued" || x.status === "connecting" || x.status === "transferring";
+      return x.status === "queued" || x.status === "connecting" || x.status === "transferring" || x.status === "paused";
     }).length;
     var existingCancelAll = transfersList.querySelector(".btn-cancel-all-transfers");
     if (activeTransferCount >= 2 && !existingCancelAll) {
@@ -1150,7 +1161,7 @@
             client.cancelAllTransfers();
           }
           transfers.forEach(function (cur, tid) {
-            if (cur.status === "queued" || cur.status === "connecting" || cur.status === "transferring") {
+            if (cur.status === "queued" || cur.status === "connecting" || cur.status === "transferring" || cur.status === "paused") {
               transfers.set(tid, Object.assign({}, cur, { status: "cancelled", cancelled_by: "local", error: "" }));
             }
           });
@@ -1167,23 +1178,30 @@
       var arrow = (t.transport === "lan_http" ? "LAN " : "") + (t.direction === "receive" ? "↙" : "↗");
       var speed = t.status === "transferring"
         ? " • " + (t.speed_mbps || 0).toFixed(2) + " Mo/s"
-        : (t.status === "completed" && t.avg_speed_mbps > 0
-            ? " • " + Number(t.avg_speed_mbps).toFixed(2) + " Mo/s" + (t.duration_seconds != null ? " (" + Number(t.duration_seconds).toFixed(1) + " s)" : "")
-            : "");
+        : (t.status === "paused"
+            ? " • 0 Ko/s"
+            : (t.status === "completed" && t.avg_speed_mbps > 0
+                ? " • " + Number(t.avg_speed_mbps).toFixed(2) + " Mo/s" + (t.duration_seconds != null ? " (" + Number(t.duration_seconds).toFixed(1) + " s)" : "")
+                : ""));
       var eta = t.status === "transferring" ? " • " + formatEta(t.eta_seconds) : "";
-      var fillCls = "progress-fill" + (t.status === "completed" ? " done" : t.status === "failed" ? " error" : "");
-      var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring" || t.status === "cancelling";
+      var fillCls = "progress-fill" + (t.status === "completed" ? " done" : t.status === "paused" ? " paused" : t.status === "failed" ? " error" : "");
+      var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring" || t.status === "paused" || t.status === "cancelling";
+      var isPaused = t.status === "paused";
       var isCancelling = t.status === "cancelling";
+      var canTogglePause = t.status === "transferring" || t.status === "paused";
       var baseStatusText = t.status === "cancelled"
         ? (t.cancelled_by === "remote" ? "Annulé par l'autre appareil" : "Transfert annulé")
-        : (statusLabels[t.status] || t.status);
+        : (t.status === "paused"
+            ? (t.paused_by === "remote" ? "Mis en pause par l'autre appareil" : "En pause")
+            : (statusLabels[t.status] || t.status));
       var label = t.error ? t.error : (isCancelling ? "Annulation…" : (baseStatusText + " (" + pct + "%)" + speed + eta));
       var metaCls = t.status === "failed" || t.error ? "transfer-error" : "";
+      var stateKey = (active ? "1" : "0") + ":" + t.status;
 
       if (canPatchInPlace) {
         var cardEl = existingCards[idx];
-        var wasActive = cardEl.getAttribute("data-active") === "1";
-        if (wasActive === active) {
+        var prevStateKey = cardEl.getAttribute("data-state-key") || "";
+        if (prevStateKey === stateKey) {
           var fillEl = cardEl.querySelector(".progress-fill");
           if (fillEl) {
             fillEl.className = fillCls;
@@ -1201,22 +1219,53 @@
         }
       }
 
+      var actionHtml = "";
+      if (active) {
+        var pauseBtnHtml = canTogglePause
+          ? ('<button type="button" class="btn ' + (isPaused ? "btn-resume-soft" : "btn-pause-soft") + ' btn-sm btn-pause-transfer">' + (isPaused ? "▶ Reprendre" : "⏸ Pause") + "</button>")
+          : "";
+        actionHtml =
+          '<div class="transfer-actions-row">' +
+            pauseBtnHtml +
+            '<button type="button" class="btn btn-danger-soft btn-sm btn-cancel"' + (isCancelling ? " disabled" : "") + ">" + (isCancelling ? "Annulation…" : "✕ Annuler") + "</button>" +
+          "</div>";
+      } else {
+        actionHtml = '<button type="button" class="icon-btn btn-dismiss" title="Masquer">×</button>';
+      }
+
       var card = document.createElement("div");
       card.className = "transfer-card";
       card.setAttribute("data-tid", t.transfer_id);
       card.setAttribute("data-active", active ? "1" : "0");
+      card.setAttribute("data-state-key", stateKey);
       card.innerHTML =
         '<div class="transfer-top">' +
           '<div class="transfer-title">' + arrow + " " + escapeHtml(t.item_name) + " → " + escapeHtml(t.peer_name) + "</div>" +
-          (active
-            ? '<button type="button" class="btn btn-danger-soft btn-sm btn-cancel"' + (isCancelling ? " disabled" : "") + ">" + (isCancelling ? "Annulation…" : "✕ Annuler") + "</button>"
-            : '<button type="button" class="icon-btn btn-dismiss" title="Masquer">×</button>') +
+          actionHtml +
         "</div>" +
         '<div class="progress-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
         '<div class="transfer-meta">' +
           '<span' + (metaCls ? ' class="' + metaCls + '"' : "") + ">" + escapeHtml(label) + "</span>" +
           "<span>" + formatBytes(t.transferred_bytes) + " / " + formatBytes(t.total_bytes) + "</span>" +
         "</div>";
+
+      var pauseBtn = card.querySelector(".btn-pause-transfer");
+      if (pauseBtn) {
+        pauseBtn.addEventListener("click", function () {
+          var cur0 = transfers.get(t.transfer_id);
+          if (!cur0 || cur0.status === "cancelling" || cur0.status === "cancelled" || cur0.status === "completed") return;
+          pauseBtn.disabled = true;
+          setTimeout(function () { pauseBtn.disabled = false; }, 450);
+          var lanH = activeLanTransfers.get(t.transfer_id);
+          if (cur0.status === "paused") {
+            if (lanH && typeof lanH.resume === "function") lanH.resume();
+            else if (client && typeof client.resumeTransfer === "function") client.resumeTransfer(t.transfer_id, true);
+          } else {
+            if (lanH && typeof lanH.pause === "function") lanH.pause();
+            else if (client && typeof client.pauseTransfer === "function") client.pauseTransfer(t.transfer_id, true);
+          }
+        });
+      }
 
       var cancelBtn = card.querySelector(".btn-cancel");
       if (cancelBtn) {
@@ -1627,7 +1676,16 @@
     }
     var filesToSend = selectedFiles.slice();
     if (licenseManager) {
-      var p2pCheck = licenseManager.canSendP2p(filesToSend.map(function (f) { return f.size || 0; }));
+      var activeP2pCount = activeLanTransfers.size;
+      transfers.forEach(function (tr) {
+        if (tr && (tr.status === "queued" || tr.status === "connecting" || tr.status === "transferring" || tr.status === "paused" || tr.status === "reconnecting")) {
+          activeP2pCount += 1;
+        }
+      });
+      var p2pCheck = licenseManager.canSendP2p(
+        filesToSend.map(function (f) { return f.size || 0; }),
+        activeP2pCount
+      );
       if (!p2pCheck.allowed) {
         openLicenseModal(p2pCheck.reason);
         return;
@@ -2209,22 +2267,38 @@
       var card = document.createElement("div");
       card.className = "transfer-card";
       var pct = Math.max(0, Math.min(100, Number(item.pct || 0)));
-      var barClass = item.status === "completed" ? "done" : ((item.status === "failed" || item.status === "cancelled") ? "error" : "");
+      var barClass =
+        item.status === "completed" ? "done" :
+        item.status === "paused" ? "paused" :
+        ((item.status === "failed" || item.status === "cancelled") ? "error" : "");
       var statusLabel =
         item.status === "completed" ? "Terminé ✓" :
         item.status === "failed" ? "Erreur" :
         item.status === "remote" ? "Lancé sur PC ✓" :
+        item.status === "paused" ? "En pause" :
         item.status === "cancelling" ? "Annulation…" :
         item.status === "cancelled" ? "Annulé" :
         item.status === "queued" ? "En attente…" :
         item.status === "preparing" ? "Préparation…" :
         "En cours…";
       var meta = item.status === "cancelling" ? "Annulation…" : (item.meta || (pct + "%"));
-      var canCancelDl = (item.status === "queued" || item.status === "preparing" || item.status === "downloading" || item.status === "cancelling")
+      var canCancelDl = (item.status === "queued" || item.status === "preparing" || item.status === "downloading" || item.status === "paused" || item.status === "cancelling")
         && (item.isDirect || item.isBrowserDownload || Boolean(item.abortController));
+      var canPauseDl = item.status === "downloading" && item.acceptsRanges !== false && (item.isDirect || item.isBrowserDownload);
+      var canResumeDl = item.status === "paused" && (item.isDirect || item.isBrowserDownload);
       var actionBtns = "";
       if (canCancelDl) {
-        actionBtns = '<button class="btn btn-danger-soft btn-sm btn-dl-action" data-cancel-dl="' + escapeHtml(item.id) + '" type="button"' + (item.status === "cancelling" ? " disabled" : "") + '>' + (item.status === "cancelling" ? "Annulation…" : "✕ Annuler") + "</button>";
+        var toggleHtml = "";
+        if (canPauseDl) {
+          toggleHtml = '<button class="btn btn-pause-soft btn-sm btn-dl-action" data-pause-dl="' + escapeHtml(item.id) + '" type="button">⏸ Pause</button>';
+        } else if (canResumeDl) {
+          toggleHtml = '<button class="btn btn-resume-soft btn-sm btn-dl-action" data-resume-dl="' + escapeHtml(item.id) + '" type="button">▶ Reprendre</button>';
+        }
+        actionBtns =
+          '<div class="btn-dl-actions-row">' +
+          toggleHtml +
+          '<button class="btn btn-danger-soft btn-sm btn-dl-action" data-cancel-dl="' + escapeHtml(item.id) + '" type="button"' + (item.status === "cancelling" ? " disabled" : "") + '>' + (item.status === "cancelling" ? "Annulation…" : "✕ Annuler") + "</button>" +
+          "</div>";
       } else if (item.status === "cancelled") {
         actionBtns =
           '<div class="btn-dl-actions-row">' +
@@ -2251,6 +2325,63 @@
           actionBtns +
         "</div>";
       dlListEl.appendChild(card);
+    });
+
+    Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-pause-dl]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var did = btn.getAttribute("data-pause-dl");
+        var item = mobileDownloads.get(did);
+        if (!item || item.status !== "downloading") return;
+        btn.disabled = true;
+        setTimeout(function () { btn.disabled = false; }, 450);
+        item.status = "paused";
+        item.meta = "En pause • " + Number(item.pct || 0) + " % • 0 Ko/s";
+        renderMobileDownloads();
+        if (item.isBrowserDownload) {
+          var bp = getBrowserPlugin();
+          if (bp && typeof bp.pauseBrowserDownload === "function") {
+            bp.pauseBrowserDownload({ downloadId: did }).catch(function () {});
+          }
+          return;
+        }
+        var nativePlugin =
+          window.Capacitor &&
+          window.Capacitor.Plugins &&
+          window.Capacitor.Plugins.NetDropStorage;
+        if (nativePlugin && typeof nativePlugin.pauseDirectDownload === "function") {
+          nativePlugin.pauseDirectDownload({ downloadId: did }).catch(function () {});
+        }
+      });
+    });
+
+    Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-resume-dl]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var did = btn.getAttribute("data-resume-dl");
+        var item = mobileDownloads.get(did);
+        if (!item || item.status !== "paused") return;
+        btn.disabled = true;
+        setTimeout(function () { btn.disabled = false; }, 450);
+        item.status = "downloading";
+        item.meta = "Reprise… (" + Number(item.pct || 0) + " %)";
+        renderMobileDownloads();
+        if (item.isBrowserDownload) {
+          var bp = getBrowserPlugin();
+          if (bp && typeof bp.resumeBrowserDownload === "function") {
+            bp.resumeBrowserDownload({ downloadId: did }).catch(function () {});
+          }
+          return;
+        }
+        var nativePlugin =
+          window.Capacitor &&
+          window.Capacitor.Plugins &&
+          window.Capacitor.Plugins.NetDropStorage;
+        var resumeFn = item.isPlatform
+          ? (nativePlugin && typeof nativePlugin.resumePlatformDownload === "function" ? nativePlugin.resumePlatformDownload : null)
+          : (nativePlugin && typeof nativePlugin.resumeDirectDownload === "function" ? nativePlugin.resumeDirectDownload : null);
+        if (resumeFn) {
+          attachDirectDownloadPromise(did, resumeFn.call(nativePlugin, { downloadId: did }), Boolean(item.isPlatform));
+        }
+      });
     });
 
     Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-cancel-dl]"), function (btn) {
@@ -2612,7 +2743,27 @@
         if (item.status === "cancelling" || item.status === "cancelled") {
           return;
         }
+        if (typeof ev.acceptsRanges === "boolean") {
+          item.acceptsRanges = ev.acceptsRanges;
+        }
+        if (ev.status === "paused") {
+          item.status = "paused";
+          if (ev.pct != null) item.pct = Number(ev.pct);
+          item.meta = "En pause • " + Number(item.pct || 0) + " % • 0 Ko/s";
+          renderMobileDownloads();
+          return;
+        }
+        if (ev.status === "downloading" && item.status === "paused") {
+          item.status = "downloading";
+        }
         item.title = ev.fileName || item.title;
+        if (ev.rangeFallback) {
+          item.pct = 0;
+          item.meta = ev.statusText || "Reprise non supportée par ce serveur — redémarrage à 0 %";
+          showToast(item.meta);
+          renderMobileDownloads();
+          return;
+        }
         if (ev.statusText) {
           if (ev.pct) item.pct = Math.max(Number(item.pct || 0), Number(ev.pct));
           item.meta = ev.statusText;
@@ -2874,6 +3025,63 @@
     });
   }
 
+  function attachDirectDownloadPromise(dlId, promise, isPlatform) {
+    return promise
+      .then(function (res) {
+        var item = mobileDownloads.get(dlId);
+        if (res && res.paused) {
+          if (item) {
+            item.status = "paused";
+            if (res.pct != null) item.pct = Number(res.pct);
+            item.meta = "En pause • " + Number(item.pct || 0) + " % • 0 Ko/s";
+            renderMobileDownloads();
+          }
+          return;
+        }
+        if (res && res.codecSummary) {
+          pushDiagLog("info", "[Vidéo] " + (res.fileName || "fichier") + " — " + res.codecSummary);
+        }
+        if (item) {
+          item.title = (res && res.fileName) || item.title;
+          item.status = "completed";
+          item.pct = 100;
+          item.contentUri = (res && res.contentUri) || "";
+          item.savedPath = (res && res.savedPath) || "";
+          item.mimeType = (res && res.mimeType) || (isPlatform ? "video/mp4" : "application/octet-stream");
+          item.meta = "Enregistré dans " + ((res && res.savedPath) || "Downloads/NetDrop") + " (" + formatBytes((res && res.size) || 0) + ")";
+          renderMobileDownloads();
+        }
+        if (res && res.fileName) {
+          receivedItems.unshift({
+            id: dlId,
+            name: res.fileName,
+            size: Number(res.size || 0),
+            mimeType: res.mimeType || (isPlatform ? "video/mp4" : "application/octet-stream"),
+            senderName: isPlatform ? "Téléchargement mobile" : "Téléchargement direct",
+            sha256: "",
+            savedPath: res.savedPath || "Downloads/NetDrop/" + res.fileName,
+            contentUri: res.contentUri || "",
+            timestamp: Date.now()
+          });
+          saveReceivedMeta(receivedItems);
+          renderReceived();
+        }
+        showToast(isPlatform ? "Vidéo enregistrée dans Movies/NetDrop (Galerie) ✓" : "Vidéo/fichier enregistré dans la Galerie / NetDrop ✓");
+      })
+      .catch(function (err) {
+        var item = mobileDownloads.get(dlId);
+        if (item) {
+          var msg = String((err && err.message) || err || "Erreur");
+          item.status = /annul/i.test(msg) ? "cancelled" : "failed";
+          item.meta = msg;
+          renderMobileDownloads();
+        }
+      })
+      .finally(function () {
+        if (btnDlStart) btnDlStart.disabled = false;
+      });
+  }
+
   function startMobileDownload(extraHeaders) {
     if (!inputDlUrl) return;
     var hdrs = extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {};
@@ -2888,21 +3096,31 @@
     var sendBack = chkDlSendBack ? chkDlSendBack.checked : true;
     if (licenseManager) {
       var activeDlCount = 0;
-      mobileDownloads.forEach(function (it) { if (it && it.status === "downloading") activeDlCount += 1; });
-      var reqHeight = null;
-      var hm = String(quality || "").match(/(\d{3,4})p/i);
-      if (hm) reqHeight = Number(hm[1]);
-      var vidCheck = licenseManager.canStartVideoDownload(reqHeight, activeDlCount, false);
-      if (!vidCheck.allowed) {
-        openLicenseModal(vidCheck.reason);
-        return;
+      mobileDownloads.forEach(function (it) { if (it && (it.status === "downloading" || it.status === "paused" || it.status === "preparing" || it.status === "queued")) activeDlCount += 1; });
+      var dlKind = /\.(m3u8|mpd)(\?|$)/i.test(url) ? "hls" : (isDirectMediaUrl(url) ? "direct" : "video");
+      if (typeof licenseManager.canStartDownload === "function") {
+        var dlCheck = licenseManager.canStartDownload({ kind: dlKind, activeCount: activeDlCount, isQueue: false });
+        if (!dlCheck.allowed) {
+          openLicenseModal(dlCheck.reason);
+          return;
+        }
       }
-      var lSt = licenseManager.getStatus();
-      if (!lSt.is_pro && String(quality || "").toLowerCase() === "best") {
-        quality = String(lSt.free_limits.video_max_height || 720) + "p";
+      if (dlKind !== "direct") {
+        var reqHeight = null;
+        var hm = String(quality || "").match(/(\d{3,4})p/i);
+        if (hm) reqHeight = Number(hm[1]);
+        var vidCheck = licenseManager.canStartVideoDownload(reqHeight, activeDlCount, false);
+        if (!vidCheck.allowed) {
+          openLicenseModal(vidCheck.reason);
+          return;
+        }
+        var lSt = licenseManager.getStatus();
+        if (!lSt.is_pro && String(quality || "").toLowerCase() === "best") {
+          quality = String(lSt.free_limits.video_max_height || 720) + "p";
+        }
+        licenseManager.recordVideoDownload();
+        refreshLicenseUi();
       }
-      licenseManager.recordVideoDownload();
-      refreshLicenseUi();
     }
     var dlId = "mdl-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
 
@@ -2927,65 +3145,27 @@
           status: "downloading",
           pct: 0,
           meta: "Démarrage…",
-          isDirect: true
+          isDirect: true,
+          isPlatform: false,
+          acceptsRanges: true
         });
         renderMobileDownloads();
 
         if (nativePlugin && typeof nativePlugin.downloadDirectUrl === "function") {
           if (btnDlStart) { btnDlStart.disabled = true; setTimeout(function () { btnDlStart.disabled = false; }, 500); }
-          ensurePermPromise.then(function () {
-            return nativePlugin.downloadDirectUrl({
-              url: url,
-              downloadId: dlId,
-              referer: hdrs.referer || "",
-              userAgent: hdrs.userAgent || "",
-              cookie: hdrs.cookie || ""
-            });
-          })
-            .then(function (res) {
-              var item = mobileDownloads.get(dlId);
-              if (res && res.codecSummary) {
-                pushDiagLog("info", "[Vidéo] " + (res.fileName || "fichier") + " — " + res.codecSummary);
-              }
-              if (item) {
-                item.title = (res && res.fileName) || item.title;
-                item.status = "completed";
-                item.pct = 100;
-                item.contentUri = (res && res.contentUri) || "";
-                item.savedPath = (res && res.savedPath) || "";
-                item.mimeType = (res && res.mimeType) || "application/octet-stream";
-                item.meta = "Enregistré dans " + ((res && res.savedPath) || "Downloads/NetDrop") + " (" + formatBytes((res && res.size) || 0) + ")";
-                renderMobileDownloads();
-              }
-              if (res && res.fileName) {
-                receivedItems.unshift({
-                  id: dlId,
-                  name: res.fileName,
-                  size: Number(res.size || 0),
-                  mimeType: res.mimeType || "application/octet-stream",
-                  senderName: "Téléchargement direct",
-                  sha256: "",
-                  savedPath: res.savedPath || "Downloads/NetDrop/" + res.fileName,
-                  contentUri: res.contentUri || "",
-                  timestamp: Date.now()
-                });
-                saveReceivedMeta(receivedItems);
-                renderReceived();
-              }
-              showToast("Vidéo/fichier enregistré dans la Galerie / NetDrop ✓");
-            })
-            .catch(function (err) {
-              var item = mobileDownloads.get(dlId);
-              if (item) {
-                var msg = String((err && err.message) || err || "Erreur");
-                item.status = /annul/i.test(msg) ? "cancelled" : "failed";
-                item.meta = msg;
-                renderMobileDownloads();
-              }
-            })
-            .finally(function () {
-              if (btnDlStart) btnDlStart.disabled = false;
-            });
+          attachDirectDownloadPromise(
+            dlId,
+            ensurePermPromise.then(function () {
+              return nativePlugin.downloadDirectUrl({
+                url: url,
+                downloadId: dlId,
+                referer: hdrs.referer || "",
+                userAgent: hdrs.userAgent || "",
+                cookie: hdrs.cookie || ""
+              });
+            }),
+            false
+          );
           return;
         }
 
@@ -3034,63 +3214,28 @@
         status: "downloading",
         pct: 1,
         meta: "Démarrage du moteur vidéo Android…",
-        isDirect: true
+        isDirect: true,
+        isPlatform: true,
+        acceptsRanges: true
       });
       renderMobileDownloads();
 
       if (nativePlugin && typeof nativePlugin.downloadPlatformUrl === "function") {
         if (btnDlStart) { btnDlStart.disabled = true; setTimeout(function () { btnDlStart.disabled = false; }, 500); }
-        ensurePermPromise.then(function () {
-          return nativePlugin.downloadPlatformUrl({
-            url: url,
-            quality: quality,
-            downloadId: dlId,
-            referer: hdrs.referer || "",
-            userAgent: hdrs.userAgent || "",
-            cookie: hdrs.cookie || ""
-          });
-        })
-          .then(function (res) {
-            var item = mobileDownloads.get(dlId);
-            if (res && res.codecSummary) {
-              pushDiagLog("info", "[Vidéo] " + (res.fileName || "fichier") + " — " + res.codecSummary);
-            }
-            if (item) {
-              item.title = (res && res.fileName) || item.title;
-              item.status = "completed";
-              item.pct = 100;
-              item.meta = "Enregistré dans " + ((res && res.savedPath) || "Downloads/NetDrop") + " (" + formatBytes((res && res.size) || 0) + ")";
-              renderMobileDownloads();
-            }
-            if (res && res.fileName) {
-              receivedItems.unshift({
-                id: dlId,
-                name: res.fileName,
-                size: Number(res.size || 0),
-                mimeType: res.mimeType || "video/mp4",
-                senderName: "Téléchargement mobile",
-                sha256: "",
-                savedPath: res.savedPath || "Downloads/NetDrop/" + res.fileName,
-                contentUri: res.contentUri || "",
-                timestamp: Date.now()
-              });
-              saveReceivedMeta(receivedItems);
-              renderReceived();
-            }
-            showToast("Vidéo enregistrée dans Movies/NetDrop (Galerie) ✓");
-          })
-          .catch(function (err) {
-            var item = mobileDownloads.get(dlId);
-            if (item) {
-              var msg = String((err && err.message) || err || "Erreur");
-              item.status = /annul/i.test(msg) ? "cancelled" : "failed";
-              item.meta = msg;
-              renderMobileDownloads();
-            }
-          })
-          .finally(function () {
-            if (btnDlStart) btnDlStart.disabled = false;
-          });
+        attachDirectDownloadPromise(
+          dlId,
+          ensurePermPromise.then(function () {
+            return nativePlugin.downloadPlatformUrl({
+              url: url,
+              quality: quality,
+              downloadId: dlId,
+              referer: hdrs.referer || "",
+              userAgent: hdrs.userAgent || "",
+              cookie: hdrs.cookie || ""
+            });
+          }),
+          true
+        );
         return;
       }
 
@@ -3343,8 +3488,14 @@
         meta = "Enregistré dans " + (ev.savedPath || "Downloads/NetDrop") + (downloaded > 0 ? " (" + formatBytes(downloaded) + ")" : "");
       } else if (status === "cancelled") {
         meta = "Téléchargement annulé.";
+      } else if (status === "paused") {
+        meta = "En pause • " + pct + " % • 0 Ko/s";
       } else if (status === "failed") {
         meta = ev.error || "Erreur de téléchargement.";
+      } else if (ev.rangeFallback) {
+        pct = 0;
+        meta = ev.notice || "Reprise non supportée par ce serveur — redémarrage à 0 %";
+        showToast(meta);
       } else {
         var parts = [];
         if (total > 0) {
@@ -3369,6 +3520,7 @@
         meta: meta,
         isBrowserDownload: true,
         isDirect: false,
+        acceptsRanges: typeof ev.acceptsRanges === "boolean" ? ev.acceptsRanges : (prev.acceptsRanges !== false),
         contentUri: String(ev.contentUri || prev.contentUri || ""),
         savedPath: String(ev.savedPath || prev.savedPath || ""),
         mimeType: String(ev.mimeType || prev.mimeType || "application/octet-stream"),
@@ -3412,9 +3564,12 @@
               pct: status === "completed" ? 100 : Number(ev.pct || 0),
               meta: status === "completed"
                 ? ("Enregistré dans " + (ev.savedPath || "Downloads/NetDrop") + (downloaded > 0 ? " (" + formatBytes(downloaded) + ")" : ""))
-                : (ev.error || (Number(ev.pct || 0) + " %")),
+                : (status === "paused"
+                    ? ("En pause • " + Number(ev.pct || 0) + " % • 0 Ko/s")
+                    : (ev.error || (Number(ev.pct || 0) + " %"))),
               isBrowserDownload: true,
               isDirect: false,
+              acceptsRanges: ev.acceptsRanges !== false,
               contentUri: String(ev.contentUri || ""),
               savedPath: String(ev.savedPath || ""),
               mimeType: String(ev.mimeType || "application/octet-stream"),
@@ -3562,7 +3717,27 @@
       );
     }
     if (navMapLock) {
-      navMapLock.classList.toggle("hidden", Boolean(st.is_pro));
+      navMapLock.classList.add("hidden");
+    }
+    var trialBannerEl = document.getElementById("trial-reminder-banner");
+    var trialBannerTxt = document.getElementById("trial-reminder-text");
+    if (trialBannerEl && trialBannerTxt) {
+      var daysLeft = Number(st.trial_days_left || 0);
+      var showReminder = false;
+      var reminderMsg = "";
+      if (!trialBannerDismissed) {
+        if (st.trial_suspended && st.tier !== "pro") {
+          showReminder = true;
+          reminderMsg = "Horloge modifiée : reconnectez-vous pour resynchroniser votre essai.";
+        } else if (st.tier === "trial" && daysLeft >= 1 && daysLeft <= 2) {
+          showReminder = true;
+          reminderMsg = daysLeft === 1
+            ? "Dernier jour d'essai gratuit — activez votre licence pour garder toutes les fonctions."
+            : "Plus que " + daysLeft + " jours d'essai gratuit — activez votre licence.";
+        }
+      }
+      trialBannerTxt.textContent = reminderMsg;
+      trialBannerEl.classList.toggle("hidden", !showReminder);
     }
     if (mapController) {
       mapController.applyLicenseState();
@@ -4356,16 +4531,50 @@
           getDeviceId: function () { return config.deviceId || ""; },
           isAnonymousSpeedEnabled: function () { return !chkShareTrafficSpeed || Boolean(chkShareTrafficSpeed.checked); },
           isAutoOverviewEnabled: function () { return !chkAutoOverview2d || Boolean(chkAutoOverview2d.checked); },
+          onRequirePro: function (reason) { openLicenseModal(reason || ""); },
           onToast: showToast
         });
       }
+      var btnTrialWa = document.getElementById("btn-trial-whatsapp");
+      var btnTrialDismiss = document.getElementById("btn-trial-dismiss");
+      if (btnTrialWa) {
+        btnTrialWa.addEventListener("click", function () {
+          if (licenseManager && typeof licenseManager.buildTrialReminderWhatsappUrl === "function") {
+            openExternalUrlSafe(licenseManager.buildTrialReminderWhatsappUrl());
+          }
+        });
+      }
+      if (btnTrialDismiss) {
+        btnTrialDismiss.addEventListener("click", function () {
+          trialBannerDismissed = true;
+          var b = document.getElementById("trial-reminder-banner");
+          if (b) b.classList.add("hidden");
+        });
+      }
+      var syncAllLicense = function () {
+        var fpPromise = Promise.resolve();
+        try {
+          var cap = window.Capacitor;
+          var plug = cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins && cap.Plugins.NetDropStorage;
+          if (plug && typeof plug.getDeviceFingerprint === "function") {
+            fpPromise = plug.getDeviceFingerprint().then(function (res) {
+              if (res && res.fingerprint && typeof licenseManager.setHardwareFingerprint === "function") {
+                licenseManager.setHardwareFingerprint(res.fingerprint);
+              }
+            }).catch(function () {});
+          }
+        } catch (_e) {}
+        return fpPromise.then(function () {
+          return Promise.all([
+            licenseManager.fetchConfig(),
+            typeof licenseManager.syncTrialStatus === "function" ? licenseManager.syncTrialStatus() : Promise.resolve(),
+            licenseManager.check()
+          ]);
+        }).then(refreshLicenseUi).catch(function () {});
+      };
       refreshLicenseUi();
-      setTimeout(function () {
-        Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(refreshLicenseUi).catch(function () {});
-      }, 1500);
-      setInterval(function () {
-        Promise.all([licenseManager.fetchConfig(), licenseManager.check()]).then(refreshLicenseUi).catch(function () {});
-      }, window.NetDropLicense.AUTO_CHECK_INTERVAL_MS);
+      setTimeout(syncAllLicense, 1500);
+      setInterval(syncAllLicense, window.NetDropLicense.AUTO_CHECK_INTERVAL_MS);
     }
     syncPeersToEngine();
     renderPeers();

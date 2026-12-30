@@ -223,6 +223,53 @@ html, body {
   font-weight: 600;
 }
 
+/* Trial reminder banner (J-2 / J-1) */
+.trial-reminder-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 14px 0;
+  padding: 10px 12px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+.trial-reminder-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: #fde68a;
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.trial-reminder-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.trial-wa-btn {
+  background: #10b981;
+  color: #04130d;
+  border: none;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.trial-dismiss-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: transparent;
+  color: var(--text-sec);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
 /* Main scroll area */
 .tab-content {
   flex: 1;
@@ -802,6 +849,7 @@ html, body {
   transition: width 0.2s ease;
 }
 .progress-fill.done { background: var(--green); }
+.progress-fill.paused { background: var(--orange); }
 .progress-fill.error { background: var(--red); }
 
 .transfer-meta {
@@ -822,11 +870,40 @@ html, body {
   padding: 6px 12px;
 }
 
-.btn-dl-actions-row {
+.btn-dl-actions-row,
+.transfer-actions-row {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.btn-pause-soft {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  color: #FDE68A;
+}
+
+.btn-pause-soft:active:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+.btn-pause-soft:disabled {
+  opacity: 0.6;
+}
+
+.btn-resume-soft {
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(59, 130, 246, 0.6);
+  color: #BFDBFE;
+}
+
+.btn-resume-soft:active:not(:disabled) {
+  background: rgba(59, 130, 246, 0.36);
+}
+
+.btn-resume-soft:disabled {
+  opacity: 0.6;
 }
 
 .btn-danger-soft {

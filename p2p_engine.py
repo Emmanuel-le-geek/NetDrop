@@ -1013,6 +1013,13 @@ class _OutgoingTransfer:
     status: str = "connecting"
     error: str = ""
     cancelled_by: str = ""
+    paused: bool = False
+    paused_by: str = ""
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event)
+    pending_resume_offset: Optional[int] = None
+    pending_resume_file_index: Optional[int] = None
+    pause_started_at: float = 0.0
+    total_paused_seconds: float = 0.0
     tracker: _SpeedTracker = field(init=False)
     bytes_transferred: int = 0
     attempt: int = 0
@@ -1028,6 +1035,7 @@ class _OutgoingTransfer:
 
     def __post_init__(self) -> None:
         self.tracker = _SpeedTracker(total_bytes=int(self.manifest["total_bytes"]))
+        self.resume_event.set()
 
 
 @dataclass
@@ -1080,6 +1088,12 @@ class _IncomingTransfer:
     done: bool = False
     status: str = "connecting"
     cancelled_by: str = ""
+    paused: bool = False
+    paused_by: str = ""
+    pause_ack_received: bool = False
+    awaiting_resume_ack: bool = False
+    pause_started_at: float = 0.0
+    total_paused_seconds: float = 0.0
     tracker: Optional[_SpeedTracker] = None
     remote_desc_set: bool = False
     pending_ice: list[dict[str, Any]] = field(default_factory=list)
@@ -1565,6 +1579,20 @@ class P2PEngine:
             return
         if self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._cancel_transfer_async(transfer_id), self._loop)
+
+    def pause_transfer(self, transfer_id: str) -> None:
+        """Met en pause un transfert sortant ou entrant (LAN HTTP ou WebRTC) sans couper l'appairage."""
+        if self._lan is not None and hasattr(self._lan, "pause_transfer") and self._lan.pause_transfer(transfer_id):
+            return
+        if self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._pause_transfer_async(transfer_id), self._loop)
+
+    def resume_transfer(self, transfer_id: str) -> None:
+        """Reprend un transfert mis en pause (LAN HTTP ou WebRTC) exactement à l'offset reçu."""
+        if self._lan is not None and hasattr(self._lan, "resume_transfer") and self._lan.resume_transfer(transfer_id):
+            return
+        if self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._resume_transfer_async(transfer_id), self._loop)
 
     def cancel_all_transfers(self) -> int:
         """Annule tous les transferts actifs ou en file (LAN HTTP et WebRTC) sans couper l'appairage."""
@@ -2111,6 +2139,19 @@ class P2PEngine:
             await self._handle_remote_cancel(tid)
             return
 
+        if mtype == "transfer_pause":
+            tid = str(msg.get("transfer_id") or "")
+            await self._handle_remote_pause(tid)
+            return
+
+        if mtype == "transfer_resume":
+            tid = str(msg.get("transfer_id") or "")
+            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            raw_bytes = msg.get("bytes_received") if "bytes_received" in msg else payload.get("bytes_received")
+            raw_idx = msg.get("file_index") if "file_index" in msg else payload.get("file_index")
+            await self._handle_remote_resume(tid, bytes_received=raw_bytes, file_index=raw_idx)
+            return
+
         if mtype == "error":
             code = msg.get("code")
             tid = str(msg.get("transfer_id") or "")
@@ -2462,6 +2503,23 @@ class P2PEngine:
             if isinstance(message, str):
                 try:
                     data = json.loads(message)
+                    mtype = data.get("type")
+                    if mtype in ("cancel", "transfer_cancel"):
+                        tx.cancelled_by = tx.cancelled_by or "remote"
+                        tx.cancel_event.set()
+                        tx.resume_event.set()
+                        return
+                    if mtype == "transfer_pause":
+                        asyncio.create_task(self._handle_remote_pause(tx.transfer_id))
+                        return
+                    if mtype == "transfer_resume":
+                        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+                        raw_bytes = data.get("bytes_received") if "bytes_received" in data else payload.get("bytes_received")
+                        raw_idx = data.get("file_index") if "file_index" in data else payload.get("file_index")
+                        asyncio.create_task(
+                            self._handle_remote_resume(tx.transfer_id, bytes_received=raw_bytes, file_index=raw_idx)
+                        )
+                        return
                     tx.control_queue.put_nowait(data)
                 except Exception:
                     pass
@@ -2691,10 +2749,62 @@ class P2PEngine:
                 )
 
                 sent_in_file = offset
+                hashed_up_to = offset
+
+                async def _wait_if_paused() -> Optional[int]:
+                    if not tx.paused:
+                        return None
+                    while tx.paused and not tx.cancel_event.is_set() and not closed_event.is_set():
+                        try:
+                            await asyncio.wait_for(tx.resume_event.wait(), timeout=0.2)
+                        except asyncio.TimeoutError:
+                            continue
+                    if tx.cancel_event.is_set():
+                        return None
+                    res_off = tx.pending_resume_offset
+                    tx.pending_resume_offset = None
+                    tx.pending_resume_file_index = None
+                    return res_off
+
+                async def _apply_resume_offset(fh_obj: Any, current_hasher: Any, cur_sent: int, cur_hashed: int, requested_off: Optional[int]) -> tuple[Any, int, int]:
+                    target_off = cur_sent if requested_off is None else int(requested_off)
+                    if target_off < 0 or target_off > file_size:
+                        target_off = max(0, min(file_size, target_off))
+                    if target_off != cur_hashed:
+                        new_hasher, actual_off = _hash_prefix(abs_path, target_off)
+                        current_hasher = new_hasher
+                        target_off = actual_off
+                        cur_hashed = actual_off
+                    fh_obj.seek(target_off)
+                    tx.bytes_transferred = completed_bytes + target_off
+                    tx.tracker = _SpeedTracker(total_bytes=total_bytes, last_bytes=tx.bytes_transferred)
+                    self._safe_dc_send(
+                        channel,
+                        {
+                            "type": "file_resume_ack",
+                            "transfer_id": tx.transfer_id,
+                            "index": idx,
+                            "offset": target_off,
+                        },
+                    )
+                    self._emit_transfer_progress(
+                        transfer_id=tx.transfer_id,
+                        direction="send",
+                        peer_id=tx.peer_id,
+                        peer_name=tx.peer_name,
+                        item_name=tx.manifest["root_name"],
+                        is_folder=tx.manifest["is_folder"],
+                        total_bytes=total_bytes,
+                        transferred_bytes=tx.bytes_transferred,
+                        speed_mbps=0.0,
+                        eta_seconds=None,
+                        status="transferring",
+                    )
+                    return current_hasher, target_off, cur_hashed
 
                 async def _wait_for_drain() -> bool:
                     while channel.bufferedAmount > HIGH_WATER_MARK:
-                        if tx.cancel_event.is_set():
+                        if tx.cancel_event.is_set() or tx.paused:
                             return False
                         if closed_event.is_set() or channel.readyState != "open":
                             raise ConnectionError("Canal fermé pendant l'attente de vidange mémoire.")
@@ -2713,6 +2823,14 @@ class P2PEngine:
                     while True:
                         if tx.cancel_event.is_set():
                             return
+                        if tx.paused:
+                            res_off = await _wait_if_paused()
+                            if tx.cancel_event.is_set():
+                                return
+                            hasher, sent_in_file, hashed_up_to = await _apply_resume_offset(
+                                fh, hasher, sent_in_file, hashed_up_to, res_off
+                            )
+                            continue
                         if closed_event.is_set() or channel.readyState != "open":
                             raise ConnectionError("Canal DataChannel coupé pendant l'envoi.")
 
@@ -2720,21 +2838,30 @@ class P2PEngine:
                         if not big_block:
                             break
 
-                        # SHA-256 mis à jour par gros bloc (1 Mo) pour réduire la surcharge CPU
-                        hasher.update(big_block)
                         block_len = len(big_block)
                         pos = 0
+                        paused_mid_block = False
 
                         while pos < block_len:
+                            if tx.cancel_event.is_set():
+                                return
+                            if tx.paused:
+                                paused_mid_block = True
+                                break
                             if channel.bufferedAmount > HIGH_WATER_MARK:
                                 if not await _wait_for_drain():
+                                    if tx.paused:
+                                        paused_mid_block = True
+                                        break
                                     return
 
                             chunk = big_block[pos : pos + max_msg_size]
                             try:
                                 channel.send(chunk)
+                                hasher.update(chunk)
                                 pos += len(chunk)
                                 sent_in_file += len(chunk)
+                                hashed_up_to = sent_in_file
                             except ValueError as sctp_exc:
                                 if (
                                     max_msg_size > SAFE_FALLBACK_CHUNK_SIZE
@@ -2751,35 +2878,54 @@ class P2PEngine:
                                     tx.force_safe_chunk = True
                                     sub_pos = 0
                                     while sub_pos < len(chunk):
+                                        if tx.cancel_event.is_set():
+                                            return
+                                        if tx.paused:
+                                            paused_mid_block = True
+                                            break
                                         if channel.bufferedAmount > HIGH_WATER_MARK:
                                             if not await _wait_for_drain():
+                                                if tx.paused:
+                                                    paused_mid_block = True
+                                                    break
                                                 return
                                         sub_chunk = chunk[sub_pos : sub_pos + max_msg_size]
                                         channel.send(sub_chunk)
+                                        hasher.update(sub_chunk)
                                         sub_pos += len(sub_chunk)
                                         sent_in_file += len(sub_chunk)
-                                    pos += len(chunk)
+                                        hashed_up_to = sent_in_file
+                                    pos += sub_pos
                                 else:
                                     raise
 
                             tx.bytes_transferred = completed_bytes + sent_in_file
 
-                            metrics = tx.tracker.update(tx.bytes_transferred)
-                            if metrics is not None:
-                                speed_mbps, eta = metrics
-                                self._emit_transfer_progress(
-                                    transfer_id=tx.transfer_id,
-                                    direction="send",
-                                    peer_id=tx.peer_id,
-                                    peer_name=tx.peer_name,
-                                    item_name=tx.manifest["root_name"],
-                                    is_folder=tx.manifest["is_folder"],
-                                    total_bytes=total_bytes,
-                                    transferred_bytes=tx.bytes_transferred,
-                                    speed_mbps=speed_mbps,
-                                    eta_seconds=eta,
-                                    status="transferring",
-                                )
+                            if not tx.paused:
+                                metrics = tx.tracker.update(tx.bytes_transferred)
+                                if metrics is not None:
+                                    speed_mbps, eta = metrics
+                                    self._emit_transfer_progress(
+                                        transfer_id=tx.transfer_id,
+                                        direction="send",
+                                        peer_id=tx.peer_id,
+                                        peer_name=tx.peer_name,
+                                        item_name=tx.manifest["root_name"],
+                                        is_folder=tx.manifest["is_folder"],
+                                        total_bytes=total_bytes,
+                                        transferred_bytes=tx.bytes_transferred,
+                                        speed_mbps=speed_mbps,
+                                        eta_seconds=eta,
+                                        status="transferring",
+                                    )
+                        if paused_mid_block:
+                            res_off = await _wait_if_paused()
+                            if tx.cancel_event.is_set():
+                                return
+                            hasher, sent_in_file, hashed_up_to = await _apply_resume_offset(
+                                fh, hasher, sent_in_file, hashed_up_to, res_off
+                            )
+                            continue
 
                 digest = hasher.hexdigest()
                 channel.send(
@@ -2849,6 +2995,10 @@ class P2PEngine:
         while True:
             if tx.cancel_event.is_set():
                 return None
+            if tx.paused:
+                await asyncio.sleep(0.2)
+                deadline += 0.2
+                continue
             if closed_event.is_set() and tx.control_queue.empty():
                 raise ConnectionError(f"Canal fermé en attendant {expected_type}.")
             remaining = deadline - time.monotonic()
@@ -2862,6 +3012,7 @@ class P2PEngine:
             if mtype in ("cancel", "transfer_cancel"):
                 tx.cancelled_by = tx.cancelled_by or "remote"
                 tx.cancel_event.set()
+                tx.resume_event.set()
                 return None
             if mtype == expected_type:
                 return msg
@@ -3055,6 +3206,27 @@ class P2PEngine:
 
         if mtype in ("cancel", "transfer_cancel"):
             asyncio.create_task(self._handle_remote_cancel(inc.transfer_id))
+            return
+
+        if mtype == "transfer_pause":
+            asyncio.create_task(self._handle_remote_pause(inc.transfer_id))
+            return
+
+        if mtype == "transfer_pause_ack":
+            inc.pause_ack_received = True
+            return
+
+        if mtype == "transfer_resume":
+            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            raw_bytes = msg.get("bytes_received") if "bytes_received" in msg else payload.get("bytes_received")
+            raw_idx = msg.get("file_index") if "file_index" in msg else payload.get("file_index")
+            asyncio.create_task(
+                self._handle_remote_resume(inc.transfer_id, bytes_received=raw_bytes, file_index=raw_idx)
+            )
+            return
+
+        if mtype == "file_resume_ack":
+            inc.awaiting_resume_ack = False
             return
 
         if mtype == "transfer_init":
@@ -3260,6 +3432,8 @@ class P2PEngine:
             return
 
     def _handle_incoming_chunk(self, inc: _IncomingTransfer, chunk: bytes) -> None:
+        if inc.paused or inc.awaiting_resume_ack or inc.cancel_event.is_set():
+            return
         fh = inc.current_file_handle
         hasher = inc.current_file_hasher
         if fh is None or hasher is None or inc.manifest is None:
@@ -3432,6 +3606,209 @@ class P2PEngine:
             pass
 
     # ------------------------------------------------------------------
+    # Pause / Reprendre (local ou distant)
+    # ------------------------------------------------------------------
+
+    async def _pause_transfer_async(self, transfer_id: str, notify_peer: bool = True, paused_by: str = "local") -> None:
+        tx = self._outgoing.get(transfer_id)
+        if tx is not None:
+            if tx.paused or tx.cancel_event.is_set() or tx.status in ("completed", "cancelled", "failed"):
+                return
+            tx.paused = True
+            tx.paused_by = paused_by
+            tx.pause_started_at = time.monotonic()
+            tx.resume_event.clear()
+            tx.status = "paused"
+            if notify_peer:
+                if tx.channel is not None:
+                    self._safe_dc_send(tx.channel, {"type": "transfer_pause", "transfer_id": transfer_id})
+                await self._send_signaling(
+                    {"type": "transfer_pause", "to": tx.peer_id, "transfer_id": transfer_id}
+                )
+            elif tx.channel is not None:
+                self._safe_dc_send(tx.channel, {"type": "transfer_pause_ack", "transfer_id": transfer_id})
+            self._emit_transfer_progress(
+                transfer_id=tx.transfer_id,
+                direction="send",
+                peer_id=tx.peer_id,
+                peer_name=tx.peer_name,
+                item_name=tx.manifest["root_name"],
+                is_folder=bool(tx.manifest.get("is_folder", False)),
+                total_bytes=int(tx.manifest["total_bytes"]),
+                transferred_bytes=tx.bytes_transferred,
+                speed_mbps=0.0,
+                eta_seconds=None,
+                status="paused",
+                paused_by=tx.paused_by,
+            )
+            return
+
+        inc = self._incoming.get(transfer_id)
+        if inc is not None:
+            if inc.paused or inc.done or inc.cancel_event.is_set() or inc.status in ("completed", "cancelled", "failed"):
+                return
+            inc.paused = True
+            inc.paused_by = paused_by
+            inc.pause_ack_received = not notify_peer
+            inc.pause_started_at = time.monotonic()
+            inc.status = "paused"
+            inc.flush_write_buffer()
+            fh = inc.current_file_handle
+            if fh is not None:
+                try:
+                    fh.flush()
+                except Exception:
+                    pass
+            if notify_peer:
+                if inc.channel is not None:
+                    self._safe_dc_send(inc.channel, {"type": "transfer_pause", "transfer_id": transfer_id})
+                await self._send_signaling(
+                    {"type": "transfer_pause", "to": inc.peer_id, "transfer_id": transfer_id}
+                )
+            if inc.manifest is not None:
+                self._emit_transfer_progress(
+                    transfer_id=inc.transfer_id,
+                    direction="receive",
+                    peer_id=inc.peer_id,
+                    peer_name=inc.peer_name,
+                    item_name=inc.manifest["root_name"],
+                    is_folder=bool(inc.manifest.get("is_folder", False)),
+                    total_bytes=int(inc.manifest["total_bytes"]),
+                    transferred_bytes=inc.total_received_bytes(),
+                    speed_mbps=0.0,
+                    eta_seconds=None,
+                    status="paused",
+                    paused_by=inc.paused_by,
+                )
+
+    async def _handle_remote_pause(self, transfer_id: str) -> None:
+        await self._pause_transfer_async(transfer_id, notify_peer=False, paused_by="remote")
+
+    async def _resume_transfer_async(self, transfer_id: str, notify_peer: bool = True) -> None:
+        tx = self._outgoing.get(transfer_id)
+        if tx is not None:
+            if not tx.paused or tx.cancel_event.is_set():
+                return
+            if notify_peer:
+                req_msg = {
+                    "type": "transfer_resume",
+                    "transfer_id": transfer_id,
+                    "request_offset": True,
+                }
+                if tx.channel is not None:
+                    self._safe_dc_send(tx.channel, req_msg)
+                await self._send_signaling(
+                    {"type": "transfer_resume", "to": tx.peer_id, "transfer_id": transfer_id, "request_offset": True}
+                )
+                return
+            if tx.pause_started_at > 0:
+                tx.total_paused_seconds += max(0.0, time.monotonic() - tx.pause_started_at)
+                tx.pause_started_at = 0.0
+            tx.paused = False
+            tx.paused_by = ""
+            tx.status = "transferring"
+            tx.tracker = _SpeedTracker(total_bytes=int(tx.manifest["total_bytes"]), last_bytes=tx.bytes_transferred)
+            tx.resume_event.set()
+            return
+
+        inc = self._incoming.get(transfer_id)
+        if inc is not None:
+            if inc.done or inc.cancel_event.is_set():
+                return
+            inc.flush_write_buffer()
+            fh = inc.current_file_handle
+            if fh is not None:
+                try:
+                    fh.flush()
+                except Exception:
+                    pass
+            exact_written = int(inc.current_file_written)
+            fidx = inc.current_file_index if inc.current_file_index is not None else 0
+            if inc.paused:
+                if inc.pause_started_at > 0:
+                    inc.total_paused_seconds += max(0.0, time.monotonic() - inc.pause_started_at)
+                    inc.pause_started_at = 0.0
+                inc.paused = False
+                inc.paused_by = ""
+                inc.awaiting_resume_ack = not inc.pause_ack_received
+                inc.pause_ack_received = False
+                inc.status = "transferring"
+                total_bytes = int((inc.manifest or {}).get("total_bytes") or 0)
+                inc.tracker = _SpeedTracker(total_bytes=total_bytes, last_bytes=inc.total_received_bytes())
+                if inc.manifest is not None:
+                    self._emit_transfer_progress(
+                        transfer_id=inc.transfer_id,
+                        direction="receive",
+                        peer_id=inc.peer_id,
+                        peer_name=inc.peer_name,
+                        item_name=inc.manifest["root_name"],
+                        is_folder=bool(inc.manifest.get("is_folder", False)),
+                        total_bytes=total_bytes,
+                        transferred_bytes=inc.total_received_bytes(),
+                        speed_mbps=0.0,
+                        eta_seconds=None,
+                        status="transferring",
+                    )
+            if notify_peer:
+                resume_msg: dict[str, Any] = {
+                    "type": "transfer_resume",
+                    "transfer_id": transfer_id,
+                    "file_index": fidx,
+                    "bytes_received": exact_written,
+                    "payload": {"file_index": fidx, "bytes_received": exact_written},
+                }
+                if inc.channel is not None:
+                    self._safe_dc_send(inc.channel, resume_msg)
+                await self._send_signaling(
+                    {
+                        "type": "transfer_resume",
+                        "to": inc.peer_id,
+                        "transfer_id": transfer_id,
+                        "file_index": fidx,
+                        "bytes_received": exact_written,
+                        "payload": {"file_index": fidx, "bytes_received": exact_written},
+                    }
+                )
+
+    async def _handle_remote_resume(
+        self,
+        transfer_id: str,
+        bytes_received: Any = None,
+        file_index: Any = None,
+    ) -> None:
+        tx = self._outgoing.get(transfer_id)
+        if tx is not None:
+            if tx.cancel_event.is_set():
+                return
+            if bytes_received is not None:
+                try:
+                    tx.pending_resume_offset = max(0, int(bytes_received))
+                except (TypeError, ValueError):
+                    tx.pending_resume_offset = None
+            if file_index is not None:
+                try:
+                    tx.pending_resume_file_index = int(file_index)
+                except (TypeError, ValueError):
+                    tx.pending_resume_file_index = None
+            if tx.paused:
+                if tx.pause_started_at > 0:
+                    tx.total_paused_seconds += max(0.0, time.monotonic() - tx.pause_started_at)
+                    tx.pause_started_at = 0.0
+                tx.paused = False
+                tx.paused_by = ""
+                tx.status = "transferring"
+                tx.tracker = _SpeedTracker(
+                    total_bytes=int(tx.manifest["total_bytes"]),
+                    last_bytes=tx.bytes_transferred,
+                )
+            tx.resume_event.set()
+            return
+
+        inc = self._incoming.get(transfer_id)
+        if inc is not None:
+            await self._resume_transfer_async(transfer_id, notify_peer=True)
+
+    # ------------------------------------------------------------------
     # Annulation (locale ou distante)
     # ------------------------------------------------------------------
 
@@ -3441,7 +3818,9 @@ class P2PEngine:
             if tx.status == "cancelled" and tx.cancel_event.is_set():
                 return
             tx.cancelled_by = tx.cancelled_by or cancelled_by
+            tx.paused = False
             tx.cancel_event.set()
+            tx.resume_event.set()
             if tx.task is None:
                 # Encore en file d'attente : annulation immédiate sans perturber les autres fichiers.
                 tx.status = "cancelled"
@@ -3514,7 +3893,9 @@ class P2PEngine:
             if tx.status == "cancelled" and tx.cancel_event.is_set():
                 return
             tx.cancelled_by = tx.cancelled_by or "remote"
+            tx.paused = False
             tx.cancel_event.set()
+            tx.resume_event.set()
             if tx.task is None:
                 tx.status = "cancelled"
                 self._outgoing.pop(transfer_id, None)
@@ -4061,6 +4442,7 @@ class P2PEngine:
         avg_speed_mbps: Optional[float] = None,
         chunk_size: Optional[int] = None,
         cancelled_by: str = "",
+        paused_by: str = "",
     ) -> None:
         progress = 1.0 if total_bytes == 0 and status == "completed" else (
             min(1.0, transferred_bytes / total_bytes) if total_bytes > 0 else 0.0
@@ -4084,6 +4466,8 @@ class P2PEngine:
         }
         if cancelled_by:
             payload["cancelled_by"] = cancelled_by
+        if paused_by:
+            payload["paused_by"] = paused_by
         if duration_seconds is not None:
             payload["duration_seconds"] = duration_seconds
         if avg_speed_mbps is not None:

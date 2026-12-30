@@ -2350,6 +2350,7 @@
       ? cfg.getLicenseStatus
       : function () { return { is_pro: false, tier: "free" }; };
     var onToast = typeof cfg.onToast === "function" ? cfg.onToast : function () {};
+    var onRequirePro = typeof cfg.onRequirePro === "function" ? cfg.onRequirePro : function () {};
     var getAuthToken = typeof cfg.getAuthToken === "function" ? cfg.getAuthToken : function () { return ""; };
     var getDeviceId = typeof cfg.getDeviceId === "function" ? cfg.getDeviceId : function () { return ""; };
     var isAnonymousSpeedEnabled = typeof cfg.isAnonymousSpeedEnabled === "function"
@@ -2978,6 +2979,10 @@
     }
 
     function refreshTrafficOverlays(bboxOverride, optsOverride) {
+      var licSt = getLicenseStatus();
+      if (!navigationActive && (!licSt || !licSt.is_pro)) {
+        return Promise.resolve({ incidents: [], reports: [], slowCells: [] });
+      }
       var o = optsOverride || {};
       var force = Boolean(o.force);
       var nowMs = nowFn();
@@ -3018,7 +3023,15 @@
     }
 
     function toggleTrafficLayer(forceVal) {
-      trafficLayerVisible = typeof forceVal === "boolean" ? forceVal : !trafficLayerVisible;
+      var nextVal = typeof forceVal === "boolean" ? forceVal : !trafficLayerVisible;
+      if (nextVal) {
+        var licSt = getLicenseStatus();
+        if (!navigationActive && (!licSt || !licSt.is_pro)) {
+          onRequirePro("Le trafic en direct et les incidents sont réservés à l'essai gratuit et à NetDrop Pro. La carte de base et la recherche restent gratuites.");
+          return;
+        }
+      }
+      trafficLayerVisible = nextVal;
       syncTrafficLayerVisibility();
       if (trafficLayerVisible) {
         refreshTrafficOverlays();
@@ -3375,17 +3388,16 @@
     }
 
     function applyLicenseState() {
+      // La carte de base et la recherche de lieux restent accessibles gratuitement.
+      // Seules les fonctions trafic temps réel, incidents et guidage avancé sont réservées à l'essai/Pro.
+      if (el.lockedView) el.lockedView.classList.add("hidden");
+      if (el.activeView) el.activeView.classList.remove("hidden");
       var st = getLicenseStatus();
-      var allowed = Boolean(st && st.is_pro);
-      // Ne jamais interrompre un guidage GPS déjà démarré
-      if (navigationActive) {
-        if (el.lockedView) el.lockedView.classList.add("hidden");
-        if (el.activeView) el.activeView.classList.remove("hidden");
-        return;
+      if (!navigationActive && (!st || !st.is_pro)) {
+        trafficLayerVisible = false;
+        syncTrafficLayerVisibility();
       }
-      if (el.lockedView) el.lockedView.classList.toggle("hidden", allowed);
-      if (el.activeView) el.activeView.classList.toggle("hidden", !allowed);
-      if (allowed && map) {
+      if (map) {
         setTimeout(resizeMap, 80);
       }
     }
@@ -5194,7 +5206,7 @@
       if (!active || !destination) return;
       var st = getLicenseStatus();
       if (!st || !st.is_pro) {
-        applyLicenseState();
+        onRequirePro("La navigation GPS et les itinéraires trafic avancés sont réservés à l'essai gratuit et à NetDrop Pro. La carte de base et la recherche restent accessibles.");
         return;
       }
       navigationActive = true;
@@ -5294,7 +5306,7 @@
       }
       var st = getLicenseStatus();
       if (!st || !st.is_pro) {
-        applyLicenseState();
+        onRequirePro("La simulation d'itinéraire est réservée à l'essai gratuit et à NetDrop Pro.");
         return;
       }
       if (!activeRouteGeom) activeRouteGeom = prepareRouteGeometry(active);
@@ -5824,10 +5836,6 @@
     function onTabActivated() {
       applyLicenseState();
       syncFullscreenNavUi();
-      var st = getLicenseStatus();
-      if (!st || !st.is_pro) {
-        if (!navigationActive) return;
-      }
       if (ensureMapInitialized()) {
         setTimeout(resizeMap, 90);
         checkLocationPermissionGranted().then(function (permSt) {

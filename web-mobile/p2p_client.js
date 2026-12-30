@@ -1171,6 +1171,16 @@
       return;
     }
 
+    if (type === "transfer_pause") {
+      this._handleRemotePause(String(msg.transfer_id || ""));
+      return;
+    }
+
+    if (type === "transfer_resume") {
+      this._handleRemoteResume(String(msg.transfer_id || ""), msg);
+      return;
+    }
+
     if (type === "error") {
       var errTid = String(msg.transfer_id || "");
       this._log("error", "Erreur serveur [" + (msg.code || "?") + "] : " + (msg.message || ""));
@@ -1304,6 +1314,11 @@
           seenRemoteCands: new Set(),
           sdpSent: false,
           sentBytes: 0,
+          hashedBytes: 0,
+          paused: false,
+          pausedBy: "",
+          resumeResolver: null,
+          pendingResumeOffset: null,
           done: false,
           onAnswer: null,
           onIceFail: null,
@@ -1425,13 +1440,23 @@
         done = true;
         reject(new Error("Délai dépassé en attendant " + expectedType + "."));
       }, timeoutMs || 25000);
+      function refreshTimer() {
+        if (done || !tx.paused) return;
+        clearTimeout(timer);
+        timer = setTimeout(refreshTimer, 500);
+      }
+      if (tx.paused) {
+        clearTimeout(timer);
+        timer = setTimeout(refreshTimer, 500);
+      }
 
       function handleMsg(msg) {
         if (done) return;
-        if (msg.type === "cancel") {
+        if (msg.type === "cancel" || msg.type === "transfer_cancel") {
           done = true;
           clearTimeout(timer);
           tx.cancelled = true;
+          tx.cancelledBy = tx.cancelledBy || "remote";
           resolve({ cancelled: true });
           return;
         }
@@ -1602,7 +1627,28 @@
     channel.onmessage = function (ev) {
       if (typeof ev.data !== "string") return;
       try {
-        self._pushControl(tx, JSON.parse(ev.data));
+        var parsed = JSON.parse(ev.data);
+        var mt = parsed && parsed.type;
+        if (mt === "cancel" || mt === "transfer_cancel") {
+          tx.cancelled = true;
+          tx.cancelledBy = tx.cancelledBy || "remote";
+          if (tx.resumeResolver) {
+            var rr = tx.resumeResolver;
+            tx.resumeResolver = null;
+            rr();
+          }
+          self._failControlWaiters(tx, new Error("Annulé"));
+          return;
+        }
+        if (mt === "transfer_pause") {
+          self._handleRemotePause(tx.transferId);
+          return;
+        }
+        if (mt === "transfer_resume") {
+          self._handleRemoteResume(tx.transferId, parsed);
+          return;
+        }
+        self._pushControl(tx, parsed);
       } catch (_err) {
         // ignore
       }
@@ -1759,7 +1805,7 @@
         channel.send(JSON.stringify({ type: "file_start", index: 0, offset: resumeOffset, chunk_size: chunkSize }));
 
         function waitBufferDrain() {
-          if (channel.bufferedAmount < HIGH_WATER_MARK) return Promise.resolve();
+          if (channel.bufferedAmount < HIGH_WATER_MARK || tx.paused || tx.cancelled) return Promise.resolve();
           return new Promise(function (resolve, reject) {
             var doneWait = false;
             function cleanup() {
@@ -1773,7 +1819,10 @@
               resolve();
             }
             var guard = setInterval(function () {
-              if (tx.cancelled || channel.readyState !== "open") {
+              if (tx.cancelled || tx.paused) {
+                cleanup();
+                resolve();
+              } else if (channel.readyState !== "open") {
                 cleanup();
                 reject(new Error("Canal fermé pendant l'envoi."));
               } else if (channel.bufferedAmount < HIGH_WATER_MARK) {
@@ -1822,7 +1871,61 @@
 
         var sentBytes = resumeOffset;
         tx.sentBytes = sentBytes;
+        tx.hashedBytes = resumeOffset;
+
+        function waitUntilResumed() {
+          if (!tx.paused || tx.cancelled) return Promise.resolve();
+          return new Promise(function (resolve) {
+            tx.resumeResolver = resolve;
+          });
+        }
+
+        function applyResumeOffsetAndContinue() {
+          if (tx.cancelled) return Promise.resolve(false);
+          var reqOff = tx.pendingResumeOffset;
+          tx.pendingResumeOffset = null;
+          var targetOff = (reqOff != null && isFinite(reqOff)) ? Math.floor(Number(reqOff)) : sentBytes;
+          targetOff = Math.max(0, Math.min(totalBytes, targetOff));
+          var rehashProm = Promise.resolve();
+          if (targetOff !== tx.hashedBytes) {
+            try { hasher.dispose(); } catch (_e) {}
+            hasher = createAsyncHasher(totalBytes);
+            tx.hashedBytes = 0;
+            rehashProm = hashPrefix(targetOff).then(function () {
+              tx.hashedBytes = targetOff;
+            });
+          }
+          return rehashProm.then(function () {
+            if (tx.cancelled) return false;
+            sentBytes = targetOff;
+            tx.sentBytes = sentBytes;
+            tracker = new SpeedTracker(totalBytes, sentBytes);
+            self._safeDcSend(channel, {
+              type: "file_resume_ack",
+              transfer_id: tx.transferId,
+              index: 0,
+              offset: sentBytes
+            });
+            self._emit({
+              type: "transfer_progress",
+              transfer_id: tx.transferId,
+              direction: "send",
+              peer_id: tx.peerId,
+              peer_name: tx.peerName,
+              item_name: file.name,
+              total_bytes: totalBytes,
+              transferred_bytes: sentBytes,
+              progress: totalBytes > 0 ? sentBytes / totalBytes : 1,
+              speed_mbps: 0,
+              eta_seconds: null,
+              status: "transferring"
+            });
+            return pumpBlock();
+          });
+        }
+
         function emitTxProgress(force) {
+          if (tx.paused) return;
           var m = tracker.update(sentBytes, force);
           if (m) {
             self._emit({
@@ -1844,6 +1947,9 @@
 
         function pumpBlock() {
           if (tx.cancelled) return Promise.resolve(false);
+          if (tx.paused) {
+            return waitUntilResumed().then(applyResumeOffsetAndContinue);
+          }
           if (channel.readyState !== "open") {
             return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ", bytes=" + sentBytes + "/" + totalBytes + ")."));
           }
@@ -1851,13 +1957,17 @@
           var blockEnd = Math.min(sentBytes + READ_BUFFER_SIZE, totalBytes);
           return readBlobAsArrayBuffer(file.slice(sentBytes, blockEnd)).then(function (buf) {
             if (tx.cancelled) return false;
+            if (tx.paused) {
+              return waitUntilResumed().then(applyResumeOffsetAndContinue);
+            }
             var block = new Uint8Array(buf);
-            // Hash hors thread principal via Web Worker par bloc de 1 Mo
-            hasher.update(block);
             var pos = 0;
             function sendSub() {
               while (pos < block.byteLength) {
                 if (tx.cancelled) return Promise.resolve(false);
+                if (tx.paused) {
+                  return waitUntilResumed().then(applyResumeOffsetAndContinue);
+                }
                 if (channel.readyState !== "open") {
                   return Promise.reject(new Error("Canal WebRTC coupé pendant l'envoi (ice=" + pc.iceConnectionState + ", bytes=" + sentBytes + "/" + totalBytes + ")."));
                 }
@@ -1867,8 +1977,10 @@
                 var nextEnd = Math.min(pos + chunkSize, block.byteLength);
                 var sub = block.subarray(pos, nextEnd);
                 sendSliceSafe(sub);
+                hasher.update(sub);
                 pos = nextEnd;
                 sentBytes += sub.byteLength;
+                tx.hashedBytes = sentBytes;
                 tx.sentBytes = sentBytes;
                 emitTxProgress(sentBytes === totalBytes);
               }
@@ -1968,6 +2080,177 @@
       });
   };
 
+  NetDropP2PClient.prototype.pauseTransfer = function (transferId, notifyPeer) {
+    var shouldNotify = notifyPeer !== false;
+    var pausedBy = shouldNotify ? "local" : "remote";
+    var tx = this._outgoing.get(transferId);
+    if (tx) {
+      if (tx.cancelled || tx.done || tx.paused) return false;
+      tx.paused = true;
+      tx.pausedBy = pausedBy;
+      if (shouldNotify) {
+        this._safeDcSend(tx.channel, { type: "transfer_pause", transfer_id: transferId });
+        this._sendSignaling({ type: "transfer_pause", to: tx.peerId, transfer_id: transferId });
+      } else {
+        this._safeDcSend(tx.channel, { type: "transfer_pause_ack", transfer_id: transferId });
+      }
+      var txTotal = (tx.file && tx.file.size) || 0;
+      var txSent = tx.sentBytes || 0;
+      this._emit({
+        type: "transfer_progress",
+        transfer_id: transferId,
+        direction: "send",
+        peer_id: tx.peerId,
+        peer_name: tx.peerName,
+        item_name: (tx.file && tx.file.name) || "Fichier",
+        total_bytes: txTotal,
+        transferred_bytes: txSent,
+        progress: txTotal > 0 ? txSent / txTotal : 0,
+        speed_mbps: 0,
+        eta_seconds: null,
+        status: "paused",
+        paused_by: tx.pausedBy
+      });
+      return true;
+    }
+
+    var inc = this._incoming.get(transferId);
+    if (inc) {
+      if (inc.cancelled || inc.done || inc.paused) return false;
+      inc.paused = true;
+      inc.pausedBy = pausedBy;
+      inc.pauseAckReceived = !shouldNotify;
+      this._flushRxBatch(inc);
+      if (shouldNotify) {
+        this._safeDcSend(inc.channel, { type: "transfer_pause", transfer_id: transferId });
+        this._sendSignaling({ type: "transfer_pause", to: inc.peerId, transfer_id: transferId });
+      }
+      var incTotal = (inc.manifest && inc.manifest.total_bytes) || 0;
+      var incRec = inc.completedBytes + inc.currentWritten;
+      this._emit({
+        type: "transfer_progress",
+        transfer_id: transferId,
+        direction: "receive",
+        peer_id: inc.peerId,
+        peer_name: inc.peerName,
+        item_name: (inc.manifest && inc.manifest.root_name) || "Fichier",
+        total_bytes: incTotal,
+        transferred_bytes: incRec,
+        progress: incTotal > 0 ? incRec / incTotal : 0,
+        speed_mbps: 0,
+        eta_seconds: null,
+        status: "paused",
+        paused_by: inc.pausedBy
+      });
+      return true;
+    }
+    return false;
+  };
+
+  NetDropP2PClient.prototype.resumeTransfer = function (transferId, notifyPeer) {
+    var shouldNotify = notifyPeer !== false;
+    var tx = this._outgoing.get(transferId);
+    if (tx) {
+      if (tx.cancelled || tx.done || !tx.paused) return false;
+      if (shouldNotify) {
+        this._safeDcSend(tx.channel, { type: "transfer_resume", transfer_id: transferId, request_offset: true });
+        this._sendSignaling({ type: "transfer_resume", to: tx.peerId, transfer_id: transferId, request_offset: true });
+        return true;
+      }
+      tx.paused = false;
+      tx.pausedBy = "";
+      if (tx.resumeResolver) {
+        var rr = tx.resumeResolver;
+        tx.resumeResolver = null;
+        rr();
+      }
+      return true;
+    }
+
+    var inc = this._incoming.get(transferId);
+    if (inc) {
+      if (inc.cancelled || inc.done) return false;
+      var self = this;
+      this._flushRxBatch(inc);
+      inc.writeChain = inc.writeChain.then(function () {
+        if (inc.cancelled || inc.done) return;
+        var exactWritten = Math.max(0, Number(inc.currentWritten || 0));
+        var fidx = inc.currentIndex != null ? Number(inc.currentIndex) : 0;
+        var incTotal = (inc.manifest && inc.manifest.total_bytes) || 0;
+        var totalRec = inc.completedBytes + exactWritten;
+        if (inc.paused) {
+          inc.paused = false;
+          inc.pausedBy = "";
+          inc.awaitingResumeAck = !inc.pauseAckReceived;
+          inc.pauseAckReceived = false;
+          inc.tracker = new SpeedTracker(incTotal, totalRec);
+          self._emit({
+            type: "transfer_progress",
+            transfer_id: transferId,
+            direction: "receive",
+            peer_id: inc.peerId,
+            peer_name: inc.peerName,
+            item_name: (inc.manifest && inc.manifest.root_name) || "Fichier",
+            total_bytes: incTotal,
+            transferred_bytes: totalRec,
+            progress: incTotal > 0 ? totalRec / incTotal : 0,
+            speed_mbps: 0,
+            eta_seconds: null,
+            status: "transferring"
+          });
+        }
+        if (shouldNotify) {
+          var rMsg = {
+            type: "transfer_resume",
+            transfer_id: transferId,
+            file_index: fidx,
+            bytes_received: exactWritten,
+            payload: { file_index: fidx, bytes_received: exactWritten }
+          };
+          self._safeDcSend(inc.channel, rMsg);
+          self._sendSignaling({
+            type: "transfer_resume",
+            to: inc.peerId,
+            transfer_id: transferId,
+            file_index: fidx,
+            bytes_received: exactWritten,
+            payload: { file_index: fidx, bytes_received: exactWritten }
+          });
+        }
+      });
+      return true;
+    }
+    return false;
+  };
+
+  NetDropP2PClient.prototype._handleRemotePause = function (transferId) {
+    this.pauseTransfer(transferId, false);
+  };
+
+  NetDropP2PClient.prototype._handleRemoteResume = function (transferId, msg) {
+    var payload = (msg && msg.payload && typeof msg.payload === "object") ? msg.payload : {};
+    var rawBytes = (msg && msg.bytes_received != null) ? msg.bytes_received : payload.bytes_received;
+    var tx = this._outgoing.get(transferId);
+    if (tx) {
+      if (tx.cancelled || tx.done) return;
+      if (rawBytes != null && isFinite(Number(rawBytes))) {
+        tx.pendingResumeOffset = Math.max(0, Math.floor(Number(rawBytes)));
+      }
+      tx.paused = false;
+      tx.pausedBy = "";
+      if (tx.resumeResolver) {
+        var rr = tx.resumeResolver;
+        tx.resumeResolver = null;
+        rr();
+      }
+      return;
+    }
+    var inc = this._incoming.get(transferId);
+    if (inc) {
+      this.resumeTransfer(transferId, true);
+    }
+  };
+
   NetDropP2PClient.prototype.cancelTransfer = function (transferId, notifyPeer) {
     var shouldNotify = notifyPeer !== false;
     var cancelledBy = shouldNotify ? "local" : "remote";
@@ -1976,6 +2259,12 @@
     if (tx) {
       if (tx.cancelled) return;
       tx.cancelled = true;
+      tx.paused = false;
+      if (tx.resumeResolver) {
+        var rr = tx.resumeResolver;
+        tx.resumeResolver = null;
+        rr();
+      }
       tx.cancelledBy = tx.cancelledBy || cancelledBy;
       if (tx.onAnswer) tx.onAnswer({ error: "Annulé" });
       this._failControlWaiters(tx, new Error("Annulé"));
@@ -2125,6 +2414,10 @@
       maxMessageSize: 0,
       icePair: "unknown",
       tracker: null,
+      paused: false,
+      pausedBy: "",
+      pauseAckReceived: false,
+      awaitingResumeAck: false,
       cancelled: false,
       done: false,
       finalizing: false
@@ -2341,6 +2634,7 @@
     var self = this;
 
     if (typeof data !== "string") {
+      if (inc.paused || inc.awaitingResumeAck) return;
       if (typeof Blob !== "undefined" && data instanceof Blob) {
         inc.writeChain = inc.writeChain
           .then(function () { return readBlobAsArrayBuffer(data); })
@@ -2404,6 +2698,26 @@
 
     if (msg.type === "cancel" || msg.type === "transfer_cancel") {
       this.cancelTransfer(inc.transferId, false);
+      return;
+    }
+
+    if (msg.type === "transfer_pause") {
+      this._handleRemotePause(inc.transferId);
+      return;
+    }
+
+    if (msg.type === "transfer_pause_ack") {
+      inc.pauseAckReceived = true;
+      return;
+    }
+
+    if (msg.type === "transfer_resume") {
+      this._handleRemoteResume(inc.transferId, msg);
+      return;
+    }
+
+    if (msg.type === "file_resume_ack") {
+      inc.awaitingResumeAck = false;
       return;
     }
 

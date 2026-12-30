@@ -39,7 +39,7 @@ TRIAL_DAYS = 7
 OFFLINE_GRACE_HOURS = 72
 AUTO_CHECK_INTERVAL_SECONDS = 12 * 3600
 HTTP_TIMEOUT_SECONDS = 60
-CLOCK_ROLLBACK_TOLERANCE_SECONDS = 300  # 5 minutes
+CLOCK_ROLLBACK_TOLERANCE_SECONDS = 600  # 10 minutes
 
 # Sel applicatif interne pour l'empreinte d'intégrité HMAC-SHA256 de la date de premier lancement
 _TRIAL_HMAC_SALT = b"NetDrop::TrialIntegrity::v1::8e4f9a2c"
@@ -137,14 +137,15 @@ DEFAULT_OFFERS: list[dict[str, Any]] = [
 DEFAULT_FREE_LIMITS: dict[str, Any] = {
     "max_devices": 1,
     "p2p_transfers_per_day": 5,
-    "p2p_max_file_mb": 500,
+    "p2p_max_file_mb": 200,
+    "p2p_max_concurrent": 1,
     "max_paired_devices": 2,
     "video_downloads_per_day": 3,
     "video_max_height": 720,
     "video_max_concurrent": 1,
     "browser_unlimited": True,
     "live_traffic_enabled": False,
-    "daily_traffic_route_quota": 0,
+    "daily_traffic_route_quota": 8,
 }
 
 PLAN_LABELS_FR: dict[str, str] = {
@@ -306,6 +307,73 @@ def _compute_trial_hmac(device_id: str, first_launch_iso: str) -> str:
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def _compute_last_seen_hmac(device_id: str, fingerprint_hash: str, last_seen_iso: str) -> str:
+    key = _TRIAL_HMAC_SALT + f"last_seen::{device_id}::{fingerprint_hash}".encode("utf-8")
+    msg = str(last_seen_iso or "").strip().encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def compute_hardware_fingerprint_hash(fallback_id: str = "") -> str:
+    """Calcule une empreinte matérielle stable SHA-256 hors dossier d'installation / %APPDATA%."""
+    parts: list[str] = []
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            for root_path, val_name in (
+                (r"SOFTWARE\Microsoft\Cryptography", "MachineGuid"),
+                (r"SOFTWARE\Microsoft\SQMClient", "MachineId"),
+                (r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct"),
+                (r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName"),
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root_path, 0, access) as key:
+                        val, _ = winreg.QueryValueEx(key, val_name)
+                        clean = str(val or "").strip()
+                        if clean:
+                            parts.append(f"{val_name}={clean}")
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        try:
+            import ctypes
+
+            serial = ctypes.c_uint32(0)
+            sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/") + "\\"
+            ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                sys_drive, None, 0, ctypes.byref(serial), None, None, None, 0
+            )
+            if ok and serial.value:
+                parts.append(f"VolSerial={serial.value:08x}")
+        except Exception:
+            pass
+    else:
+        for mid_path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                p = Path(mid_path)
+                if p.is_file():
+                    raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw:
+                        parts.append(f"MachineId={raw}")
+                        break
+            except OSError:
+                continue
+
+    if not parts:
+        import platform
+        import uuid
+
+        parts.append(f"Node={uuid.getnode():012x}")
+        parts.append(f"Plat={platform.system()}|{platform.machine()}")
+        if fallback_id:
+            parts.append(f"Fallback={str(fallback_id).strip()}")
+
+    raw_fp = "|".join(parts).encode("utf-8")
+    return hashlib.sha256(raw_fp).hexdigest()
+
+
 def verify_ed25519_token(
     token: str,
     public_key_b64: str = LICENSE_PUBLIC_KEY_B64,
@@ -451,6 +519,7 @@ class LicenseManager:
         server_url: str = LICENSE_SERVER_URL,
         public_key_b64: str = LICENSE_PUBLIC_KEY_B64,
         now_fn: Optional[Callable[[], dt.datetime]] = None,
+        device_fingerprint_hash: Optional[str] = None,
     ) -> None:
         self._lock = threading.RLock()
         self.device_id = str(device_id or "").strip()
@@ -460,6 +529,9 @@ class LicenseManager:
         self._server_url = str(server_url or LICENSE_SERVER_URL).rstrip("/")
         self._public_key_b64 = str(public_key_b64 or LICENSE_PUBLIC_KEY_B64).strip()
         self._now_fn: Callable[[], dt.datetime] = now_fn or _utc_now
+        self.device_fingerprint_hash = str(
+            device_fingerprint_hash or compute_hardware_fingerprint_hash(self.device_id)
+        ).strip().lower()
         self._last_check_offline = False
         self._state: dict[str, Any] = {}
         self._load_or_init()
@@ -472,25 +544,59 @@ class LicenseManager:
             raw_now = raw_now.astimezone(dt.timezone.utc)
 
         max_seen = _parse_iso_utc(self._state.get("max_seen_utc"))
+        last_seen_iso = str(self._state.get("last_seen_utc") or "").strip()
+        last_seen_dt = _parse_iso_utc(last_seen_iso)
+        last_seen_hmac = str(self._state.get("last_seen_hmac") or "").strip()
         rollback = bool(self._state.get("clock_rollback_detected", False))
+        suspended = bool(self._state.get("trial_suspended", False))
         dirty = False
 
-        if max_seen is not None:
-            if raw_now < max_seen - dt.timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_SECONDS):
+        # Vérifier l'intégrité HMAC de last_seen_utc s'il est présent
+        if last_seen_iso and last_seen_hmac:
+            expected_lh = _compute_last_seen_hmac(self.device_id, self.device_fingerprint_hash, last_seen_iso)
+            if not hmac.compare_digest(last_seen_hmac, expected_lh):
                 rollback = True
-                if not self._state.get("clock_rollback_detected"):
+                suspended = True
+                if not self._state.get("clock_rollback_detected") or not self._state.get("trial_suspended"):
                     self._state["clock_rollback_detected"] = True
+                    self._state["trial_suspended"] = True
                     dirty = True
-                eff_now = max_seen
+
+        ref_seen = max_seen
+        if last_seen_dt is not None and (ref_seen is None or last_seen_dt > ref_seen):
+            ref_seen = last_seen_dt
+
+        if ref_seen is not None:
+            if raw_now < ref_seen - dt.timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_SECONDS):
+                rollback = True
+                suspended = True
+                if not self._state.get("clock_rollback_detected") or not self._state.get("trial_suspended"):
+                    self._state["clock_rollback_detected"] = True
+                    self._state["trial_suspended"] = True
+                    dirty = True
+                eff_now = ref_seen
             else:
-                eff_now = max(raw_now, max_seen)
-                if update_max and raw_now > max_seen:
-                    self._state["max_seen_utc"] = _to_iso_utc(raw_now)
+                eff_now = max(raw_now, ref_seen)
+                if update_max and (max_seen is None or raw_now > max_seen):
+                    iso_now = _to_iso_utc(raw_now)
+                    self._state["max_seen_utc"] = iso_now
+                    dirty = True
+                if update_max and not suspended and (last_seen_dt is None or raw_now > last_seen_dt):
+                    iso_now = _to_iso_utc(raw_now)
+                    self._state["last_seen_utc"] = iso_now
+                    self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                        self.device_id, self.device_fingerprint_hash, iso_now
+                    )
                     dirty = True
         else:
             eff_now = raw_now
             if update_max:
-                self._state["max_seen_utc"] = _to_iso_utc(raw_now)
+                iso_now = _to_iso_utc(raw_now)
+                self._state["max_seen_utc"] = iso_now
+                self._state["last_seen_utc"] = iso_now
+                self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                    self.device_id, self.device_fingerprint_hash, iso_now
+                )
                 dirty = True
 
         if dirty:
@@ -529,8 +635,17 @@ class LicenseManager:
                     stored_hmac, _compute_trial_hmac(stored_dev, first_iso)
                 ):
                     # Réassociation défensive sans modifier first_launch_utc (aucune prolongation d'essai)
+                    old_fp = str(self._state.get("device_fingerprint_hash") or self.device_fingerprint_hash).strip().lower()
+                    last_iso = str(self._state.get("last_seen_utc") or "").strip()
+                    last_lh = str(self._state.get("last_seen_hmac") or "").strip()
                     self._state["device_id"] = self.device_id
                     self._state["trial_hmac"] = _compute_trial_hmac(self.device_id, first_iso)
+                    if last_iso and last_lh and hmac.compare_digest(
+                        last_lh, _compute_last_seen_hmac(stored_dev, old_fp, last_iso)
+                    ):
+                        self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                            self.device_id, self.device_fingerprint_hash, last_iso
+                        )
                     self._state.pop("token", None)
                     self._state.pop("last_verified_utc", None)
                     dirty = True
@@ -542,6 +657,27 @@ class LicenseManager:
 
             if not self._state.get("max_seen_utc"):
                 self._state["max_seen_utc"] = now_iso
+                dirty = True
+
+            if not self._state.get("last_seen_utc"):
+                self._state["last_seen_utc"] = str(self._state.get("max_seen_utc") or now_iso)
+                self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                    self.device_id, self.device_fingerprint_hash, self._state["last_seen_utc"]
+                )
+                dirty = True
+            elif not self._state.get("last_seen_hmac"):
+                self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                    self.device_id, self.device_fingerprint_hash, str(self._state["last_seen_utc"])
+                )
+                dirty = True
+
+            if self._state.get("device_fingerprint_hash") != self.device_fingerprint_hash:
+                old_fp = str(self._state.get("device_fingerprint_hash") or "").strip()
+                self._state["device_fingerprint_hash"] = self.device_fingerprint_hash
+                if not old_fp and self._state.get("last_seen_utc"):
+                    self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                        self.device_id, self.device_fingerprint_hash, str(self._state["last_seen_utc"])
+                    )
                 dirty = True
 
             if not isinstance(self._state.get("daily_counters"), dict):
@@ -627,11 +763,24 @@ class LicenseManager:
 
             trial_intact, first_dt = self._is_trial_intact_locked()
             trial_tampered = not trial_intact
+            trial_suspended = bool(self._state.get("trial_suspended", False) or rollback)
+            server_trial_status = str(self._state.get("server_trial_status") or "").strip().lower()
+            server_trial_exp_dt = _parse_iso_utc(self._state.get("server_trial_expires_at"))
             trial_days_left = 0
-            if trial_intact and first_dt is not None:
+            trial_expires_iso: Optional[str] = None
+            if server_trial_status == "expired":
+                trial_days_left = 0
+                trial_expires_iso = _to_iso_utc(server_trial_exp_dt) if server_trial_exp_dt else None
+            elif server_trial_exp_dt is not None:
+                trial_expires_iso = _to_iso_utc(server_trial_exp_dt)
+                remaining_sec = (server_trial_exp_dt - eff_now).total_seconds()
+                if remaining_sec > 0 and not trial_suspended:
+                    trial_days_left = max(1, int(math.ceil(remaining_sec / 86400.0)))
+            elif trial_intact and first_dt is not None:
                 trial_end = first_dt + dt.timedelta(days=TRIAL_DAYS)
+                trial_expires_iso = _to_iso_utc(trial_end)
                 remaining_sec = (trial_end - eff_now).total_seconds()
-                if remaining_sec > 0:
+                if remaining_sec > 0 and not trial_suspended:
                     trial_days_left = max(1, int(math.ceil(remaining_sec / 86400.0)))
 
             # 1) Vérification du jeton Ed25519 Pro
@@ -701,8 +850,8 @@ class LicenseManager:
                     # Jeton invalide / falsifié -> ignoré (ne donne aucun droit Pro)
                     token_expired = False
 
-            # 2) Essai gratuit 7 jours (si intègre et non expiré)
-            if trial_days_left > 0:
+            # 2) Essai gratuit 7 jours (si intègre, non suspendu et non expiré)
+            if trial_days_left > 0 and not trial_suspended:
                 return {
                     "tier": "trial",
                     "is_pro": True,
@@ -711,16 +860,19 @@ class LicenseManager:
                     "offline_grace_hours_left": 0.0,
                     "token_expired": token_expired,
                     "trial_days_left": trial_days_left,
+                    "trial_status": "active",
+                    "trial_suspended": False,
                     "trial_tampered": trial_tampered,
                     "clock_rollback_detected": rollback,
                     "plan": "trial",
                     "plan_label": "Essai gratuit 7 jours",
-                    "expires_at": _to_iso_utc(first_dt + dt.timedelta(days=TRIAL_DAYS)) if first_dt else None,
+                    "expires_at": trial_expires_iso,
                     "is_lifetime": False,
                     "max_devices": int(free_limits.get("max_paired_devices", 2)),
                     "devices_used": 1,
                     "masked_key": "",
                     "device_id": self.device_id,
+                    "device_fingerprint_hash": self.device_fingerprint_hash,
                     "free_limits": free_limits,
                     "daily_p2p_used": int(counters.get("p2p_sent") or 0),
                     "daily_video_used": int(counters.get("video_downloads") or 0),
@@ -731,7 +883,7 @@ class LicenseManager:
                     "last_verified_utc": _to_iso_utc(last_verified_dt) if last_verified_dt else None,
                 }
 
-            # 3) Version gratuite
+            # 3) Version gratuite (ou essai suspendu en attente de resynchronisation serveur)
             return {
                 "tier": "free",
                 "is_pro": False,
@@ -740,23 +892,26 @@ class LicenseManager:
                 "offline_grace_hours_left": 0.0,
                 "token_expired": token_expired,
                 "trial_days_left": 0,
+                "trial_status": "suspended" if trial_suspended else "expired",
+                "trial_suspended": trial_suspended,
                 "trial_tampered": trial_tampered,
                 "clock_rollback_detected": rollback,
                 "plan": "free",
                 "plan_label": "Version gratuite",
-                "expires_at": None,
+                "expires_at": trial_expires_iso,
                 "is_lifetime": False,
                 "max_devices": int(free_limits.get("max_paired_devices", 2)),
                 "devices_used": 1,
                 "masked_key": str(self._state.get("masked_key") or ""),
                 "device_id": self.device_id,
+                "device_fingerprint_hash": self.device_fingerprint_hash,
                 "free_limits": free_limits,
                 "daily_p2p_used": int(counters.get("p2p_sent") or 0),
                 "daily_video_used": int(counters.get("video_downloads") or 0),
                 "offers": offers,
                 "support_whatsapp": support_whatsapp,
                 "payment_methods": payment_methods,
-                "badge_text": "Passer à Pro",
+                "badge_text": "Resync requise" if trial_suspended else "Passer à Pro",
                 "last_verified_utc": _to_iso_utc(last_verified_dt) if last_verified_dt else None,
             }
 
@@ -772,13 +927,24 @@ class LicenseManager:
     # Contrôles de quotas (lecture avant action, incrément après lancement)
     # ------------------------------------------------------------------
 
-    def can_send_p2p(self, file_sizes_bytes: list[int]) -> tuple[bool, str]:
+    def can_send_p2p(self, file_sizes_bytes: list[int], active_transfers_count: int = 0) -> tuple[bool, str]:
         status = self.get_status()
         if status["is_pro"]:
             return True, ""
         limits = status["free_limits"]
         max_per_day = int(limits.get("p2p_transfers_per_day", 5))
-        max_file_mb = int(limits.get("p2p_max_file_mb", 500))
+        max_file_mb = int(limits.get("p2p_max_file_mb", 200))
+        max_concurrent = int(limits.get("p2p_max_concurrent", 1))
+        if int(active_transfers_count) >= max_concurrent:
+            return False, (
+                f"Version gratuite limitée à {max_concurrent} transfert P2P à la fois. "
+                "Attendez la fin du transfert en cours ou passez à NetDrop Pro."
+            )
+        if len(file_sizes_bytes) > 1:
+            return False, (
+                "L'envoi de plusieurs fichiers en lot est réservé à NetDrop Pro. "
+                "Envoyez un fichier à la fois (max 200 Mo) ou activez une licence."
+            )
         used = int(status["daily_p2p_used"])
         if used >= max_per_day:
             return False, (
@@ -794,6 +960,44 @@ class LicenseManager:
                 "Passez à NetDrop Pro pour transférer des fichiers sans limite de taille."
             )
         return True, ""
+
+    def can_start_download(
+        self,
+        kind: str = "direct",
+        active_downloads_count: int = 0,
+        is_queue_or_batch: bool = False,
+    ) -> tuple[bool, str]:
+        status = self.get_status()
+        if status["is_pro"]:
+            return True, ""
+        norm_kind = str(kind or "direct").strip().lower()
+        if norm_kind in ("video", "hls", "torrent"):
+            labels = {
+                "video": "Le téléchargement vidéo",
+                "hls": "Le téléchargement de flux vidéo",
+                "torrent": "Le téléchargement Torrent",
+            }
+            return False, (
+                f"{labels[norm_kind]} est réservé à l'essai gratuit et à NetDrop Pro. "
+                "En version gratuite, les téléchargements directs simples (1 connexion, avec Pause et Annuler) restent disponibles."
+            )
+        if is_queue_or_batch:
+            return False, (
+                "La file d'attente et le téléchargement par lot sont réservés à NetDrop Pro. "
+                "Lancez un téléchargement unique ou activez une licence."
+            )
+        if int(active_downloads_count) >= 1:
+            return False, (
+                "Version gratuite limitée à 1 téléchargement simultané (1 connexion). "
+                "Attendez la fin du téléchargement en cours ou passez à NetDrop Pro."
+            )
+        return True, ""
+
+    def get_download_constraints(self) -> dict[str, Any]:
+        status = self.get_status()
+        if status["is_pro"]:
+            return {"max_workers": None, "allow_queue": True, "allow_video": True, "allow_torrent": True}
+        return {"max_workers": 1, "allow_queue": False, "allow_video": False, "allow_torrent": False}
 
     def record_p2p_send(self) -> None:
         with self._lock:
@@ -1077,6 +1281,82 @@ class LicenseManager:
         msg = _translate_server_error(err_code, str(data.get("message") or ""), data)
         return {"ok": False, "error": err_code or f"http_{status_code}", "message": msg}
 
+    def sync_trial_status(self, timeout: float = 10.0) -> dict[str, Any]:
+        """Synchronise l'essai 7 jours avec l'horloge UTC serveur et lève une éventuelle suspension d'horloge."""
+        del timeout  # utilise HTTP_TIMEOUT_SECONDS interne
+        with self._lock:
+            token = str(self._state.get("token") or "").strip()
+            fp_hash = self.device_fingerprint_hash
+        try:
+            status_code, data = self._http_request(
+                "POST",
+                "/api/trial/status",
+                json_body={
+                    "device_fingerprint_hash": fp_hash,
+                    "platform": self.platform_name,
+                    "device_id": self.device_id,
+                    "token": token,
+                },
+            )
+        except Exception:
+            return {
+                "ok": False,
+                "offline": True,
+                "error": "network_error",
+                "message": "Impossible de joindre le serveur pour vérifier l'essai.",
+                "status": self.get_status(),
+            }
+
+        if status_code != 200 or not data.get("ok"):
+            err_code = str(data.get("error") or f"http_{status_code}")
+            return {
+                "ok": False,
+                "offline": False,
+                "error": err_code,
+                "message": str(data.get("message") or "Vérification de l'essai impossible."),
+                "status": self.get_status(),
+            }
+
+        trial_token = str(data.get("trial_token") or "").strip()
+        token_alg = str(data.get("token_alg") or "").strip().lower()
+        if trial_token and token_alg == "ed25519":
+            try:
+                tok_payload = verify_ed25519_token(trial_token, public_key_b64=self._public_key_b64)
+                tok_fp = str(tok_payload.get("device_fingerprint_hash") or "").strip().lower()
+                if tok_fp and tok_fp != fp_hash:
+                    return {
+                        "ok": False,
+                        "offline": False,
+                        "error": "fingerprint_mismatch",
+                        "message": "Jeton d'essai refusé (empreinte non concordante).",
+                        "status": self.get_status(),
+                    }
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "offline": False,
+                    "error": "invalid_trial_token",
+                    "message": f"Jeton d'essai invalide : {exc}",
+                    "status": self.get_status(),
+                }
+
+        server_now_iso = str(data.get("server_now_utc") or "").strip() or _to_iso_utc(self._now_fn())
+        with self._lock:
+            self._state["server_trial_status"] = str(data.get("status") or "").strip().lower()
+            self._state["server_trial_expires_at"] = data.get("trial_expires_at")
+            self._state["server_now_utc"] = server_now_iso
+            self._state["trial_token"] = trial_token
+            self._state["trial_offline_valid_until"] = data.get("offline_valid_until")
+            self._state["last_seen_utc"] = server_now_iso
+            self._state["max_seen_utc"] = server_now_iso
+            self._state["last_seen_hmac"] = _compute_last_seen_hmac(
+                self.device_id, self.device_fingerprint_hash, server_now_iso
+            )
+            self._state["trial_suspended"] = False
+            self._state["clock_rollback_detected"] = False
+            self._save_locked()
+        return {"ok": True, "offline": False, "data": data, "status": self.get_status()}
+
     def build_whatsapp_purchase_url(self, offer: dict[str, Any]) -> str:
         """Construit un lien WhatsApp pré-rempli pour payer via Airtel Money / Moov Money."""
         status = self.get_status()
@@ -1097,5 +1377,38 @@ class LicenseManager:
             f"({price_str} {currency} / {eur_str} — {dur_str} — {max_dev} appareil{'s' if max_dev > 1 else ''}).\n"
             f"Gabon : Airtel Money / Moov Money • Hors Gabon : paiement international.\n"
             f"ID appareil : {self.device_id}"
+        )
+        return f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}"
+
+    def build_trial_reminder_whatsapp_url(self) -> str:
+        """Lien WhatsApp pré-rempli pour les rappels J-2 / J-1 réutilisant dynamiquement les tarifs configurés."""
+        status = self.get_status()
+        digits = normalize_whatsapp_digits(str(status.get("support_whatsapp") or "")) or "24177764630"
+        days = int(status.get("trial_days_left") or 0)
+        short_id = self.device_id[:16]
+        offers = status.get("offers") or DEFAULT_OFFERS
+        summary_lines: list[str] = []
+        for off in offers:
+            if not isinstance(off, dict):
+                continue
+            label = str(off.get("label") or off.get("plan") or "").strip()
+            price = int(off.get("price") or 0)
+            currency = str(off.get("currency") or "FCFA")
+            if not label or price <= 0:
+                continue
+            price_str = f"{price:,}".replace(",", " ")
+            dur = off.get("duration_days")
+            per = "an" if dur == 365 else ("à vie" if dur is None else "mois")
+            summary_lines.append(f"- {label} : {price_str} {currency}/{per}" if per != "à vie" else f"- {label} : {price_str} {currency}")
+        offers_block = "\n".join(summary_lines[:5])
+        if days > 0:
+            header = f"Bonjour NetDrop, mon essai gratuit se termine dans {days} jour{'s' if days > 1 else ''}."
+        else:
+            header = "Bonjour NetDrop, je souhaite activer une licence NetDrop Pro."
+        msg = (
+            f"{header}\n"
+            f"ID appareil : {short_id}\n\n"
+            f"Tarifs affichés :\n{offers_block}\n\n"
+            "Je souhaite activer une offre (Airtel Money / Moov Money)."
         )
         return f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}"

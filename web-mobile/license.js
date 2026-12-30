@@ -11,7 +11,7 @@
   var OFFLINE_GRACE_HOURS = 72;
   var AUTO_CHECK_INTERVAL_MS = 12 * 3600 * 1000;
   var HTTP_TIMEOUT_MS = 60000;
-  var CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60 * 1000;
+  var CLOCK_ROLLBACK_TOLERANCE_MS = 10 * 60 * 1000;
   var STORAGE_KEY = "netdrop_license_state_v1";
   var TRIAL_HMAC_SALT = "NetDrop::TrialIntegrity::v1::8e4f9a2c";
 
@@ -67,14 +67,15 @@
   var DEFAULT_FREE_LIMITS = {
     max_devices: 1,
     p2p_transfers_per_day: 5,
-    p2p_max_file_mb: 500,
+    p2p_max_file_mb: 200,
+    p2p_max_concurrent: 1,
     max_paired_devices: 2,
     video_downloads_per_day: 3,
     video_max_height: 720,
     video_max_concurrent: 1,
     browser_unlimited: true,
     live_traffic_enabled: false,
-    daily_traffic_route_quota: 0
+    daily_traffic_route_quota: 8
   };
 
   var PLAN_LABELS_FR = {
@@ -403,6 +404,7 @@
     var storage = cfg.storage || (typeof localStorage !== "undefined" ? localStorage : createMemoryStorage());
     var naclLib = getNacl(cfg.nacl);
     var shaCtor = getSha256Ctor(cfg.StreamingSha256);
+    var deviceFingerprintHash = String(cfg.deviceFingerprintHash || "").trim().toLowerCase();
     var lastCheckOffline = false;
     var state = {};
 
@@ -412,6 +414,45 @@
 
     function computeTrialHmac(firstIso) {
       return computeTrialHmacFor(deviceId, firstIso);
+    }
+
+    function computeLastSeenHmac(lastSeenIso) {
+      var fp = deviceFingerprintHash || String(state.device_fingerprint_hash || deviceId);
+      return hmacSha256Hex(TRIAL_HMAC_SALT + "last_seen::" + deviceId + "::" + fp, lastSeenIso, shaCtor);
+    }
+
+    function fallbackFingerprintHash() {
+      var nav = (typeof navigator !== "undefined") ? navigator : {};
+      var scr = (typeof screen !== "undefined") ? screen : {};
+      var raw = [
+        "dev=" + deviceId,
+        "plat=" + platform,
+        "ua=" + String(nav.userAgent || ""),
+        "lang=" + String(nav.language || ""),
+        "scr=" + String(scr.width || 0) + "x" + String(scr.height || 0)
+      ].join("|");
+      return hmacSha256Hex(TRIAL_HMAC_SALT + "fp", raw, shaCtor);
+    }
+
+    function getHardwareFingerprint() {
+      if (deviceFingerprintHash) return deviceFingerprintHash;
+      if (state.device_fingerprint_hash) {
+        deviceFingerprintHash = String(state.device_fingerprint_hash).trim().toLowerCase();
+        return deviceFingerprintHash;
+      }
+      deviceFingerprintHash = fallbackFingerprintHash();
+      return deviceFingerprintHash;
+    }
+
+    function setHardwareFingerprint(fpHash) {
+      var clean = String(fpHash || "").trim().toLowerCase();
+      if (!/^[a-z0-9]{16,128}$/.test(clean)) return;
+      deviceFingerprintHash = clean;
+      state.device_fingerprint_hash = clean;
+      if (state.last_seen_utc && !state.trial_suspended) {
+        state.last_seen_hmac = computeLastSeenHmac(String(state.last_seen_utc));
+      }
+      saveState();
     }
 
     function mirrorPreferences(rawJson) {
@@ -455,8 +496,15 @@
         var storedHmac = String(state.trial_hmac || "").trim();
         if (firstIso && storedHmac && storedHmac === computeTrialHmacFor(storedDev, firstIso)) {
           // Réassociation défensive sans modifier first_launch_utc (aucune prolongation d'essai)
+          var oldFp = String(state.device_fingerprint_hash || storedDev).trim().toLowerCase();
+          var lastIso = String(state.last_seen_utc || "").trim();
+          var lastLh = String(state.last_seen_hmac || "").trim();
+          var expectedOldLh = lastIso ? hmacSha256Hex(TRIAL_HMAC_SALT + "last_seen::" + storedDev + "::" + oldFp, lastIso, shaCtor) : "";
           state.device_id = deviceId;
           state.trial_hmac = computeTrialHmacFor(deviceId, firstIso);
+          if (lastIso && lastLh && lastLh === expectedOldLh) {
+            state.last_seen_hmac = computeLastSeenHmac(lastIso);
+          }
           delete state.token;
           delete state.last_verified_utc;
           dirty = true;
@@ -467,8 +515,22 @@
         state.trial_hmac = computeTrialHmac(nowIso);
         dirty = true;
       }
+      if (!state.device_fingerprint_hash) {
+        state.device_fingerprint_hash = getHardwareFingerprint();
+        dirty = true;
+      } else if (!deviceFingerprintHash) {
+        deviceFingerprintHash = String(state.device_fingerprint_hash).trim().toLowerCase();
+      }
       if (!state.max_seen_utc) {
         state.max_seen_utc = nowIso;
+        dirty = true;
+      }
+      if (!state.last_seen_utc) {
+        state.last_seen_utc = String(state.max_seen_utc || nowIso);
+        state.last_seen_hmac = computeLastSeenHmac(state.last_seen_utc);
+        dirty = true;
+      } else if (!state.last_seen_hmac) {
+        state.last_seen_hmac = computeLastSeenHmac(String(state.last_seen_utc));
         dirty = true;
       }
       if (!state.daily_counters || typeof state.daily_counters !== "object") {
@@ -485,31 +547,64 @@
     function getEffectiveNow(updateMax) {
       var rawNow = Number(nowFn());
       var maxSeen = parseIsoMs(state.max_seen_utc);
+      var lastSeenIso = String(state.last_seen_utc || "").trim();
+      var lastSeen = parseIsoMs(lastSeenIso);
+      var lastSeenHmac = String(state.last_seen_hmac || "").trim();
       var rollback = Boolean(state.clock_rollback_detected);
+      var suspended = Boolean(state.trial_suspended);
       var dirty = false;
       var effNow = rawNow;
 
-      if (maxSeen !== null) {
-        if (rawNow < maxSeen - CLOCK_ROLLBACK_TOLERANCE_MS) {
+      if (lastSeenIso && lastSeenHmac) {
+        var expectedLh = computeLastSeenHmac(lastSeenIso);
+        if (expectedLh && lastSeenHmac !== expectedLh) {
           rollback = true;
-          if (!state.clock_rollback_detected) {
+          suspended = true;
+          if (!state.clock_rollback_detected || !state.trial_suspended) {
             state.clock_rollback_detected = true;
+            state.trial_suspended = true;
             dirty = true;
           }
-          effNow = maxSeen;
+        }
+      }
+
+      var refSeen = maxSeen;
+      if (lastSeen !== null && (refSeen === null || lastSeen > refSeen)) {
+        refSeen = lastSeen;
+      }
+
+      if (refSeen !== null) {
+        if (rawNow < refSeen - CLOCK_ROLLBACK_TOLERANCE_MS) {
+          rollback = true;
+          suspended = true;
+          if (!state.clock_rollback_detected || !state.trial_suspended) {
+            state.clock_rollback_detected = true;
+            state.trial_suspended = true;
+            dirty = true;
+          }
+          effNow = refSeen;
         } else {
-          effNow = Math.max(rawNow, maxSeen);
-          if (updateMax && rawNow > maxSeen) {
-            state.max_seen_utc = new Date(rawNow).toISOString();
+          effNow = Math.max(rawNow, refSeen);
+          var isoNow = new Date(rawNow).toISOString();
+          if (updateMax && (maxSeen === null || rawNow > maxSeen)) {
+            state.max_seen_utc = isoNow;
+            dirty = true;
+          }
+          if (updateMax && !suspended && (lastSeen === null || rawNow > lastSeen)) {
+            state.last_seen_utc = isoNow;
+            state.last_seen_hmac = computeLastSeenHmac(isoNow);
             dirty = true;
           }
         }
       } else if (updateMax) {
-        state.max_seen_utc = new Date(rawNow).toISOString();
+        var initIso = new Date(rawNow).toISOString();
+        state.max_seen_utc = initIso;
+        state.last_seen_utc = initIso;
+        state.last_seen_hmac = computeLastSeenHmac(initIso);
         dirty = true;
       }
       if (dirty) saveState();
-      return { nowMs: effNow, rollback: rollback };
+      return { nowMs: effNow, rollback: rollback, suspended: suspended };
     }
 
     function ensureDailyCounters(effMs) {
@@ -562,11 +657,23 @@
 
       var trialInfo = isTrialIntact();
       var trialTampered = !trialInfo.intact;
+      var trialSuspended = Boolean(state.trial_suspended || eff.suspended || eff.rollback);
+      var serverTrialStatus = String(state.server_trial_status || "").trim().toLowerCase();
+      var serverTrialExpMs = parseIsoMs(state.server_trial_expires_at);
       var trialDaysLeft = 0;
-      if (trialInfo.intact && trialInfo.firstMs !== null) {
+      var trialExpiresIso = null;
+      if (serverTrialStatus === "expired") {
+        trialDaysLeft = 0;
+        trialExpiresIso = serverTrialExpMs ? new Date(serverTrialExpMs).toISOString() : null;
+      } else if (serverTrialExpMs !== null) {
+        trialExpiresIso = new Date(serverTrialExpMs).toISOString();
+        var sRem = serverTrialExpMs - eff.nowMs;
+        if (sRem > 0 && !trialSuspended) trialDaysLeft = Math.max(1, Math.ceil(sRem / (86400 * 1000)));
+      } else if (trialInfo.intact && trialInfo.firstMs !== null) {
         var trialEndMs = trialInfo.firstMs + TRIAL_DAYS * 86400 * 1000;
+        trialExpiresIso = new Date(trialEndMs).toISOString();
         var rem = trialEndMs - eff.nowMs;
-        if (rem > 0) trialDaysLeft = Math.max(1, Math.ceil(rem / (86400 * 1000)));
+        if (rem > 0 && !trialSuspended) trialDaysLeft = Math.max(1, Math.ceil(rem / (86400 * 1000)));
       }
 
       var token = String(state.token || "").trim();
@@ -627,7 +734,7 @@
         }
       }
 
-      if (trialDaysLeft > 0) {
+      if (trialDaysLeft > 0 && !trialSuspended) {
         return {
           tier: "trial",
           is_pro: true,
@@ -636,16 +743,19 @@
           offline_grace_hours_left: 0,
           token_expired: tokenExpired,
           trial_days_left: trialDaysLeft,
+          trial_status: "active",
+          trial_suspended: false,
           trial_tampered: trialTampered,
           clock_rollback_detected: eff.rollback,
           plan: "trial",
           plan_label: "Essai gratuit 7 jours",
-          expires_at: trialInfo.firstMs ? new Date(trialInfo.firstMs + TRIAL_DAYS * 86400 * 1000).toISOString() : null,
+          expires_at: trialExpiresIso,
           is_lifetime: false,
           max_devices: Number(freeLimits.max_paired_devices || 2),
           devices_used: 1,
           masked_key: "",
           device_id: deviceId,
+          device_fingerprint_hash: getHardwareFingerprint(),
           free_limits: freeLimits,
           daily_p2p_used: Number(counters.p2p_sent || 0),
           daily_video_used: Number(counters.video_downloads || 0),
@@ -665,31 +775,48 @@
         offline_grace_hours_left: 0,
         token_expired: tokenExpired,
         trial_days_left: 0,
+        trial_status: trialSuspended ? "suspended" : "expired",
+        trial_suspended: trialSuspended,
         trial_tampered: trialTampered,
         clock_rollback_detected: eff.rollback,
         plan: "free",
         plan_label: "Version gratuite",
-        expires_at: null,
+        expires_at: trialExpiresIso,
         is_lifetime: false,
         max_devices: Number(freeLimits.max_paired_devices || 2),
         devices_used: 1,
         masked_key: String(state.masked_key || ""),
         device_id: deviceId,
+        device_fingerprint_hash: getHardwareFingerprint(),
         free_limits: freeLimits,
         daily_p2p_used: Number(counters.p2p_sent || 0),
         daily_video_used: Number(counters.video_downloads || 0),
         offers: offers,
         support_whatsapp: supportWhatsapp,
         payment_methods: paymentMethods,
-        badge_text: "Pro",
+        badge_text: trialSuspended ? "Resync" : "Pro",
         last_verified_utc: state.last_verified_utc || null
       };
     }
 
-    function canSendP2p(fileSizesBytes) {
+    function canSendP2p(fileSizesBytes, activeTransfersCount) {
       var st = getStatus();
       if (st.is_pro) return { allowed: true, reason: "" };
       var limits = st.free_limits;
+      var maxConcurrent = Number(limits.p2p_max_concurrent || 1);
+      if (Number(activeTransfersCount || 0) >= maxConcurrent) {
+        return {
+          allowed: false,
+          reason: "Version gratuite limitée à " + maxConcurrent + " transfert P2P à la fois. Attendez la fin du transfert en cours ou passez à NetDrop Pro."
+        };
+      }
+      var list = Array.isArray(fileSizesBytes) ? fileSizesBytes : [];
+      if (list.length > 1) {
+        return {
+          allowed: false,
+          reason: "L'envoi en lot de plusieurs fichiers est réservé à NetDrop Pro. Envoyez un fichier à la fois (max " + limits.p2p_max_file_mb + " Mo) ou activez une licence."
+        };
+      }
       if (st.daily_p2p_used >= limits.p2p_transfers_per_day) {
         return {
           allowed: false,
@@ -698,7 +825,7 @@
       }
       var maxBytes = limits.p2p_max_file_mb * 1024 * 1024;
       var largest = 0;
-      (Array.isArray(fileSizesBytes) ? fileSizesBytes : []).forEach(function (s) {
+      list.forEach(function (s) {
         var n = Number(s || 0);
         if (n > largest) largest = n;
       });
@@ -707,6 +834,27 @@
           allowed: false,
           reason: "Fichier trop volumineux pour la version gratuite (" + Math.round(largest / (1024 * 1024)) + " Mo > " + limits.p2p_max_file_mb + " Mo). Passez à NetDrop Pro pour envoyer sans limite de taille."
         };
+      }
+      return { allowed: true, reason: "" };
+    }
+
+    function canStartDownload(optsDl) {
+      var st = getStatus();
+      if (st.is_pro) return { allowed: true, reason: "" };
+      var o = optsDl || {};
+      var kind = String(o.kind || "direct").trim().toLowerCase();
+      if (kind === "video" || kind === "hls" || kind === "torrent") {
+        var lbl = kind === "torrent" ? "Le téléchargement Torrent" : (kind === "hls" ? "Le téléchargement de flux vidéo" : "Le téléchargement vidéo");
+        return {
+          allowed: false,
+          reason: lbl + " est réservé à l'essai gratuit et à NetDrop Pro. Les téléchargements directs simples (1 connexion, avec Pause et Annuler) restent gratuits."
+        };
+      }
+      if (o.isQueue) {
+        return { allowed: false, reason: "La file d'attente et le téléchargement par lot sont réservés à NetDrop Pro." };
+      }
+      if (Number(o.activeCount || 0) >= 1) {
+        return { allowed: false, reason: "Version gratuite limitée à 1 téléchargement simultané (1 connexion). Attendez la fin en cours ou passez à NetDrop Pro." };
       }
       return { allowed: true, reason: "" };
     }
@@ -969,6 +1117,77 @@
       return "https://wa.me/" + digits + "?text=" + encodeURIComponent(msg);
     }
 
+    function syncTrialStatus() {
+      var fpHash = getHardwareFingerprint();
+      var token = String(state.token || "").trim();
+      return httpRequest("POST", "/api/trial/status", {
+        device_fingerprint_hash: fpHash,
+        platform: platform,
+        device_id: deviceId,
+        token: token
+      })
+        .then(function (res) {
+          if (res.status !== 200 || !res.data || !res.data.ok) {
+            return {
+              ok: false,
+              offline: false,
+              error: String((res.data && res.data.error) || ("http_" + res.status)),
+              message: String((res.data && res.data.message) || "Vérification de l'essai impossible."),
+              status: getStatus()
+            };
+          }
+          var trialToken = String(res.data.trial_token || "").trim();
+          var tokenAlg = String(res.data.token_alg || "").trim().toLowerCase();
+          if (trialToken && tokenAlg === "ed25519") {
+            try {
+              var dec = verifyEd25519Token(trialToken, publicKeyB64, "", naclLib);
+              if (dec && dec.device_fingerprint_hash && String(dec.device_fingerprint_hash).toLowerCase() !== fpHash) {
+                return { ok: false, offline: false, error: "fingerprint_mismatch", message: "Jeton d'essai refusé.", status: getStatus() };
+              }
+            } catch (err) {
+              return { ok: false, offline: false, error: "invalid_trial_token", message: String((err && err.message) || err), status: getStatus() };
+            }
+          }
+          var serverNowIso = String(res.data.server_now_utc || "").trim() || new Date(Number(nowFn())).toISOString();
+          state.server_trial_status = String(res.data.status || "").trim().toLowerCase();
+          state.server_trial_expires_at = res.data.trial_expires_at || null;
+          state.server_now_utc = serverNowIso;
+          state.trial_token = trialToken;
+          state.trial_offline_valid_until = res.data.offline_valid_until || null;
+          state.last_seen_utc = serverNowIso;
+          state.max_seen_utc = serverNowIso;
+          state.last_seen_hmac = computeLastSeenHmac(serverNowIso);
+          state.trial_suspended = false;
+          state.clock_rollback_detected = false;
+          saveState();
+          return { ok: true, offline: false, data: res.data, status: getStatus() };
+        })
+        .catch(function () {
+          return { ok: false, offline: true, error: "network_error", message: "Serveur temporairement inaccessible.", status: getStatus() };
+        });
+    }
+
+    function buildTrialReminderWhatsappUrl() {
+      var st = getStatus();
+      var digits = normalizeWhatsappDigits(st.support_whatsapp || "") || "24177764630";
+      var days = Number(st.trial_days_left || 0);
+      var shortId = String(deviceId || "").slice(0, 16);
+      var offers = Array.isArray(st.offers) && st.offers.length ? st.offers : DEFAULT_OFFERS;
+      var lines = [];
+      offers.slice(0, 5).forEach(function (off) {
+        if (!off || !off.price) return;
+        var label = String(off.label || off.plan || "").trim();
+        var priceStr = formatPriceFcfa(off.price, off.currency || "FCFA");
+        var per = off.duration_days === 365 ? "/an" : (off.duration_days === null || typeof off.duration_days === "undefined" ? "" : "/mois");
+        lines.push("- " + label + " : " + priceStr + per);
+      });
+      var header = days > 0
+        ? "Bonjour NetDrop, mon essai gratuit se termine dans " + days + " jour" + (days > 1 ? "s" : "") + "."
+        : "Bonjour NetDrop, je souhaite activer une licence NetDrop Pro.";
+      var msg = header + "\nID appareil : " + shortId + "\n\nTarifs affichés :\n" + lines.join("\n") + "\n\nJe souhaite activer une offre (Airtel Money / Moov Money).";
+      return "https://wa.me/" + digits + "?text=" + encodeURIComponent(msg);
+    }
+
     loadOrInit();
 
     return {
@@ -976,19 +1195,24 @@
         if (newId) deviceId = String(newId).trim();
         if (newName) deviceName = String(newName).trim();
       },
+      setHardwareFingerprint: setHardwareFingerprint,
+      getHardwareFingerprint: getHardwareFingerprint,
       getStatus: getStatus,
       canSendP2p: canSendP2p,
+      canStartDownload: canStartDownload,
       recordP2pSend: recordP2pSend,
       canAddDevice: canAddDevice,
       canStartVideoDownload: canStartVideoDownload,
       recordVideoDownload: recordVideoDownload,
       canUseMapNavigation: canUseMapNavigation,
+      syncTrialStatus: syncTrialStatus,
       fetchConfig: fetchConfig,
       activate: activate,
       check: check,
       deactivate: deactivate,
       buildWhatsappPurchaseUrl: buildWhatsappPurchaseUrl,
-      getAuthToken: function () { return String(state.token || "").trim(); }
+      buildTrialReminderWhatsappUrl: buildTrialReminderWhatsappUrl,
+      getAuthToken: function () { return String(state.token || state.trial_token || "").trim(); }
     };
   }
 
