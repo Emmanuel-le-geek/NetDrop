@@ -805,6 +805,14 @@ DOCUMENT_START_SHIELD_JS = r"""
     return false;
   }
 
+  function isMetaAppPage() {
+    try {
+      var h = (location.hostname || "").toLowerCase();
+      return /(?:^|\.)(?:facebook\.com|fb\.com|fb\.watch|messenger\.com|instagram\.com)$/i.test(h);
+    } catch (_e) {}
+    return false;
+  }
+
   function postShortcutMessage(shortcutKey, shiftFlag) {
     try {
       var payload = JSON.stringify({
@@ -955,29 +963,32 @@ DOCUMENT_START_SHIELD_JS = r"""
   }
 
   // Neutraliser window.open : bloque les pubs/pop-unders et ouvre les liens légitimes dans un onglet interne
-  try {
-    var _origOpen = window.open;
-    Object.defineProperty(window, "open", {
-      configurable: true,
-      writable: true,
-      value: function(url) {
-        var u = url ? String(url) : "";
-        if (EXT_SCHEME_RE.test(u)) {
-          notifyBlocked(u);
-          return null;
+  // (préservé nativement sur les apps Meta pour ne pas perturber leurs popups/connexions)
+  if (!isMetaAppPage()) {
+    try {
+      var _origOpen = window.open;
+      Object.defineProperty(window, "open", {
+        configurable: true,
+        writable: true,
+        value: function(url) {
+          var u = url ? String(url) : "";
+          if (EXT_SCHEME_RE.test(u)) {
+            notifyBlocked(u);
+            return null;
+          }
+          if (window.__netdropAdblock && isAdPopupUrl(u)) {
+            notifyBlocked(u);
+            return null;
+          }
+          if (u && /^https?:\/\//i.test(u)) {
+            notifyNewTab(u);
+            return null;
+          }
+          return _origOpen ? null : null;
         }
-        if (window.__netdropAdblock && isAdPopupUrl(u)) {
-          notifyBlocked(u);
-          return null;
-        }
-        if (u && /^https?:\/\//i.test(u)) {
-          notifyNewTab(u);
-          return null;
-        }
-        return _origOpen ? null : null;
-      }
-    });
-  } catch (_e) {}
+      });
+    } catch (_e) {}
+  }
 
   // CSS anti-bannières pub & neutralisation des overlays transparents clickjacking
   var STYLE_ID = "netdrop-adblock-css";
@@ -1059,7 +1070,7 @@ DOCUMENT_START_SHIELD_JS = r"""
 
   // Détecte et neutralise UNIQUEMENT les vrais overlays publicitaires (jamais les <div> transparents des lecteurs vidéo)
   function neutralizeVideoOverlays() {
-    if (!window.__netdropAdblock || isCaptchaPage()) return;
+    if (!window.__netdropAdblock || isCaptchaPage() || isMetaAppPage()) return;
     try {
       var curHost = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
       var vids = document.querySelectorAll("video");
@@ -1154,8 +1165,8 @@ DOCUMENT_START_SHIELD_JS = r"""
       if (!document.getElementById(PAGE_LOCK_STYLE_ID)) {
         var lockSt = document.createElement("style");
         lockSt.id = PAGE_LOCK_STYLE_ID;
-        if (isYouTubePage()) {
-          // Préserver IntersectionObserver et le lazy-load natif des étagères Shorts/Accueil sur YouTube
+        if (isYouTubePage() || isMetaAppPage()) {
+          // Préserver IntersectionObserver, modals et lazy-load natif sur YouTube et les apps Meta
           lockSt.textContent = [
             "html, body {",
             "  overscroll-behavior-x: none !important;",

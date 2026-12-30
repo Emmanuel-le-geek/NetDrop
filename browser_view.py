@@ -2143,47 +2143,35 @@ INJECTED_DETECTOR_JS = r"""
     } catch (_e) {}
   }
 
-  if (!IS_YOUTUBE) {
-    try {
-      var origFetch = window.fetch;
-      if (origFetch) {
-        window.fetch = function(input, init) {
-          var reqUrl = (typeof input === "string") ? input : (input && input.url ? input.url : "");
-          if (reqUrl) reportStream(reqUrl, false);
-          var p = origFetch.apply(this, arguments);
-          if (reqUrl && /\.m3u8(?:[?#]|$)/i.test(reqUrl)) {
-            p.then(function(resp) {
-              try { resp.clone().text().then(function(t) { sniffTextForMaster(reqUrl, t); }).catch(function() {}); } catch (_e) {}
-            }).catch(function() {});
-          }
-          return p;
-        };
-      }
-    } catch (_e) {}
-
-    try {
-      var origOpen = XMLHttpRequest.prototype.open;
-      var origSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function(method, url) {
-        this.__ndUrl = typeof url === "string" ? url : "";
-        if (this.__ndUrl) reportStream(this.__ndUrl, false);
-        return origOpen.apply(this, arguments);
-      };
-      XMLHttpRequest.prototype.send = function() {
-        var self = this;
-        if (self.__ndUrl && /\.m3u8(?:[?#]|$)/i.test(self.__ndUrl)) {
-          self.addEventListener("load", function() {
-            try {
-              if (self.responseType === "" || self.responseType === "text") {
-                sniffTextForMaster(self.__ndUrl, self.responseText || "");
-              }
-            } catch (_e) {}
-          });
+  // Observation 100% passive des flux vidéo (zéro monkey-patch window.fetch / XMLHttpRequest)
+  try {
+    function _scanPerfResourceEntry(entry) {
+      try {
+        if (!entry || !entry.name) return;
+        var u = String(entry.name);
+        if (!u || IGNORE_RE.test(u) || IMG_PROXY_RE.test(u)) return;
+        if (MEDIA_RE.test(u) || FB_VIDEO_RE.test(u)) {
+          reportStream(u, false);
         }
-        return origSend.apply(this, arguments);
-      };
-    } catch (_e) {}
-  }
+      } catch (_e) {}
+    }
+    if (typeof window.PerformanceObserver === "function") {
+      var _ndPerfObs = new window.PerformanceObserver(function(list) {
+        try {
+          var entries = list && typeof list.getEntries === "function" ? list.getEntries() : [];
+          for (var i = 0; i < entries.length; i++) {
+            _scanPerfResourceEntry(entries[i]);
+          }
+        } catch (_e) {}
+      });
+      _ndPerfObs.observe({ type: "resource", buffered: true });
+    } else if (window.performance && typeof window.performance.getEntriesByType === "function") {
+      var _existingPerf = window.performance.getEntriesByType("resource") || [];
+      for (var _pi = 0; _pi < _existingPerf.length; _pi++) {
+        _scanPerfResourceEntry(_existingPerf[_pi]);
+      }
+    }
+  } catch (_e) {}
 
   function isKnownVideoPage() {
     var h = (location.hostname || "").replace(/^www\./i, "").toLowerCase();
@@ -3439,6 +3427,8 @@ def run_browser_worker(argv: list[str]) -> int:
                 self_ec.ishtml = True
                 self_ec._pending_html = html_str
                 self_ec._pending_url = None
+                if getattr(self_ec, "_defer_initial_nav", False):
+                    return
                 cwv = getattr(self_ec.webview, "CoreWebView2", None)
                 if cwv is None:
                     return
@@ -3467,6 +3457,8 @@ def run_browser_worker(argv: list[str]) -> int:
                 self_ec.ishtml = False
                 self_ec._pending_url = clean_u
                 self_ec._pending_html = None
+                if getattr(self_ec, "_defer_initial_nav", False):
+                    return
                 cwv = getattr(self_ec.webview, "CoreWebView2", None)
                 if cwv is None:
                     return
@@ -3710,23 +3702,9 @@ def run_browser_worker(argv: list[str]) -> int:
                     logger.error("Callback _patched_new_window erreur :\n%s", traceback.format_exc())
 
             def _patched_web_resource_response(self_ec: Any, sender: Any, args: Any) -> None:
-                try:
-                    req_uri = str(args.Request.Uri or "")
-                    if (
-                        not req_uri
-                        or is_youtube_media_whitelisted_url(req_uri)
-                        or is_image_or_proxy_url(req_uri)
-                        or IGNORE_SEGMENT_RE.search(req_uri)
-                    ):
-                        return
-                except Exception:
-                    return
-                if _orig_on_resp is not None:
-                    try:
-                        return _orig_on_resp(self_ec, sender, args)
-                    except Exception:
-                        logger.error("Callback _orig_on_resp erreur :\n%s", traceback.format_exc())
-                        return
+                # Court-circuit total sur WebView2 : évite l'énumération COM de tous les headers de réponse
+                # (_on_resp_received traite déjà flux/téléchargements/erreurs WhatsApp via Headers.Contains).
+                return
 
             def _patched_web_resource_request(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
@@ -3737,6 +3715,11 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
                     if tab is None or tab.get("closing") or tab.get("disposed"):
                         return
+                    res_ctx = ""
+                    try:
+                        res_ctx = str(getattr(args, "ResourceContext", "") or "")
+                    except Exception:
+                        res_ctx = ""
                     page_url = str(
                         tab["tracker"].page_url
                         or tab.get("pending_nav_url")
@@ -3760,10 +3743,11 @@ def run_browser_worker(argv: list[str]) -> int:
                         or is_safe_whitelisted_url(req_uri)
                     ):
                         if adblocker.is_enabled() and not adblocker.is_whitelisted(page_url):
-                            try:
-                                args.Request.Headers.SetHeader("Sec-GPC", "1")
-                            except Exception:
-                                pass
+                            if res_ctx == "Document":
+                                try:
+                                    args.Request.Headers.SetHeader("Sec-GPC", "1")
+                                except Exception:
+                                    pass
                             if adblocker.is_ad_url(req_uri, page_url):
                                 resp = sender.Environment.CreateWebResourceResponse(
                                     None, 403, "Blocked", "Content-Type: text/plain"
@@ -3779,11 +3763,6 @@ def run_browser_worker(argv: list[str]) -> int:
                                 _bump_blocked(tab, req_uri, category="trackers")
                                 return
                     is_dl_req = is_downloadable_file_url(req_uri) or (req_uri == tab.get("pending_nav_url"))
-                    res_ctx = ""
-                    try:
-                        res_ctx = str(getattr(args, "ResourceContext", "") or "")
-                    except Exception:
-                        res_ctx = ""
                     is_media_req = (not is_image_or_proxy_url(req_uri)) and (MEDIA_URL_RE.search(req_uri) or ".m3u8" in req_uri.lower() or is_fbcdn_video_url(req_uri))
                     if is_media_req or is_dl_req or res_ctx == "Document":
                         ref = ""
@@ -3812,12 +3791,7 @@ def run_browser_worker(argv: list[str]) -> int:
                                 _emit_ipc({"event": "stream_detected", "tab_id": tab["id"], "stream": rec})
                 except Exception:
                     logger.error("Callback _patched_web_resource_request erreur :\n%s", traceback.format_exc())
-                    return
-                try:
-                    return _orig_on_req(self_ec, sender, args)
-                except Exception:
-                    logger.error("Callback _orig_on_req erreur :\n%s", traceback.format_exc())
-                    return
+                return
 
             def _patched_on_webview_ready(self_ec: Any, sender: Any, args: Any) -> None:
                 tab_uid = getattr(getattr(self_ec, "pywebview_window", None), "uid", "")
@@ -3832,10 +3806,16 @@ def run_browser_worker(argv: list[str]) -> int:
                         _emit_ipc({"event": "tab_error", "tab_id": tab["id"], "message": err_msg})
                         return
 
-                    # Sauvegarder la navigation éventuellement demandée pendant que l'onglet s'initialisait
-                    pending_url = getattr(self_ec, "_pending_url", None)
-                    pending_html = getattr(self_ec, "_pending_html", None)
-                    _orig_on_ready(self_ec, sender, args)
+                    # Sauvegarder la navigation demandée pendant l'init et différer la nav initiale d'_orig_on_ready
+                    # afin d'attacher d'abord Settings, scripts document-start, permissions et tous les handlers.
+                    pyw = getattr(self_ec, "pywebview_window", None)
+                    pending_url = getattr(self_ec, "_pending_url", None) or getattr(pyw, "real_url", None)
+                    pending_html = getattr(self_ec, "_pending_html", None) or getattr(pyw, "html", None)
+                    self_ec._defer_initial_nav = True
+                    try:
+                        _orig_on_ready(self_ec, sender, args)
+                    finally:
+                        self_ec._defer_initial_nav = False
                     self_ec._cwv_ready = True
                     cwv = sender.CoreWebView2
                     tab["cwv"] = cwv
@@ -3923,13 +3903,6 @@ def run_browser_worker(argv: list[str]) -> int:
                             )
                     except Exception as exc_pi:
                         logger.debug("Initialisation permissions WebView2 ignorée : %s", exc_pi)
-                    # Naviguer pending_url seulement APRÈS la config Settings / permissions / scripts document-start
-                    if pending_url:
-                        _patched_load_url(self_ec, pending_url)
-                    elif pending_html:
-                        _patched_load_html(self_ec, pending_html, "")
-                    if not is_priv_tab:
-                        _ensure_ubol_loaded(cwv, self_ec)
                 except Exception:
                     logger.error("Callback _patched_on_webview_ready erreur :\n%s", traceback.format_exc())
                     return
@@ -4720,6 +4693,14 @@ def run_browser_worker(argv: list[str]) -> int:
                                     status_code = int(getattr(r_args.Response, "StatusCode", 0) or 0)
                             except Exception:
                                 status_code = 0
+                            if status_code < 400:
+                                _path_no_q = req_uri.split("?", 1)[0].split("#", 1)[0].lower()
+                                if _path_no_q.endswith((
+                                    ".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".otf",
+                                    ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif",
+                                    ".ico", ".wasm", ".map",
+                                )) and not is_downloadable_file_url(req_uri):
+                                    return
                             eff_page = str(
                                 tab["tracker"].page_url
                                 or tab.get("pending_nav_url")
@@ -4915,6 +4896,17 @@ def run_browser_worker(argv: list[str]) -> int:
                         tab["handlers"].append((cwv, "ContainsFullScreenElementChanged", _on_fullscreen))
                 except Exception:
                     logger.error("WebView2 extra events erreur :\n%s", traceback.format_exc())
+
+                # Une seule navigation initiale propre APRÈS attachement de tous les handlers/scripts/permissions
+                try:
+                    if pending_url:
+                        _patched_load_url(self_ec, pending_url)
+                    elif pending_html:
+                        _patched_load_html(self_ec, pending_html, "")
+                    if not is_priv_tab:
+                        _ensure_ubol_loaded(cwv, self_ec)
+                except Exception:
+                    logger.error("Navigation initiale WebView2 erreur :\n%s", traceback.format_exc())
 
             def _patched_on_script_notify(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
@@ -5169,22 +5161,35 @@ def run_browser_worker(argv: list[str]) -> int:
                     if cur_url != tab["tracker"].page_url:
                         tab["tracker"].reset_for_page(cur_url)
                 cur_title = ""
-                try:
-                    cur_title = str(win.evaluate_js("document.title") or "")
-                except Exception:
-                    pass
+                cwv_loaded = tab.get("cwv")
+                ad_on = adblocker.is_enabled() and not adblocker.is_whitelisted(cur_url)
+                if cwv_loaded is not None:
+                    try:
+                        cur_title = str(getattr(cwv_loaded, "DocumentTitle", "") or "")
+                    except Exception:
+                        pass
+                    try:
+                        cwv_loaded.ExecuteScriptAsync(
+                            f"window.__netdropAdblock = {'true' if ad_on else 'false'};"
+                        )
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        cur_title = str(win.evaluate_js("document.title") or "")
+                    except Exception:
+                        pass
+                    try:
+                        win.evaluate_js(
+                            f"window.__netdropAdblock = {'true' if ad_on else 'false'};\n"
+                            + DOCUMENT_START_SHIELD_JS
+                            + "\n"
+                            + INJECTED_DETECTOR_JS
+                        )
+                    except Exception:
+                        pass
                 if cur_title:
                     tab["tracker"].set_page_title(cur_title)
-                ad_on = adblocker.is_enabled() and not adblocker.is_whitelisted(cur_url)
-                try:
-                    win.evaluate_js(
-                        f"window.__netdropAdblock = {'true' if ad_on else 'false'};\n"
-                        + DOCUMENT_START_SHIELD_JS
-                        + "\n"
-                        + INJECTED_DETECTOR_JS
-                    )
-                except Exception:
-                    pass
                 _emit_ipc({"event": "loading_changed", "tab_id": tab_id, "loading": False})
                 if not cur_url or cur_url.startswith(("data:", "about:")):
                     if tab.get("download_status_shown"):

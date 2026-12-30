@@ -415,6 +415,26 @@ def strip_tracking_params(url: str) -> tuple[str, int]:
     return cleaned, removed
 
 
+_META_FIRST_PARTY_HOSTS: tuple[str, ...] = (
+    "facebook.com",
+    "fb.com",
+    "fb.watch",
+    "messenger.com",
+    "instagram.com",
+    "whatsapp.com",
+)
+
+_META_RESOURCE_DOMAINS: tuple[str, ...] = (
+    "facebook.com",
+    "facebook.net",
+    "fbcdn.net",
+    "cdninstagram.com",
+    "instagram.com",
+    "whatsapp.com",
+    "whatsapp.net",
+)
+
+
 def is_tracker_request(req_url: str, page_url: str = "") -> bool:
     """Retourne True uniquement pour les domaines traqueurs tiers non protégés par la liste blanche."""
     if is_youtube_media_whitelisted_url(req_url):
@@ -427,6 +447,9 @@ def is_tracker_request(req_url: str, page_url: str = "") -> bool:
     if is_safe_whitelisted_url(req_host):
         return False
     page_host = _extract_hostname(page_url)
+    # Autorise les ressources first-party Meta (ex. connect.facebook.net sur facebook.com)
+    if page_host and _host_matches_any(page_host, _META_FIRST_PARTY_HOSTS) and _host_matches_any(req_host, _META_RESOURCE_DOMAINS):
+        return False
     # Sur WhatsApp et pages de défi/CAPTCHA, on ne bloque rien ; sur YouTube, les traqueurs tiers externes restent bloqués.
     if page_host and page_host not in ("youtube.com", "m.youtube.com", "music.youtube.com") and is_safe_whitelisted_url(page_host):
         return False

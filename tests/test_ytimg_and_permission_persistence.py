@@ -216,9 +216,9 @@ class TestYouTubeFirstLoadThumbnailRecovery(unittest.TestCase):
         resp_snippet = src[resp_fn_start : resp_fn_start + 450]
         self.assertIn("is_youtube_media_whitelisted_url(req_uri)", resp_snippet)
 
-        # Vérifie que AddScriptToExecuteOnDocumentCreatedAsync précède pending_url dans _patched_on_webview_ready
+        # Vérifie que AddScriptToExecuteOnDocumentCreatedAsync et les permissions précèdent pending_url et _ensure_ubol_loaded
         ready_start = src.index("def _patched_on_webview_ready(")
-        ready_end = src.index("def _on_nav_start(", ready_start)
+        ready_end = src.index("def _patched_on_script_notify(", ready_start)
         ready_body = src[ready_start:ready_end]
         self.assertLess(
             ready_body.index("AddScriptToExecuteOnDocumentCreatedAsync(shield_js)"),
@@ -239,7 +239,7 @@ class TestYouTubeFirstLoadThumbnailRecovery(unittest.TestCase):
         lock_start = ab_src.index("function applyPageLock()")
         lock_end = ab_src.index("document.addEventListener(\"dragstart\"", lock_start)
         lock_body = ab_src[lock_start:lock_end]
-        self.assertIn("if (isYouTubePage())", lock_body)
+        self.assertIn("if (isYouTubePage() || isMetaAppPage())", lock_body)
         self.assertIn("overflow-x: clip !important;", lock_body)
         self.assertIn("max-width: 100vw !important;", lock_body)
 
