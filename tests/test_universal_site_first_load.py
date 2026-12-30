@@ -52,14 +52,107 @@ class TestUniversalSiteFirstLoad(unittest.TestCase):
         ):
             self.assertLess(ready_body.index(handler_sym), nav_idx, f"{handler_sym} doit précéder la nav initiale")
 
-        # Dans _on_loaded, ne jamais bloquer avec win.evaluate_js quand cwv est présent
+        # Dans _on_loaded, ne jamais bloquer avec win.evaluate_js ni accéder au COM hors STA quand cwv est présent
         loaded_start = src.index("def _on_loaded() -> None:")
         loaded_end = src.index("def _on_shown() -> None:", loaded_start)
         loaded_body = src[loaded_start:loaded_end]
         self.assertIn("if cwv_loaded is not None:", loaded_body)
-        self.assertIn("cwv_loaded.ExecuteScriptAsync(", loaded_body)
-        self.assertLess(loaded_body.index("cwv_loaded.ExecuteScriptAsync("), loaded_body.index("else:"))
+        self.assertIn("_exec_js_nonblocking(", loaded_body)
+        self.assertNotIn("cwv_loaded.DocumentTitle", loaded_body)
+        self.assertNotIn("cwv_loaded.ExecuteScriptAsync", loaded_body)
+        self.assertLess(loaded_body.index("_exec_js_nonblocking("), loaded_body.index("else:"))
         self.assertLess(loaded_body.index("else:"), loaded_body.index("win.evaluate_js("))
+
+    def test_cmd_loop_never_blocks_on_evaluate_js(self) -> None:
+        src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        cmd_start = src.index("def _cmd_loop() -> None:")
+        cmd_end = src.index("def _on_worker_exit(", cmd_start) if "def _on_worker_exit(" in src[cmd_start:] else src.index("elif action == \"download_current\"", cmd_start)
+        cmd_body = src[cmd_start:cmd_end]
+        for sym in (
+            'elif action == "back"',
+            'elif action == "forward"',
+            'elif action == "reload"',
+            'elif action == "stop"',
+            'elif action == "set_native_float_overlay"',
+            'elif action == "set_adblock"',
+            'elif action == "set_mute"',
+            'elif action == "set_zoom"',
+        ):
+            idx = cmd_body.index(sym)
+            next_idx = cmd_body.find("\n                elif action", idx + len(sym))
+            chunk = cmd_body[idx : (next_idx if next_idx > 0 else len(cmd_body))]
+            self.assertNotIn("evaluate_js(", chunk, f"{sym} ne doit jamais appeler evaluate_js() en synchrone")
+        self.assertIn("def _run_on_tab_ui(", src)
+        self.assertIn("def _exec_js_nonblocking(", src)
+
+    def test_live_worker_startup_no_deadlock(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("WebView2 live test Windows uniquement.")
+        import json
+        import threading
+        import time
+
+        p = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "app.py"),
+                "--browser-worker",
+                "--width", "900",
+                "--height", "600",
+                "--tab-id", "tab_1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        events: list[dict] = []
+        ev_lock = threading.Lock()
+        ready_ev = threading.Event()
+        loaded_ev = threading.Event()
+
+        def _send(obj: dict) -> None:
+            assert p.stdin is not None
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+
+        def _reader() -> None:
+            assert p.stdout is not None
+            for line in p.stdout:
+                try:
+                    msg = json.loads(line.strip())
+                except Exception:
+                    continue
+                with ev_lock:
+                    events.append(msg)
+                if msg.get("event") == "ready":
+                    ready_ev.set()
+                    # Reproduit EXACTEMENT la rafale d'EmbeddedBrowserFrame à la réception de 'ready'
+                    _send({"cmd": "sync_bounds", "width": 900, "height": 600})
+                    _send({"cmd": "set_native_float_overlay", "enabled": False})
+                    _send({"cmd": "set_visible", "visible": True})
+                elif msg.get("event") == "url_changed" and "example.com" in str(msg.get("url") or "") and "Example Domain" in str(msg.get("title") or ""):
+                    loaded_ev.set()
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(ready_ev.wait(timeout=12.0), f"Worker ready timeout, events={events}")
+            time.sleep(0.3)
+            _send({"cmd": "navigate", "tab_id": "tab_1", "url": "https://example.com/"})
+            self.assertTrue(loaded_ev.wait(timeout=12.0), f"Navigate deadlocked! events={events}")
+        finally:
+            try:
+                _send({"cmd": "quit"})
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=5.0)
+            except Exception:
+                p.kill()
 
     def test_passive_performance_observer_and_js_syntax(self) -> None:
         self.assertNotIn("window.fetch =", INJECTED_DETECTOR_JS)

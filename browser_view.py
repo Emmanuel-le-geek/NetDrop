@@ -3007,6 +3007,55 @@ def run_browser_worker(argv: list[str]) -> int:
                 pass
         _exec_apply()
 
+    def _run_on_tab_ui(tab_obj: Optional[dict[str, Any]], fn: Callable[[], None]) -> bool:
+        """Exécute fn() de façon non-bloquante sur le thread STA WinForms de l'onglet."""
+        if not tab_obj or tab_obj.get("closing") or tab_obj.get("disposed"):
+            return False
+
+        def _guarded() -> None:
+            try:
+                if tab_obj.get("closing") or tab_obj.get("disposed"):
+                    return
+                fn()
+            except Exception as exc_ui:
+                logger.debug("_run_on_tab_ui(%s) ignoré : %s", tab_obj.get("id"), exc_ui)
+
+        form_obj = tab_obj.get("form")
+        if form_obj is not None:
+            try:
+                if getattr(form_obj, "IsDisposed", False):
+                    return False
+                if getattr(form_obj, "InvokeRequired", False):
+                    from System import Action  # type: ignore
+                    form_obj.BeginInvoke(Action(_guarded))
+                    return True
+            except Exception:
+                return False
+        _guarded()
+        return True
+
+    def _exec_js_nonblocking(tab_obj: Optional[dict[str, Any]], script: str) -> None:
+        """Exécute du JS sans jamais bloquer _cmd_loop ni attendre _pywebviewready."""
+        if not tab_obj or tab_obj.get("closing") or tab_obj.get("disposed") or not script:
+            return
+        if sys.platform == "win32":
+            cwv_obj = tab_obj.get("cwv")
+            if cwv_obj is None:
+                return
+            _run_on_tab_ui(tab_obj, lambda _c=cwv_obj, _s=script: _c.ExecuteScriptAsync(_s))
+            return
+        win_obj = tab_obj.get("window")
+        if win_obj is None:
+            return
+
+        def _bg_eval() -> None:
+            try:
+                win_obj.evaluate_js(script)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_eval, daemon=True).start()
+
     def _emit_web_notification_dedup(tab_id: str, origin: str, title: str, body: str) -> None:
         clean_title = str(title or "").strip()[:160]
         clean_body = str(body or "").strip()[:280]
@@ -5164,16 +5213,12 @@ def run_browser_worker(argv: list[str]) -> int:
                 cwv_loaded = tab.get("cwv")
                 ad_on = adblocker.is_enabled() and not adblocker.is_whitelisted(cur_url)
                 if cwv_loaded is not None:
-                    try:
-                        cur_title = str(getattr(cwv_loaded, "DocumentTitle", "") or "")
-                    except Exception:
-                        pass
-                    try:
-                        cwv_loaded.ExecuteScriptAsync(
-                            f"window.__netdropAdblock = {'true' if ad_on else 'false'};"
-                        )
-                    except Exception:
-                        pass
+                    # Ne jamais lire cwv.DocumentTitle ni appeler ExecuteScriptAsync hors du thread STA WinForms
+                    # (le titre est déjà mis à jour par _on_title_changed sur le thread STA).
+                    _exec_js_nonblocking(
+                        tab,
+                        f"window.__netdropAdblock = {'true' if ad_on else 'false'};",
+                    )
                 else:
                     try:
                         cur_title = str(win.evaluate_js("document.title") or "")
@@ -5592,9 +5637,17 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["window"].load_html(build_home_html(private=tab["private"]))
                     _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": "", "title": "Onglet privé" if tab["private"] else "Nouvel onglet"})
                 elif action == "back" and tab:
-                    tab["window"].evaluate_js("history.back()")
+                    cwv_b = tab.get("cwv")
+                    if cwv_b is not None and sys.platform == "win32":
+                        _run_on_tab_ui(tab, lambda _c=cwv_b: _c.GoBack() if getattr(_c, "CanGoBack", False) else None)
+                    else:
+                        _exec_js_nonblocking(tab, "history.back()")
                 elif action == "forward" and tab:
-                    tab["window"].evaluate_js("history.forward()")
+                    cwv_f = tab.get("cwv")
+                    if cwv_f is not None and sys.platform == "win32":
+                        _run_on_tab_ui(tab, lambda _c=cwv_f: _c.GoForward() if getattr(_c, "CanGoForward", False) else None)
+                    else:
+                        _exec_js_nonblocking(tab, "history.forward()")
                 elif action in ("hard_reload", "clear_site_cache_and_reload") and tab:
                     clear_sw = (action == "clear_site_cache_and_reload")
                     cwv_ref = tab.get("cwv")
@@ -5705,9 +5758,17 @@ def run_browser_worker(argv: list[str]) -> int:
                         tab["window"].load_url(err_u)
                     else:
                         _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": True})
-                        tab["window"].evaluate_js("location.reload()")
+                        cwv_r = tab.get("cwv")
+                        if cwv_r is not None and sys.platform == "win32":
+                            _run_on_tab_ui(tab, lambda _c=cwv_r: _c.Reload())
+                        else:
+                            _exec_js_nonblocking(tab, "location.reload()")
                 elif action == "stop" and tab:
-                    tab["window"].evaluate_js("window.stop()")
+                    cwv_s = tab.get("cwv")
+                    if cwv_s is not None and sys.platform == "win32":
+                        _run_on_tab_ui(tab, lambda _c=cwv_s: _c.Stop())
+                    else:
+                        _exec_js_nonblocking(tab, "window.stop()")
                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                 elif action == "resize":
                     state["width"] = max(200, int(cmd.get("width") or state["width"]))
@@ -5841,14 +5902,12 @@ def run_browser_worker(argv: list[str]) -> int:
                     state["native_float_overlay"] = en_ov
                     with tabs_lock:
                         snap_ov = list(tabs.values())
+                    ov_js = (
+                        f"window.__ndNativeFloatOverlay = {'true' if en_ov else 'false'};"
+                        + ("var _ndfb=document.getElementById('netdrop-inapp-float-btn');if(_ndfb)_ndfb.style.display='none';" if en_ov else "")
+                    )
                     for t_ov in snap_ov:
-                        try:
-                            t_ov["window"].evaluate_js(
-                                f"window.__ndNativeFloatOverlay = {'true' if en_ov else 'false'};"
-                                + ("var _ndfb=document.getElementById('netdrop-inapp-float-btn');if(_ndfb)_ndfb.style.display='none';" if en_ov else "")
-                            )
-                        except Exception:
-                            pass
+                        _exec_js_nonblocking(t_ov, ov_js)
                 elif action == "set_visible":
                     state["visible"] = bool(cmd.get("visible", True))
                     _apply_tab_visibility()
@@ -5863,12 +5922,10 @@ def run_browser_worker(argv: list[str]) -> int:
                         snap = list(tabs.values())
                     for t in snap:
                         eff_on = en and not adblocker.is_whitelisted(t["tracker"].page_url)
-                        try:
-                            t["window"].evaluate_js(
-                                f"if(window.__netdropSetAdblock) window.__netdropSetAdblock({'true' if eff_on else 'false'});"
-                            )
-                        except Exception:
-                            pass
+                        _exec_js_nonblocking(
+                            t,
+                            f"if(window.__netdropSetAdblock) window.__netdropSetAdblock({'true' if eff_on else 'false'});",
+                        )
                 elif action == "open_ubol_settings":
                     ext_id = str(state.get("ubol_id") or "")
                     if ext_id:
@@ -5900,32 +5957,31 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["muted"] = muted
                     cwv = tab.get("cwv")
                     if cwv is not None and hasattr(cwv, "IsMuted"):
-                        try:
-                            cwv.IsMuted = muted
-                        except Exception:
-                            pass
-                    try:
-                        tab["window"].evaluate_js(
-                            f"document.querySelectorAll('video,audio').forEach(function(m){{m.muted={'true' if muted else 'false'};}});"
-                        )
-                    except Exception:
-                        pass
+                        def _apply_mute(_c: Any = cwv, _m: bool = muted) -> None:
+                            if hasattr(_c, "IsMuted"):
+                                _c.IsMuted = _m
+                        _run_on_tab_ui(tab, _apply_mute)
+                    _exec_js_nonblocking(
+                        tab,
+                        f"document.querySelectorAll('video,audio').forEach(function(m){{m.muted={'true' if muted else 'false'};}});",
+                    )
                     _emit_ipc({"event": "audio_changed", "tab_id": tab["id"], "muted": muted})
                 elif action == "set_zoom" and tab:
                     z = max(0.25, min(3.0, float(cmd.get("zoom") or 1.0)))
                     tab["zoom"] = z
-                    try:
-                        tab["window"].evaluate_js(f"document.documentElement.style.zoom = '{z:.2f}';")
-                    except Exception:
-                        pass
+                    _exec_js_nonblocking(tab, f"document.documentElement.style.zoom = '{z:.2f}';")
                 elif action == "find_in_page" and tab:
                     q = json.dumps(str(cmd.get("query") or ""))
                     back = "true" if cmd.get("backwards") else "false"
                     found = False
-                    try:
-                        found = bool(tab["window"].evaluate_js(f"window.__netdropFind ? window.__netdropFind({q}, {back}) : false"))
-                    except Exception:
-                        pass
+                    if sys.platform == "win32" and tab.get("cwv") is not None:
+                        _exec_js_nonblocking(tab, f"window.__netdropFind ? window.__netdropFind({q}, {back}) : false")
+                        found = True
+                    else:
+                        try:
+                            found = bool(tab["window"].evaluate_js(f"window.__netdropFind ? window.__netdropFind({q}, {back}) : false"))
+                        except Exception:
+                            pass
                     _emit_ipc({"event": "find_result", "tab_id": tab["id"], "found": found})
                 elif action == "download_current" and tab:
                     req_id = cmd.get("req_id")
