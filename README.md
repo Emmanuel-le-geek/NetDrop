@@ -40,7 +40,7 @@
 
 <br />
 
-<img src="docs/assets/og-card.png" alt="Aperçu officiel NetDrop" width="840" />
+<img src="docs/assets/preview-pc.png" alt="Aperçu officiel NetDrop" width="840" />
 
 </div>
 
@@ -66,7 +66,7 @@ Au lieu de jongler entre quatre applications différentes, NetDrop regroupe vos 
 ## Captures
 
 <div align="center">
-  <img src="docs/assets/og-card.png" alt="Interface moderne de NetDrop" width="760" />
+  <img src="docs/assets/preview-pc.png" alt="Interface moderne de NetDrop" width="760" />
   <br /><br />
   <sub>Retrouvez l'aperçu interactif et la détection automatique de votre appareil sur <a href="https://emmanuel-le-geek.github.io/NetDrop/"><strong>le site officiel NetDrop</strong></a>.</sub>
 </div>
