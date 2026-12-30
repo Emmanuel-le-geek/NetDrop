@@ -1,0 +1,72 @@
+---
+trigger: always_on
+description: Règles anti-régression permanentes NetDrop — correctifs verrouillés et procédure obligatoire avant toute modification.
+---
+
+# Règles Anti-Régression Permanentes — NetDrop
+
+> Ce fichier est la source de vérité des correctifs verrouillés de NetDrop.
+> Un miroir synchronisé est maintenu à la racine dans [PROTECTED_FIXES.md](PROTECTED_FIXES.md).
+
+## 1. Règles de travail strictes
+
+1. **Lire avant d'éditer :** avant toute modification de code, de configuration, de script de build ou de documentation, lire `.agent/rules/anti-regression.md` (ou `PROTECTED_FIXES.md`).
+2. **Modifications ciblées uniquement :** ne jamais réécrire un fichier complet lorsqu'une édition ciblée suffit.
+3. **Périmètre strict :** ne jamais toucher à un module, un fichier ou une plateforme hors du périmètre explicitement demandé.
+4. **Confidentialité & présentation utilisateur :** zéro secret commité ; aucune mention d'IA ni de noms techniques internes dans les textes visibles par l'utilisateur (`app.py`, `web-mobile/`, `docs/`, `README.md`).
+
+---
+
+## 2. Correctifs verrouillés à ne JAMAIS casser
+
+### A. Navigateur PC — Anti-pub & miniatures YouTube
+**Fichiers :** `security_shield.py`, `browser_adblock.py`, `browser_view.py`
+- Liste blanche stricte par nom d'hôte (**AVANT** toute règle mot-clé/regex) pour `ytimg.com`, `*.ytimg.com`, `*.ggpht.com`, `*.googlevideo.com`, `*.googleusercontent.com` via `is_youtube_media_whitelisted_url`, `is_youtube_essential_url` et `is_youtube_media_safe_url`.
+- Préservation intégrale des paramètres signés `sqp` et `rs` dans `strip_tracking_params` (ne jamais retirer de paramètres sur les miniatures et flux médias).
+- Fast-path zéro-COM dans `_patched_web_resource_request`, `_patched_web_resource_response` et `_on_resp_received`.
+- Carve-out `isYouTubePage()` dans `applyPageLock()` et reprise automatique `recoverYouTubeThumbnails()`.
+
+### B. Navigateur PC — Persistance des permissions (Notifications, Caméra, Micro)
+**Fichiers :** `browser_view.py`
+- Normalisation stricte de l'origine par `_normalize_origin` / `normalize_site_origin` (`scheme://host[:port]` en minuscules, ports par défaut `80`/`443` retirés, sans chemin ni slash final).
+- Stockage persistant JSON dans `SitePermissionsStore`.
+- Triple synchronisation via `apply_origin_permissions_to_webview` :
+  1. `SetPermissionStateAsync` sur le profil WebView2 ;
+  2. `SavesInProfile = True` et `Handled = True` dans les handlers `PermissionRequested` ;
+  3. Synchronisation CDP (`Browser.grantPermissions` / `Browser.resetPermissions`).
+
+### C. Navigateur PC — Chargement initial multi-sites & Anti-deadlock WebView2 STA
+**Fichiers :** `browser_view.py`, `browser_adblock.py`, `security_shield.py`
+- Ne jamais appeler `window.evaluate_js(...)` en synchrone dans `_cmd_loop()` ni accéder au COM hors thread STA dans `_on_loaded()` — toujours passer par `_run_on_tab_ui` / `_exec_js_nonblocking`.
+- Conserver une seule navigation initiale différée (`_defer_initial_nav`) après installation de tous les handlers, scripts et permissions.
+- Utiliser `PerformanceObserver` passif (zéro monkey-patch de `window.fetch` / `XMLHttpRequest`).
+- Conserver la liste blanche Meta first-party (`isMetaAppPage()`).
+
+### D. Carte 3D Android — Recherche, Clavier, GPS anti-recul, Heading-Up 3D & Trafic
+**Fichiers :** `web-mobile/map_nav.js`, `web-mobile/styles.css`
+- **Recherche Libreville :** `DEFAULT_CENTER` = `Libreville, Gabon` (`LIBREVILLE_RADIUS_M`), résultats locaux instantanés (`"Awen"` → `Awendjé`, `"Avor"` → `Avorbam`) et timeouts 4G stricts sur Photon/Nominatim.
+- **Overlay clavier :** `body.map-search-focused` masque `.tab-bar` (`display: none !important;`) et les FABs afin que la barre d'onglets ne remonte jamais avec le clavier, complété par le filet de sécurité `@media (max-height: 480px)`.
+- **Filtrage GPS anti-saut arrière :** `isAberrantGpsFix` (rejette précision `> 50 m` et sauts `> 120 m` en `< 1,5 s`), progression monotone `progressAlongDist` (`proj.alongDist >= progressAlongDist && (proj.alongDist - progressAlongDist) <= 450`), et verrouillage boulevard `evaluateHighwayMapMatch` (`40 m` / `35°`).
+- **Mode 3D Heading-Up :** `computeRelativeCarAngle(routeHeading, cameraBearing)` renvoie `0°` quand la caméra suit le cap ; le `Marker` utilise `rotationAlignment: "map"` et `pitchAlignment: "map"` ; le SVG `createCarMarkerEl()` est orienté vers le haut (phares avant en haut `y="7.8"`, feux arrière rouges `#DC2626` en bas `y=46.2..49.4`).
+- **Couche trafic visible :** `LAYER_TRAFFIC_TILES`, `LAYER_ROUTE_TRAFFIC_SEGMENTS`, `buildRouteTrafficOverlayFeatures` (segments orange `#F59E0B` / rouge `#EF4444`) et badge trafic persistant (`resolvePersistentTrafficBadge` / `resolveSafeTrafficStatus`).
+
+### E. Distribution, Releases & Site officiel
+**Fichiers :** `docs/`, `README.md`, `.github/workflows/`
+- Ne **JAMAIS** exposer de version portable Windows (`NetDrop.exe`) dans `docs/`, `README.md` ou GitHub Releases — uniquement `NetDrop_Setup.exe` (Windows), `NetDrop.apk` (Android) et les `.dmg` macOS.
+- Toujours utiliser `https://netdrop.pages.dev` comme URL officielle du site (ne jamais revenir à `emmanuel-le-geek.github.io/NetDrop` dans `docs/index.html`, `docs/script.js` ou `README.md`).
+
+### F. Tests P2P bidirectionnels obligatoires
+**Fichier :** `tests/test_p2p_bidirectional.py`
+- À exécuter avant toute mise à jour, build ou release touchant le moteur P2P ou le packaging.
+
+---
+
+## 3. Protocole obligatoire après chaque futur correctif
+
+1. **Documenter immédiatement le correctif** dans `.agent/rules/anti-regression.md` **ET** dans son miroir `PROTECTED_FIXES.md` (en gardant les deux fichiers synchronisés).
+2. **Ajouter un test automatisé correspondant** dans `tests/test_regressions.py`.
+3. **Exécuter la suite anti-régression** avant de considérer la tâche comme terminée :
+   ```powershell
+   python -m unittest tests/test_regressions.py -v
+   ```
+   Résultat exigé : **100 % PASS (`OK`)**.
