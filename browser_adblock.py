@@ -83,7 +83,7 @@ ADBLOCK_DOMAINS: tuple[str, ...] = (
 )
 
 AD_PATH_RE = re.compile(
-    r"(?:/popunder|/popup\.js|/pop\.js|/adserver|/pagead/|/ads/pop|/vast\.xml|/vpaid|/preroll-ad|"
+    r"(?:/popunder|/popup\.js|/pop\.js|/adserver|/pagead/|/ptracking|/api/stats/ads|/ads/pop|/vast\.xml|/vpaid|/preroll-ad|"
     r"/adservice|/ad_iframe|/bannerad|/clickunder|/inpage-push)",
     re.IGNORECASE,
 )
@@ -97,6 +97,13 @@ LEGIT_VIDEO_EXT_RE = re.compile(
     r"\.(?:m3u8|mpd|ts|m4s|mp4|webm|mov|m4a|aac)(?:[?#]|$)",
     re.IGNORECASE,
 )
+
+LEGIT_IMAGE_EXT_RE = re.compile(
+    r"\.(?:jpg|jpeg|png|webp|avif|gif|ico|bmp|svg)(?:[?#]|$)",
+    re.IGNORECASE,
+)
+
+YOUTUBE_THUMB_PATH_RE = re.compile(r"/vi(?:_webp)?/[^/]+/", re.IGNORECASE)
 
 BLOCKED_EXTERNAL_SCHEMES: tuple[str, ...] = (
     "intent:",
@@ -161,27 +168,32 @@ WHATSAPP_META_CDN_DOMAINS: tuple[str, ...] = (
 )
 
 YOUTUBE_MEDIA_SAFE_DOMAINS: tuple[str, ...] = (
-    "googlevideo.com",
     "ytimg.com",
     "ggpht.com",
+    "googlevideo.com",
+    "googleusercontent.com",
 )
 
 
 def is_youtube_media_safe_url(url: str) -> bool:
     """Autorise toujours les flux vidéo, miniatures, avatars et API lecteur youtubei de YouTube."""
-    host = _extract_url_host_any_scheme(url)
+    cleaned = INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower().strip(".")
     if not host:
         return False
-    if _host_matches_any(host, YOUTUBE_MEDIA_SAFE_DOMAINS):
+    if any(host == d or host.endswith("." + d) for d in YOUTUBE_MEDIA_SAFE_DOMAINS):
         return True
     norm = host[4:] if host.startswith("www.") else host
     if norm in ("youtube.com", "m.youtube.com", "music.youtube.com"):
-        try:
-            path = (urllib.parse.urlparse(INVISIBLE_URL_CHARS_RE.sub("", str(url or "")).strip()).path or "").lower()
-            if path.startswith(("/youtubei/", "/s/player/", "/api/stats/")):
-                return True
-        except Exception:
-            return False
+        path = (parsed.path or "").lower()
+        if path.startswith(("/youtubei/", "/s/player/", "/api/stats/")) and not path.startswith("/api/stats/ads"):
+            return True
     return False
 
 INVISIBLE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200d\ufeff]")
@@ -337,9 +349,12 @@ class AdBlocker:
                     merged_domains.add(norm)
             exc_domains = {str(d).strip().lower().strip(".") for d in (snap.get("exceptions") or []) if str(d).strip()}
             exc_domains.update(CHALLENGE_WHITELIST_DOMAINS)
+            exc_domains.update(YOUTUBE_MEDIA_SAFE_DOMAINS)
             merged_domains = {
                 d for d in merged_domains
-                if d not in exc_domains and not any(_host_matches_domain(d, wd) for wd in CHALLENGE_WHITELIST_DOMAINS)
+                if d not in exc_domains
+                and not any(_host_matches_domain(d, wd) for wd in CHALLENGE_WHITELIST_DOMAINS)
+                and not any(_host_matches_domain(d, wd) for wd in YOUTUBE_MEDIA_SAFE_DOMAINS)
             }
             path_tokens = tuple(str(t).strip().lower() for t in (snap.get("path_tokens") or []) if str(t).strip())
             cosmetics = tuple(str(s).strip() for s in (snap.get("cosmetic_selectors") or []) if str(s).strip())
@@ -388,6 +403,8 @@ class AdBlocker:
             return True
 
     def is_ad_domain(self, url: str) -> bool:
+        if is_youtube_media_safe_url(url):
+            return False
         if is_captcha_or_challenge_url(url) or is_builtin_safe_url(url) or is_whatsapp_host_url(url):
             return False
         host = _extract_host(url)
@@ -412,11 +429,11 @@ class AdBlocker:
             return False
         if not self.is_enabled():
             return False
+        if is_youtube_media_safe_url(url):
+            return False
         if is_captcha_or_challenge_url(url) or (page_url and is_captcha_or_challenge_url(page_url)):
             return False
         if is_builtin_safe_url(url) or (page_url and is_builtin_safe_url(page_url)):
-            return False
-        if is_youtube_media_safe_url(url):
             return False
         if is_whatsapp_allowed_resource(url, page_url):
             return False
@@ -424,16 +441,21 @@ class AdBlocker:
             return False
         if self.is_ad_domain(url):
             return True
-        # Ne jamais bloquer un flux vidéo légitime sur un domaine non publicitaire
-        if LEGIT_VIDEO_EXT_RE.search(url):
+        # Ne jamais bloquer une miniature, une image ou un flux vidéo légitime sur un domaine non publicitaire
+        if LEGIT_VIDEO_EXT_RE.search(url) or LEGIT_IMAGE_EXT_RE.search(url) or YOUTUBE_THUMB_PATH_RE.search(url):
             return False
-        if AD_PATH_RE.search(url):
+        try:
+            parsed_path = (urllib.parse.urlparse(url).path or "").lower()
+        except Exception:
+            parsed_path = ""
+        if not parsed_path:
+            return False
+        if AD_PATH_RE.search(parsed_path):
             return True
-        low = url.lower()
         with self._lock:
             tokens = self._path_tokens
         for tok in tokens:
-            if tok in low:
+            if tok.startswith("/") and tok in parsed_path:
                 return True
         return False
 
@@ -492,12 +514,14 @@ class AdBlocker:
         for dom in domains_ordered[:max_rules]:
             if any(_host_matches_domain(dom, wd) for wd in CHALLENGE_WHITELIST_DOMAINS):
                 continue
+            if any(_host_matches_domain(dom, wd) for wd in YOUTUBE_MEDIA_SAFE_DOMAINS):
+                continue
             esc = re.escape(dom)
             rules.append({
                 "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc}(/|$|:)"},
                 "action": {"type": "block"},
             })
-        for wd in CHALLENGE_WHITELIST_DOMAINS:
+        for wd in CHALLENGE_WHITELIST_DOMAINS + YOUTUBE_MEDIA_SAFE_DOMAINS:
             esc_w = re.escape(wd)
             rules.append({
                 "trigger": {"url-filter": rf"^https?://([a-z0-9-]+\.)*{esc_w}(/|$|:)"},

@@ -161,7 +161,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.23"
+APP_VERSION = "2.11.24"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -9089,13 +9089,17 @@ class NetDropApp(_BaseWindow):
                 ctk.CTkButton(
                     row, text="Réinitialiser", width=96, height=28, corner_radius=8,
                     fg_color=CARD_BG, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
-                    command=lambda o=origin: (store.remove_origin(o), self.browser_view.reload_site_permissions(), _refresh()),
+                    command=lambda o=origin: (store.remove_origin(o), self.browser_view.reload_site_permissions(reset_origins=[o]), _refresh()),
                 ).pack(side="right", padx=12, pady=8)
 
         ctk.CTkButton(
             hdr, text="Tout réinitialiser", width=128, height=28, corner_radius=8,
             fg_color="#7F1D1D", hover_color="#991B1B",
-            command=lambda: (store.clear_all(), self.browser_view.reload_site_permissions(), _refresh()),
+            command=lambda: (
+                (lambda _keys: (store.clear_all(), self.browser_view.reload_site_permissions(reset_origins=_keys), _refresh()))(
+                    list(store.list_all().keys())
+                )
+            ),
         ).pack(side="right")
         _refresh()
 

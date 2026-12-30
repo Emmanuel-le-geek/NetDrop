@@ -13,6 +13,7 @@ import html
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -54,6 +55,7 @@ SAFE_WHITELIST_DOMAINS: tuple[str, ...] = (
     "googlevideo.com",
     "ytimg.com",
     "ggpht.com",
+    "googleusercontent.com",
     "tiktok.com",
     "tiktokcdn.com",
     "tiktokcdn-us.com",
@@ -150,22 +152,42 @@ def _host_matches_any(host: str, domains: tuple[str, ...] | frozenset[str]) -> b
 
 
 YOUTUBE_ESSENTIAL_DOMAINS: tuple[str, ...] = (
-    "googlevideo.com",
     "ytimg.com",
     "ggpht.com",
+    "googlevideo.com",
+    "googleusercontent.com",
 )
+
+_SUBRESOURCE_IMAGE_OR_MEDIA_RE = re.compile(
+    r"(?:/vi(?:_webp)?/[^/]+/|\.(?:jpg|jpeg|png|webp|avif|gif|ico|bmp|svg|mp4|webm|m3u8|mpd|ts|m4s)$)",
+    re.IGNORECASE,
+)
+
+
+def is_youtube_media_whitelisted_url(url: str) -> bool:
+    """Vérifie strictement par nom d'hôte exact les CDN médias/miniatures YouTube (bypass total)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urllib.parse.urlparse(raw).hostname or "").strip().lower().strip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in YOUTUBE_ESSENTIAL_DOMAINS)
 
 
 def is_youtube_essential_url(url: str) -> bool:
     """Retourne True pour les flux vidéo, miniatures, avatars et API lecteur indispensables à YouTube."""
+    if is_youtube_media_whitelisted_url(url):
+        return True
     raw = str(url or "").strip()
     if not raw:
         return False
     host = _extract_hostname(raw)
     if not host:
         return False
-    if _host_matches_any(host, YOUTUBE_ESSENTIAL_DOMAINS):
-        return True
     if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
         try:
             path = (urllib.parse.urlparse(raw).path or "").lower()
@@ -177,6 +199,8 @@ def is_youtube_essential_url(url: str) -> bool:
 
 
 def is_safe_whitelisted_url(url_or_host: str) -> bool:
+    if is_youtube_media_whitelisted_url(url_or_host):
+        return True
     return _host_matches_any(url_or_host, SAFE_WHITELIST_DOMAINS)
 
 
@@ -359,11 +383,15 @@ def strip_tracking_params(url: str) -> tuple[str, int]:
     raw = str(url or "").strip()
     if not raw or "?" not in raw:
         return raw, 0
+    if is_youtube_media_whitelisted_url(raw):
+        return raw, 0
     try:
         parsed = urllib.parse.urlparse(raw)
     except Exception:
         return raw, 0
     if parsed.scheme.lower() not in ("http", "https"):
+        return raw, 0
+    if _SUBRESOURCE_IMAGE_OR_MEDIA_RE.search(parsed.path or ""):
         return raw, 0
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     kept: list[tuple[str, str]] = []
@@ -389,6 +417,8 @@ def strip_tracking_params(url: str) -> tuple[str, int]:
 
 def is_tracker_request(req_url: str, page_url: str = "") -> bool:
     """Retourne True uniquement pour les domaines traqueurs tiers non protégés par la liste blanche."""
+    if is_youtube_media_whitelisted_url(req_url):
+        return False
     req_host = _extract_hostname(req_url)
     if not req_host:
         return False
@@ -489,6 +519,8 @@ class SecurityThreatShield:
                 self._session_bypass.add(host)
 
     def is_threat_url(self, url: str) -> tuple[bool, str]:
+        if is_youtube_media_whitelisted_url(url):
+            return False, ""
         host = _extract_hostname(url)
         if not host:
             return False, ""

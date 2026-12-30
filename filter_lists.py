@@ -125,7 +125,16 @@ TRUSTED_APP_WHITELIST_DOMAINS: tuple[str, ...] = (
     "whatsapp.net",
 )
 
-_PROTECTED_WHITELIST_DOMAINS: tuple[str, ...] = CHALLENGE_WHITELIST_DOMAINS + TRUSTED_APP_WHITELIST_DOMAINS
+YOUTUBE_MEDIA_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "ytimg.com",
+    "ggpht.com",
+    "googlevideo.com",
+    "googleusercontent.com",
+)
+
+_PROTECTED_WHITELIST_DOMAINS: tuple[str, ...] = (
+    CHALLENGE_WHITELIST_DOMAINS + TRUSTED_APP_WHITELIST_DOMAINS + YOUTUBE_MEDIA_WHITELIST_DOMAINS
+)
 
 
 def _is_challenge_whitelisted_domain(dom: str) -> bool:
@@ -135,7 +144,7 @@ def _is_challenge_whitelisted_domain(dom: str) -> bool:
 
 # Protection stricte : jamais d'exclusion cosmétique ni de règle chemin touchant la vidéo ou NetDrop
 _PROTECTED_TOKEN_RE = re.compile(
-    r"(?:m3u8|mpd|mp4|webm|hls|dash|video|stream|player|control|netdrop|youtube|googlevideo)",
+    r"(?:m3u8|mpd|mp4|webm|hls|dash|video|stream|player|control|netdrop|youtube|googlevideo|ytimg|ggpht|googleusercontent)",
     re.IGNORECASE,
 )
 

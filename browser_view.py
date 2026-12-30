@@ -187,9 +187,16 @@ PERMISSION_KIND_LABELS_FR: dict[str, str] = {
     "ClipboardRead": "Presse-papiers",
 }
 
+CDP_PERMISSION_NAMES: dict[str, str] = {
+    "Notifications": "notifications",
+    "Microphone": "audioCapture",
+    "Camera": "videoCapture",
+    "ClipboardRead": "clipboardReadWrite",
+}
+
 
 def normalize_site_origin(url: str) -> str:
-    """Normalise une URL en origine `scheme://host[:port]` (ex. `https://web.whatsapp.com`)."""
+    """Normalise une URL en origine `scheme://host[:port]` sans `/` final ni chemin."""
     raw = str(url or "").strip()
     if not raw:
         return ""
@@ -203,8 +210,121 @@ def normalize_site_origin(url: str) -> str:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return ""
-    port = f":{parsed.port}" if parsed.port else ""
+    try:
+        raw_port = parsed.port
+    except Exception:
+        raw_port = None
+    if raw_port is None or (scheme == "http" and raw_port == 80) or (scheme == "https" and raw_port == 443):
+        port = ""
+    else:
+        port = f":{raw_port}"
     return f"{scheme}://{host}{port}"
+
+
+_normalize_origin = normalize_site_origin
+
+
+def apply_origin_permissions_to_webview(
+    cwv: Any,
+    origin: str,
+    perms_map: Optional[dict[str, str]] = None,
+    *,
+    reset_cdp: bool = False,
+    all_perms_by_origin: Optional[dict[str, dict[str, str]]] = None,
+) -> dict[str, Any]:
+    """Applique les permissions persistées sur CoreWebView2Profile ET via CDP (grant/resetPermissions)."""
+    norm_orig = _normalize_origin(origin)
+    result: dict[str, Any] = {"origin": norm_orig, "profile_calls": [], "cdp_calls": []}
+    if cwv is None or not norm_orig:
+        return result
+
+    eff_perms: dict[str, str] = {}
+    for k, v in (perms_map or {}).items():
+        nk = normalize_permission_kind(k)
+        dv = str(v or "").strip().lower()
+        if nk and dv in ("allow", "deny", "default"):
+            eff_perms[nk] = dv
+
+    # 1. CoreWebView2Profile.SetPermissionStateAsync(kind, origin, state)
+    profile = getattr(cwv, "Profile", None)
+    set_perm_fn = getattr(profile, "SetPermissionStateAsync", None) if profile is not None else None
+    if callable(set_perm_fn):
+        kind_enum_cls = None
+        state_enum_cls = None
+        try:
+            from Microsoft.Web.WebView2.Core import (  # type: ignore
+                CoreWebView2PermissionKind,
+                CoreWebView2PermissionState,
+            )
+            kind_enum_cls = CoreWebView2PermissionKind
+            state_enum_cls = CoreWebView2PermissionState
+        except Exception:
+            kind_enum_cls = None
+            state_enum_cls = None
+
+        targets = eff_perms if eff_perms else (
+            {k: "default" for k in PERMISSION_KIND_LABELS_FR} if reset_cdp else {}
+        )
+        for nk, dv in targets.items():
+            try:
+                if kind_enum_cls is not None and state_enum_cls is not None:
+                    kind_arg = getattr(kind_enum_cls, nk, None)
+                    state_name = "Allow" if dv == "allow" else ("Deny" if dv == "deny" else "Default")
+                    state_arg = getattr(state_enum_cls, state_name, None)
+                    if kind_arg is None or state_arg is None:
+                        continue
+                else:
+                    kind_arg = nk
+                    state_arg = "Allow" if dv == "allow" else ("Deny" if dv == "deny" else "Default")
+                set_perm_fn(kind_arg, norm_orig, state_arg)
+                result["profile_calls"].append((nk, norm_orig, dv))
+            except Exception as exc_sp:
+                logger.debug("SetPermissionStateAsync(%s, %s, %s) ignoré : %s", nk, norm_orig, dv, exc_sp)
+
+    # 2. CDP Browser.grantPermissions / Browser.resetPermissions
+    cdp_fn = getattr(cwv, "CallDevToolsProtocolMethodAsync", None)
+    if callable(cdp_fn):
+        has_non_allow = any(v != "allow" for v in eff_perms.values())
+        if reset_cdp or has_non_allow or (not eff_perms and reset_cdp):
+            try:
+                cdp_fn("Browser.resetPermissions", "{}")
+                result["cdp_calls"].append(("Browser.resetPermissions", {}))
+            except Exception as exc_rst:
+                logger.debug("CDP Browser.resetPermissions ignoré : %s", exc_rst)
+            # Ré-appliquer immédiatement toutes les autres origines qui ont des permissions 'allow'
+            restore_map = all_perms_by_origin if isinstance(all_perms_by_origin, dict) else {norm_orig: eff_perms}
+            for r_orig, r_perms in restore_map.items():
+                r_norm = _normalize_origin(r_orig)
+                if not r_norm or not isinstance(r_perms, dict):
+                    continue
+                allow_list = [
+                    CDP_PERMISSION_NAMES[nk]
+                    for rk, rv in r_perms.items()
+                    for nk in (normalize_permission_kind(rk),)
+                    if nk in CDP_PERMISSION_NAMES and str(rv or "").strip().lower() == "allow"
+                ]
+                if allow_list:
+                    payload = {"origin": r_norm, "permissions": allow_list}
+                    try:
+                        cdp_fn("Browser.grantPermissions", json.dumps(payload))
+                        result["cdp_calls"].append(("Browser.grantPermissions", payload))
+                    except Exception as exc_gr:
+                        logger.debug("CDP Browser.grantPermissions(%s) ignoré : %s", r_norm, exc_gr)
+        else:
+            allow_cdp = [
+                CDP_PERMISSION_NAMES[nk]
+                for nk, dv in eff_perms.items()
+                if dv == "allow" and nk in CDP_PERMISSION_NAMES
+            ]
+            if allow_cdp:
+                payload = {"origin": norm_orig, "permissions": allow_cdp}
+                try:
+                    cdp_fn("Browser.grantPermissions", json.dumps(payload))
+                    result["cdp_calls"].append(("Browser.grantPermissions", payload))
+                except Exception as exc_g:
+                    logger.debug("CDP Browser.grantPermissions(%s) ignoré : %s", norm_orig, exc_g)
+
+    return result
 
 
 def normalize_permission_kind(raw_kind: Any) -> str:
@@ -287,11 +407,19 @@ class SitePermissionsStore:
         norm_orig = normalize_site_origin(origin)
         nk = normalize_permission_kind(kind)
         dec = str(decision or "").strip().lower()
-        if not norm_orig or not nk or dec not in ("allow", "deny"):
+        if not norm_orig or not nk or dec not in ("allow", "deny", "default"):
             return False
         with self._lock:
-            self._data.setdefault(norm_orig, {})[nk] = dec
-            self._save_locked()
+            if dec == "default":
+                entry = self._data.get(norm_orig)
+                if isinstance(entry, dict):
+                    entry.pop(nk, None)
+                    if not entry:
+                        self._data.pop(norm_orig, None)
+                    self._save_locked()
+            else:
+                self._data.setdefault(norm_orig, {})[nk] = dec
+                self._save_locked()
         return True
 
     def list_all(self) -> dict[str, dict[str, str]]:
@@ -2850,6 +2978,46 @@ def run_browser_worker(argv: list[str]) -> int:
     recent_notifs: dict[tuple[str, str, str], float] = {}
     recent_notifs_lock = threading.Lock()
 
+    def _apply_origin_permissions_to_webview(
+        cwv_target: Any,
+        origin_target: str,
+        *,
+        reset_cdp: bool = False,
+        form_obj: Any = None,
+        explicit_perms: Optional[dict[str, str]] = None,
+    ) -> None:
+        if cwv_target is None:
+            return
+        norm_orig = _normalize_origin(origin_target)
+        if not norm_orig:
+            return
+        all_saved = perm_store.list_all()
+        perms_map = explicit_perms if explicit_perms is not None else all_saved.get(norm_orig, {})
+
+        def _exec_apply() -> None:
+            try:
+                apply_origin_permissions_to_webview(
+                    cwv_target,
+                    norm_orig,
+                    perms_map,
+                    reset_cdp=reset_cdp,
+                    all_perms_by_origin=all_saved,
+                )
+            except Exception as exc_ap:
+                logger.debug("_apply_origin_permissions_to_webview(%s) ignoré : %s", norm_orig, exc_ap)
+
+        if form_obj is not None:
+            try:
+                if getattr(form_obj, "IsDisposed", False):
+                    return
+                if getattr(form_obj, "InvokeRequired", False):
+                    from System import Action  # type: ignore
+                    form_obj.BeginInvoke(Action(_exec_apply))
+                    return
+            except Exception:
+                pass
+        _exec_apply()
+
     def _emit_web_notification_dedup(tab_id: str, origin: str, title: str, body: str) -> None:
         clean_title = str(title or "").strip()[:160]
         clean_body = str(body or "").strip()[:280]
@@ -3725,6 +3893,18 @@ def run_browser_worker(argv: list[str]) -> int:
                         cwv.AddScriptToExecuteOnDocumentCreatedAsync(shield_js)
                     except Exception as exc:
                         logger.debug("AddScriptToExecuteOnDocumentCreatedAsync: %s", exc)
+                    try:
+                        all_saved_init = perm_store.list_all()
+                        form_init = getattr(self_ec, "form", None)
+                        for saved_orig, saved_perms in all_saved_init.items():
+                            _apply_origin_permissions_to_webview(
+                                cwv,
+                                saved_orig,
+                                form_obj=form_init,
+                                explicit_perms=saved_perms,
+                            )
+                    except Exception as exc_pi:
+                        logger.debug("Initialisation permissions WebView2 ignorée : %s", exc_pi)
                 except Exception:
                     logger.error("Callback _patched_on_webview_ready erreur :\n%s", traceback.format_exc())
                     return
@@ -3804,6 +3984,17 @@ def run_browser_worker(argv: list[str]) -> int:
                                 _bump_blocked(tab, u)
                                 return
                             if u.lower().startswith(("http://", "https://")):
+                                nav_orig = _normalize_origin(u)
+                                if nav_orig and nav_orig != tab.get("last_perm_origin"):
+                                    tab["last_perm_origin"] = nav_orig
+                                    saved_nav_perms = perm_store.list_all().get(nav_orig)
+                                    if saved_nav_perms:
+                                        _apply_origin_permissions_to_webview(
+                                            cwv,
+                                            nav_orig,
+                                            form_obj=getattr(self_ec, "form", None),
+                                            explicit_perms=saved_nav_perms,
+                                        )
                                 is_bad, bad_dom = threat_shield.is_threat_url(u)
                                 if is_bad:
                                     nav_args.Cancel = True
@@ -3816,7 +4007,12 @@ def run_browser_worker(argv: list[str]) -> int:
                                     _emit_ipc({"event": "url_changed", "tab_id": tab["id"], "url": u, "title": "Site dangereux bloqué"})
                                     _emit_ipc({"event": "loading_changed", "tab_id": tab["id"], "loading": False})
                                     return
-                                if adblocker.is_enabled() and not adblocker.is_whitelisted(u) and not is_safe_whitelisted_url(u):
+                                if (
+                                    adblocker.is_enabled()
+                                    and not adblocker.is_whitelisted(u)
+                                    and not is_youtube_essential_url(u)
+                                    and not is_safe_whitelisted_url(u)
+                                ):
                                     clean_u, removed_cnt = strip_tracking_params(u)
                                     if removed_cnt > 0 and clean_u != u:
                                         nav_args.Cancel = True
@@ -4584,16 +4780,32 @@ def run_browser_worker(argv: list[str]) -> int:
                             kind = normalize_permission_kind(getattr(perm_args, "PermissionKind", ""))
                             if not kind:
                                 return
-                            orig = normalize_site_origin(str(getattr(perm_args, "Uri", "") or tab["tracker"].page_url or ""))
+                            orig = _normalize_origin(str(getattr(perm_args, "Uri", "") or tab["tracker"].page_url or ""))
                             if not orig:
                                 return
                             saved = perm_store.get(orig, kind)
                             from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
                             if saved == "allow":
                                 perm_args.State = CoreWebView2PermissionState.Allow
+                                try:
+                                    perm_args.SavesInProfile = True
+                                except Exception:
+                                    pass
+                                try:
+                                    perm_args.Handled = True
+                                except Exception:
+                                    pass
                                 return
                             if saved == "deny":
                                 perm_args.State = CoreWebView2PermissionState.Deny
+                                try:
+                                    perm_args.SavesInProfile = True
+                                except Exception:
+                                    pass
+                                try:
+                                    perm_args.Handled = True
+                                except Exception:
+                                    pass
                                 return
                             deferral = perm_args.GetDeferral()
                             req_id = f"perm_{uuid.uuid4().hex[:10]}"
@@ -5487,20 +5699,45 @@ def run_browser_worker(argv: list[str]) -> int:
                     remember = bool(cmd.get("remember", True))
                     entry = pending_permissions.pop(req_id, None)
                     if entry is not None:
-                        perm_args, deferral, orig, kind, _tid_p, form_p = entry
-                        if remember:
-                            perm_store.set(orig, kind, "allow" if decision == "allow" else "deny")
+                        perm_args, deferral, orig, kind, tid_p, form_p = entry
+                        norm_orig_p = _normalize_origin(orig)
+                        if remember and norm_orig_p:
+                            perm_store.set(norm_orig_p, kind, "allow" if decision == "allow" else "deny")
 
-                        def _finish_perm(pa: Any = perm_args, df: Any = deferral, dec: str = decision) -> None:
+                        def _finish_perm(
+                            pa: Any = perm_args,
+                            df: Any = deferral,
+                            dec: str = decision,
+                            p_orig: str = norm_orig_p,
+                            p_tid: str = tid_p,
+                        ) -> None:
                             try:
                                 from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
                                 pa.State = CoreWebView2PermissionState.Allow if dec == "allow" else CoreWebView2PermissionState.Deny
+                                try:
+                                    pa.SavesInProfile = True
+                                except Exception:
+                                    pass
+                                try:
+                                    pa.Handled = True
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                             try:
                                 df.Complete()
                             except Exception:
                                 pass
+                            if p_orig:
+                                with tabs_lock:
+                                    tab_p = tabs.get(p_tid)
+                                if tab_p is not None and tab_p.get("cwv") is not None:
+                                    _apply_origin_permissions_to_webview(
+                                        tab_p.get("cwv"),
+                                        p_orig,
+                                        reset_cdp=(dec != "allow"),
+                                        form_obj=None,
+                                    )
 
                         if form_p is not None:
                             try:
@@ -5510,7 +5747,63 @@ def run_browser_worker(argv: list[str]) -> int:
                         else:
                             _finish_perm()
                 elif action == "reload_site_permissions":
+                    prev_all = perm_store.list_all()
                     perm_store.reload()
+                    new_all = perm_store.list_all()
+                    target_orig = _normalize_origin(str(cmd.get("origin") or ""))
+                    req_resets = {
+                        _normalize_origin(str(x))
+                        for x in (cmd.get("reset_origins") or [])
+                        if _normalize_origin(str(x))
+                    }
+                    removed_origins = (set(prev_all.keys()) - set(new_all.keys())) | req_resets
+                    with tabs_lock:
+                        snap_perm_tabs = list(tabs.values())
+                    for t_perm in snap_perm_tabs:
+                        if t_perm.get("closing") or t_perm.get("disposed"):
+                            continue
+                        t_cwv = t_perm.get("cwv")
+                        if t_cwv is None:
+                            continue
+                        t_form = t_perm.get("form")
+                        for rem_orig in removed_origins:
+                            _apply_origin_permissions_to_webview(
+                                t_cwv,
+                                rem_orig,
+                                reset_cdp=True,
+                                form_obj=t_form,
+                                explicit_perms={k: "default" for k in PERMISSION_KIND_LABELS_FR},
+                            )
+                        if target_orig:
+                            t_perms = new_all.get(target_orig, {})
+                            need_rst = (not t_perms) or any(v != "allow" for v in t_perms.values())
+                            _apply_origin_permissions_to_webview(
+                                t_cwv,
+                                target_orig,
+                                reset_cdp=need_rst,
+                                form_obj=t_form,
+                                explicit_perms=t_perms,
+                            )
+                        else:
+                            if not removed_origins and any(
+                                v != "allow"
+                                for p_dict in new_all.values()
+                                for v in p_dict.values()
+                            ):
+                                _apply_origin_permissions_to_webview(
+                                    t_cwv,
+                                    next(iter(new_all.keys()), ""),
+                                    reset_cdp=True,
+                                    form_obj=t_form,
+                                )
+                            for o_key, o_perms in new_all.items():
+                                _apply_origin_permissions_to_webview(
+                                    t_cwv,
+                                    o_key,
+                                    reset_cdp=False,
+                                    form_obj=t_form,
+                                    explicit_perms=o_perms,
+                                )
                 elif action == "set_native_float_overlay":
                     en_ov = bool(cmd.get("enabled", True))
                     state["native_float_overlay"] = en_ov
@@ -7369,9 +7662,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             return
         try:
             parsed = urllib.parse.urlparse(url)
-            origin = f"{parsed.scheme}://{parsed.netloc}"
+            origin = _normalize_origin(url)
             domain = parsed.hostname or parsed.netloc
         except Exception:
+            return
+        if not origin:
             return
         top = self.winfo_toplevel()
         win = tk.Toplevel(top)
@@ -7413,7 +7708,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
         def _set_perm(kind_key: str, decision: str) -> None:
             self.site_permissions.set(origin, kind_key, decision)
-            self._send_all({"cmd": "reload_site_permissions"})
+            self._send_all({"cmd": "reload_site_permissions", "origin": origin})
             self._hide_site_permissions_popup()
 
         for kind_key, label_fr in PERMISSION_KIND_LABELS_FR.items():
@@ -8989,9 +9284,15 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._sync_active_webview_bounds(schedule_catchup=True)
         return tid
 
-    def reload_site_permissions(self) -> None:
+    def reload_site_permissions(self, origin: str = "", reset_origins: Optional[list[str]] = None) -> None:
         self.site_permissions.reload()
-        self._send_all({"cmd": "reload_site_permissions"})
+        msg: dict[str, Any] = {"cmd": "reload_site_permissions"}
+        norm_o = _normalize_origin(origin)
+        if norm_o:
+            msg["origin"] = norm_o
+        if reset_origins:
+            msg["reset_origins"] = [_normalize_origin(x) for x in reset_origins if _normalize_origin(x)]
+        self._send_all(msg)
 
     def _show_permission_prompt_dialog(self, req_id: str, origin: str, domain: str, kind: str) -> None:
         if self._destroyed:

@@ -1,0 +1,202 @@
+"""Tests unitaires : liste blanche stricte ytimg/miniatures YouTube & persistance des permissions WebView2."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from browser_adblock import AdBlocker, is_youtube_media_safe_url
+from browser_view import (
+    SitePermissionsStore,
+    _normalize_origin,
+    apply_origin_permissions_to_webview,
+    normalize_site_origin,
+)
+from security_shield import (
+    SecurityThreatShield,
+    is_safe_whitelisted_url,
+    is_tracker_request,
+    is_youtube_essential_url,
+    is_youtube_media_whitelisted_url,
+    strip_tracking_params,
+)
+
+
+class _FakeProfile:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+
+    def SetPermissionStateAsync(self, kind: object, origin: str, state: object) -> None:
+        self.calls.append((str(kind), str(origin), str(state)))
+
+
+class _FakeWebView2:
+    def __init__(self) -> None:
+        self.Profile = _FakeProfile()
+        self.cdp_calls: list[tuple[str, dict]] = []
+
+    def CallDevToolsProtocolMethodAsync(self, method: str, params_json: str) -> None:
+        self.cdp_calls.append((str(method), json.loads(params_json or "{}")))
+
+
+class TestYtimgAndMediaWhitelist(unittest.TestCase):
+    def test_thumbnail_with_ad_and_pub_in_id_is_allowed_and_intact(self) -> None:
+        thumb = "https://i.ytimg.com/vi/adPub123456/hq720.jpg?sqp=-oaymwEc&rs=AOn4CL"
+        yt_page = "https://www.youtube.com/"
+        blocker = AdBlocker(enabled=True)
+        # Simule des tokens courts/agressifs dans un snapshot distant
+        blocker._path_tokens = blocker._path_tokens + ("ad", "ads", "pub", "/vi/", "/hq720")
+
+        urls = [
+            thumb,
+            "https://ytimg.com/vi/adPub123456/default.jpg?sqp=-oaymwEc&rs=AOn4CL",
+            "https://i1.ytimg.com/vi/adsPub999/mqdefault.jpg?sqp=-oaymwEc&rs=AOn4CL",
+            "https://i9.ytimg.com/vi_webp/pubAd0001/maxresdefault.webp?sqp=-oaymwEc&rs=AOn4CL",
+            "https://s.ytimg.com/yts/jsbin/player_ias-vfl/base.js",
+            "https://yt3.ggpht.com/ytc/adpub_avatar=s68-c-k",
+            "https://lh3.googleusercontent.com/a/ACg8ocAdPub=s96-c",
+            "https://rr1---sn-4g5ednsy.googlevideo.com/videoplayback?expire=123&id=adpub",
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            shield = SecurityThreatShield(cache_path=Path(td) / "threat_domains.json")
+            shield.set_domains_for_testing([
+                "ytimg.com",
+                "i.ytimg.com",
+                "i9.ytimg.com",
+                "yt3.ggpht.com",
+                "lh3.googleusercontent.com",
+                "rr1---sn-4g5ednsy.googlevideo.com",
+            ])
+
+            for u in urls:
+                with self.subTest(url=u):
+                    self.assertTrue(is_youtube_media_whitelisted_url(u))
+                    self.assertTrue(is_youtube_essential_url(u))
+                    self.assertTrue(is_safe_whitelisted_url(u))
+                    self.assertTrue(is_youtube_media_safe_url(u))
+                    self.assertFalse(blocker.is_ad_domain(u))
+                    self.assertFalse(blocker.is_ad_url(u, yt_page))
+                    self.assertFalse(is_tracker_request(u, yt_page))
+                    bad, _ = shield.is_threat_url(u)
+                    self.assertFalse(bad)
+
+        cleaned, removed = strip_tracking_params(thumb)
+        self.assertEqual(removed, 0)
+        self.assertEqual(cleaned, thumb)
+        self.assertIn("sqp=-oaymwEc", cleaned)
+        self.assertIn("rs=AOn4CL", cleaned)
+
+        # Même avec des paramètres de suivi ajoutés, une sous-ressource miniature/image reste intacte
+        thumb_with_utm = thumb + "&utm_source=test"
+        cleaned2, removed2 = strip_tracking_params(thumb_with_utm)
+        self.assertEqual(removed2, 0)
+        self.assertEqual(cleaned2, thumb_with_utm)
+
+    def test_neutral_image_path_not_blocked_while_real_ads_stay_blocked(self) -> None:
+        blocker = AdBlocker(enabled=True)
+        blocker._path_tokens = blocker._path_tokens + ("ad", "ads", "pub")
+        self.assertFalse(blocker.is_ad_url("https://images.example.org/vi/adPub123456/hq720.jpg", "https://example.org/"))
+        self.assertTrue(blocker.is_ad_url("https://googleads.g.doubleclick.net/pagead/ads", "https://www.youtube.com/"))
+        self.assertTrue(blocker.is_ad_url("https://example.org/pagead/ad.js", "https://example.org/"))
+        self.assertTrue(blocker.is_ad_url("https://www.youtube.com/ptracking?oid=1", "https://www.youtube.com/"))
+        self.assertTrue(blocker.is_ad_url("https://www.youtube.com/api/stats/ads?ns=yt", "https://www.youtube.com/"))
+
+
+class TestWebView2PermissionPersistence(unittest.TestCase):
+    def test_normalize_origin_and_store_lookup(self) -> None:
+        self.assertEqual(_normalize_origin("https://web.whatsapp.com/send?phone=123"), "https://web.whatsapp.com")
+        self.assertEqual(normalize_site_origin("https://web.whatsapp.com:443/"), "https://web.whatsapp.com")
+        self.assertEqual(_normalize_origin("http://example.com:80/test"), "http://example.com")
+        self.assertEqual(_normalize_origin("HTTP://LOCALHOST:8080/watch?v=1"), "http://localhost:8080")
+        self.assertEqual(_normalize_origin("about:blank"), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "site_permissions.json"
+            store = SitePermissionsStore(path=p)
+            self.assertTrue(store.set("https://web.whatsapp.com/send?phone=123", "Notifications", "allow"))
+            self.assertTrue(store.set("https://www.youtube.com/watch?v=abc", "Notifications", "allow"))
+
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            self.assertIn("https://web.whatsapp.com", raw)
+            self.assertNotIn("https://web.whatsapp.com/", raw)
+            self.assertIn("https://www.youtube.com", raw)
+
+            reloaded = SitePermissionsStore(path=p)
+            self.assertEqual(reloaded.get("https://web.whatsapp.com/chat", "Notifications"), "allow")
+            self.assertEqual(reloaded.get("https://web.whatsapp.com/", "Notifications"), "allow")
+            self.assertTrue(reloaded.set("https://www.youtube.com/shorts/1", "Notifications", "default"))
+            reloaded2 = SitePermissionsStore(path=p)
+            self.assertIsNone(reloaded2.get("https://www.youtube.com", "Notifications"))
+
+    def test_apply_origin_permissions_syncs_profile_and_cdp(self) -> None:
+        cwv = _FakeWebView2()
+        res_allow = apply_origin_permissions_to_webview(
+            cwv,
+            "https://web.whatsapp.com/send?phone=123",
+            {"Notifications": "allow", "Microphone": "allow"},
+        )
+        self.assertEqual(res_allow["origin"], "https://web.whatsapp.com")
+        self.assertEqual(
+            cwv.Profile.calls,
+            [
+                ("Notifications", "https://web.whatsapp.com", "Allow"),
+                ("Microphone", "https://web.whatsapp.com", "Allow"),
+            ],
+        )
+        self.assertEqual(
+            cwv.cdp_calls,
+            [
+                (
+                    "Browser.grantPermissions",
+                    {"origin": "https://web.whatsapp.com", "permissions": ["notifications", "audioCapture"]},
+                )
+            ],
+        )
+
+        # Passage en deny sur YouTube : reset CDP puis re-grant de WhatsApp
+        cwv2 = _FakeWebView2()
+        apply_origin_permissions_to_webview(
+            cwv2,
+            "https://www.youtube.com/watch?v=abc",
+            {"Notifications": "deny"},
+            all_perms_by_origin={
+                "https://web.whatsapp.com": {"Notifications": "allow"},
+                "https://www.youtube.com": {"Notifications": "deny"},
+            },
+        )
+        self.assertEqual(cwv2.Profile.calls, [("Notifications", "https://www.youtube.com", "Deny")])
+        self.assertEqual(cwv2.cdp_calls[0], ("Browser.resetPermissions", {}))
+        self.assertEqual(
+            cwv2.cdp_calls[1],
+            ("Browser.grantPermissions", {"origin": "https://web.whatsapp.com", "permissions": ["notifications"]}),
+        )
+
+    def test_browser_view_wires_triple_sync_and_saves_in_profile(self) -> None:
+        src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        for needle in (
+            "_normalize_origin = normalize_site_origin",
+            "def apply_origin_permissions_to_webview(",
+            "def _apply_origin_permissions_to_webview(",
+            "perm_args.SavesInProfile = True",
+            "perm_args.Handled = True",
+            "pa.SavesInProfile = True",
+            "pa.Handled = True",
+            '"Browser.grantPermissions"',
+            '"Browser.resetPermissions"',
+            "SetPermissionStateAsync",
+            'tab["last_perm_origin"] = nav_orig',
+            "all_saved_init = perm_store.list_all()",
+        ):
+            self.assertIn(needle, src)
+
+
+if __name__ == "__main__":
+    unittest.main()
