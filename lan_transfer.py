@@ -245,6 +245,7 @@ def _emit_progress(
     saved_path: str = "",
     duration_seconds: Optional[float] = None,
     avg_speed_mbps: Optional[float] = None,
+    cancelled_by: str = "",
 ) -> None:
     if on_event is None:
         return
@@ -275,6 +276,8 @@ def _emit_progress(
         payload["duration_seconds"] = duration_seconds
     if avg_speed_mbps is not None:
         payload["avg_speed_mbps"] = avg_speed_mbps
+    if cancelled_by:
+        payload["cancelled_by"] = cancelled_by
     try:
         on_event(payload)
     except Exception:
@@ -929,6 +932,7 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
                 speed_mbps=0.0,
                 eta_seconds=None,
                 status="cancelled",
+                cancelled_by="remote",
             )
         elif transfer_id:
             orphan = owner.receive_dir / ".netdrop_partial" / f"lan_{transfer_id}"
@@ -1599,6 +1603,13 @@ class LanService:
             ev.set()
             return True
         return False
+
+    def cancel_all_transfers(self) -> int:
+        with self._cancel_lock:
+            evs = list(self._active_cancels.values())
+        for ev in evs:
+            ev.set()
+        return len(evs)
 
     def has_active_transfers(self) -> bool:
         with self._cancel_lock:

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2.11.27";
+  var APP_VERSION = "2.11.28";
 
   function svgIcon(name, size) {
     var s = size || 14;
@@ -1108,9 +1108,10 @@
       queued: "En attente…",
       connecting: "Connexion…",
       transferring: "Transfert",
+      cancelling: "Annulation…",
       completed: "Terminé ✓",
       failed: "Échec",
-      cancelled: "Annulé"
+      cancelled: "Transfert annulé"
     };
 
     // Vérifier si on peut mettre à jour les cartes existantes en place (sans rebuild innerHTML)
@@ -1129,6 +1130,38 @@
       transfersList.innerHTML = "";
     }
 
+    var activeTransferCount = list.filter(function (x) {
+      return x.status === "queued" || x.status === "connecting" || x.status === "transferring";
+    }).length;
+    var existingCancelAll = transfersList.querySelector(".btn-cancel-all-transfers");
+    if (activeTransferCount >= 2 && !existingCancelAll) {
+      var barAll = document.createElement("div");
+      barAll.className = "transfer-batch-bar";
+      barAll.innerHTML = '<button type="button" class="btn btn-danger-soft btn-sm btn-cancel-all-transfers">Tout annuler (' + activeTransferCount + ')</button>';
+      var btnAll = barAll.querySelector(".btn-cancel-all-transfers");
+      if (btnAll) {
+        btnAll.addEventListener("click", function () {
+          btnAll.disabled = true;
+          btnAll.textContent = "Annulation…";
+          activeLanTransfers.forEach(function (h) {
+            try { h.abort(); } catch (_e) {}
+          });
+          if (client && typeof client.cancelAllTransfers === "function") {
+            client.cancelAllTransfers();
+          }
+          transfers.forEach(function (cur, tid) {
+            if (cur.status === "queued" || cur.status === "connecting" || cur.status === "transferring") {
+              transfers.set(tid, Object.assign({}, cur, { status: "cancelled", cancelled_by: "local", error: "" }));
+            }
+          });
+          scheduleRenderTransfers(true);
+        });
+      }
+      transfersList.insertBefore(barAll, transfersList.firstChild);
+    } else if (activeTransferCount < 2 && existingCancelAll && existingCancelAll.parentNode) {
+      existingCancelAll.parentNode.removeChild(existingCancelAll);
+    }
+
     list.forEach(function (t, idx) {
       var pct = Math.max(0, Math.min(100, Math.round((t.progress || 0) * 100)));
       var arrow = (t.transport === "lan_http" ? "LAN " : "") + (t.direction === "receive" ? "↙" : "↗");
@@ -1139,8 +1172,12 @@
             : "");
       var eta = t.status === "transferring" ? " • " + formatEta(t.eta_seconds) : "";
       var fillCls = "progress-fill" + (t.status === "completed" ? " done" : t.status === "failed" ? " error" : "");
-      var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring";
-      var label = t.error ? t.error : (statusLabels[t.status] || t.status) + " (" + pct + "%)" + speed + eta;
+      var active = t.status === "queued" || t.status === "connecting" || t.status === "transferring" || t.status === "cancelling";
+      var isCancelling = t.status === "cancelling";
+      var baseStatusText = t.status === "cancelled"
+        ? (t.cancelled_by === "remote" ? "Annulé par l'autre appareil" : "Transfert annulé")
+        : (statusLabels[t.status] || t.status);
+      var label = t.error ? t.error : (isCancelling ? "Annulation…" : (baseStatusText + " (" + pct + "%)" + speed + eta));
       var metaCls = t.status === "failed" || t.error ? "transfer-error" : "";
 
       if (canPatchInPlace) {
@@ -1172,7 +1209,7 @@
         '<div class="transfer-top">' +
           '<div class="transfer-title">' + arrow + " " + escapeHtml(t.item_name) + " → " + escapeHtml(t.peer_name) + "</div>" +
           (active
-            ? '<button type="button" class="btn btn-secondary btn-sm btn-cancel">Annuler</button>'
+            ? '<button type="button" class="btn btn-danger-soft btn-sm btn-cancel"' + (isCancelling ? " disabled" : "") + ">" + (isCancelling ? "Annulation…" : "✕ Annuler") + "</button>"
             : '<button type="button" class="icon-btn btn-dismiss" title="Masquer">×</button>') +
         "</div>" +
         '<div class="progress-track"><div class="' + fillCls + '" style="width:' + pct + '%"></div></div>' +
@@ -1184,14 +1221,22 @@
       var cancelBtn = card.querySelector(".btn-cancel");
       if (cancelBtn) {
         cancelBtn.addEventListener("click", function () {
+          var cur0 = transfers.get(t.transfer_id);
+          if (!cur0 || cur0.status === "cancelling" || cur0.status === "cancelled" || cur0.status === "completed") return;
+          cancelBtn.disabled = true;
+          cancelBtn.textContent = "Annulation…";
+          transfers.set(t.transfer_id, Object.assign({}, cur0, { status: "cancelling", error: "" }));
+          scheduleRenderTransfers(true);
           var lanH = activeLanTransfers.get(t.transfer_id);
           if (lanH) lanH.abort();
-          else client.cancelTransfer(t.transfer_id, true);
-          var cur = transfers.get(t.transfer_id);
-          if (cur && cur.status !== "cancelled" && cur.status !== "completed") {
-            transfers.set(t.transfer_id, Object.assign({}, cur, { status: "cancelled", error: "" }));
-            scheduleRenderTransfers(true);
-          }
+          else if (client && typeof client.cancelTransfer === "function") client.cancelTransfer(t.transfer_id, true);
+          setTimeout(function () {
+            var cur = transfers.get(t.transfer_id);
+            if (cur && cur.status === "cancelling") {
+              transfers.set(t.transfer_id, Object.assign({}, cur, { status: "cancelled", cancelled_by: "local", error: "" }));
+              scheduleRenderTransfers(true);
+            }
+          }, 150);
         });
       }
       var dismissBtn = card.querySelector(".btn-dismiss");
@@ -2164,17 +2209,28 @@
       var card = document.createElement("div");
       card.className = "transfer-card";
       var pct = Math.max(0, Math.min(100, Number(item.pct || 0)));
-      var barClass = item.status === "completed" ? "done" : (item.status === "failed" ? "error" : "");
+      var barClass = item.status === "completed" ? "done" : ((item.status === "failed" || item.status === "cancelled") ? "error" : "");
       var statusLabel =
         item.status === "completed" ? "Terminé ✓" :
         item.status === "failed" ? "Erreur" :
         item.status === "remote" ? "Lancé sur PC ✓" :
+        item.status === "cancelling" ? "Annulation…" :
         item.status === "cancelled" ? "Annulé" :
+        item.status === "queued" ? "En attente…" :
+        item.status === "preparing" ? "Préparation…" :
         "En cours…";
-      var meta = item.meta || (pct + "%");
+      var meta = item.status === "cancelling" ? "Annulation…" : (item.meta || (pct + "%"));
+      var canCancelDl = (item.status === "queued" || item.status === "preparing" || item.status === "downloading" || item.status === "cancelling")
+        && (item.isDirect || item.isBrowserDownload || Boolean(item.abortController));
       var actionBtns = "";
-      if (item.status === "downloading" && (item.isDirect || item.isBrowserDownload)) {
-        actionBtns = '<button class="btn btn-secondary btn-sm btn-dl-action" data-cancel-dl="' + escapeHtml(item.id) + '" type="button">Annuler</button>';
+      if (canCancelDl) {
+        actionBtns = '<button class="btn btn-danger-soft btn-sm btn-dl-action" data-cancel-dl="' + escapeHtml(item.id) + '" type="button"' + (item.status === "cancelling" ? " disabled" : "") + '>' + (item.status === "cancelling" ? "Annulation…" : "✕ Annuler") + "</button>";
+      } else if (item.status === "cancelled") {
+        actionBtns =
+          '<div class="btn-dl-actions-row">' +
+          '<button class="btn btn-secondary btn-sm btn-dl-action" data-retry-dl="' + escapeHtml(item.id) + '" type="button">Relancer</button>' +
+          '<button class="btn btn-danger-soft btn-sm btn-dl-action" data-remove-dl="' + escapeHtml(item.id) + '" type="button">Supprimer</button>' +
+          "</div>";
       } else if (item.status === "completed" && (item.contentUri || item.savedPath)) {
         actionBtns = '<button class="btn btn-primary btn-sm btn-dl-action" data-open-dl="' + escapeHtml(item.id) + '" type="button">Ouvrir</button>';
       }
@@ -2201,20 +2257,88 @@
       btn.addEventListener("click", function () {
         var did = btn.getAttribute("data-cancel-dl");
         var item = mobileDownloads.get(did);
-        if (item && item.isBrowserDownload) {
+        if (!item || item.status === "cancelling" || item.status === "cancelled" || item.status === "completed") return;
+        btn.disabled = true;
+        btn.textContent = "Annulation…";
+        item.status = "cancelling";
+        item.meta = "Annulation…";
+        renderMobileDownloads();
+        if (item.abortController) {
+          try { item.abortController.abort(); } catch (_e) {}
+          item.abortController = null;
+          item.status = "cancelled";
+          item.meta = "Téléchargement annulé.";
+          renderMobileDownloads();
+          return;
+        }
+        if (item.isBrowserDownload) {
           var bp = getBrowserPlugin();
           if (bp && typeof bp.cancelBrowserDownload === "function") {
-            bp.cancelBrowserDownload({ downloadId: did }).catch(function () {});
+            bp.cancelBrowserDownload({ downloadId: did })
+              .catch(function () {})
+              .finally(function () {
+                var cur = mobileDownloads.get(did);
+                if (cur && cur.status === "cancelling") {
+                  cur.status = "cancelled";
+                  cur.meta = "Téléchargement annulé.";
+                  renderMobileDownloads();
+                }
+              });
+            return;
           }
-          return;
         }
         var nativePlugin =
           window.Capacitor &&
           window.Capacitor.Plugins &&
           window.Capacitor.Plugins.NetDropStorage;
         if (nativePlugin && typeof nativePlugin.cancelDirectDownload === "function") {
-          nativePlugin.cancelDirectDownload({ downloadId: did }).catch(function () {});
+          nativePlugin.cancelDirectDownload({ downloadId: did })
+            .catch(function () {})
+            .finally(function () {
+              var cur = mobileDownloads.get(did);
+              if (cur && cur.status === "cancelling") {
+                cur.status = "cancelled";
+                cur.meta = "Téléchargement annulé.";
+                renderMobileDownloads();
+              }
+            });
+          return;
         }
+        item.status = "cancelled";
+        item.meta = "Téléchargement annulé.";
+        renderMobileDownloads();
+      });
+    });
+
+    Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-retry-dl]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var did = btn.getAttribute("data-retry-dl");
+        var item = mobileDownloads.get(did);
+        if (!item) return;
+        var retryUrl = item.url || "";
+        var wasBrowser = Boolean(item.isBrowserDownload);
+        mobileDownloads.delete(did);
+        renderMobileDownloads();
+        if (!retryUrl) return;
+        if (wasBrowser) {
+          openInAppBrowser(retryUrl, false);
+        } else if (typeof startMobileDownload === "function") {
+          if (inputDlUrl) inputDlUrl.value = retryUrl;
+          startMobileDownload({
+            url: retryUrl,
+            quality: item.quality || "best",
+            sendBack: Boolean(item.sendBack),
+            headers: item.headers || {}
+          });
+        }
+      });
+    });
+
+    Array.prototype.forEach.call(dlListEl.querySelectorAll("[data-remove-dl]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var did = btn.getAttribute("data-remove-dl");
+        mobileDownloads.delete(did);
+        renderMobileDownloads();
       });
     });
 
@@ -2479,6 +2603,15 @@
         }
         var item = mobileDownloads.get(ev.downloadId);
         if (!item) return;
+        if (ev.status === "cancelled") {
+          item.status = "cancelled";
+          item.meta = "Téléchargement annulé.";
+          renderMobileDownloads();
+          return;
+        }
+        if (item.status === "cancelling" || item.status === "cancelled") {
+          return;
+        }
         item.title = ev.fileName || item.title;
         if (ev.statusText) {
           if (ev.pct) item.pct = Math.max(Number(item.pct || 0), Number(ev.pct));
@@ -2858,26 +2991,36 @@
 
         // Repli navigateur web simple
         var fallbackItem = mobileDownloads.get(dlId);
-        fetch(url)
+        var fbCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        if (fallbackItem) fallbackItem.abortController = fbCtrl;
+        fetch(url, fbCtrl ? { signal: fbCtrl.signal } : {})
           .then(function (r) {
             if (!r.ok) throw new Error("HTTP " + r.status);
             return r.blob();
           })
           .then(function (blob) {
+            if (fallbackItem && (fallbackItem.status === "cancelling" || fallbackItem.status === "cancelled")) return;
             var a = document.createElement("a");
             a.href = URL.createObjectURL(blob);
             a.download = fallbackItem.title;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
+            fallbackItem.abortController = null;
             fallbackItem.status = "completed";
             fallbackItem.pct = 100;
             fallbackItem.meta = "Téléchargé (" + formatBytes(blob.size) + ")";
             renderMobileDownloads();
           })
           .catch(function (err) {
-            fallbackItem.status = "failed";
-            fallbackItem.meta = String((err && err.message) || err);
+            if (fallbackItem) fallbackItem.abortController = null;
+            if ((err && err.name === "AbortError") || (fallbackItem && (fallbackItem.status === "cancelling" || fallbackItem.status === "cancelled"))) {
+              fallbackItem.status = "cancelled";
+              fallbackItem.meta = "Téléchargement annulé.";
+            } else {
+              fallbackItem.status = "failed";
+              fallbackItem.meta = String((err && err.message) || err);
+            }
             renderMobileDownloads();
           });
         return;
@@ -3188,6 +3331,9 @@
       if (!ev || !ev.id) return;
       var prev = mobileDownloads.get(ev.id) || {};
       var status = String(ev.status || "downloading");
+      if ((prev.status === "cancelling" || prev.status === "cancelled") && status !== "cancelled") {
+        return;
+      }
       var total = Number(ev.total || 0);
       var downloaded = Number(ev.downloaded || 0);
       var pct = Math.max(0, Math.min(100, Number(ev.pct || 0)));

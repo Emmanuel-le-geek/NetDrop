@@ -558,5 +558,256 @@ class TestDistributionAndWebsiteRegressions(unittest.TestCase):
             self.assertIn(tag, index_html, f"Balise manquante dans docs/index.html : {tag}")
 
 
+class TestAndroidDownloadCancellationRegression(unittest.TestCase):
+    def test_java_plugins_cancel_network_notification_and_cleanup(self) -> None:
+        bp_src = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropBrowserPlugin.java").read_text(encoding="utf-8")
+        for needle in (
+            "ACTION_CANCEL_BROWSER_DOWNLOAD",
+            "ContextCompat.RECEIVER_NOT_EXPORTED",
+            "NotificationCompat.Action",
+            "PendingIntent.FLAG_IMMUTABLE",
+            "volatile HttpURLConnection activeConn;",
+            "private void cancelBrowserDownloadInternal(",
+            "connToClose.disconnect()",
+            "if (item.cancelled.get())",
+            "cleanupFailedDownloadTarget(target)",
+        ):
+            self.assertIn(needle, bp_src, f"Garde-fou manquant dans NetDropBrowserPlugin.java : {needle}")
+
+        sp_src = (ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "netdrop" / "app" / "NetDropStoragePlugin.java").read_text(encoding="utf-8")
+        for needle in (
+            "ACTION_CANCEL_DIRECT_DOWNLOAD",
+            "ContextCompat.RECEIVER_NOT_EXPORTED",
+            "NotificationCompat.Action",
+            "PendingIntent.FLAG_IMMUTABLE",
+            "private final Map<String, HttpURLConnection> directDownloadConns",
+            "private void cancelDirectDownloadInternal(",
+            "activeConn.disconnect()",
+            "YoutubeDL.getInstance().destroyProcessById(downloadId)",
+            "cancelDirectDownloadNotification(downloadId)",
+            'ev.put("status", "cancelled")',
+        ):
+            self.assertIn(needle, sp_src, f"Garde-fou manquant dans NetDropStoragePlugin.java : {needle}")
+
+    def test_android_ui_download_cancel_states_and_guards(self) -> None:
+        app_js = (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            'item.status = "cancelling"',
+            "Annulation…",
+            "data-retry-dl",
+            "data-remove-dl",
+            "Relancer",
+            "Supprimer",
+            "btn-danger-soft",
+            'item.status === "cancelling" || item.status === "cancelled"',
+            "if ((prev.status === \"cancelling\" || prev.status === \"cancelled\") && status !== \"cancelled\")",
+        ):
+            self.assertIn(needle, app_js, f"Garde-fou manquant dans web-mobile/app.js : {needle}")
+
+        css = (ROOT / "web-mobile" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".btn-danger-soft", css)
+        self.assertIn(".btn-dl-actions-row", css)
+
+
+class TestP2PTransferCancelProtocolRegression(unittest.TestCase):
+    def test_signaling_relays_transfer_cancel(self) -> None:
+        import signaling_server as ss
+
+        self.assertIn("transfer_cancel", ss.RELAY_TYPES)
+        self.assertIn("cancel", ss.RELAY_TYPES)
+        nd_sig = ROOT / "netdrop-signaling" / "signaling_server.py"
+        if nd_sig.is_file():
+            txt = nd_sig.read_text(encoding="utf-8")
+            self.assertIn('"transfer_cancel"', txt)
+
+    def test_python_engine_cancel_cleans_partial_and_keeps_pairing(self) -> None:
+        import asyncio
+        import p2p_engine as pe
+
+        events: list[dict] = []
+        sent_sig: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = pe.P2PEngine.__new__(pe.P2PEngine)
+            eng.receive_dir = Path(td)
+            eng._outgoing = {}
+            eng._incoming = {}
+            eng._on_event = lambda ev: events.append(ev)
+
+            async def _fake_sig(msg: dict) -> None:
+                sent_sig.append(msg)
+
+            async def _fake_close(_pc: object) -> None:
+                return None
+
+            eng._send_signaling = _fake_sig  # type: ignore[assignment]
+            eng._close_pc = _fake_close  # type: ignore[assignment]
+            eng._safe_dc_send = lambda ch, obj: ch.sent.append(obj)  # type: ignore[assignment]
+
+            # 1) Annulation distante d'une réception : ferme le fichier, supprime .part, émet cancelled_by="remote"
+            partial_dir = Path(td) / pe.PARTIAL_DIR_NAME / "tx_rx_1"
+            partial_dir.mkdir(parents=True)
+            part_file = partial_dir / "0.part"
+            part_file.write_bytes(b"partial-data-123")
+            fh = open(part_file, "ab")
+            inc = pe._IncomingTransfer(
+                transfer_id="tx_rx_1",
+                peer_id="PEER-A",
+                peer_name="Android Test",
+                partial_dir=partial_dir,
+                manifest={"root_name": "video.mp4", "is_folder": False, "total_bytes": 1000, "files": []},
+                current_file_handle=fh,
+            )
+            eng._incoming["tx_rx_1"] = inc
+            asyncio.run(eng._handle_remote_cancel("tx_rx_1"))
+            self.assertTrue(fh.closed, "Le descripteur de fichier .part doit être fermé")
+            self.assertFalse(partial_dir.exists(), "Le dossier partiel doit être supprimé")
+            self.assertNotIn("tx_rx_1", eng._incoming)
+            self.assertEqual(events[-1]["status"], "cancelled")
+            self.assertEqual(events[-1]["cancelled_by"], "remote")
+
+            # Idempotence : second appel sans erreur
+            asyncio.run(eng._handle_remote_cancel("tx_rx_1"))
+
+            # 2) Annulation locale d'un envoi en file : envoie transfer_cancel, garde la capacité d'enchaîner un autre transfert
+            tx_q = pe._OutgoingTransfer(
+                transfer_id="tx_out_2",
+                peer_id="PEER-A",
+                peer_name="Android Test",
+                manifest={"root_name": "doc.pdf", "is_folder": False, "total_bytes": 500, "files": []},
+            )
+            eng._outgoing["tx_out_2"] = tx_q
+            asyncio.run(eng._cancel_transfer_async("tx_out_2", notify_peer=True))
+            self.assertNotIn("tx_out_2", eng._outgoing)
+            self.assertTrue(any(m.get("type") == "transfer_cancel" and m.get("transfer_id") == "tx_out_2" for m in sent_sig))
+            self.assertEqual(events[-1]["cancelled_by"], "local")
+
+            # Relance immédiate possible
+            tx_next = pe._OutgoingTransfer(
+                transfer_id="tx_out_3",
+                peer_id="PEER-A",
+                peer_name="Android Test",
+                manifest={"root_name": "photo.jpg", "is_folder": False, "total_bytes": 200, "files": []},
+            )
+            eng._outgoing["tx_out_3"] = tx_next
+            self.assertIn("tx_out_3", eng._outgoing)
+
+    def test_js_p2p_client_transfer_cancel_sync_and_idempotence(self) -> None:
+        script = r"""
+const assert = require("assert");
+const { NetDropP2PClient } = require("./web-mobile/p2p_client.js");
+
+const events = [];
+const sigSent = [];
+const dcSent = [];
+let sinkAborted = false;
+let wsClosed = false;
+
+const client = new NetDropP2PClient({
+  signalingUrl: "ws://127.0.0.1:1",
+  deviceId: "ANDROID-1",
+  deviceName: "Test Phone",
+  onEvent: (ev) => events.push(ev),
+});
+client._ws = { readyState: 1, send: (s) => sigSent.push(JSON.parse(s)), close: () => { wsClosed = true; } };
+client._wsConnected = true;
+
+// 1) Réception de transfer_cancel distant pendant une réception entrante -> sink.close(true), cancelled_by="remote", WS intact
+client._incoming.set("tid-rx-1", {
+  transferId: "tid-rx-1",
+  peerId: "PC-1",
+  peerName: "Mon PC",
+  pc: { close: () => {} },
+  channel: null,
+  manifest: { root_name: "film.mp4", total_bytes: 50000 },
+  completedBytes: 0,
+  currentWritten: 1200,
+  sink: { close: (abort) => { sinkAborted = !!abort; return Promise.resolve(); } },
+  hasher: { dispose: () => {} },
+  rxBatchParts: [],
+  rxBatchBytes: 0,
+  cancelled: false,
+});
+client._handleSignalingMessage({ type: "transfer_cancel", transfer_id: "tid-rx-1" });
+assert.strictEqual(sinkAborted, true, "sink.close(true) doit être appelé pour supprimer le fichier partiel");
+assert.strictEqual(client._incoming.has("tid-rx-1"), false);
+assert.strictEqual(wsClosed, false, "Le WebSocket de signalisation ne doit jamais être fermé par une annulation");
+assert.strictEqual(events[events.length - 1].status, "cancelled");
+assert.strictEqual(events[events.length - 1].cancelled_by, "remote");
+
+// 2) Annulation locale côté expéditeur -> envoie transfer_cancel sur DC + signaling, idempotent au double appel
+client._outgoing.set("tid-tx-2", {
+  transferId: "tid-tx-2",
+  peerId: "PC-1",
+  peerName: "Mon PC",
+  file: { name: "clip.mp4", size: 9000 },
+  pc: { close: () => {} },
+  channel: { readyState: "open", send: (s) => dcSent.push(JSON.parse(s)) },
+  controlWaiters: [],
+  cancelled: false,
+  sentBytes: 3000,
+});
+client.cancelTransfer("tid-tx-2", true);
+client.cancelTransfer("tid-tx-2", true);
+assert.strictEqual(dcSent.length, 1);
+assert.strictEqual(dcSent[0].type, "transfer_cancel");
+assert.strictEqual(dcSent[0].transfer_id, "tid-tx-2");
+assert.strictEqual(sigSent.filter((m) => m.type === "transfer_cancel" && m.transfer_id === "tid-tx-2").length, 1);
+assert.strictEqual(events[events.length - 1].cancelled_by, "local");
+assert.strictEqual(wsClosed, false);
+
+// 3) Relance immédiate possible : le client reste prêt pour de nouveaux transferts
+client._outgoing.set("tid-tx-3", {
+  transferId: "tid-tx-3",
+  peerId: "PC-1",
+  peerName: "Mon PC",
+  file: { name: "suite.mp4", size: 1000 },
+  pc: { close: () => {} },
+  channel: null,
+  controlWaiters: [],
+  cancelled: false,
+});
+assert.strictEqual(client.cancelAllTransfers(), 1);
+console.log("P2P_CANCEL_JS_OK");
+process.exit(0);
+"""
+        r = subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr + "\n" + r.stdout)
+        self.assertIn("P2P_CANCEL_JS_OK", r.stdout)
+
+
+class TestBraveStyleBrowserPolishRegression(unittest.TestCase):
+    def test_brave_style_home_html_stats_and_no_internal_terms(self) -> None:
+        from browser_view import build_home_html
+
+        html = build_home_html(private=False, stats={"blocked": 1245})
+        for expected in (
+            "Statistiques NetDrop",
+            "Traqueurs et pubs bloqués",
+            "1 245",
+            "Bande passante économisée",
+            "Temps gagné",
+        ):
+            self.assertIn(expected, html)
+        for forbidden in ("WebView2", "yt-dlp", "ffmpeg", "intelligence artificielle"):
+            self.assertNotIn(forbidden.lower(), html.lower())
+
+        priv_html = build_home_html(private=True)
+        self.assertIn("Navigation privée active", priv_html)
+        self.assertNotIn('<div class="stats-card">', priv_html)
+
+    def test_brave_chrome_and_pinned_tab_invariants(self) -> None:
+        src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        for needle in (
+            "_BRAVE_STRIP_BG",
+            "_BRAVE_BAR_BG",
+            "_BRAVE_OMNI_FOCUS",
+            "self._bookmarks_divider",
+            'lbl_fav.place(relx=0.5, rely=0.5, anchor="center")',
+            "pinned_width: int = 38",
+        ):
+            self.assertIn(needle, src)
+
+
 if __name__ == "__main__":
     unittest.main()

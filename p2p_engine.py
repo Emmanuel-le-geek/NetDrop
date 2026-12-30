@@ -1012,6 +1012,7 @@ class _OutgoingTransfer:
     task: Optional[asyncio.Task[None]] = None
     status: str = "connecting"
     error: str = ""
+    cancelled_by: str = ""
     tracker: _SpeedTracker = field(init=False)
     bytes_transferred: int = 0
     attempt: int = 0
@@ -1078,6 +1079,7 @@ class _IncomingTransfer:
     current_file_expected: int = 0
     done: bool = False
     status: str = "connecting"
+    cancelled_by: str = ""
     tracker: Optional[_SpeedTracker] = None
     remote_desc_set: bool = False
     pending_ice: list[dict[str, Any]] = field(default_factory=list)
@@ -1563,6 +1565,18 @@ class P2PEngine:
             return
         if self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._cancel_transfer_async(transfer_id), self._loop)
+
+    def cancel_all_transfers(self) -> int:
+        """Annule tous les transferts actifs ou en file (LAN HTTP et WebRTC) sans couper l'appairage."""
+        count = 0
+        if self._lan is not None and hasattr(self._lan, "cancel_all_transfers"):
+            count += int(self._lan.cancel_all_transfers() or 0)
+        tids = list(dict.fromkeys(list(self._outgoing.keys()) + list(self._incoming.keys())))
+        count += len(tids)
+        if self._loop and not self._loop.is_closed():
+            for tid in tids:
+                asyncio.run_coroutine_threadsafe(self._cancel_transfer_async(tid), self._loop)
+        return count
 
     def is_peer_online(self, peer_id: str) -> bool:
         return bool(self._peer_online.get(peer_id, False))
@@ -2092,7 +2106,7 @@ class P2PEngine:
                 early.append(payload)
             return
 
-        if mtype == "cancel":
+        if mtype in ("cancel", "transfer_cancel"):
             tid = str(msg.get("transfer_id") or "")
             await self._handle_remote_cancel(tid)
             return
@@ -2364,6 +2378,7 @@ class P2PEngine:
                 speed_mbps=0.0,
                 eta_seconds=None,
                 status="cancelled",
+                cancelled_by=tx.cancelled_by or "local",
             )
         except asyncio.CancelledError:
             tx.status = "cancelled"
@@ -2379,6 +2394,7 @@ class P2PEngine:
                 speed_mbps=0.0,
                 eta_seconds=None,
                 status="cancelled",
+                cancelled_by=tx.cancelled_by or "local",
             )
         finally:
             await self._close_pc(tx.pc)
@@ -2843,7 +2859,8 @@ class P2PEngine:
             except asyncio.TimeoutError:
                 continue
             mtype = msg.get("type")
-            if mtype == "cancel":
+            if mtype in ("cancel", "transfer_cancel"):
+                tx.cancelled_by = tx.cancelled_by or "remote"
                 tx.cancel_event.set()
                 return None
             if mtype == expected_type:
@@ -3036,7 +3053,7 @@ class P2PEngine:
 
         mtype = msg.get("type")
 
-        if mtype == "cancel":
+        if mtype in ("cancel", "transfer_cancel"):
             asyncio.create_task(self._handle_remote_cancel(inc.transfer_id))
             return
 
@@ -3274,7 +3291,9 @@ class P2PEngine:
                 )
 
     async def _finalize_incoming(self, inc: _IncomingTransfer, channel: RTCDataChannel) -> None:
-        if inc.manifest is None:
+        if inc.manifest is None or inc.cancel_event.is_set():
+            inc.close_current_file()
+            shutil.rmtree(inc.partial_dir, ignore_errors=True)
             return
         try:
             dest_base = self.receive_dir
@@ -3416,12 +3435,87 @@ class P2PEngine:
     # Annulation (locale ou distante)
     # ------------------------------------------------------------------
 
-    async def _cancel_transfer_async(self, transfer_id: str, notify_peer: bool = True) -> None:
+    async def _cancel_transfer_async(self, transfer_id: str, notify_peer: bool = True, cancelled_by: str = "local") -> None:
         tx = self._outgoing.get(transfer_id)
         if tx is not None:
+            if tx.status == "cancelled" and tx.cancel_event.is_set():
+                return
+            tx.cancelled_by = tx.cancelled_by or cancelled_by
             tx.cancel_event.set()
             if tx.task is None:
                 # Encore en file d'attente : annulation immédiate sans perturber les autres fichiers.
+                tx.status = "cancelled"
+                self._outgoing.pop(transfer_id, None)
+                if notify_peer:
+                    await self._send_signaling(
+                        {"type": "transfer_cancel", "to": tx.peer_id, "transfer_id": transfer_id}
+                    )
+                self._emit_transfer_progress(
+                    transfer_id=tx.transfer_id,
+                    direction="send",
+                    peer_id=tx.peer_id,
+                    peer_name=tx.peer_name,
+                    item_name=tx.manifest["root_name"],
+                    is_folder=tx.manifest["is_folder"],
+                    total_bytes=int(tx.manifest["total_bytes"]),
+                    transferred_bytes=0,
+                    speed_mbps=0.0,
+                    eta_seconds=None,
+                    status="cancelled",
+                    cancelled_by=tx.cancelled_by,
+                )
+                return
+            if notify_peer:
+                if tx.channel is not None:
+                    self._safe_dc_send(tx.channel, {"type": "transfer_cancel", "transfer_id": transfer_id})
+                await self._send_signaling(
+                    {"type": "transfer_cancel", "to": tx.peer_id, "transfer_id": transfer_id}
+                )
+            tx.task.cancel()
+            await self._close_pc(tx.pc)
+            return
+
+        inc = self._incoming.get(transfer_id)
+        if inc is not None:
+            if inc.status == "cancelled" and inc.cancel_event.is_set():
+                return
+            inc.cancelled_by = inc.cancelled_by or cancelled_by
+            inc.status = "cancelled"
+            inc.cancel_event.set()
+            inc.close_current_file()
+            if notify_peer:
+                if inc.channel is not None:
+                    self._safe_dc_send(inc.channel, {"type": "transfer_cancel", "transfer_id": transfer_id})
+                await self._send_signaling(
+                    {"type": "transfer_cancel", "to": inc.peer_id, "transfer_id": transfer_id}
+                )
+            await self._close_pc(inc.pc)
+            shutil.rmtree(inc.partial_dir, ignore_errors=True)
+            self._incoming.pop(transfer_id, None)
+            if inc.manifest is not None:
+                self._emit_transfer_progress(
+                    transfer_id=inc.transfer_id,
+                    direction="receive",
+                    peer_id=inc.peer_id,
+                    peer_name=inc.peer_name,
+                    item_name=inc.manifest["root_name"],
+                    is_folder=bool(inc.manifest.get("is_folder", False)),
+                    total_bytes=int(inc.manifest["total_bytes"]),
+                    transferred_bytes=inc.total_received_bytes(),
+                    speed_mbps=0.0,
+                    eta_seconds=None,
+                    status="cancelled",
+                    cancelled_by=inc.cancelled_by,
+                )
+
+    async def _handle_remote_cancel(self, transfer_id: str) -> None:
+        tx = self._outgoing.get(transfer_id)
+        if tx is not None:
+            if tx.status == "cancelled" and tx.cancel_event.is_set():
+                return
+            tx.cancelled_by = tx.cancelled_by or "remote"
+            tx.cancel_event.set()
+            if tx.task is None:
                 tx.status = "cancelled"
                 self._outgoing.pop(transfer_id, None)
                 self._emit_transfer_progress(
@@ -3436,55 +3530,19 @@ class P2PEngine:
                     speed_mbps=0.0,
                     eta_seconds=None,
                     status="cancelled",
+                    cancelled_by="remote",
                 )
                 return
-            if notify_peer:
-                if tx.channel is not None:
-                    self._safe_dc_send(tx.channel, {"type": "cancel", "transfer_id": transfer_id})
-                await self._send_signaling(
-                    {"type": "cancel", "to": tx.peer_id, "transfer_id": transfer_id}
-                )
             tx.task.cancel()
             await self._close_pc(tx.pc)
             return
 
         inc = self._incoming.get(transfer_id)
         if inc is not None:
-            inc.cancel_event.set()
-            inc.close_current_file()
-            if notify_peer:
-                if inc.channel is not None:
-                    self._safe_dc_send(inc.channel, {"type": "cancel", "transfer_id": transfer_id})
-                await self._send_signaling(
-                    {"type": "cancel", "to": inc.peer_id, "transfer_id": transfer_id}
-                )
-            await self._close_pc(inc.pc)
-            shutil.rmtree(inc.partial_dir, ignore_errors=True)
-            self._incoming.pop(transfer_id, None)
-            if inc.manifest is not None:
-                self._emit_transfer_progress(
-                    transfer_id=inc.transfer_id,
-                    direction="receive",
-                    peer_id=inc.peer_id,
-                    peer_name=inc.peer_name,
-                    item_name=inc.manifest["root_name"],
-                    is_folder=bool(inc.manifest.get("is_folder", False)),
-                    total_bytes=int(inc.manifest["total_bytes"]),
-                    transferred_bytes=inc.total_received_bytes(),
-                    speed_mbps=0.0,
-                    eta_seconds=None,
-                    status="cancelled",
-                )
-
-    async def _handle_remote_cancel(self, transfer_id: str) -> None:
-        tx = self._outgoing.get(transfer_id)
-        if tx is not None:
-            tx.cancel_event.set()
-            await self._close_pc(tx.pc)
-            return
-
-        inc = self._incoming.get(transfer_id)
-        if inc is not None:
+            if inc.status == "cancelled" and inc.cancel_event.is_set():
+                return
+            inc.cancelled_by = inc.cancelled_by or "remote"
+            inc.status = "cancelled"
             inc.cancel_event.set()
             inc.close_current_file()
             await self._close_pc(inc.pc)
@@ -3503,6 +3561,7 @@ class P2PEngine:
                     speed_mbps=0.0,
                     eta_seconds=None,
                     status="cancelled",
+                    cancelled_by="remote",
                 )
         else:
             # Si le transfert était en attente de reprise côté disque, supprimer aussi le dossier .part
@@ -4001,6 +4060,7 @@ class P2PEngine:
         duration_seconds: Optional[float] = None,
         avg_speed_mbps: Optional[float] = None,
         chunk_size: Optional[int] = None,
+        cancelled_by: str = "",
     ) -> None:
         progress = 1.0 if total_bytes == 0 and status == "completed" else (
             min(1.0, transferred_bytes / total_bytes) if total_bytes > 0 else 0.0
@@ -4022,6 +4082,8 @@ class P2PEngine:
             "error": error,
             "saved_path": saved_path,
         }
+        if cancelled_by:
+            payload["cancelled_by"] = cancelled_by
         if duration_seconds is not None:
             payload["duration_seconds"] = duration_seconds
         if avg_speed_mbps is not None:

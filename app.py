@@ -161,7 +161,7 @@ logger = logging.getLogger("netdrop.app")
 # ---------------------------------------------------------------------------
 # Version & configuration réseau / mises à jour
 # ---------------------------------------------------------------------------
-APP_VERSION = "2.11.27"
+APP_VERSION = "2.11.28"
 ENGINE_UPDATE_INTERVAL_SECONDS = 4 * 24 * 3600  # 4 jours
 SUPPORT_WHATSAPP_FALLBACK = "24177764630"
 SUPPORT_EMAIL = "netdropofficiel@gmail.com"
@@ -751,6 +751,7 @@ class TransferCard(ctk.CTkFrame):
         self._on_dismiss = on_dismiss
         self._last_ui_update = 0.0
         self._last_status = ""
+        self._cancelling = False
 
         self.grid_columnconfigure(0, weight=1)
 
@@ -815,14 +816,22 @@ class TransferCard(ctk.CTkFrame):
         self.btn_action = ctk.CTkButton(
             bottom,
             text="Annuler",
-            width=72,
+            width=84,
             height=26,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             font=ctk.CTkFont(size=11),
-            command=lambda: self._on_cancel(self.transfer_id),
+            command=self._handle_cancel_click,
         )
         self.btn_action.grid(row=0, column=2, padx=(6, 0))
+
+    def _handle_cancel_click(self) -> None:
+        if self._cancelling or self._last_status in ("completed", "cancelled", "failed"):
+            return
+        self._cancelling = True
+        self.lbl_status.configure(text="Annulation…", text_color=ORANGE)
+        self.btn_action.configure(state="disabled", text="Annulation…")
+        self._on_cancel(self.transfer_id)
 
     def update_state(self, event: dict[str, Any]) -> None:
         status = str(event.get("status") or "")
@@ -848,6 +857,9 @@ class TransferCard(ctk.CTkFrame):
         animate_progress(self.progress, max(0.0, min(1.0, progress)), duration_ms=180)
         pct = int(round(progress * 100))
 
+        if self._cancelling and status not in ("cancelled", "completed", "failed"):
+            self.lbl_status.configure(text="Annulation…", text_color=ORANGE)
+            return
         if status == "queued":
             self.lbl_status.configure(text="En file d'attente", text_color=TEXT_SECONDARY)
             self.progress.configure(progress_color=GRAY)
@@ -871,6 +883,7 @@ class TransferCard(ctk.CTkFrame):
                 text=f"{pct}%  •  {format_bytes(transferred)} / {format_bytes(total)}  •  {msg}"
             )
         elif status == "completed":
+            self._cancelling = False
             self.lbl_status.configure(
                 text=("Terminé ✓ (Local • SHA-256 OK)" if is_lan else "Terminé ✓ (SHA-256 OK)"),
                 text_color=GREEN,
@@ -888,26 +901,33 @@ class TransferCard(ctk.CTkFrame):
             if self.saved_path:
                 self.btn_open.grid(row=0, column=1, padx=(6, 0))
             self.btn_action.configure(
+                state="normal",
                 text="Fermer",
                 fg_color=CARD_BG,
                 hover_color="#25344f",
                 command=lambda: self._on_dismiss(self.transfer_id),
             )
         elif status == "cancelled":
-            self.lbl_status.configure(text="Annulé", text_color=GRAY)
+            self._cancelling = False
+            cancelled_by = str(event.get("cancelled_by") or "")
+            label_cancel = "Annulé par l'autre appareil" if cancelled_by == "remote" else "Transfert annulé"
+            self.lbl_status.configure(text=label_cancel, text_color=GRAY)
             self.progress.configure(progress_color=GRAY)
-            self.lbl_meta.configure(text=f"Transfert annulé à {pct}%")
+            self.lbl_meta.configure(text=f"{label_cancel} à {pct}%")
             self.btn_action.configure(
+                state="normal",
                 text="Fermer",
                 fg_color=CARD_BG,
                 hover_color="#25344f",
                 command=lambda: self._on_dismiss(self.transfer_id),
             )
         elif status == "failed":
+            self._cancelling = False
             self.lbl_status.configure(text="Échec", text_color=RED)
             self.progress.configure(progress_color=RED)
             self.lbl_meta.configure(text=error or "Erreur lors du transfert.")
             self.btn_action.configure(
+                state="normal",
                 text="Fermer",
                 fg_color=CARD_BG,
                 hover_color="#25344f",
@@ -2615,12 +2635,31 @@ class NetDropApp(_BaseWindow):
         transfers_box.grid_columnconfigure(0, weight=1)
         transfers_box.grid_rowconfigure(1, weight=1)
 
+        transfers_header = ctk.CTkFrame(transfers_box, fg_color="transparent")
+        transfers_header.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        transfers_header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            transfers_box,
+            transfers_header,
             text="Transferts actifs et récents",
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        ).grid(row=0, column=0, sticky="w")
+        self.btn_cancel_all_transfers = ctk.CTkButton(
+            transfers_header,
+            text="Tout annuler",
+            width=98,
+            height=24,
+            corner_radius=7,
+            fg_color="#3B141A",
+            hover_color="#5C1B24",
+            border_width=1,
+            border_color="#7F1D1D",
+            text_color="#FECACA",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            command=self._cancel_all_transfers,
+        )
+        self.btn_cancel_all_transfers.grid(row=0, column=1, sticky="e")
+        self.btn_cancel_all_transfers.grid_remove()
 
         self.transfers_scroll = style_scrollable_frame(ctk.CTkScrollableFrame(transfers_box, fg_color="transparent"))
         self.transfers_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 12))
@@ -7105,10 +7144,32 @@ class NetDropApp(_BaseWindow):
     def _cancel_transfer(self, transfer_id: str) -> None:
         self.engine.cancel_transfer(transfer_id)
 
+    def _cancel_all_transfers(self) -> None:
+        for card in list(self.transfer_cards.values()):
+            if card._last_status in ("queued", "connecting", "transferring", "reconnecting") and not card._cancelling:
+                card._handle_cancel_click()
+        if hasattr(self.engine, "cancel_all_transfers"):
+            self.engine.cancel_all_transfers()
+        if hasattr(self, "btn_cancel_all_transfers"):
+            self.btn_cancel_all_transfers.grid_remove()
+
+    def _refresh_cancel_all_visibility(self) -> None:
+        if not hasattr(self, "btn_cancel_all_transfers"):
+            return
+        active_cnt = sum(
+            1 for c in self.transfer_cards.values()
+            if c._last_status in ("queued", "connecting", "transferring", "reconnecting")
+        )
+        if active_cnt >= 2:
+            self.btn_cancel_all_transfers.grid()
+        else:
+            self.btn_cancel_all_transfers.grid_remove()
+
     def _dismiss_card(self, transfer_id: str) -> None:
         card = self.transfer_cards.pop(transfer_id, None)
         if card is not None:
             card.destroy()
+        self._refresh_cancel_all_visibility()
         if not self.transfer_cards:
             self.lbl_no_transfers.grid(row=0, column=0, pady=24)
 
@@ -7362,6 +7423,7 @@ class NetDropApp(_BaseWindow):
                 card.pack(fill="x", padx=2, pady=4)
                 self.transfer_cards[tid] = card
             card.update_state(event)
+            self._refresh_cancel_all_visibility()
             peer_id_ev = str(event.get("peer_id") or "")
             if self._is_mobile_peer(peer_id_ev) and hasattr(self, "phone_transfers_scroll"):
                 pcard = self.phone_transfer_cards.get(tid)

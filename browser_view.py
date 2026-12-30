@@ -832,6 +832,19 @@ if not _IS_BROWSER_WORKER:
 else:
     BG_DARK = "#0B0F17"
 
+# Chrome sombre plat & fluide façon Brave (sans boîtes lourdes ni bordures agressives)
+_BRAVE_STRIP_BG = "#11131A"
+_BRAVE_BAR_BG = "#1E222E"
+_BRAVE_TAB_HOVER = "#181C26"
+_BRAVE_TAB_BORDER = "#2F374B"
+_BRAVE_OMNI_BG = "#12151E"
+_BRAVE_OMNI_BORDER = "#2A3142"
+_BRAVE_OMNI_FOCUS = "#3B82F6"
+_BRAVE_DIVIDER = "#252B3B"
+_BRAVE_HOVER = "#2A3142"
+_BRAVE_TEXT_MUTED = "#94A3B8"
+_BRAVE_BM_TEXT = "#CBD5E1"
+
 HOME_SHORTCUTS: list[tuple[str, str, str]] = [
     ("YouTube", "https://www.youtube.com", "▶"),
     ("Facebook", "https://www.facebook.com", "f"),
@@ -1518,26 +1531,78 @@ def resolve_floating_button_state(
     }
 
 
-def build_home_html(private: bool = False) -> str:
-    """Page d'accueil sombre style Chrome (inclut YouTube, Facebook, TikTok, Google, Anime-Sama)."""
-    cards = []
+def _format_shield_stats(stats: Optional[dict[str, Any]] = None) -> tuple[str, str, str]:
+    s = stats if isinstance(stats, dict) else {}
+    blocked = max(0, int(s.get("blocked") or 0))
+    saved_mb = float(s.get("saved_mb") if s.get("saved_mb") is not None else (blocked * 0.012))
+    saved_min = float(s.get("saved_min") if s.get("saved_min") is not None else (blocked * 0.0008))
+    blocked_str = f"{blocked:,}".replace(",", " ")
+    if saved_mb >= 1024:
+        bw_str = f"{saved_mb / 1024:.1f} Go".replace(".", ",")
+    else:
+        bw_str = f"{saved_mb:.1f} Mo".replace(".", ",")
+    if saved_min >= 60:
+        t_str = f"{saved_min / 60:.1f} h".replace(".", ",")
+    elif saved_min >= 1:
+        t_str = f"{int(round(saved_min))} min"
+    else:
+        t_str = f"{int(round(saved_min * 60))} s"
+    return blocked_str, bw_str, t_str
+
+
+def build_home_html(private: bool = False, stats: Optional[dict[str, Any]] = None) -> str:
+    """Page d'accueil épurée façon Brave (tuiles rapides, recherche centrée, statistiques bouclier)."""
+    tiles = []
     for label, url, icon in HOME_SHORTCUTS:
-        cards.append(
-            f'<a class="card" href="{url}">'
-            f'<div class="icon">{icon}</div>'
-            f'<div class="label">{label}</div>'
-            f'<div class="sub">{urllib.parse.urlparse(url).hostname}</div>'
+        host = urllib.parse.urlparse(url).hostname or label
+        tiles.append(
+            f'<a class="tile" href="{url}" title="{host}">'
+            f'<div class="tile-icon">{icon}</div>'
+            f'<div class="tile-label">{label}</div>'
             f"</a>"
         )
-    cards_html = "\n".join(cards)
+    tiles_html = "\n".join(tiles)
+    blocked_str, bw_str, t_str = _format_shield_stats(stats)
     mode_badge = (
         '<div class="priv-badge">Navigation privée active — aucun historique ni cookie enregistré</div>'
         if private
-        else '<div class="subtitle">Bouclier AdBlock actif • Blocage pop-ups externe • Détection vidéo automatique</div>'
+        else ""
     )
-    bg = "#0D0B1A" if private else "#0A0F1C"
-    glow = "rgba(139, 92, 246, 0.22)" if private else "rgba(59, 130, 246, 0.18)"
-    glow_alt = "rgba(99, 102, 241, 0.12)" if private else "rgba(99, 102, 241, 0.10)"
+    if private:
+        bg_layers = (
+            "radial-gradient(62% 52% at 22% 18%, rgba(124, 58, 237, 0.34) 0%, transparent 62%),"
+            "radial-gradient(58% 52% at 82% 84%, rgba(79, 70, 229, 0.28) 0%, transparent 60%),"
+            "linear-gradient(155deg, #0D0B18 0%, #130F24 52%, #0B0D17 100%)"
+        )
+    else:
+        bg_layers = (
+            "radial-gradient(58% 48% at 18% 22%, rgba(168, 85, 247, 0.24) 0%, transparent 64%),"
+            "radial-gradient(56% 52% at 82% 18%, rgba(37, 99, 235, 0.24) 0%, transparent 64%),"
+            "radial-gradient(68% 54% at 52% 88%, rgba(14, 116, 144, 0.16) 0%, transparent 66%),"
+            "linear-gradient(155deg, #0C0E18 0%, #141628 48%, #0B0F1A 100%)"
+        )
+    stats_card_html = (
+        ""
+        if private
+        else f"""<div class="stats-card">
+      <div class="stats-title">Statistiques NetDrop</div>
+      <div class="stats-row">
+        <div class="stat">
+          <div class="stat-val accent-orange">{blocked_str}</div>
+          <div class="stat-lbl">Traqueurs et pubs bloqués</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val accent-purple">{bw_str}</div>
+          <div class="stat-lbl">Bande passante économisée</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val accent-light">{t_str}</div>
+          <div class="stat-lbl">Temps gagné</div>
+        </div>
+      </div>
+    </div>"""
+    )
+    placeholder = "Rechercher en navigation privée ou saisir une URL…" if private else "Rechercher sur Google ou saisir une URL…"
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -1547,94 +1612,128 @@ def build_home_html(private: bool = False) -> str:
 <style>
   * {{ box-sizing: border-box; }}
   @keyframes ndFadeIn {{
-    from {{ opacity: 0; transform: translateY(8px); }}
+    from {{ opacity: 0; transform: translateY(6px); }}
     to {{ opacity: 1; transform: translateY(0); }}
   }}
   html, body {{
     margin: 0; padding: 0; width: 100%; height: 100%; min-height: 100%;
     overflow-x: clip; overflow-y: auto;
-    background:
-      radial-gradient(64% 44% at 50% -6%, {glow} 0%, {glow_alt} 42%, transparent 78%),
-      {bg};
+    background: {bg_layers};
+    background-attachment: fixed;
     color: #f8fafc;
     font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }}
-  .wrap {{
-    width: 100%; max-width: 820px; min-height: 100vh; margin: 0 auto;
-    padding: 40px 24px 36px; text-align: center;
-    display: flex; flex-direction: column; justify-content: center;
-    animation: ndFadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  .page {{
+    width: 100%; min-height: 100vh; padding: 48px 24px 32px;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    animation: ndFadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }}
-  h1 {{ margin: 0 0 8px; font-size: 32px; letter-spacing: -0.6px; font-weight: 700; }}
-  .subtitle {{ color: #94a3b8; font-size: 13.5px; margin-bottom: 26px; }}
+  .top-group {{
+    width: 100%; max-width: 760px; display: flex; flex-direction: column; align-items: center;
+  }}
   .priv-badge {{
-    display: inline-block; margin-bottom: 26px; padding: 7px 14px; border-radius: 999px;
-    background: rgba(139, 92, 246, 0.16); border: 1px solid rgba(167, 139, 250, 0.45);
-    color: #ddd6fe; font-size: 12.5px; backdrop-filter: blur(8px);
+    display: inline-block; margin-bottom: 22px; padding: 6px 14px; border-radius: 999px;
+    background: rgba(139, 92, 246, 0.18); border: 1px solid rgba(167, 139, 250, 0.42);
+    color: #e9d5ff; font-size: 12px; backdrop-filter: blur(12px);
   }}
-  form {{ display: flex; gap: 10px; width: 100%; max-width: 600px; margin: 0 auto 34px; }}
-  input {{
-    flex: 1; padding: 13px 16px; border-radius: 12px;
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    background: rgba(19, 28, 46, 0.78);
-    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-    color: #f8fafc; font-size: 14px; outline: none;
-    transition: border-color 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+  .tiles {{
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 18px;
+    margin-bottom: 34px;
   }}
-  input:focus {{
-    border-color: #3B82F6;
-    background: rgba(19, 28, 46, 0.94);
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), 0 8px 24px rgba(0, 0, 0, 0.35);
+  .tile {{
+    width: 76px; text-decoration: none; color: #e2e8f0;
+    display: flex; flex-direction: column; align-items: center; gap: 7px;
+    transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }}
-  button {{
-    padding: 0 22px; border: 1px solid rgba(147,197,253,0.45); border-radius: 12px;
-    background: linear-gradient(180deg, #3B82F6 0%, #2563EB 100%);
-    color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
-    box-shadow: 0 6px 18px rgba(37,99,235,0.34), inset 0 1px 0 rgba(255,255,255,0.28);
-    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease, box-shadow 160ms ease;
-  }}
-  button:hover {{ filter: brightness(1.08); box-shadow: 0 8px 22px rgba(59,130,246,0.42); }}
-  button:active {{ transform: translateY(1px); }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 14px; }}
-  .card {{
-    display: block; text-decoration: none; color: #f1f5f9;
-    background: rgba(19, 28, 46, 0.72);
-    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-top-color: rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-    padding: 20px 12px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    transition: all 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  }}
-  .card:hover {{
-    transform: translateY(-3px);
-    background: rgba(26, 38, 62, 0.86);
-    border-color: rgba(59, 130, 246, 0.65);
-    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5), 0 0 18px rgba(59, 130, 246, 0.18);
-  }}
-  .icon {{
-    width: 44px; height: 44px; border-radius: 12px; margin: 0 auto 9px;
+  .tile:hover {{ transform: translateY(-2px); color: #ffffff; }}
+  .tile-icon {{
+    width: 50px; height: 50px; border-radius: 14px;
     display: flex; align-items: center; justify-content: center;
-    background: rgba(37, 99, 235, 0.18); border: 1px solid rgba(96, 165, 250, 0.25);
-    color: #60a5fa; font-size: 20px; font-weight: 800;
+    background: rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f8fafc; font-size: 20px; font-weight: 700;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+    transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
   }}
-  .label {{ font-weight: 700; font-size: 14px; }}
-  .sub {{ margin-top: 4px; color: #94a3b8; font-size: 11px; }}
-  .tip {{ margin-top: 30px; color: #64748b; font-size: 12px; line-height: 1.5; }}
+  .tile:hover .tile-icon {{
+    background: rgba(255, 255, 255, 0.17);
+    border-color: rgba(255, 255, 255, 0.28);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
+  }}
+  .tile-label {{
+    font-size: 11.5px; font-weight: 500; max-width: 74px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  }}
+  .search-form {{
+    display: flex; align-items: center; gap: 10px;
+    width: 100%; max-width: 460px; height: 44px; padding: 0 16px;
+    border-radius: 999px;
+    background: rgba(15, 19, 30, 0.72);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+  }}
+  .search-form:focus-within {{
+    background: rgba(18, 22, 34, 0.90);
+    border-color: rgba(96, 165, 250, 0.70);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), 0 12px 32px rgba(0, 0, 0, 0.42);
+  }}
+  .shield-dot {{
+    width: 18px; height: 18px; border-radius: 6px; flex-shrink: 0;
+    background: linear-gradient(135deg, #3B82F6 0%, #8B5CF6 100%);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 800; color: #fff;
+  }}
+  .search-form input {{
+    flex: 1; border: none; background: transparent; color: #f8fafc;
+    font-size: 13.5px; outline: none;
+  }}
+  .search-form input::placeholder {{ color: #94a3b8; }}
+  .stats-card {{
+    width: 100%; max-width: 470px; margin-top: 28px;
+    padding: 16px 22px; border-radius: 16px;
+    background: rgba(18, 20, 32, 0.66);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.36);
+  }}
+  .stats-title {{
+    font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 12px; letter-spacing: 0.2px;
+  }}
+  .stats-row {{
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px;
+  }}
+  .stat-val {{
+    font-size: 20px; font-weight: 700; letter-spacing: -0.3px; margin-bottom: 2px;
+  }}
+  .accent-orange {{ color: #FB923C; }}
+  .accent-purple {{ color: #C084FC; }}
+  .accent-light {{ color: #F1F5F9; }}
+  .stat-lbl {{
+    font-size: 11px; color: #94a3b8; line-height: 1.3;
+  }}
+  .tip {{
+    margin-top: 18px; color: rgba(203, 213, 225, 0.58); font-size: 11px; text-align: center;
+  }}
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <h1>{"Navigation privée" if private else "Navigateur NetDrop"}</h1>
-    {mode_badge}
-    <form onsubmit="var q=document.getElementById('q').value.trim(); if(!q) return false; location.href=/^https?:\\/\\//i.test(q)?q:'https://www.google.com/search?q='+encodeURIComponent(q); return false;">
-      <input id="q" type="text" placeholder="Rechercher sur Google ou saisir une URL…" autofocus />
-      <button type="submit">Aller</button>
-    </form>
-    <div class="grid">{cards_html}</div>
-    <div class="tip">
-      Raccourcis : <strong>Ctrl+T</strong> nouvel onglet • <strong>Ctrl+W</strong> fermer • <strong>Ctrl+Shift+T</strong> rouvrir • <strong>Ctrl+L</strong> URL • <strong>Ctrl+F</strong> rechercher • <strong>F11</strong> plein écran
+  <div class="page">
+    <div class="top-group">
+      {mode_badge}
+      <div class="tiles">{tiles_html}</div>
+      <form class="search-form" onsubmit="var q=document.getElementById('q').value.trim(); if(!q) return false; location.href=/^https?:\\/\\//i.test(q)?q:'https://www.google.com/search?q='+encodeURIComponent(q); return false;">
+        <span class="shield-dot">N</span>
+        <input id="q" type="text" placeholder="{placeholder}" autofocus />
+      </form>
+    </div>
+    <div>
+      {stats_card_html}
+      <div class="tip">Ctrl+T nouvel onglet • Ctrl+W fermer • Ctrl+Shift+T rouvrir • Ctrl+L URL • F11 plein écran</div>
     </div>
   </div>
 </body>
@@ -6310,9 +6409,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
 
-        # Ligne 0 : Barre d'onglets strictement figée (height=38px), 2 zones (gauche élastique clippée | droite fixe)
-        self.tab_strip = ctk.CTkFrame(self, fg_color=BG_DARK, corner_radius=0, height=38)
-        self.tab_strip.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
+        # Ligne 0 : Barre d'onglets plate & compacte façon Brave (height=34px)
+        self.tab_strip = ctk.CTkFrame(self, fg_color=_BRAVE_STRIP_BG, corner_radius=0, height=34)
+        self.tab_strip.grid(row=0, column=0, sticky="ew", padx=0, pady=0)
         self.tab_strip.grid_propagate(False)
         self.tab_strip.grid_columnconfigure(0, weight=1)
         self.tab_strip.grid_columnconfigure(1, weight=0)
@@ -6320,26 +6419,26 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.tab_strip.grid_rowconfigure(0, weight=1)
 
         self.tab_canvas = tk.Canvas(
-            self.tab_strip, bg=BG_DARK, height=34, bd=0, highlightthickness=0,
+            self.tab_strip, bg=_BRAVE_STRIP_BG, height=30, bd=0, highlightthickness=0,
         )
-        self.tab_canvas.grid(row=0, column=0, sticky="nsew", padx=(4, 2), pady=2)
-        self.tab_buttons_frame = tk.Frame(self.tab_canvas, bg=BG_DARK, bd=0, highlightthickness=0)
+        self.tab_canvas.grid(row=0, column=0, sticky="nsew", padx=(6, 2), pady=(3, 0))
+        self.tab_buttons_frame = tk.Frame(self.tab_canvas, bg=_BRAVE_STRIP_BG, bd=0, highlightthickness=0)
         self._tab_canvas_win = self.tab_canvas.create_window((0, 0), window=self.tab_buttons_frame, anchor="nw")
         self.tab_canvas.bind("<Configure>", self._on_tab_strip_configure, add="+")
         self.tab_canvas.bind("<MouseWheel>", self._on_tab_strip_mousewheel, add="+")
         self.tab_canvas.bind("<Shift-MouseWheel>", self._on_tab_strip_mousewheel, add="+")
 
-        self.tab_scroll_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=48, height=30)
+        self.tab_scroll_frame = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=48, height=28)
         self.btn_tab_scroll_left = ctk.CTkButton(
-            self.tab_scroll_frame, text="‹", width=22, height=26, corner_radius=6,
-            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            self.tab_scroll_frame, text="‹", width=22, height=24, corner_radius=12,
+            fg_color="transparent", hover_color=_BRAVE_TAB_HOVER, border_width=0,
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             command=lambda: self._scroll_tab_strip(-1),
         )
         self.btn_tab_scroll_left.pack(side="left", padx=(0, 2))
         self.btn_tab_scroll_right = ctk.CTkButton(
-            self.tab_scroll_frame, text="›", width=22, height=26, corner_radius=6,
-            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+            self.tab_scroll_frame, text="›", width=22, height=24, corner_radius=12,
+            fg_color="transparent", hover_color=_BRAVE_TAB_HOVER, border_width=0,
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             command=lambda: self._scroll_tab_strip(1),
         )
@@ -6347,45 +6446,42 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self.tab_scroll_frame.grid(row=0, column=1, sticky="e", padx=(0, 2))
         self.tab_scroll_frame.grid_remove()
 
-        strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=76, height=30)
-        strip_actions.grid(row=0, column=2, sticky="e", padx=4)
+        strip_actions = ctk.CTkFrame(self.tab_strip, fg_color="transparent", width=68, height=28)
+        strip_actions.grid(row=0, column=2, sticky="e", padx=(2, 6))
         strip_actions.pack_propagate(False)
 
         self.btn_new_tab = ctk.CTkButton(
-            strip_actions, text="", image=get_icon("plus", 15, TEXT_PRIMARY),
-            width=30, height=28, corner_radius=8,
-            fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER_LIGHT_TOP,
+            strip_actions, text="", image=get_icon("plus", 14, TEXT_PRIMARY),
+            width=28, height=26, corner_radius=13,
+            fg_color="transparent", hover_color=_BRAVE_TAB_HOVER, border_width=0,
             command=lambda: self.new_tab(""),
         )
-        self.btn_new_tab.pack(side="left", padx=(4, 4), pady=1)
+        self.btn_new_tab.pack(side="left", padx=(2, 4), pady=1)
 
         self.btn_new_private_tab = ctk.CTkButton(
-            strip_actions, text="", image=get_accent_icon("incognito", 15, glow=False),
-            width=32, height=28, corner_radius=8,
-            fg_color=PURPLE_SUBTLE, hover_color="#2D2454", border_width=1, border_color="#5B45B0",
+            strip_actions, text="", image=get_accent_icon("incognito", 14, glow=False),
+            width=28, height=26, corner_radius=13,
+            fg_color="transparent", hover_color="#2D2454", border_width=0,
             command=lambda: self.new_tab("", private=True),
         )
         self.btn_new_private_tab.pack(side="left", pady=1)
 
-        # Ligne 1 : Barre d'outils strictement figée (height=44px) avec relief Glass 3D
-        nav = ctk.CTkFrame(self, fg_color=CARD_TOP, corner_radius=12, border_width=1, border_color=BORDER, height=44)
-        nav.grid(row=1, column=0, sticky="ew", padx=4, pady=(2, 0))
+        # Ligne 1 : Barre d'outils plate & continue façon Brave (height=40px, zéro boîte encadrée)
+        nav = ctk.CTkFrame(self, fg_color=_BRAVE_BAR_BG, corner_radius=0, border_width=0, height=40)
+        nav.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
         nav.grid_propagate(False)
         nav.grid_columnconfigure(5, weight=1, minsize=140)
         nav.grid_rowconfigure(0, weight=1)
         self.nav_bar = nav
 
-        # Ligne lumineuse zénithale 1px (relief 3D)
-        tk.Frame(nav, bg=BORDER_LIGHT_TOP, height=1, bd=0, highlightthickness=0).place(relx=0.0, rely=0.0, relwidth=0.94, x=12, y=0)
-
         btn_cfg = {
-            "width": 32, "height": 32, "corner_radius": 8,
-            "fg_color": "transparent", "hover_color": HOVER_BG,
+            "width": 30, "height": 30, "corner_radius": 15,
+            "fg_color": "transparent", "hover_color": _BRAVE_HOVER,
             "border_width": 0, "text": "",
         }
-        ctk.CTkButton(nav, image=get_icon("arrow_left", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(6, 1))
-        ctk.CTkButton(nav, image=get_icon("arrow_right", 15, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1)
-        self.btn_reload_stop = ctk.CTkButton(nav, image=get_icon("refresh", 14, TEXT_PRIMARY), command=self._on_reload_or_stop, **btn_cfg)
+        ctk.CTkButton(nav, image=get_icon("arrow_left", 14, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "back"}), **btn_cfg).grid(row=0, column=0, padx=(8, 1))
+        ctk.CTkButton(nav, image=get_icon("arrow_right", 14, TEXT_PRIMARY), command=lambda: self._send_active({"cmd": "forward"}), **btn_cfg).grid(row=0, column=1, padx=1)
+        self.btn_reload_stop = ctk.CTkButton(nav, image=get_icon("refresh", 13, TEXT_PRIMARY), command=self._on_reload_or_stop, **btn_cfg)
         self.btn_reload_stop.grid(row=0, column=2, padx=1)
         self.btn_reload_stop.bind("<Button-3>", self._show_reload_context_menu, add="+")
         for _attr in ("_canvas", "_image_label", "_text_label"):
@@ -6395,9 +6491,9 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     _sub.bind("<Button-3>", self._show_reload_context_menu, add="+")
                 except Exception:
                     pass
-        ctk.CTkButton(nav, image=get_icon("home", 15, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 4))
+        ctk.CTkButton(nav, image=get_icon("home", 14, TEXT_PRIMARY), command=self.go_home, **btn_cfg).grid(row=0, column=3, padx=(1, 6))
 
-        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 14, glow=False), width=24, cursor="hand2")
+        self.lbl_sec = ctk.CTkLabel(nav, text="", image=get_accent_icon("lock", 13, glow=False), width=22, cursor="hand2")
         self.lbl_sec.grid(row=0, column=4, padx=(2, 2))
         self.lbl_sec.bind("<Button-1>", lambda _e: self._toggle_site_permissions_popup(), add="+")
         if hasattr(self.lbl_sec, "_image_label") and self.lbl_sec._image_label is not None:
@@ -6407,14 +6503,16 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 pass
 
         self.entry_url = ctk.CTkEntry(
-            nav, height=32, corner_radius=10, fg_color=INPUT_BG, border_color=BORDER, text_color=TEXT_PRIMARY,
+            nav, height=30, corner_radius=15, fg_color=_BRAVE_OMNI_BG, border_width=1,
+            border_color=_BRAVE_OMNI_BORDER, text_color=TEXT_PRIMARY,
             placeholder_text="Rechercher sur Google ou saisir une URL", state="normal",
         )
-        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 6))
+        self.entry_url.grid(row=0, column=5, sticky="ew", padx=(0, 8))
         self.entry_url.bind("<Return>", lambda _e: self._submit_url_entry())
         self.entry_url.bind("<Escape>", self._on_url_escape)
         self.entry_url.bind("<KeyRelease>", self._on_url_keyrelease)
-        self.entry_url.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions))
+        self.entry_url.bind("<FocusIn>", lambda _e: self.entry_url.configure(border_color=_BRAVE_OMNI_FOCUS), add="+")
+        self.entry_url.bind("<FocusOut>", lambda _e: (self.entry_url.configure(border_color=_BRAVE_OMNI_BORDER), self.after(160, self._hide_suggestions)), add="+")
         self.entry_url.bind("<Button-1>", self._on_url_click, add="+")
         self.entry_url.bind("<Button-3>", self._show_url_context_menu, add="+")
         if hasattr(self.entry_url, "_entry"):
@@ -6422,7 +6520,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.entry_url._entry.bind("<Button-3>", self._show_url_context_menu, add="+")
             self.entry_url._entry.bind("<Return>", lambda _e: self._submit_url_entry())
             self.entry_url._entry.bind("<Escape>", self._on_url_escape)
-            self.entry_url._entry.bind("<FocusOut>", lambda _e: self.after(160, self._hide_suggestions), add="+")
+            self.entry_url._entry.bind("<FocusIn>", lambda _e: self.entry_url.configure(border_color=_BRAVE_OMNI_FOCUS), add="+")
+            self.entry_url._entry.bind("<FocusOut>", lambda _e: (self.entry_url.configure(border_color=_BRAVE_OMNI_BORDER), self.after(160, self._hide_suggestions)), add="+")
         try:
             top_w = self.winfo_toplevel()
             self._outside_click_bind_id = top_w.bind("<Button-1>", self._on_global_click, add="+")
@@ -6454,42 +6553,42 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         )
         self.btn_pin.pack(side="left")
 
-        # Compteur bouclier AdBlock : largeur STRICTEMENT fixe (76px)
+        # Compteur bouclier AdBlock compact façon Brave (largeur STRICTEMENT fixe 68px)
         self.btn_adblock = ctk.CTkButton(
             nav, text="ON", image=get_accent_icon("shield", 14, glow=False), compound="left",
-            width=76, height=30, corner_radius=8,
-            fg_color=GREEN_SUBTLE, hover_color="#11382C", border_width=1, border_color="#1D5D48",
-            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            width=68, height=28, corner_radius=14,
+            fg_color="transparent", hover_color=_BRAVE_HOVER, border_width=0,
+            text_color="#86EFAC", font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self._show_adblock_menu_from_click,
         )
         self.btn_adblock.grid(row=0, column=7, padx=2)
         self.btn_adblock.bind("<Button-3>", self._show_adblock_menu)
 
-        ctk.CTkButton(nav, text="", image=get_icon("minus", 13, TEXT_SECONDARY), width=26, height=28, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(4, 1))
-        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"), text_color=TEXT_SECONDARY, width=38)
-        self.lbl_zoom.grid(row=0, column=9, padx=1)
-        ctk.CTkButton(nav, text="", image=get_icon("plus", 13, TEXT_SECONDARY), width=26, height=28, corner_radius=7, fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(1, 4))
+        ctk.CTkButton(nav, text="", image=get_icon("minus", 12, _BRAVE_TEXT_MUTED), width=24, height=24, corner_radius=12, fg_color="transparent", hover_color=_BRAVE_HOVER, border_width=0, command=lambda: self._adjust_zoom(-0.1)).grid(row=0, column=8, padx=(2, 0))
+        self.lbl_zoom = ctk.CTkLabel(nav, text="100%", font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"), text_color=_BRAVE_TEXT_MUTED, width=34)
+        self.lbl_zoom.grid(row=0, column=9, padx=0)
+        ctk.CTkButton(nav, text="", image=get_icon("plus", 12, _BRAVE_TEXT_MUTED), width=24, height=24, corner_radius=12, fg_color="transparent", hover_color=_BRAVE_HOVER, border_width=0, command=lambda: self._adjust_zoom(0.1)).grid(row=0, column=10, padx=(0, 2))
 
-        ctk.CTkButton(nav, text="", image=get_icon("clock", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self._open_history_dialog).grid(row=0, column=11, padx=1)
-        ctk.CTkButton(nav, text="", image=get_icon("maximize", 15, TEXT_PRIMARY), width=32, height=32, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG, command=self.toggle_fullscreen).grid(row=0, column=12, padx=1)
+        ctk.CTkButton(nav, text="", image=get_icon("clock", 14, TEXT_PRIMARY), width=28, height=28, corner_radius=14, fg_color="transparent", hover_color=_BRAVE_HOVER, command=self._open_history_dialog).grid(row=0, column=11, padx=1)
+        ctk.CTkButton(nav, text="", image=get_icon("maximize", 14, TEXT_PRIMARY), width=28, height=28, corner_radius=14, fg_color="transparent", hover_color=_BRAVE_HOVER, command=self.toggle_fullscreen).grid(row=0, column=12, padx=1)
 
-        # Raccourci téléchargements : slot STRICTEMENT fixe (58px, 0px shift quand le compteur change)
-        dl_slot = ctk.CTkFrame(nav, width=58, height=32, fg_color="transparent")
-        dl_slot.grid(row=0, column=13, padx=2)
+        # Raccourci téléchargements : slot STRICTEMENT fixe (56px, 0px shift quand le compteur change)
+        dl_slot = ctk.CTkFrame(nav, width=56, height=30, fg_color="transparent")
+        dl_slot.grid(row=0, column=13, padx=1)
         dl_slot.grid_propagate(False)
         dl_slot.grid_columnconfigure(0, weight=1)
         dl_slot.grid_rowconfigure(0, weight=1)
         self.btn_downloads_shortcut = ctk.CTkButton(
             dl_slot, text="", image=get_accent_icon("download", 14, glow=False), compound="left",
-            width=58, height=30, corner_radius=8, fg_color="transparent", hover_color=HOVER_BG,
-            border_width=0, border_color=BORDER,
+            width=56, height=28, corner_radius=14, fg_color="transparent", hover_color=_BRAVE_HOVER,
+            border_width=0, border_color=_BRAVE_BAR_BG,
             text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             command=self.toggle_download_bubble,
         )
         self.btn_downloads_shortcut.grid(row=0, column=0, sticky="nsew")
 
-        # Pastille HLS : emplacement STRICTEMENT réservé (width=104, border_width=1 permanent -> 0px shift)
-        self.hls_badge_slot = ctk.CTkFrame(nav, width=104, height=26, corner_radius=999, fg_color=CARD_TOP, border_width=1, border_color=CARD_TOP)
+        # Pastille HLS : emplacement STRICTEMENT réservé (width=102, 0px shift)
+        self.hls_badge_slot = ctk.CTkFrame(nav, width=102, height=24, corner_radius=999, fg_color=_BRAVE_BAR_BG, border_width=1, border_color=_BRAVE_BAR_BG)
         self.hls_badge_slot.grid(row=0, column=14, padx=(2, 8))
         self.hls_badge_slot.grid_propagate(False)
         self.hls_badge_slot.grid_columnconfigure(0, weight=1)
@@ -6497,21 +6596,23 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
         self.lbl_stream_badge = ctk.CTkLabel(
             self.hls_badge_slot, text="", font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
-            text_color=GREEN, width=96,
+            text_color=GREEN, width=94,
         )
         self.lbl_stream_badge.grid(row=0, column=0)
 
         # Barre de progression overlay 2px (position absolue en bas de nav_bar -> 0 saut vertical)
-        self.loading_bar = ctk.CTkProgressBar(nav, height=2, corner_radius=0, fg_color=CARD_TOP, progress_color=ACCENT_LIGHT)
+        self.loading_bar = ctk.CTkProgressBar(nav, height=2, corner_radius=0, fg_color=_BRAVE_BAR_BG, progress_color=ACCENT_LIGHT)
         self.loading_bar.set(0.0)
-        self.loading_bar.place(relx=0.0, rely=1.0, relwidth=0.98, x=6, y=-2, anchor="sw")
+        self.loading_bar.place(relx=0.0, rely=1.0, relwidth=1.0, x=0, y=-1, anchor="sw")
 
-        # Ligne 2 : Barre de favoris strictement figée (height=30px) avec débordement « » et réorganisation
-        self.bookmarks_bar = ctk.CTkFrame(self, fg_color="transparent", height=30)
-        self.bookmarks_bar.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 2))
+        # Ligne 2 : Barre de favoris plate façon Brave (height=26px, icônes + texte sans boîtes)
+        self.bookmarks_bar = ctk.CTkFrame(self, fg_color=_BRAVE_BAR_BG, corner_radius=0, height=26)
+        self.bookmarks_bar.grid(row=2, column=0, sticky="ew", padx=0, pady=0)
         self.bookmarks_bar.pack_propagate(False)
         self.bookmarks_bar.bind("<Configure>", self._on_bookmarks_configure, add="+")
         self._render_bookmarks_bar()
+        self._bookmarks_divider = tk.Frame(self.bookmarks_bar, bg=_BRAVE_DIVIDER, height=1, bd=0, highlightthickness=0)
+        self._bookmarks_divider.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw")
 
         # Ligne 3 : Barre Ctrl+F (masquée par défaut)
         self.find_bar = ctk.CTkFrame(self, fg_color=CARD_TOP, corner_radius=8, border_width=1, border_color=BORDER)
@@ -7017,7 +7118,6 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         is_muted = bool(t.get("muted"))
         if (
             entry.get("pinned") != is_pin
-            or entry.get("is_active") != is_act
             or entry.get("has_audio_btn") != has_audio_btn
             or entry.get("muted") != is_muted
         ):
@@ -7026,6 +7126,12 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             url_str = str(t.get("url") or "")
             has_unread = bool(t.get("has_unread_notif"))
             if is_pin:
+                if pill is not None and entry.get("is_active") != is_act:
+                    pill.configure(
+                        fg_color=_BRAVE_BAR_BG if is_act else _BRAVE_STRIP_BG,
+                        border_color=_BRAVE_TAB_BORDER if is_act else _BRAVE_STRIP_BG,
+                    )
+                    entry["is_active"] = is_act
                 fav_img = self.favicon_cache.get_icon(url_str)
                 if fav_img is None:
                     fav_img = get_accent_icon("globe", 14, glow=False)
@@ -7042,6 +7148,17 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                         dot_p.place_forget()
                     entry["last_unread"] = has_unread
             else:
+                lbl_t = entry.get("lbl_title")
+                if pill is not None and entry.get("is_active") != is_act:
+                    bg = "#2A2444" if (t["private"] and is_act) else (_BRAVE_BAR_BG if is_act else _BRAVE_STRIP_BG)
+                    border = "#6D54C7" if (t["private"] and is_act) else (_BRAVE_TAB_BORDER if is_act else _BRAVE_STRIP_BG)
+                    pill.configure(fg_color=bg, border_color=border)
+                    if lbl_t is not None:
+                        lbl_t.configure(
+                            text_color=TEXT_PRIMARY if is_act else _BRAVE_TEXT_MUTED,
+                            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold" if is_act else "normal"),
+                        )
+                    entry["is_active"] = is_act
                 ico_name = "incognito" if t["private"] else "globe"
                 use_fav = (
                     (not t["private"])
@@ -7049,7 +7166,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     and self.favicon_cache.has_cached_file(url_str)
                 )
                 tab_img = self.favicon_cache.get_icon(url_str) if use_fav else (
-                    get_accent_icon(ico_name, 13, glow=False) if is_act else get_icon(ico_name, 13, TEXT_SECONDARY)
+                    get_accent_icon(ico_name, 13, glow=False) if is_act else get_icon(ico_name, 13, _BRAVE_TEXT_MUTED)
                 )
                 lbl_icon = entry.get("lbl_icon")
                 if lbl_icon is not None and entry.get("last_img") is not tab_img:
@@ -7058,7 +7175,6 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 max_chars = int(entry.get("max_chars") or 12)
                 raw_t = (t.get("title") or "Nouvel onglet").strip()
                 short_t = (raw_t[: max_chars - 1] + "…") if len(raw_t) > max_chars else raw_t
-                lbl_t = entry.get("lbl_title")
                 if lbl_t is not None and entry.get("last_text") != short_t:
                     lbl_t.configure(text=short_t)
                     entry["last_text"] = short_t
@@ -7096,7 +7212,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 tid,
                 bool(t.get("pinned")),
                 bool(t.get("private")),
-                tid == self._active_tab_id,
+                (tid == self._active_tab_id) if (not t.get("pinned") and not layout["show_close_inactive"]) else False,
                 bool(t.get("playing_audio")),
                 bool(t.get("muted")),
             ))
@@ -7170,14 +7286,14 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                     is_pin = bool(t.get("pinned"))
                     has_unread = bool(t.get("has_unread_notif"))
                     if is_pin:
-                        bg = ACCENT_SUBTLE if is_act else "#152036"
-                        border = ACCENT_LIGHT if is_act else "#28426B"
+                        bg = _BRAVE_BAR_BG if is_act else _BRAVE_STRIP_BG
+                        border = _BRAVE_TAB_BORDER if is_act else _BRAVE_STRIP_BG
                         pill_w = int(layout["pinned_width"])
                         pill = ctk.CTkFrame(
-                            self.tab_buttons_frame, fg_color=bg, corner_radius=9,
-                            border_width=1, border_color=border, width=pill_w, height=30,
+                            self.tab_buttons_frame, fg_color=bg, corner_radius=8,
+                            border_width=1, border_color=border, width=pill_w, height=28,
                         )
-                        pill.pack(side="left", padx=(0, 4), pady=1)
+                        pill.pack(side="left", padx=(0, 3), pady=1)
                         pill.pack_propagate(False)
                         self._tab_slot_bounds.append((tid, x_cursor, x_cursor + pill_w))
                         x_cursor += pill_w + 4
@@ -7215,16 +7331,16 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                             w.bind("<Leave>", lambda _e: self._hide_tab_tooltip(), add="+")
                         self._bind_tab_drag([pill, lbl_fav], tid)
                     else:
-                        bg = PURPLE_SUBTLE if (t["private"] and is_act) else (CARD_TOP if is_act else INPUT_BG)
-                        border = PURPLE if t["private"] else (ACCENT_LIGHT if is_act else BORDER)
+                        bg = "#2A2444" if (t["private"] and is_act) else (_BRAVE_BAR_BG if is_act else _BRAVE_STRIP_BG)
+                        border = "#6D54C7" if (t["private"] and is_act) else (_BRAVE_TAB_BORDER if is_act else _BRAVE_STRIP_BG)
                         pill_w = int(layout["normal_width"])
                         show_close = bool(is_act or layout["show_close_inactive"])
                         has_audio_btn = bool(t["playing_audio"] or t["muted"])
                         pill = ctk.CTkFrame(
-                            self.tab_buttons_frame, fg_color=bg, corner_radius=9,
-                            border_width=1, border_color=border, width=pill_w, height=30,
+                            self.tab_buttons_frame, fg_color=bg, corner_radius=8,
+                            border_width=1, border_color=border, width=pill_w, height=28,
                         )
-                        pill.pack(side="left", padx=(0, 4), pady=1)
+                        pill.pack(side="left", padx=(0, 3), pady=1)
                         pill.pack_propagate(False)
                         self._tab_slot_bounds.append((tid, x_cursor, x_cursor + pill_w))
                         x_cursor += pill_w + 4
@@ -7365,6 +7481,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         self._bm_resize_job = None
         try:
             for child in self.bookmarks_bar.winfo_children():
+                if child is getattr(self, "_bookmarks_divider", None):
+                    continue
                 child.destroy()
             self._bm_drop_indicator = None
             bms = self.data_store.get_bookmarks()
@@ -7384,31 +7502,32 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
                 if not u:
                     continue
                 t = INVISIBLE_URL_CHARS_RE.sub("", str(bm.get("title") or u)).strip()[:22] or u[:22]
-                est_w = max(56, min(176, int(len(t) * 7.6) + 26))
-                if used_w + est_w + 5 <= max(100, bar_w - reserve_overflow):
+                has_fav = self.favicon_cache.has_cached_file(u)
+                est_w = max(54, min(176, int(len(t) * 7.2) + (38 if has_fav else 20)))
+                if used_w + est_w + 4 <= max(100, bar_w - reserve_overflow):
                     visible.append((idx, {"url": u, "title": t}, est_w))
-                    used_w += est_w + 5
+                    used_w += est_w + 4
                 else:
                     overflow.append({"url": u, "title": t})
 
             bm_slots: list[tuple[int, int, int]] = []
-            x_cur = 0
+            x_cur = 8
             for orig_idx, item, est_w in visible:
                 u = item["url"]
                 t = item["title"]
+                bm_icon = self.favicon_cache.get_icon(u) if self.favicon_cache.has_cached_file(u) else None
                 b = ctk.CTkButton(
-                    self.bookmarks_bar, text=t, width=est_w, height=24, corner_radius=12,
-                    fg_color=CARD_BG, hover_color=CARD_ALT, border_width=1, border_color=BORDER,
-                    font=ctk.CTkFont(size=11, weight="bold"),
+                    self.bookmarks_bar, text=t, image=bm_icon, compound="left",
+                    width=est_w, height=22, corner_radius=10,
+                    fg_color=_BRAVE_BAR_BG, hover_color=_BRAVE_HOVER,
+                    border_width=0, text_color=_BRAVE_BM_TEXT,
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="normal"),
                     command=lambda: None,
                 )
-                b.pack(side="left", padx=(0, 5), pady=1)
-                animate_hover_color(
-                    b, CARD_BG, HOVER_BG, duration_ms=140,
-                    border_normal=BORDER, border_hover=BORDER_HOVER,
-                )
+                b.pack(side="left", padx=(6 if x_cur == 8 else 0, 4), pady=2)
+                animate_hover_color(b, _BRAVE_BAR_BG, _BRAVE_HOVER, duration_ms=130)
                 bm_slots.append((orig_idx, x_cur, x_cur + est_w))
-                x_cur += est_w + 5
+                x_cur += est_w + 4
 
                 def _bind_bm(btn_w: Any, b_idx: int, target_u: str, target_t: str) -> None:
                     def _on_p(ev: Any) -> None:
@@ -7474,12 +7593,13 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
             if overflow:
                 btn_more = ctk.CTkButton(
-                    self.bookmarks_bar, text="»", width=28, height=24, corner_radius=12,
-                    fg_color=CARD_ALT, hover_color=HOVER_BG, border_width=1, border_color=BORDER,
+                    self.bookmarks_bar, text="»", width=26, height=22, corner_radius=10,
+                    fg_color=_BRAVE_BAR_BG, hover_color=_BRAVE_HOVER, border_width=0,
+                    text_color=_BRAVE_BM_TEXT,
                     font=ctk.CTkFont(size=12, weight="bold"),
                     command=lambda: None,
                 )
-                btn_more.pack(side="right", padx=(4, 0), pady=1)
+                btn_more.pack(side="right", padx=(4, 6), pady=2)
                 btn_more.configure(command=lambda w=btn_more, items=overflow: self._show_bookmarks_overflow_menu(w, items))
         finally:
             self._rendering_bookmarks = False

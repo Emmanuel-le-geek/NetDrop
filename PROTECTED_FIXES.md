@@ -54,6 +54,25 @@
 **Fichier :** `tests/test_p2p_bidirectional.py`
 - À exécuter avant toute mise à jour, build ou release touchant le moteur P2P ou le packaging.
 
+### G. Téléchargements Android — Annulation réelle & nettoyage
+**Fichiers :** `android/app/src/main/java/com/netdrop/app/NetDropBrowserPlugin.java`, `android/app/src/main/java/com/netdrop/app/NetDropStoragePlugin.java`, `web-mobile/app.js`, `web-mobile/styles.css`
+- Bouton `✕ Annuler` (`.btn-danger-soft`) affiché sur chaque téléchargement `queued` / `preparing` / `downloading`, désactivé dès le 1er clic (`Annulation…` → `Annulé`) avec actions `Relancer` / `Supprimer`, et blocage des événements de progression tardifs.
+- Bouton d'action `Annuler` dans les notifications Android (`ACTION_CANCEL_BROWSER_DOWNLOAD` / `ACTION_CANCEL_DIRECT_DOWNLOAD`) via `BroadcastReceiver` enregistré avec `ContextCompat.RECEIVER_NOT_EXPORTED` et `PendingIntent` `FLAG_IMMUTABLE`.
+- Coupure immédiate du flux (`activeConn.disconnect()` / `YoutubeDL.getInstance().destroyProcessById`), fermeture de la notification et suppression du fichier temporaire / entrée MediaStore incomplète (y compris garde-fou à 99 % avant finalisation).
+
+### H. Transferts P2P — Annulation synchronisée (`transfer_cancel`)
+**Fichiers :** `p2p_engine.py`, `lan_transfer.py`, `signaling_server.py`, `app.py`, `web-mobile/p2p_client.js`, `web-mobile/lan_client.js`, `web-mobile/app.js`, `netdrop-signaling/`
+- Relais `transfer_cancel` dans `RELAY_TYPES` (rétrocompatible avec `cancel`), envoyé sur le canal de contrôle DataChannel ET via le serveur de signalisation.
+- Arrêt immédiat côté expéditeur, fermeture propre et suppression du dossier/fichier partiel (`.part` / MediaStore `abort: true`) côté destinataire avec garde-fou 99 % avant finalisation, idempotence en cas d'annulation simultanée.
+- Distinction visuelle `Transfert annulé` vs `Annulé par l'autre appareil`, anti-double-clic (`Annulation…`), bouton `Tout annuler` sur les lots (`>= 2` transferts actifs/en file).
+- L'annulation d'un transfert ne ferme jamais le WebSocket de signalisation ni l'appairage : un nouveau transfert doit pouvoir démarrer immédiatement après.
+
+### I. Navigateur PC — Chrome plat & fluide façon Brave
+**Fichier :** `browser_view.py`
+- Barre d'onglets compacte `34px` (`_BRAVE_STRIP_BG`), barre d'outils continue `40px` (`_BRAVE_BAR_BG`) avec omnibox pilule (`corner_radius=15` + bordure focus), barre de favoris plate `26px` avec favicons et séparateur fin `1px` placé dans `bookmarks_bar` (ligne 3 réservée à `find_bar`/bandeaux).
+- Page d'accueil `build_home_html(private=False, stats=None)` façon Brave (tuiles rapides en verre dépoli, recherche centrée, carte `Statistiques NetDrop` — zéro mention d'IA ni de nom technique interne).
+- Mises à jour en place (`_update_tab_widget_in_place`) au changement d'onglet actif sans détruire les widgets lorsque `show_close` ne change pas, tout en conservant `pinned_width: int = 38` et `lbl_fav.place(relx=0.5, rely=0.5, anchor="center")`.
+
 ---
 
 ## 3. Protocole obligatoire après chaque futur correctif

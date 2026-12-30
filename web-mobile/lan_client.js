@@ -316,7 +316,7 @@
     function emitCancelledOnce() {
       if (cancelledEmitted) return;
       cancelledEmitted = true;
-      emitState("cancelled");
+      emitState("cancelled", { cancelled_by: "local" });
     }
 
     function emitFailedOnce(errMsg) {

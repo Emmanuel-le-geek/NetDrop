@@ -2,12 +2,17 @@ package com.netdrop.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaExtractor;
@@ -25,6 +30,7 @@ import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.view.WindowManager;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
@@ -117,6 +123,12 @@ public class NetDropStoragePlugin extends Plugin {
 
     private final Map<String, OpenHandle> handles = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> directDownloadCancels = new ConcurrentHashMap<>();
+    private final Map<String, HttpURLConnection> directDownloadConns = new ConcurrentHashMap<>();
+    private final Map<String, Integer> directDownloadNotifIds = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger directNotifSeq = new java.util.concurrent.atomic.AtomicInteger(62000);
+    private BroadcastReceiver cancelDirectDownloadReceiver;
+    private static final String DIRECT_DOWNLOAD_NOTIF_CHANNEL_ID = "netdrop_direct_downloads";
+    private static final String ACTION_CANCEL_DIRECT_DOWNLOAD = "com.netdrop.app.ACTION_CANCEL_DIRECT_DOWNLOAD";
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private final Object ytDlLock = new Object();
@@ -566,10 +578,38 @@ public class NetDropStoragePlugin extends Plugin {
         super.load();
         activeInstance = this;
         registerNetworkCallback();
+        if (cancelDirectDownloadReceiver == null) {
+            cancelDirectDownloadReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null || !ACTION_CANCEL_DIRECT_DOWNLOAD.equals(intent.getAction())) return;
+                    String did = intent.getStringExtra("downloadId");
+                    if (did != null && !did.isEmpty()) {
+                        cancelDirectDownloadInternal(did);
+                    }
+                }
+            };
+            try {
+                ContextCompat.registerReceiver(
+                    getContext(),
+                    cancelDirectDownloadReceiver,
+                    new IntentFilter(ACTION_CANCEL_DIRECT_DOWNLOAD),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                );
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
     protected void handleOnDestroy() {
+        if (cancelDirectDownloadReceiver != null) {
+            try {
+                getContext().unregisterReceiver(cancelDirectDownloadReceiver);
+            } catch (Exception ignored) {
+            }
+            cancelDirectDownloadReceiver = null;
+        }
         unregisterNetworkCallback();
         if (activeInstance == this) {
             activeInstance = null;
@@ -765,17 +805,124 @@ public class NetDropStoragePlugin extends Plugin {
         return "telechargement_" + System.currentTimeMillis() + ".mp4";
     }
 
-    @PluginMethod
-    public void cancelDirectDownload(PluginCall call) {
-        String downloadId = call.getString("downloadId", "");
+    private boolean canPostDirectNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private void ensureDirectDownloadNotifChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel ch = new NotificationChannel(
+                DIRECT_DOWNLOAD_NOTIF_CHANNEL_ID,
+                "Téléchargements NetDrop",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setDescription("Progression des téléchargements directs et vidéos NetDrop");
+            nm.createNotificationChannel(ch);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private int getOrCreateDirectNotifId(String downloadId) {
+        Integer existing = directDownloadNotifIds.get(downloadId);
+        if (existing != null) return existing;
+        int next = directNotifSeq.incrementAndGet();
+        directDownloadNotifIds.put(downloadId, next);
+        return next;
+    }
+
+    private void updateDirectDownloadNotification(
+        String downloadId,
+        String fileName,
+        int pct,
+        boolean indeterminate,
+        boolean finished,
+        boolean failed,
+        String errorText
+    ) {
+        if (downloadId == null || downloadId.isEmpty() || !canPostDirectNotifications()) return;
+        try {
+            ensureDirectDownloadNotifChannel();
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            int notifId = getOrCreateDirectNotifId(downloadId);
+            String title = (fileName != null && !fileName.trim().isEmpty()) ? fileName : "Téléchargement NetDrop";
+            NotificationCompat.Builder b = new NotificationCompat.Builder(getContext(), DIRECT_DOWNLOAD_NOTIF_CHANNEL_ID)
+                .setSmallIcon(finished ? android.R.drawable.stat_sys_download_done : android.R.drawable.stat_sys_download)
+                .setContentTitle(finished ? ("Téléchargé : " + title) : (failed ? ("Échec : " + title) : title))
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(finished || failed);
+            if (finished) {
+                b.setContentText("Enregistré dans NetDrop").setOngoing(false).setProgress(0, 0, false);
+            } else if (failed) {
+                b.setContentText((errorText != null && !errorText.isEmpty()) ? errorText : "Téléchargement interrompu")
+                    .setOngoing(false).setProgress(0, 0, false);
+            } else {
+                String txt = indeterminate ? "Téléchargement…" : (pct + " %");
+                b.setContentText(txt).setOngoing(true).setProgress(100, Math.max(0, Math.min(100, pct)), indeterminate);
+                Intent cancelIntent = new Intent(ACTION_CANCEL_DIRECT_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", downloadId);
+                int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    cFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), notifId + 10000, cancelIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
+            }
+            nm.notify(notifId, b.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelDirectDownloadNotification(String downloadId) {
+        if (downloadId == null || downloadId.isEmpty()) return;
+        try {
+            Integer notifId = directDownloadNotifIds.remove(downloadId);
+            NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && notifId != null) {
+                nm.cancel(notifId);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelDirectDownloadInternal(String downloadId) {
+        if (downloadId == null || downloadId.trim().isEmpty()) return;
         AtomicBoolean flag = directDownloadCancels.get(downloadId);
         if (flag != null) {
             flag.set(true);
+        } else {
+            directDownloadCancels.put(downloadId, new AtomicBoolean(true));
+        }
+        HttpURLConnection activeConn = directDownloadConns.remove(downloadId);
+        if (activeConn != null) {
+            downloadExecutor.execute(() -> {
+                try { activeConn.disconnect(); } catch (Exception ignored) {}
+            });
         }
         try {
             YoutubeDL.getInstance().destroyProcessById(downloadId);
         } catch (Exception ignored) {
         }
+        cancelDirectDownloadNotification(downloadId);
+        JSObject ev = new JSObject();
+        ev.put("downloadId", downloadId);
+        ev.put("status", "cancelled");
+        ev.put("statusText", "Téléchargement annulé.");
+        notifyListeners("directDownloadProgress", ev);
+    }
+
+    @PluginMethod
+    public void cancelDirectDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        cancelDirectDownloadInternal(downloadId);
         call.resolve(new JSObject().put("ok", true));
     }
 
@@ -1506,6 +1653,7 @@ public class NetDropStoragePlugin extends Plugin {
                 initEv.put("pct", 2);
                 initEv.put("speedMbps", 0.0);
                 notifyListeners("directDownloadProgress", initEv);
+                updateDirectDownloadNotification(downloadId, "Téléchargement vidéo", 0, true, false, false, "");
 
                 ensureYoutubeDlInit();
                 if (cancelled.get()) {
@@ -1632,6 +1780,7 @@ public class NetDropStoragePlugin extends Plugin {
                             ev.put("fragTotal", fragTotal);
                         }
                         notifyListeners("directDownloadProgress", ev);
+                        updateDirectDownloadNotification(downloadId, "Téléchargement vidéo", pct, totalBytes <= 0, false, false, "");
                         return Unit.INSTANCE;
                     };
 
@@ -1717,11 +1866,17 @@ public class NetDropStoragePlugin extends Plugin {
                 if (resultFile == null) {
                     throw new Exception("Fichier final introuvable après téléchargement.");
                 }
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
 
                 UniversalVideoResult univ = null;
                 if (!"mp3".equals(effQuality) && isVideoFile(resultFile.getName(), guessMimeFromName(resultFile.getName()))) {
                     univ = ensureUniversalMp4(resultFile, stagingDir, reportedVcodec, reportedAcodec, downloadId, cancelled);
                     resultFile = univ.file;
+                }
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
                 }
 
                 String finalName = sanitizeName(resultFile.getName());
@@ -1826,14 +1981,18 @@ public class NetDropStoragePlugin extends Plugin {
                     res.put("codecSummary", univ.summary);
                 }
                 call.resolve(res);
+                updateDirectDownloadNotification(downloadId, finalName, 100, false, true, false, "");
             } catch (Exception exc) {
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur";
                 if ("CANCELLED".equals(msg) || cancelled.get()) {
+                    cancelDirectDownloadNotification(downloadId);
                     call.reject("Téléchargement annulé.");
                 } else {
+                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, msg);
                     call.reject("Échec téléchargement : " + msg, exc);
                 }
             } finally {
+                directDownloadConns.remove(downloadId);
                 directDownloadCancels.remove(downloadId);
                 deleteRecursive(stagingDir);
             }
@@ -1866,7 +2025,15 @@ public class NetDropStoragePlugin extends Plugin {
             String savedPath = "";
             UniversalVideoResult univ = null;
             try {
-                conn = openWithRedirects(urlStr.trim(), 6, refererHdr, userAgentHdr, cookieHdr);
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
+                updateDirectDownloadNotification(downloadId, "Téléchargement…", 0, true, false, false, "");
+                conn = openWithRedirects(urlStr.trim(), 6, refererHdr, userAgentHdr, cookieHdr, downloadId, cancelled);
+                directDownloadConns.put(downloadId, conn);
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     throw new Exception("Erreur HTTP " + code);
@@ -1955,15 +2122,22 @@ public class NetDropStoragePlugin extends Plugin {
                             ev.put("pct", pct);
                             ev.put("speedMbps", speedMbps);
                             notifyListeners("directDownloadProgress", ev);
+                            updateDirectDownloadNotification(downloadId, fileName, pct, total <= 0, false, false, "");
                         }
                     }
                 }
                 os.flush();
                 os.close();
                 os = null;
+                if (cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
 
                 if (isDirectVideo && stagedFile != null && directStageDir != null) {
                     univ = ensureUniversalMp4(stagedFile, directStageDir, "", "", downloadId, cancelled);
+                    if (cancelled.get()) {
+                        throw new Exception("CANCELLED");
+                    }
                     stagedFile = univ.file;
                     fileName = sanitizeName(stagedFile.getName());
                     mimeType = guessMimeFromName(fileName);
@@ -2028,6 +2202,7 @@ public class NetDropStoragePlugin extends Plugin {
                     res.put("codecSummary", univ.summary);
                 }
                 call.resolve(res);
+                updateDirectDownloadNotification(downloadId, fileName, 100, false, true, false, "");
             } catch (Exception exc) {
                 if (os != null) {
                     try { os.close(); } catch (Exception ignored) {}
@@ -2040,18 +2215,21 @@ public class NetDropStoragePlugin extends Plugin {
                     fallbackFile.delete();
                 }
                 String msg = exc.getMessage() != null ? exc.getMessage() : "Erreur de téléchargement";
-                if ("CANCELLED".equals(msg)) {
+                if ("CANCELLED".equals(msg) || cancelled.get()) {
+                    cancelDirectDownloadNotification(downloadId);
                     call.reject("Téléchargement annulé.");
                 } else {
+                    updateDirectDownloadNotification(downloadId, "", 0, false, false, true, msg);
                     call.reject("Échec téléchargement direct : " + msg, exc);
                 }
             } finally {
+                directDownloadConns.remove(downloadId);
                 directDownloadCancels.remove(downloadId);
                 if (directStageDir != null) {
                     deleteRecursive(directStageDir);
                 }
                 if (conn != null) {
-                    conn.disconnect();
+                    try { conn.disconnect(); } catch (Exception ignored) {}
                 }
             }
         });
@@ -2568,8 +2746,23 @@ public class NetDropStoragePlugin extends Plugin {
         String userAgentHdr,
         String cookieHdr
     ) throws Exception {
+        return openWithRedirects(urlStr, maxRedirects, refererHdr, userAgentHdr, cookieHdr, null, null);
+    }
+
+    private HttpURLConnection openWithRedirects(
+        String urlStr,
+        int maxRedirects,
+        String refererHdr,
+        String userAgentHdr,
+        String cookieHdr,
+        String downloadId,
+        AtomicBoolean cancelled
+    ) throws Exception {
         String current = urlStr;
         for (int i = 0; i <= maxRedirects; i++) {
+            if (cancelled != null && cancelled.get()) {
+                throw new Exception("CANCELLED");
+            }
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15000);
@@ -2581,6 +2774,13 @@ public class NetDropStoragePlugin extends Plugin {
             }
             if (cookieHdr != null && !cookieHdr.trim().isEmpty()) {
                 conn.setRequestProperty("Cookie", cookieHdr.trim());
+            }
+            if (downloadId != null) {
+                directDownloadConns.put(downloadId, conn);
+                if (cancelled != null && cancelled.get()) {
+                    conn.disconnect();
+                    throw new Exception("CANCELLED");
+                }
             }
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM

@@ -9,10 +9,12 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -304,6 +306,8 @@ public class NetDropBrowserPlugin extends Plugin {
         volatile String error = "";
         final long createdAt;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile HttpURLConnection activeConn;
+        volatile Thread workerThread;
         final int notifId;
 
         BrowserDownloadItem(String id, String url, String fileName, String mimeType, long total, int notifId) {
@@ -386,12 +390,36 @@ public class NetDropBrowserPlugin extends Plugin {
         }
     };
 
+    private static final String ACTION_CANCEL_BROWSER_DOWNLOAD = "com.netdrop.app.ACTION_CANCEL_BROWSER_DOWNLOAD";
+    private BroadcastReceiver cancelDownloadReceiver;
+
     @Override
     public void load() {
         super.load();
         filterEngine = NetDropFilterEngine.getInstance(getContext());
         securityShield = new SecurityShield(getContext());
         securityShield.refreshAsync();
+        if (cancelDownloadReceiver == null) {
+            cancelDownloadReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null || !ACTION_CANCEL_BROWSER_DOWNLOAD.equals(intent.getAction())) return;
+                    String did = intent.getStringExtra("downloadId");
+                    if (!TextUtils.isEmpty(did)) {
+                        cancelBrowserDownloadInternal(did);
+                    }
+                }
+            };
+            try {
+                ContextCompat.registerReceiver(
+                    getContext(),
+                    cancelDownloadReceiver,
+                    new IntentFilter(ACTION_CANCEL_BROWSER_DOWNLOAD),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                );
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private SharedPreferences prefs() {
@@ -1767,6 +1795,15 @@ public class NetDropBrowserPlugin extends Plugin {
             } else {
                 String txt = item.total > 0 ? (item.pct + " %") : "Téléchargement…";
                 b.setContentText(txt).setOngoing(true).setProgress(100, item.pct, item.total <= 0);
+                Intent cancelIntent = new Intent(ACTION_CANCEL_BROWSER_DOWNLOAD);
+                cancelIntent.setPackage(getContext().getPackageName());
+                cancelIntent.putExtra("downloadId", item.id);
+                int cFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    cFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent cancelPi = PendingIntent.getBroadcast(getContext(), item.notifId + 10000, cancelIntent, cFlags);
+                b.addAction(new NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "Annuler", cancelPi));
             }
             nm.notify(item.notifId, b.build());
         } catch (Exception ignored) {
@@ -1885,6 +1922,14 @@ public class NetDropBrowserPlugin extends Plugin {
     }
 
     private void markDownloadCompleted(BrowserDownloadItem item, DownloadTarget target) {
+        if (item.cancelled.get()) {
+            cleanupFailedDownloadTarget(target);
+            item.status = "cancelled";
+            item.error = "Téléchargement annulé.";
+            cancelDownloadNotification(item);
+            emitBrowserDownloadEvent(item);
+            return;
+        }
         finalizeDownloadStorageTarget(target, item.mimeType);
         item.savedPath = target.savedPath;
         item.contentUri = target.mediaUri != null ? target.mediaUri.toString() : "";
@@ -1967,9 +2012,16 @@ public class NetDropBrowserPlugin extends Plugin {
     }
 
     private HttpURLConnection openHttpWithRedirects(String startUrl, String referer, String userAgent, String initialCookie) throws Exception {
+        return openHttpWithRedirects(startUrl, referer, userAgent, initialCookie, null);
+    }
+
+    private HttpURLConnection openHttpWithRedirects(String startUrl, String referer, String userAgent, String initialCookie, BrowserDownloadItem item) throws Exception {
         String currentUrl = startUrl;
         String currentReferer = referer;
         for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+            if (item != null && item.cancelled.get()) {
+                throw new Exception("CANCELLED");
+            }
             URL u = new URL(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) u.openConnection();
             conn.setInstanceFollowRedirects(false);
@@ -1986,6 +2038,13 @@ public class NetDropBrowserPlugin extends Plugin {
             String effCookie = !TextUtils.isEmpty(hopCookie) ? hopCookie : initialCookie;
             if (!TextUtils.isEmpty(effCookie)) {
                 conn.setRequestProperty("Cookie", effCookie);
+            }
+            if (item != null) {
+                item.activeConn = conn;
+                if (item.cancelled.get()) {
+                    conn.disconnect();
+                    throw new Exception("CANCELLED");
+                }
             }
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM
@@ -2020,10 +2079,18 @@ public class NetDropBrowserPlugin extends Plugin {
         updateDownloadNotification(item, false, false);
 
         browserDownloadExecutor.execute(() -> {
+            item.workerThread = Thread.currentThread();
             HttpURLConnection conn = null;
             DownloadTarget target = null;
             try {
-                conn = openHttpWithRedirects(url, referer, userAgent, cookie);
+                if (item.cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
+                conn = openHttpWithRedirects(url, referer, userAgent, cookie, item);
+                item.activeConn = conn;
+                if (item.cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     throw new Exception("Erreur HTTP " + code);
@@ -2067,6 +2134,9 @@ public class NetDropBrowserPlugin extends Plugin {
                 }
                 target.stream.flush();
                 target.stream.close();
+                if (item.cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
                 markDownloadCompleted(item, target);
                 target = null;
             } catch (Exception exc) {
@@ -2085,8 +2155,10 @@ public class NetDropBrowserPlugin extends Plugin {
                 }
                 emitBrowserDownloadEvent(item);
             } finally {
+                item.activeConn = null;
+                item.workerThread = null;
                 if (conn != null) {
-                    conn.disconnect();
+                    try { conn.disconnect(); } catch (Exception ignored) {}
                 }
             }
         });
@@ -2120,14 +2192,23 @@ public class NetDropBrowserPlugin extends Plugin {
                 target.stream.write(bytes);
                 target.stream.flush();
                 target.stream.close();
+                if (item.cancelled.get()) {
+                    throw new Exception("CANCELLED");
+                }
                 item.downloaded = bytes.length;
                 markDownloadCompleted(item, target);
                 target = null;
             } catch (Exception exc) {
                 if (target != null) cleanupFailedDownloadTarget(target);
-                item.status = "failed";
-                item.error = exc.getMessage() != null ? exc.getMessage() : "Erreur data:";
-                updateDownloadNotification(item, false, true);
+                if (item.cancelled.get() || "CANCELLED".equals(exc.getMessage())) {
+                    item.status = "cancelled";
+                    item.error = "Téléchargement annulé.";
+                    cancelDownloadNotification(item);
+                } else {
+                    item.status = "failed";
+                    item.error = exc.getMessage() != null ? exc.getMessage() : "Erreur data:";
+                    updateDownloadNotification(item, false, true);
+                }
                 emitBrowserDownloadEvent(item);
             }
         });
@@ -2466,6 +2547,13 @@ public class NetDropBrowserPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (cancelDownloadReceiver != null) {
+            try {
+                getContext().unregisterReceiver(cancelDownloadReceiver);
+            } catch (Exception ignored) {
+            }
+            cancelDownloadReceiver = null;
+        }
         saveOpenTabsState();
         for (BrowserTab t : tabs) {
             try {
@@ -2899,21 +2987,38 @@ public class NetDropBrowserPlugin extends Plugin {
         call.resolve(res);
     }
 
+    private void cancelBrowserDownloadInternal(String downloadId) {
+        BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
+        if (item == null) return;
+        if ("completed".equals(item.status) || "failed".equals(item.status)) return;
+        boolean newlyCancelled = item.cancelled.compareAndSet(false, true);
+        item.status = "cancelled";
+        item.error = "Téléchargement annulé.";
+        cancelDownloadNotification(item);
+        BlobDownloadSession bs = activeBlobSessions.remove(downloadId);
+        if (bs != null) {
+            cleanupFailedDownloadTarget(bs.target);
+        }
+        HttpURLConnection connToClose = item.activeConn;
+        item.activeConn = null;
+        if (connToClose != null) {
+            browserDownloadExecutor.execute(() -> {
+                try { connToClose.disconnect(); } catch (Exception ignored) {}
+            });
+        }
+        Thread wt = item.workerThread;
+        if (wt != null && wt != Thread.currentThread()) {
+            try { wt.interrupt(); } catch (Exception ignored) {}
+        }
+        if (newlyCancelled) {
+            emitBrowserDownloadEvent(item);
+        }
+    }
+
     @PluginMethod
     public void cancelBrowserDownload(PluginCall call) {
         String downloadId = call.getString("downloadId", "");
-        BrowserDownloadItem item = !TextUtils.isEmpty(downloadId) ? browserDownloads.get(downloadId) : null;
-        if (item != null) {
-            item.cancelled.set(true);
-            item.status = "cancelled";
-            item.error = "Téléchargement annulé.";
-            cancelDownloadNotification(item);
-            BlobDownloadSession bs = activeBlobSessions.remove(downloadId);
-            if (bs != null) {
-                cleanupFailedDownloadTarget(bs.target);
-            }
-            emitBrowserDownloadEvent(item);
-        }
+        cancelBrowserDownloadInternal(downloadId);
         JSObject res = new JSObject();
         res.put("ok", true);
         call.resolve(res);

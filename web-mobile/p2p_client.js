@@ -1166,7 +1166,7 @@
       return;
     }
 
-    if (type === "cancel") {
+    if (type === "cancel" || type === "transfer_cancel") {
       this._handleRemoteCancel(String(msg.transfer_id || ""));
       return;
     }
@@ -1399,8 +1399,9 @@
     function takeFromQueue() {
       while (tx.controlQueue.length > 0) {
         var msg = tx.controlQueue.shift();
-        if (msg.type === "cancel") {
+        if (msg.type === "cancel" || msg.type === "transfer_cancel") {
           tx.cancelled = true;
+          tx.cancelledBy = tx.cancelledBy || "remote";
           return { cancelled: true };
         }
         if (msg.type === "error") {
@@ -1969,17 +1970,20 @@
 
   NetDropP2PClient.prototype.cancelTransfer = function (transferId, notifyPeer) {
     var shouldNotify = notifyPeer !== false;
+    var cancelledBy = shouldNotify ? "local" : "remote";
     this._earlyIce.delete(transferId);
     var tx = this._outgoing.get(transferId);
     if (tx) {
+      if (tx.cancelled) return;
       tx.cancelled = true;
+      tx.cancelledBy = tx.cancelledBy || cancelledBy;
       if (tx.onAnswer) tx.onAnswer({ error: "Annulé" });
       this._failControlWaiters(tx, new Error("Annulé"));
       if (shouldNotify) {
-        this._sendSignaling({ type: "cancel", to: tx.peerId, transfer_id: transferId });
+        this._sendSignaling({ type: "transfer_cancel", to: tx.peerId, transfer_id: transferId });
         if (tx.channel && tx.channel.readyState === "open") {
           try {
-            tx.channel.send(JSON.stringify({ type: "cancel" }));
+            tx.channel.send(JSON.stringify({ type: "transfer_cancel", transfer_id: transferId }));
           } catch (_err) {
             // ignore
           }
@@ -1996,23 +2000,38 @@
         peer_name: tx.peerName,
         item_name: tx.file.name,
         total_bytes: tx.file.size,
-        transferred_bytes: 0,
+        transferred_bytes: tx.sentBytes || 0,
         progress: 0,
         speed_mbps: 0,
         eta_seconds: null,
-        status: "cancelled"
+        status: "cancelled",
+        cancelled_by: tx.cancelledBy
       });
       return;
     }
 
     var inc = this._incoming.get(transferId);
     if (inc) {
+      if (inc.cancelled) return;
       inc.cancelled = true;
+      inc.cancelledBy = inc.cancelledBy || cancelledBy;
       if (shouldNotify) {
-        this._sendSignaling({ type: "cancel", to: inc.peerId, transfer_id: transferId });
+        if (inc.channel && inc.channel.readyState === "open") {
+          try {
+            inc.channel.send(JSON.stringify({ type: "transfer_cancel", transfer_id: transferId }));
+          } catch (_err) {
+            // ignore
+          }
+        }
+        this._sendSignaling({ type: "transfer_cancel", to: inc.peerId, transfer_id: transferId });
       }
-      if (inc.sink) inc.sink.close(true).catch(function () {});
+      if (inc.sink) {
+        var abortSink = inc.sink;
+        inc.sink = null;
+        abortSink.close(true).catch(function () {});
+      }
       if (inc.hasher && inc.hasher.dispose) inc.hasher.dispose();
+      inc.hasher = null;
       inc.rxBatchParts = [];
       inc.rxBatchBytes = 0;
       this._closePc(inc.pc);
@@ -2030,9 +2049,25 @@
         progress: 0,
         speed_mbps: 0,
         eta_seconds: null,
-        status: "cancelled"
+        status: "cancelled",
+        cancelled_by: inc.cancelledBy
       });
     }
+  };
+
+  NetDropP2PClient.prototype.cancelAllTransfers = function () {
+    var ids = [];
+    this._outgoing.forEach(function (_v, k) {
+      if (k && String(k).indexOf("fs:") !== 0) ids.push(k);
+    });
+    this._incoming.forEach(function (_v, k) {
+      if (k && String(k).indexOf("fs:") !== 0) ids.push(k);
+    });
+    var self = this;
+    ids.forEach(function (id) {
+      self.cancelTransfer(id, true);
+    });
+    return ids.length;
   };
 
   NetDropP2PClient.prototype._handleRemoteCancel = function (transferId) {
@@ -2367,7 +2402,7 @@
       return;
     }
 
-    if (msg.type === "cancel") {
+    if (msg.type === "cancel" || msg.type === "transfer_cancel") {
       this.cancelTransfer(inc.transferId, false);
       return;
     }
@@ -2480,8 +2515,12 @@
             var savedSize = inc.currentExpected;
             var savedMime = inc.currentMime;
             inc.sink = null;
+            if (inc.cancelled) {
+              return okSink.close(true).catch(function () {});
+            }
 
             return okSink.close(false).then(function (savedMeta) {
+              if (inc.cancelled) return;
               inc.completedIndices.add(endIdx);
               inc.completedBytes += savedSize;
               inc.currentWritten = 0;
