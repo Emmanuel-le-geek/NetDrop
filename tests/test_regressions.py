@@ -1907,5 +1907,133 @@ mgr.syncTrialStatus().then((r) => {
         self.assertIn("Settings.Secure.ANDROID_ID", sp_java)
 
 
+class TestBrowserNewTabIsolationRegression(unittest.TestCase):
+    def test_new_tab_and_external_link_preserve_existing_tab(self) -> None:
+        import browser_view as bv
+
+        # 1) Vérifier les invariants critiques côté worker WebView2 et JS
+        bv_src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        for needle in (
+            "def _ensure_tab_registered(",
+            'state["pending_create_tab"]',
+            "has_explicit_tid = bool(cmd.get(\"tab_id\"))",
+            "tab = tabs.get(tid) if has_explicit_tid else tabs.get(state[\"active_tab_id\"])",
+            "args.Handled = True",
+            "ContextMenuRequested",
+            "Ouvrir le lien dans un nouvel onglet",
+            "insert_after_tab_id",
+        ):
+            self.assertIn(needle, bv_src, f"Invariant Nouvel onglet manquant dans browser_view.py : {needle}")
+
+        ad_src = (ROOT / "browser_adblock.py").read_text(encoding="utf-8")
+        for needle in (
+            'postNativeMessage("request_new_tab"',
+            "function bindNewTabLinkListeners()",
+            '"auxclick"',
+            "bindNewTabLinkListeners();",
+        ):
+            self.assertIn(needle, ad_src, f"Invariant liens nouvel onglet manquant dans browser_adblock.py : {needle}")
+
+        # Vérifier que WhatsApp Web conserve la garde zéro CSS / zéro surcharge window.open
+        wa_block = ad_src.split("if (isWhatsAppPage()) {")[1].split("return;")[0]
+        self.assertIn("bindNewTabLinkListeners();", wa_block)
+        self.assertNotIn("Object.defineProperty(window, \"open\"", wa_block)
+
+        # 2) Test comportemental de EmbeddedBrowserFrame (sans lancer WebView2 réel)
+        sent_cmds: list[dict] = []
+        fake = object.__new__(bv.EmbeddedBrowserFrame)
+        fake._destroyed = False
+        fake._started = True
+        fake._proc = type("FakeProc", (), {"poll": lambda self: None})()
+        fake._tabs = {
+            "tab_wa": {
+                "id": "tab_wa",
+                "url": "https://web.whatsapp.com/",
+                "title": "WhatsApp",
+                "private": False,
+                "pinned": False,
+                "materialized": True,
+                "loading": False,
+                "blocked": 0,
+                "ads_blocked": 0,
+                "trackers_blocked": 0,
+                "threats_blocked": 0,
+                "stream": None,
+                "favicon_uri": "",
+                "has_unread_notif": False,
+                "playing_audio": False,
+                "muted": False,
+                "zoom": 1.0,
+                "repair_needed": False,
+                "repair_reason": "",
+            }
+        }
+        fake._tab_order = ["tab_wa"]
+        fake._active_tab_id = "tab_wa"
+        fake._tab_seq = 1
+        fake._last_new_tab_ts = 0.0
+        fake._tab_init_pending = True  # Simule un précédent onglet encore en cours d'init
+        fake._tab_init_timer = None
+        fake._closed_tabs = []
+        fake._visible = True
+        fake._dl_pending_req_id = 0
+        fake._dl_fallback_job = None
+        fake._link_refresh_session = None
+        fake._on_download_request = None
+        fake._on_native_download_event = None
+        fake._send_to_proc = lambda _proc, payload: sent_cmds.append(dict(payload))
+        fake._render_tab_strip = lambda: None
+        fake._sync_toolbar_to_active_tab = lambda: None
+        fake._sync_repair_banner_for_active_tab = lambda: None
+        fake._sync_active_webview_bounds = lambda schedule_catchup=True: None
+        fake._hide_suggestions = lambda: None
+        fake._effective_visible = lambda: True
+        fake._focus_url_bar = lambda select_all=False: None
+        fake.after = lambda _ms, fn: fn() if callable(fn) else None
+        fake.after_cancel = lambda _jid: None
+        fake.favicon_cache = type("FC", (), {"has_cached_file": lambda self, _u: True})()
+        fake.entry_url = type("E", (), {"configure": lambda self, **_kw: None})()
+
+        # (a) Bouton + / Ctrl+T même si _tab_init_pending est True -> doit créer un 2e onglet distinct
+        t_plus = fake.new_tab("")
+        self.assertNotEqual(t_plus, "tab_wa")
+        self.assertEqual(len(fake._tab_order), 2)
+        self.assertEqual(fake._tabs["tab_wa"]["url"], "https://web.whatsapp.com/")
+        self.assertEqual(fake._tabs["tab_wa"]["title"], "WhatsApp")
+        self.assertEqual(fake._active_tab_id, t_plus)
+        self.assertEqual(sent_cmds[-1]["cmd"], "create_tab")
+        self.assertEqual(sent_cmds[-1]["tab_id"], t_plus)
+        self.assertFalse(any(c.get("cmd") == "navigate" and c.get("tab_id") == "tab_wa" for c in sent_cmds))
+
+        # (b) Lien externe target="_blank" / NewWindowRequested depuis WhatsApp Web
+        fake.switch_tab("tab_wa")
+        fake._handle_worker_event_inner(
+            {
+                "event": "open_new_tab",
+                "tab_id": "tab_wa",
+                "url": "https://example.com/article",
+                "referer": "https://web.whatsapp.com/",
+                "private": False,
+            },
+            False,
+        )
+        self.assertEqual(len(fake._tab_order), 3)
+        self.assertEqual(fake._tab_order[0], "tab_wa")
+        ext_tid = fake._tab_order[1]  # Inséré juste à côté de l'onglet ouvreur WhatsApp
+        self.assertEqual(fake._tabs[ext_tid]["url"], "https://example.com/article")
+        self.assertEqual(fake._tabs["tab_wa"]["url"], "https://web.whatsapp.com/")
+        self.assertEqual(fake._active_tab_id, ext_tid)
+
+        # (c) Fermeture du nouvel onglet -> retour propre sans perte sur un onglet existant
+        fake.close_tab(ext_tid, switch_target="tab_wa")
+        self.assertNotIn(ext_tid, fake._tabs)
+        self.assertEqual(fake._tabs["tab_wa"]["url"], "https://web.whatsapp.com/")
+        self.assertEqual(fake._active_tab_id, "tab_wa")
+        self.assertTrue(any(c.get("cmd") == "close_tab" and c.get("tab_id") == ext_tid for c in sent_cmds))
+
+        # (d) download_request avec req_id non numérique -> aucune ValueError
+        fake._handle_worker_event_inner({"event": "download_request", "req_id": "NOT_AN_INT", "payload": {}}, False)
+
+
 if __name__ == "__main__":
     unittest.main()

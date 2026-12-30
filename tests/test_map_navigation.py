@@ -168,20 +168,22 @@ const fakeFetch = async (url) => {
   throw new Error("unexpected url " + url);
 };
 
+const proReasons = [];
 const ctrl = mapMod.createMapController({
   el,
   getLicenseStatus: () => ({ is_pro: isProNow, tier: isProNow ? "pro" : "free" }),
+  onRequirePro: (r) => { proReasons.push(String(r || "")); },
   fetchFn: fakeFetch,
   onToast: () => {}
 });
 
-// Sans trajet actif, passer en Gratuit verrouille bien la vue
+// Mode Gratuit (Section L) : carte de base et recherche restent accessibles
 isProNow = false;
 ctrl.applyLicenseState();
-assert.strictEqual(el.lockedView.classList.contains("hidden"), false);
-assert.strictEqual(el.activeView.classList.contains("hidden"), true);
+assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
+assert.strictEqual(el.activeView.classList.contains("hidden"), false);
 
-// Revenir en Pro débloque
+// Revenir en Pro débloque navigation & trafic
 isProNow = true;
 ctrl.applyLicenseState();
 assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
@@ -198,11 +200,14 @@ setTimeout(() => {
   assert.strictEqual(ctrl.isNavigationActive(), true);
   assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
   assert.strictEqual(el.activeView.classList.contains("hidden"), false);
-  // À l'arrêt du guidage -> la vue se verrouille proprement
+  // À l'arrêt du guidage -> la carte de base reste visible, mais un NOUVEAU guidage déclenche onRequirePro
   ctrl.stopNavigation();
   assert.strictEqual(ctrl.isNavigationActive(), false);
-  assert.strictEqual(el.lockedView.classList.contains("hidden"), false);
-  assert.strictEqual(el.activeView.classList.contains("hidden"), true);
+  assert.strictEqual(el.lockedView.classList.contains("hidden"), true);
+  assert.strictEqual(el.activeView.classList.contains("hidden"), false);
+  ctrl.startNavigation();
+  assert.strictEqual(ctrl.isNavigationActive(), false);
+  assert.strictEqual(proReasons.length >= 1, true);
   ctrl.destroy();
   console.log("PASS_LICENSE_NON_INTERRUPT");
 }, 50);
@@ -554,16 +559,16 @@ def test_5_static_manifest_maplibre_no_ai_and_version() -> None:
     assert "maxTileCacheSize: 512" in map_js
 
     import app
-    assert app.APP_VERSION == "2.11.28"
-    assert '#define AppVersion "2.11.28"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
+    assert app.APP_VERSION == "2.11.29"
+    assert '#define AppVersion "2.11.29"' in (ROOT / "NetDrop.iss").read_text(encoding="utf-8")
     gradle = (ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
-    assert '?: "2.11.28"' in gradle
+    assert '?: "2.11.29"' in gradle
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.11.28"
+    assert pkg["version"] == "2.11.29"
     ext_manifest = json.loads((ROOT / "browser-extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert ext_manifest["version"] == "2.11.28"
-    assert "v2.11.28" in html
-    assert 'APP_VERSION = "2.11.28"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
+    assert ext_manifest["version"] == "2.11.29"
+    assert "v2.11.29" in html
+    assert 'APP_VERSION = "2.11.29"' in (ROOT / "web-mobile" / "app.js").read_text(encoding="utf-8")
     assert (2 * 10000) + (11 * 100) + 23 == 21123
     print("  OK")
 
@@ -2690,7 +2695,7 @@ def main() -> None:
     test_14_all_gabon_international_and_traffic_lock()
     test_15_gue_gue_avorbam_field_fixes()
     test_16_avorbam_pk5_field_fixes()
-    print("\nALL V2.11.28 MAP NAVIGATION TESTS PASSED!")
+    print("\nALL V2.11.29 MAP NAVIGATION TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -879,10 +879,56 @@ DOCUMENT_START_SHIELD_JS = r"""
     return false;
   }
 
+  function notifyNewTab(u) {
+    var clean = String(u || "").trim();
+    if (!clean || !/^https?:\/\//i.test(clean)) return;
+    try {
+      if (postNativeMessage("request_new_tab", { url: clean })) return;
+    } catch (_e) {}
+    try {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.request_new_tab) {
+        window.pywebview.api.request_new_tab(clean);
+      }
+    } catch (_e) {}
+  }
+
+  function bindNewTabLinkListeners() {
+    if (window.__ndNewTabLinksBound) return;
+    window.__ndNewTabLinksBound = true;
+    document.addEventListener("click", function(ev) {
+      try {
+        if (!(ev.ctrlKey || ev.metaKey) || ev.button !== 0) return;
+        var a = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("a[href]") : null;
+        if (!a || !a.href) return;
+        var href = String(a.href);
+        if (/^https?:\/\//i.test(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          notifyNewTab(href);
+        }
+      } catch (_e) {}
+    }, true);
+    document.addEventListener("auxclick", function(ev) {
+      try {
+        if (ev.button !== 1) return;
+        var a = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("a[href]") : null;
+        if (!a || !a.href) return;
+        var href = String(a.href);
+        if (/^https?:\/\//i.test(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          notifyNewTab(href);
+        }
+      } catch (_e) {}
+    }, true);
+  }
+
   // Sur WhatsApp Web : zéro CSS injecté, zéro surcharge window.open, zéro mode sombre forcé.
-  // On conserve uniquement le relais des raccourcis clavier et la détection de blocage #initial_startup.
+  // On conserve uniquement le relais des raccourcis clavier, la détection de blocage #initial_startup
+  // et l'ouverture Ctrl+Clic / clic molette des liens externes dans un nouvel onglet.
   if (isWhatsAppPage()) {
     bindGlobalShortcutRelay();
+    bindNewTabLinkListeners();
     try {
       if (window === window.top) {
         var waStuckSent = false;
@@ -950,14 +996,6 @@ DOCUMENT_START_SHIELD_JS = r"""
     try {
       if (window.pywebview && window.pywebview.api && window.pywebview.api.report_ad_blocked) {
         window.pywebview.api.report_ad_blocked(String(u || "popup"));
-      }
-    } catch (_e) {}
-  }
-
-  function notifyNewTab(u) {
-    try {
-      if (window.pywebview && window.pywebview.api && window.pywebview.api.request_new_tab) {
-        window.pywebview.api.request_new_tab(String(u));
       }
     } catch (_e) {}
   }
@@ -1227,6 +1265,7 @@ DOCUMENT_START_SHIELD_JS = r"""
 
   // Relayer les raccourcis navigateur (Ctrl+T, Ctrl+Shift+T, Ctrl+Shift+N, Ctrl+W, Ctrl+L, Ctrl+R, Ctrl+Shift+R, F5, Ctrl+F5, Alt+Left/Right) vers l'hôte NetDrop
   bindGlobalShortcutRelay();
+  bindNewTabLinkListeners();
 
   // Gestion douce des pubs pré-roll YouTube (zéro interception fetch/XHR, zéro suppression #movie_player)
   var _ytAdPrevMuted = null;

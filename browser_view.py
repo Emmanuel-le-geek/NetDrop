@@ -3228,6 +3228,64 @@ def run_browser_worker(argv: list[str]) -> int:
             tid = uid_to_tab_id.get(uid)
             return tabs.get(tid) if tid else None
 
+    def _ensure_tab_registered(
+        tab_id: str,
+        win: Any,
+        private_tab: bool,
+        *,
+        opener_tab_id: str = "",
+        opener_url: str = "",
+        pending_url: str = "",
+    ) -> dict[str, Any]:
+        with tabs_lock:
+            existing = tabs.get(tab_id)
+            if existing is not None and existing.get("window") is win:
+                uid_to_tab_id[win.uid] = tab_id
+                if opener_tab_id and not existing.get("opener_tab_id"):
+                    existing["opener_tab_id"] = str(opener_tab_id)
+                if opener_url and not existing.get("opener_url"):
+                    existing["opener_url"] = str(opener_url)
+                if pending_url and not existing.get("pending_nav_url"):
+                    existing["pending_nav_url"] = str(pending_url)
+                return existing
+            tab: dict[str, Any] = {
+                "id": tab_id,
+                "window": win,
+                "tracker": StreamTracker(),
+                "blocked_count": 0,
+                "child_hwnd": 0,
+                "reparented": False,
+                "private": bool(private_tab),
+                "req_meta": {},
+                "cwv": None,
+                "zoom": 1.0,
+                "muted": False,
+                "closing": False,
+                "disposed": False,
+                "handlers": [],
+                "error_url": "",
+                "pending_nav_url": str(pending_url or ""),
+                "last_requested_url": "",
+                "dns_retry_url": "",
+                "nav_urls": {},
+                "user_agent": "",
+                "committed_pages": 0,
+                "last_loaded_url": "",
+                "prev_page_url": "",
+                "opener_tab_id": str(opener_tab_id or ""),
+                "opener_url": str(opener_url or ""),
+                "last_download_url": "",
+                "last_download_filename": "",
+                "download_in_progress_until": 0.0,
+                "download_response_until": 0.0,
+                "recent_download_responses": {},
+                "auto_close_requested": False,
+                "download_status_shown": False,
+            }
+            tabs[tab_id] = tab
+            uid_to_tab_id[win.uid] = tab_id
+            return tab
+
     def _sync_worker_tab_bounds(tab: Optional[dict[str, Any]], schedule_catchup: bool = True) -> None:
         if tab is None or tab.get("closing") or tab.get("disposed"):
             return
@@ -3503,6 +3561,22 @@ def run_browser_worker(argv: list[str]) -> int:
                     if (not opts["self_test"]) and getattr(window, "uid", "") == "master":
                         logger.info("Fenêtre ancre cachée : initialisation WebView2 ignorée.")
                         return
+
+                    # Enregistrer l'onglet AVANT l'ajout à init_queue pour éliminer toute course
+                    # avec webview.create_window() (qui appelle browser.Show() de façon synchrone).
+                    pending_meta = state.get("pending_create_tab")
+                    if isinstance(pending_meta, dict) and getattr(window, "uid", "") not in uid_to_tab_id:
+                        reg_tab = _ensure_tab_registered(
+                            str(pending_meta.get("id") or ""),
+                            window,
+                            bool(pending_meta.get("private", is_private)),
+                            opener_tab_id=str(pending_meta.get("opener_tab_id") or ""),
+                            opener_url=str(pending_meta.get("opener_url") or ""),
+                            pending_url=str(pending_meta.get("url") or ""),
+                        )
+                        reg_tab["form"] = form
+                        reg_tab["wv_ctrl"] = new_wv
+                        reg_tab["ec"] = self_ec
 
                     new_wv.CoreWebView2InitializationCompleted += self_ec.on_webview_ready
                     new_wv.NavigationStarting += self_ec.on_navigation_start
@@ -3810,11 +3884,26 @@ def run_browser_worker(argv: list[str]) -> int:
 
             def _patched_new_window(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
-                    args.set_Handled(True)
+                    try:
+                        args.Handled = True
+                    except Exception:
+                        try:
+                            args.set_Handled(True)
+                        except Exception:
+                            pass
                     tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
                     if tab is None or tab.get("closing") or tab.get("disposed"):
                         return
-                    target_uri = str(args.get_Uri() or "")
+                    target_uri = ""
+                    try:
+                        target_uri = str(getattr(args, "Uri", "") or "")
+                    except Exception:
+                        target_uri = ""
+                    if not target_uri:
+                        try:
+                            target_uri = str(args.get_Uri() or "")
+                        except Exception:
+                            target_uri = ""
                     page_url = tab["tracker"].page_url
                     if is_magnet_url(target_uri):
                         tab["last_download_url"] = target_uri
@@ -3976,6 +4065,8 @@ def run_browser_worker(argv: list[str]) -> int:
                         try:
                             if hasattr(s_obj, "AreDefaultScriptDialogsEnabled"):
                                 s_obj.AreDefaultScriptDialogsEnabled = True
+                            if hasattr(s_obj, "AreDefaultContextMenusEnabled"):
+                                s_obj.AreDefaultContextMenusEnabled = True
                             if hasattr(s_obj, "IsScriptEnabled"):
                                 s_obj.IsScriptEnabled = True
                             if hasattr(s_obj, "IsWebMessageEnabled"):
@@ -4994,6 +5085,59 @@ def run_browser_worker(argv: list[str]) -> int:
                         except Exception:
                             logger.error("Callback _on_notification_received erreur :\n%s", traceback.format_exc())
 
+                    def _on_context_menu_requested(_s: Any, cm_args: Any) -> None:
+                        try:
+                            if tab.get("closing") or tab.get("disposed"):
+                                return
+                            target_info = getattr(cm_args, "ContextMenuTarget", None)
+                            if target_info is None:
+                                return
+                            has_link = bool(getattr(target_info, "HasLinkUri", False))
+                            link_uri = str(getattr(target_info, "LinkUri", "") or "").strip() if has_link else ""
+                            if not link_uri.lower().startswith(("http://", "https://")):
+                                return
+                            menu_items = getattr(cm_args, "MenuItems", None)
+                            if menu_items is None:
+                                return
+                            # Retirer toute entrée ouvrant une fenêtre externe / Edge
+                            try:
+                                for idx in range(int(menu_items.Count) - 1, -1, -1):
+                                    it_name = str(getattr(menu_items[idx], "Name", "") or "").lower()
+                                    if "newwindow" in it_name or "new_window" in it_name:
+                                        menu_items.RemoveAt(idx)
+                            except Exception:
+                                pass
+                            from Microsoft.Web.WebView2.Core import CoreWebView2ContextMenuItemKind  # type: ignore
+                            new_tab_item = cwv.Environment.CreateContextMenuItem(
+                                "Ouvrir le lien dans un nouvel onglet",
+                                None,
+                                CoreWebView2ContextMenuItemKind.Command,
+                            )
+
+                            def _on_cm_open_new_tab(_sender: Any, _evt: Any, _u: str = link_uri) -> None:
+                                try:
+                                    if not adblocker.should_block_popup(_u, tab["tracker"].page_url):
+                                        _emit_ipc({
+                                            "event": "open_new_tab",
+                                            "tab_id": tab["id"],
+                                            "url": _u,
+                                            "referer": str(tab["tracker"].page_url or tab.get("last_loaded_url") or ""),
+                                            "private": bool(tab.get("private")),
+                                        })
+                                except Exception:
+                                    pass
+
+                            new_tab_item.CustomItemSelected += _on_cm_open_new_tab
+                            menu_items.Insert(0, new_tab_item)
+                        except Exception:
+                            logger.debug("Callback _on_context_menu_requested erreur :\n%s", traceback.format_exc())
+
+                    if hasattr(cwv, "ContextMenuRequested"):
+                        try:
+                            cwv.ContextMenuRequested += _on_context_menu_requested
+                            tab["handlers"].append((cwv, "ContextMenuRequested", _on_context_menu_requested))
+                        except Exception:
+                            pass
                     if hasattr(cwv, "PermissionRequested"):
                         try:
                             cwv.PermissionRequested += _on_permission_requested
@@ -5237,43 +5381,7 @@ def run_browser_worker(argv: list[str]) -> int:
         return _TabApi()
 
     def _wire_tab_window(tab_id: str, win: Any, private_tab: bool) -> dict[str, Any]:
-        tab: dict[str, Any] = {
-            "id": tab_id,
-            "window": win,
-            "tracker": StreamTracker(),
-            "blocked_count": 0,
-            "child_hwnd": 0,
-            "reparented": False,
-            "private": private_tab,
-            "req_meta": {},
-            "cwv": None,
-            "zoom": 1.0,
-            "muted": False,
-            "closing": False,
-            "disposed": False,
-            "handlers": [],
-            "error_url": "",
-            "pending_nav_url": "",
-            "last_requested_url": "",
-            "dns_retry_url": "",
-            "nav_urls": {},
-            "user_agent": "",
-            "committed_pages": 0,
-            "last_loaded_url": "",
-            "prev_page_url": "",
-            "opener_tab_id": "",
-            "opener_url": "",
-            "last_download_url": "",
-            "last_download_filename": "",
-            "download_in_progress_until": 0.0,
-            "download_response_until": 0.0,
-            "recent_download_responses": {},
-            "auto_close_requested": False,
-            "download_status_shown": False,
-        }
-        with tabs_lock:
-            tabs[tab_id] = tab
-            uid_to_tab_id[win.uid] = tab_id
+        tab = _ensure_tab_registered(tab_id, win, private_tab)
 
         def _on_response(response: Any) -> None:
             try:
@@ -5389,6 +5497,16 @@ def run_browser_worker(argv: list[str]) -> int:
         win.events.response_received += _on_response
         win.events.loaded += _on_loaded
         win.events.shown += _on_shown
+        if sys.platform == "win32" and not tab.get("reparented"):
+            try:
+                from webview.platforms import winforms as wf
+                form_now = wf.BrowserView.instances.get(win.uid)
+                if form_now is not None and not getattr(form_now, "IsDisposed", False):
+                    _on_shown()
+                    if tab.get("cwv") is None:
+                        _schedule_drain(form_now)
+            except Exception:
+                pass
         return tab
 
     def _create_tab(
@@ -5413,21 +5531,30 @@ def run_browser_worker(argv: list[str]) -> int:
             "text_select": True,
         }
         clean_url = (url or "").strip()
+        norm_url = normalize_browser_input(clean_url) if clean_url else ""
         state["creating_private_tab"] = bool(private_tab)
+        state["pending_create_tab"] = {
+            "id": tab_id,
+            "private": bool(private_tab),
+            "url": norm_url,
+            "opener_tab_id": str(opener_tab_id or ""),
+            "opener_url": str(opener_url or ""),
+        }
         try:
-            if clean_url:
-                win = webview.create_window("Navigateur NetDrop", url=normalize_browser_input(clean_url), **kwargs)
+            if norm_url:
+                win = webview.create_window("Navigateur NetDrop", url=norm_url, **kwargs)
             else:
                 win = webview.create_window("Navigateur NetDrop", html=build_home_html(private=private_tab), **kwargs)
         finally:
             state["creating_private_tab"] = False
+            state["pending_create_tab"] = None
         if win is None:
             return None
         wired = _wire_tab_window(tab_id, win, private_tab)
         wired["opener_tab_id"] = str(opener_tab_id or "")
         wired["opener_url"] = str(opener_url or "")
-        if clean_url:
-            wired["pending_nav_url"] = normalize_browser_input(clean_url)
+        if norm_url:
+            wired["pending_nav_url"] = norm_url
         return wired
 
     # Fenêtre ancre cachée (garantit que fermer n'importe quel onglet ne stoppe pas le worker)
@@ -5538,12 +5665,20 @@ def run_browser_worker(argv: list[str]) -> int:
             except Exception:
                 continue
             action = str(cmd.get("cmd") or "").lower()
+            has_explicit_tid = bool(cmd.get("tab_id"))
             tid = str(cmd.get("tab_id") or state["active_tab_id"])
             with tabs_lock:
-                tab = tabs.get(tid) or tabs.get(state["active_tab_id"])
+                tab = tabs.get(tid) if has_explicit_tid else tabs.get(state["active_tab_id"])
             try:
                 if action == "create_tab":
                     new_id = str(cmd.get("tab_id") or f"tab_{int(time.time()*1000)}")
+                    with tabs_lock:
+                        already_exists = new_id in tabs
+                    if already_exists:
+                        if cmd.get("activate", True):
+                            state["active_tab_id"] = new_id
+                            _apply_tab_visibility()
+                        continue
                     if cmd.get("activate", True):
                         state["active_tab_id"] = new_id
                     try:
@@ -6993,6 +7128,7 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         activate: bool = True,
         pinned: bool = False,
         materialized: bool = True,
+        insert_after_tab_id: str = "",
     ) -> None:
         self._tabs[tab_id] = {
             "id": tab_id, "url": url, "title": title, "private": private,
@@ -7004,7 +7140,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             "repair_needed": False, "repair_reason": "",
         }
         if tab_id not in self._tab_order:
-            self._tab_order.append(tab_id)
+            if insert_after_tab_id and insert_after_tab_id in self._tab_order:
+                ins_idx = self._tab_order.index(insert_after_tab_id) + 1
+                self._tab_order.insert(ins_idx, tab_id)
+            else:
+                self._tab_order.append(tab_id)
         self._sort_tab_order()
         if activate:
             self._active_tab_id = tab_id
@@ -9404,7 +9544,11 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
             self.lbl_find_status.configure(text="Trouvé" if msg.get("found") else "Introuvable")
         elif ev == "download_request":
             req_id = msg.get("req_id")
-            if req_id and int(req_id) == self._dl_pending_req_id and self._dl_fallback_job is not None:
+            try:
+                req_id_int = int(req_id) if req_id not in (None, "") else None
+            except (TypeError, ValueError):
+                req_id_int = None
+            if req_id_int is not None and req_id_int == self._dl_pending_req_id and self._dl_fallback_job is not None:
                 try:
                     self.after_cancel(self._dl_fallback_job)
                 except Exception:
@@ -9449,11 +9593,8 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
         opener_url: str = "",
     ) -> str:
         now = time.monotonic()
-        if not bypass_debounce:
-            if (now - self._last_new_tab_ts) < 0.28:
-                return self._active_tab_id
-            if self._tab_init_pending:
-                return self._active_tab_id
+        if not bypass_debounce and (now - self._last_new_tab_ts) < 0.12:
+            return self._active_tab_id
         self._last_new_tab_ts = now
         self._tab_init_pending = True
         if self._tab_init_timer is not None:
@@ -9465,8 +9606,19 @@ class EmbeddedBrowserFrame(_BROWSER_BASE_FRAME):
 
         self._tab_seq += 1
         tid = f"tab_{self._tab_seq}_{int(time.time())}"
+        while tid in self._tabs:
+            self._tab_seq += 1
+            tid = f"tab_{self._tab_seq}_{int(time.time())}"
         target = normalize_browser_input(url) if (url or "").strip() else ""
-        self._register_ui_tab(tid, url=target, title="Onglet privé" if private else "Nouvel onglet", private=private, activate=True)
+        ref_after = str(opener_tab_id or self._active_tab_id or "")
+        self._register_ui_tab(
+            tid,
+            url=target,
+            title="Onglet privé" if private else "Nouvel onglet",
+            private=private,
+            activate=True,
+            insert_after_tab_id=ref_after,
+        )
         if tid in self._tabs:
             self._tabs[tid]["opener_tab_id"] = str(opener_tab_id or "")
             self._tabs[tid]["opener_url"] = str(opener_url or "")
