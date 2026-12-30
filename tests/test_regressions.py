@@ -809,5 +809,143 @@ class TestBraveStyleBrowserPolishRegression(unittest.TestCase):
             self.assertIn(needle, src)
 
 
+class TestTomTomIncidentsV5Regression(unittest.TestCase):
+    def test_backend_v5_url_bbox_guard_and_4xx_pause(self) -> None:
+        sig_dir = ROOT / "netdrop-signaling"
+        if not (sig_dir / "traffic_service.py").is_file():
+            self.skipTest("netdrop-signaling absent localement")
+        if str(sig_dir) not in sys.path:
+            sys.path.insert(0, str(sig_dir))
+        import traffic_service as ts
+
+        src = (sig_dir / "traffic_service.py").read_text(encoding="utf-8")
+        self.assertIn('TOMTOM_INCIDENTS_V5_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"', src)
+        self.assertNotIn("ORBIS_INCIDENTS_URL", src)
+        self.assertEqual(ts.INCIDENTS_MAX_BBOX_AREA_KM2, 8000.0)
+        self.assertGreaterEqual(ts.INCIDENTS_4XX_COOLDOWN_S, 300.0)
+
+        # Libreville valid bbox : minLon,minLat,maxLon,maxLat
+        url = ts.build_tomtom_incidents_url(9.45, 0.38, 9.50, 0.46, "FAKE_KEY_123")
+        self.assertTrue(url.startswith("https://api.tomtom.com/traffic/services/5/incidentDetails?"))
+        self.assertIn("bbox=9.450000,0.380000,9.500000,0.460000", url)
+        self.assertIn("fields=%7Bincidents%7B", url)
+        self.assertIn("length", url)
+        self.assertIn("delay", url)
+        self.assertIn("language=fr-FR", url)
+        self.assertIn("timeValidityFilter=present", url)
+        self.assertIn("key=FAKE_KEY_123", url)
+
+        # Rejets stricts : clé vide, bbox inversée, (0,0), NaN, > 8 000 km²
+        with self.assertRaises(ValueError):
+            ts.build_tomtom_incidents_url(9.45, 0.38, 9.50, 0.46, "")
+        with self.assertRaises(ValueError):
+            ts.build_tomtom_incidents_url(9.50, 0.38, 9.45, 0.46, "FAKE_KEY_123")
+        with self.assertRaises(ValueError):
+            ts.build_tomtom_incidents_url(-0.0001, -0.0001, 0.0001, 0.0001, "FAKE_KEY_123")
+        with self.assertRaises(ValueError):
+            ts.build_tomtom_incidents_url(float("nan"), 0.38, 9.50, 0.46, "FAKE_KEY_123")
+        self.assertGreater(ts.estimate_bbox_area_km2(8.5, -0.5, 10.5, 1.5), 8000.0)
+        with self.assertRaises(ValueError):
+            ts.build_tomtom_incidents_url(8.5, -0.5, 10.5, 1.5, "FAKE_KEY_123")
+
+        # Vérifie la pause 5 min sur HTTP 403/400/404 sans fuite de clé API
+        import asyncio
+        from aiohttp.test_utils import make_mocked_request
+
+        class _FakeResp:
+            status = 403
+            async def text(self) -> str:
+                return "Forbidden for key=SECRET_TEST_KEY"
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *_a):
+                return False
+
+        class _FakeSession:
+            closed = False
+            def __init__(self) -> None:
+                self.calls = 0
+            def get(self, _url: str):
+                self.calls += 1
+                return _FakeResp()
+
+        fake_sess = _FakeSession()
+        now_box = [1000.0]
+        svc = ts.TrafficService(
+            tomtom_api_key="SECRET_TEST_KEY",
+            http_client=fake_sess,
+            require_pro_token=False,
+            now_fn=lambda: now_box[0],
+        )
+
+        async def _run() -> None:
+            req = make_mocked_request("GET", "/api/traffic/incidents?bbox=9.45,0.38,9.50,0.46")
+            r1 = await svc.handle_incidents(req)
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(fake_sess.calls, 1)
+            r2 = await svc.handle_incidents(req)
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(fake_sess.calls, 1, "Les appels doivent être mis en pause 5 min après un 4XX")
+            # Après 301 s, la pause expire
+            now_box[0] += 301.0
+            await svc.handle_incidents(req)
+            self.assertEqual(fake_sess.calls, 2)
+
+        asyncio.run(_run())
+
+    def test_frontend_incidents_bbox_area_zoom_cooldown_and_4xx_pause(self) -> None:
+        script = r"""
+const assert = require("assert");
+const MN = require("./web-mobile/map_nav.js");
+
+assert.strictEqual(MN.INCIDENTS_MIN_ZOOM, 10);
+assert.strictEqual(MN.INCIDENTS_MAX_BBOX_AREA_KM2, 8000);
+assert.ok(MN.INCIDENTS_COOLDOWN_MS >= 60000);
+assert.ok(MN.INCIDENTS_ERROR_PAUSE_MS >= 300000);
+assert.ok(MN.TOMTOM_INCIDENTS_FIELDS.includes("length") && MN.TOMTOM_INCIDENTS_FIELDS.includes("delay"));
+
+// Bbox Libreville valide : minLon,minLat,maxLon,maxLat
+const ok = MN.sanitizeIncidentsBbox([9.45, 0.38, 9.50, 0.46], { zoom: 12 });
+assert.ok(ok, "Bbox Libreville doit être valide");
+assert.strictEqual(ok.bboxStr, "9.450000,0.380000,9.500000,0.460000");
+assert.ok(ok.areaKm2 > 0 && ok.areaKm2 < 8000);
+
+// Blocage si > 8 000 km², zoom < 10, (0,0), NaN ou ordre inversé
+assert.strictEqual(MN.sanitizeIncidentsBbox([8.5, -0.5, 10.5, 1.5], { zoom: 12, allowRecenter: false }), null);
+assert.strictEqual(MN.sanitizeIncidentsBbox([9.45, 0.38, 9.50, 0.46], { zoom: 8, allowRecenter: false }), null);
+assert.strictEqual(MN.sanitizeIncidentsBbox([-0.0001, -0.0001, 0.0001, 0.0001], { zoom: 12 }), null);
+assert.strictEqual(MN.sanitizeIncidentsBbox([NaN, 0.38, 9.50, 0.46], { zoom: 12 }), null);
+assert.strictEqual(MN.sanitizeIncidentsBbox([9.50, 0.38, 9.45, 0.46], { zoom: 12 }), null);
+
+// Recentrage automatique si trop large avec fallbackCenter valide
+const rec = MN.sanitizeIncidentsBbox([8.5, -0.5, 10.5, 1.5], { zoom: 8, fallbackCenter: { lat: 0.42, lng: 9.46 }, allowRecenter: true });
+assert.ok(rec && rec.areaKm2 < 8000);
+
+// Aucun appel réseau sur /api/traffic/incidents si bbox trop grande, + flag paused4xx sur 400/403/404
+(async () => {
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(url);
+    if (url.includes("/api/traffic/incidents")) {
+      return { ok: false, status: 403, text: async () => "Forbidden key=TESTKEY" };
+    }
+    return { ok: true, json: async () => ({ reports: [], slow_cells: [] }) };
+  };
+  await MN.fetchTrafficIncidentsAndCommunity([8.5, -0.5, 10.5, 1.5], { fetchFn: fakeFetch, zoom: 7, allowRecenter: false });
+  assert.strictEqual(calls.filter((u) => u.includes("/api/traffic/incidents")).length, 0);
+
+  const res403 = await MN.fetchTrafficIncidentsAndCommunity([9.45, 0.38, 9.50, 0.46], { fetchFn: fakeFetch, zoom: 13 });
+  assert.strictEqual(res403.paused4xx, true);
+  assert.strictEqual(res403.incidents.length, 0);
+
+  console.log("TOMTOM_INCIDENTS_JS_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        r = subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr + "\n" + r.stdout)
+        self.assertIn("TOMTOM_INCIDENTS_JS_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,6 +78,12 @@ description: Règles anti-régression permanentes NetDrop — correctifs verroui
 - Page d'accueil `build_home_html(private=False, stats=None)` façon Brave (tuiles rapides en verre dépoli, recherche centrée, carte `Statistiques NetDrop` — zéro mention d'IA ni de nom technique interne).
 - Mises à jour en place (`_update_tab_widget_in_place`) au changement d'onglet actif sans détruire les widgets lorsque `show_close` ne change pas, tout en conservant `pinned_width: int = 38` et `lbl_fav.place(relx=0.5, rely=0.5, anchor="center")`.
 
+### J. Trafic temps réel — TomTom Incident Details v5 (zéro erreur 4XX)
+**Fichiers :** `netdrop-signaling/traffic_service.py`, `web-mobile/map_nav.js`
+- Utiliser directement l'endpoint officiel `https://api.tomtom.com/traffic/services/5/incidentDetails` (ne jamais appeler `maps/orbis/traffic/incidentDetails` en amont).
+- Validation stricte avant chaque appel : ordre `minLon,minLat,maxLon,maxLat` (6 décimales), surface `<= 8 000 km²` (`INCIDENTS_MAX_BBOX_AREA_KM2`), zoom `>= 10` (`INCIDENTS_MIN_ZOOM`), rejet de `(0,0)`, `NaN`/Inf et clé API vide, encodage URL de `fields` avec uniquement des champs v5 valides (`from,to,length,delay,events{description,code}`), `language=fr-FR`, `timeValidityFilter=present`.
+- Zéro spam sur erreur `400`/`403`/`404` : log du corps nettoyé (sans clé API) et pause de 5 minutes (`300 s`), complétée par un cooldown client de `60 s` sur les mouvements de carte.
+
 ---
 
 ## 3. Protocole obligatoire après chaque futur correctif

@@ -1999,27 +1999,129 @@
     };
   }
 
+  var INCIDENTS_MIN_ZOOM = 10;
+  var INCIDENTS_MAX_BBOX_AREA_KM2 = 8000;
+  var INCIDENTS_COOLDOWN_MS = 60000;
+  var INCIDENTS_ERROR_PAUSE_MS = 300000;
+  var TOMTOM_INCIDENTS_FIELDS = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description,code},from,to,length,delay}}}";
+
+  function estimateBboxAreaKm2(bbox) {
+    if (!Array.isArray(bbox) || bbox.length !== 4) return Infinity;
+    var minLon = Number(bbox[0]);
+    var minLat = Number(bbox[1]);
+    var maxLon = Number(bbox[2]);
+    var maxLat = Number(bbox[3]);
+    if (!isFinite(minLon) || !isFinite(minLat) || !isFinite(maxLon) || !isFinite(maxLat)) return Infinity;
+    var heightKm = Math.abs(maxLat - minLat) * 111.32;
+    var midLat = (minLat + maxLat) / 2;
+    var widthKm = Math.abs(maxLon - minLon) * 111.32 * Math.max(0, Math.cos(midLat * Math.PI / 180));
+    return heightKm * widthKm;
+  }
+
+  function isDegenerateZeroCoord(lat, lng) {
+    return Math.abs(Number(lat)) < 1e-5 && Math.abs(Number(lng)) < 1e-5;
+  }
+
+  function sanitizeIncidentsBbox(bbox, opts) {
+    var o = opts || {};
+    var zoom = o.zoom != null && isFinite(Number(o.zoom)) ? Number(o.zoom) : null;
+    var fallback = o.fallbackCenter;
+    var allowRecenter = o.allowRecenter !== false;
+    var raw = bbox;
+    if (typeof raw === "string") {
+      raw = raw.split(",").map(function (p) { return Number(String(p || "").trim()); });
+    }
+    var valid = Array.isArray(raw) && raw.length === 4 && raw.every(function (v) { return isFinite(Number(v)); });
+    var minLon = valid ? Number(raw[0]) : NaN;
+    var minLat = valid ? Number(raw[1]) : NaN;
+    var maxLon = valid ? Number(raw[2]) : NaN;
+    var maxLat = valid ? Number(raw[3]) : NaN;
+    if (
+      !valid ||
+      !(minLon >= -180 && minLon < maxLon && maxLon <= 180) ||
+      !(minLat >= -90 && minLat < maxLat && maxLat <= 90) ||
+      isDegenerateZeroCoord((minLat + maxLat) / 2, (minLon + maxLon) / 2)
+    ) {
+      return null;
+    }
+    var areaKm2 = estimateBboxAreaKm2([minLon, minLat, maxLon, maxLat]);
+    var tooWide = (zoom !== null && zoom < INCIDENTS_MIN_ZOOM) || areaKm2 > INCIDENTS_MAX_BBOX_AREA_KM2;
+    if (tooWide) {
+      if (
+        allowRecenter &&
+        fallback &&
+        isFinite(Number(fallback.lat)) &&
+        isFinite(Number(fallback.lng)) &&
+        !isDegenerateZeroCoord(fallback.lat, fallback.lng)
+      ) {
+        var fLat = Number(fallback.lat);
+        var fLng = Number(fallback.lng);
+        minLon = Math.max(-180, fLng - 0.12);
+        maxLon = Math.min(180, fLng + 0.12);
+        minLat = Math.max(-90, fLat - 0.12);
+        maxLat = Math.min(90, fLat + 0.12);
+        areaKm2 = estimateBboxAreaKm2([minLon, minLat, maxLon, maxLat]);
+      } else {
+        return null;
+      }
+    }
+    var clamped = [minLon, minLat, maxLon, maxLat];
+    return {
+      bbox: clamped,
+      bboxStr: minLon.toFixed(6) + "," + minLat.toFixed(6) + "," + maxLon.toFixed(6) + "," + maxLat.toFixed(6),
+      areaKm2: areaKm2
+    };
+  }
+
   function fetchTrafficIncidentsAndCommunity(bbox, options) {
     var opts = options || {};
     var fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch.bind(root) : null);
-    if (!fetchFn || !bbox) return Promise.resolve({ incidents: [], reports: [], slowCells: [] });
+    if (!fetchFn || !bbox) return Promise.resolve({ incidents: [], reports: [], slowCells: [], paused4xx: false });
     var baseUrl = String(opts.trafficServerUrl || TRAFFIC_SERVER_URL).replace(/\/+$/, "");
     var headers = buildTrafficHeaders(opts.authToken, opts.deviceId);
-    var bboxStr = Array.isArray(bbox) ? bbox.map(function (v) { return Number(v).toFixed(4); }).join(",") : String(bbox);
+    var sanitized = sanitizeIncidentsBbox(bbox, {
+      zoom: opts.zoom,
+      fallbackCenter: opts.fallbackCenter,
+      allowRecenter: opts.allowRecenter
+    });
+    var communityBboxStr = sanitized
+      ? sanitized.bboxStr
+      : (Array.isArray(bbox) && bbox.length === 4 && bbox.every(function (v) { return isFinite(Number(v)); })
+          ? bbox.map(function (v) { return Number(v).toFixed(6); }).join(",")
+          : String(bbox));
+    var paused4xx = false;
 
-    var pInc = fetchWithTimeout(
-      fetchFn,
-      baseUrl + "/api/traffic/incidents?bbox=" + encodeURIComponent(bboxStr),
-      { headers: headers },
-      7000
-    ).then(function (r) {
-      if (!r || !r.ok) return [];
-      return r.json().then(function (d) { return (d && Array.isArray(d.incidents)) ? d.incidents : []; });
-    }).catch(function () { return []; });
+    var pInc = (!sanitized || opts.incidentsPaused)
+      ? Promise.resolve([])
+      : fetchWithTimeout(
+          fetchFn,
+          baseUrl + "/api/traffic/incidents?bbox=" + encodeURIComponent(sanitized.bboxStr),
+          { headers: headers },
+          7000
+        ).then(function (r) {
+          if (!r) return [];
+          if (r.status === 400 || r.status === 403 || r.status === 404) {
+            paused4xx = true;
+            if (typeof r.text === "function") {
+              r.text().then(function (txt) {
+                var safe = String(txt || "").replace(/key=[^&\s"']+/gi, "key=[REDACTED]").slice(0, 300);
+                if (typeof console !== "undefined" && console.debug) {
+                  console.debug("[NetDropMap] /api/traffic/incidents HTTP " + r.status + " (pause 5 min):", safe);
+                }
+              }).catch(function () {});
+            }
+            return [];
+          }
+          if (!r.ok) return [];
+          return r.json().then(function (d) {
+            if (d && d.paused) paused4xx = true;
+            return (d && Array.isArray(d.incidents)) ? d.incidents : [];
+          });
+        }).catch(function () { return []; });
 
     var pCom = fetchWithTimeout(
       fetchFn,
-      baseUrl + "/api/traffic/community?bbox=" + encodeURIComponent(bboxStr),
+      baseUrl + "/api/traffic/community?bbox=" + encodeURIComponent(communityBboxStr),
       { headers: headers },
       7000
     ).then(function (r) {
@@ -2027,7 +2129,7 @@
       return r.json().then(function (d) {
         return {
           reports: (d && Array.isArray(d.reports)) ? d.reports : [],
-          slowCells: (d && Array.isArray(d.slow_cells)) ? d.slow_cells : []
+          slowCells: (d && Array.isArray(d.slow_cells)) ? d.slowCells || d.slow_cells : []
         };
       });
     }).catch(function () { return { reports: [], slowCells: [] }; });
@@ -2036,7 +2138,8 @@
       return {
         incidents: pair[0] || [],
         reports: (pair[1] && pair[1].reports) || [],
-        slowCells: (pair[1] && pair[1].slowCells) || []
+        slowCells: (pair[1] && pair[1].slowCells) || [],
+        paused4xx: paused4xx
       };
     });
   }
@@ -2367,6 +2470,8 @@
     var tomtomIncidents = [];
     var communityReports = [];
     var slowCells = [];
+    var lastIncidentsFetchMs = 0;
+    var incidentsPausedUntilMs = 0;
     var incidentMarkers = [];
     var altRouteSuggestion = null;
     var dismissedAltKey = "";
@@ -2872,15 +2977,34 @@
       return [ref.lng - 0.1, ref.lat - 0.1, ref.lng + 0.1, ref.lat + 0.1];
     }
 
-    function refreshTrafficOverlays(bboxOverride) {
+    function refreshTrafficOverlays(bboxOverride, optsOverride) {
+      var o = optsOverride || {};
+      var force = Boolean(o.force);
+      var nowMs = nowFn();
       var bbox = bboxOverride || getCurrentMapBbox();
+      var curZoom = (map && typeof map.getZoom === "function") ? map.getZoom() : null;
+      var inCooldown = !force && lastIncidentsFetchMs > 0 && (nowMs - lastIncidentsFetchMs) < INCIDENTS_COOLDOWN_MS;
+      var isPaused = nowMs < incidentsPausedUntilMs;
+      var skipIncidents = inCooldown || isPaused;
+      if (!skipIncidents) {
+        lastIncidentsFetchMs = nowMs;
+      }
       return fetchTrafficIncidentsAndCommunity(bbox, {
         fetchFn: fetchFn,
         trafficServerUrl: trafficServerUrl,
         authToken: getAuthToken(),
-        deviceId: getDeviceId()
+        deviceId: getDeviceId(),
+        zoom: curZoom,
+        fallbackCenter: currentPos || null,
+        allowRecenter: navigationActive,
+        incidentsPaused: skipIncidents
       }).then(function (data) {
-        tomtomIncidents = data.incidents || [];
+        if (data && data.paused4xx) {
+          incidentsPausedUntilMs = nowFn() + INCIDENTS_ERROR_PAUSE_MS;
+        }
+        if (!skipIncidents) {
+          tomtomIncidents = data.incidents || [];
+        }
         communityReports = data.reports || [];
         slowCells = data.slowCells || [];
         syncSlowCellsSource();
@@ -5947,6 +6071,13 @@
     fetchTrafficProxyRoutes: fetchTrafficProxyRoutes,
     fetchHybridRoutes: fetchHybridRoutes,
     evaluateFasterAlternative: evaluateFasterAlternative,
+    INCIDENTS_MIN_ZOOM: INCIDENTS_MIN_ZOOM,
+    INCIDENTS_MAX_BBOX_AREA_KM2: INCIDENTS_MAX_BBOX_AREA_KM2,
+    INCIDENTS_COOLDOWN_MS: INCIDENTS_COOLDOWN_MS,
+    INCIDENTS_ERROR_PAUSE_MS: INCIDENTS_ERROR_PAUSE_MS,
+    TOMTOM_INCIDENTS_FIELDS: TOMTOM_INCIDENTS_FIELDS,
+    estimateBboxAreaKm2: estimateBboxAreaKm2,
+    sanitizeIncidentsBbox: sanitizeIncidentsBbox,
     fetchTrafficIncidentsAndCommunity: fetchTrafficIncidentsAndCommunity,
     postCommunityReport: postCommunityReport,
     postReportVote: postReportVote,
