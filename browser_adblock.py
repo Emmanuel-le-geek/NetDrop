@@ -1154,17 +1154,30 @@ DOCUMENT_START_SHIELD_JS = r"""
       if (!document.getElementById(PAGE_LOCK_STYLE_ID)) {
         var lockSt = document.createElement("style");
         lockSt.id = PAGE_LOCK_STYLE_ID;
-        lockSt.textContent = [
-          "html, body {",
-          "  overscroll-behavior-x: none !important;",
-          "  overflow-x: clip !important;",
-          "  max-width: 100vw !important;",
-          "  box-sizing: border-box !important;",
-          "}",
-          "iframe, video {",
-          "  max-width: 100% !important;",
-          "}"
-        ].join("\n");
+        if (isYouTubePage()) {
+          // Préserver IntersectionObserver et le lazy-load natif des étagères Shorts/Accueil sur YouTube
+          lockSt.textContent = [
+            "html, body {",
+            "  overscroll-behavior-x: none !important;",
+            "  box-sizing: border-box !important;",
+            "}",
+            "iframe, video {",
+            "  max-width: 100% !important;",
+            "}"
+          ].join("\n");
+        } else {
+          lockSt.textContent = [
+            "html, body {",
+            "  overscroll-behavior-x: none !important;",
+            "  overflow-x: clip !important;",
+            "  max-width: 100vw !important;",
+            "  box-sizing: border-box !important;",
+            "}",
+            "iframe, video {",
+            "  max-width: 100% !important;",
+            "}"
+          ].join("\n");
+        }
         (document.head || document.documentElement).appendChild(lockSt);
       }
     } catch (_e) {}
@@ -1256,12 +1269,105 @@ DOCUMENT_START_SHIELD_JS = r"""
     } catch (_e) {}
   }
 
+  // Reprise automatique des miniatures YouTube bloquées ou vides au premier chargement (sans modifier sqp/rs)
+  var _ytThumbWakeCount = 0;
+  var _ytThumbScrollTimer = null;
+  var _YT_THUMB_SELECTOR = "ytd-thumbnail img, yt-thumbnail-view-model img, ytm-shorts-lockup-view-model img, img.yt-core-image, img.ytCoreImageHost";
+
+  function _wakeYouTubeLazyObserver() {
+    if (_ytThumbWakeCount >= 2) return;
+    _ytThumbWakeCount += 1;
+    try {
+      window.dispatchEvent(new Event("scroll"));
+    } catch (_e) {}
+  }
+
+  function recoverYouTubeThumbnails() {
+    if (!isYouTubePage() || document.hidden) return;
+    try {
+      var imgs = document.querySelectorAll(_YT_THUMB_SELECTOR);
+      var vh = window.innerHeight || document.documentElement.clientHeight || 900;
+      var now = Date.now();
+      var needsWake = false;
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        if (!img || !img.getBoundingClientRect) continue;
+        var rect = img.getBoundingClientRect();
+        if (rect.width < 60 || rect.height < 40) continue;
+        if (rect.top >= vh + 350 || rect.bottom <= -200) continue;
+        var origSrc = img.getAttribute("src") || "";
+        if (!origSrc) {
+          needsWake = true;
+          continue;
+        }
+        if (!/^https?:\/\//i.test(origSrc)) continue;
+        if (img.complete && img.naturalWidth > 0) continue;
+        var retries = parseInt(img.dataset.ndThumbRetry || "0", 10) || 0;
+        if (retries >= 2) continue;
+        var firstSeen = parseInt(img.dataset.ndThumbSeen || "0", 10) || 0;
+        var broken = img.complete && img.naturalWidth === 0;
+        if (!broken) {
+          if (!firstSeen) {
+            img.dataset.ndThumbSeen = String(now);
+            continue;
+          }
+          if ((now - firstSeen) < 2200) continue;
+        }
+        img.dataset.ndThumbRetry = String(retries + 1);
+        img.dataset.ndThumbSeen = String(now);
+        try {
+          img.loading = "eager";
+        } catch (_e) {}
+        (function(targetImg, keptSrc) {
+          try {
+            targetImg.removeAttribute("src");
+          } catch (_e) {}
+          var reapply = function() {
+            try {
+              if (!targetImg.getAttribute("src")) {
+                targetImg.setAttribute("src", keptSrc);
+                targetImg.dataset.ndThumbSeen = String(Date.now());
+              }
+            } catch (_e) {}
+          };
+          if (typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(reapply);
+          } else {
+            setTimeout(reapply, 16);
+          }
+        })(img, origSrc);
+      }
+      if (needsWake) {
+        _wakeYouTubeLazyObserver();
+      }
+    } catch (_e) {}
+  }
+
+  function _scheduleYouTubeThumbRecoveryBurst() {
+    setTimeout(recoverYouTubeThumbnails, 1200);
+    setTimeout(recoverYouTubeThumbnails, 2800);
+    setTimeout(recoverYouTubeThumbnails, 5000);
+    setTimeout(recoverYouTubeThumbnails, 8000);
+  }
+
   if (isYouTubePage()) {
     window.addEventListener("yt-navigate-finish", function() {
+      _ytThumbWakeCount = 0;
       setTimeout(kickstartYouTubeSpaPlayback, 350);
       setTimeout(kickstartYouTubeSpaPlayback, 900);
+      _scheduleYouTubeThumbRecoveryBurst();
     });
+    window.addEventListener("load", function() {
+      recoverYouTubeThumbnails();
+      _scheduleYouTubeThumbRecoveryBurst();
+    });
+    window.addEventListener("scroll", function() {
+      if (_ytThumbScrollTimer) clearTimeout(_ytThumbScrollTimer);
+      _ytThumbScrollTimer = setTimeout(recoverYouTubeThumbnails, 500);
+    }, { passive: true });
     setInterval(handleYouTubeAdIfShowing, 450);
+    setInterval(recoverYouTubeThumbnails, 2500);
+    _scheduleYouTubeThumbRecoveryBurst();
   }
 
   applyPageLock();
@@ -1272,10 +1378,12 @@ DOCUMENT_START_SHIELD_JS = r"""
       applyAdblockCss();
       neutralizeVideoOverlays();
       handleYouTubeAdIfShowing();
+      recoverYouTubeThumbnails();
     });
   } else {
     neutralizeVideoOverlays();
     handleYouTubeAdIfShowing();
+    recoverYouTubeThumbnails();
   }
   setInterval(neutralizeVideoOverlays, 1500);
 })();

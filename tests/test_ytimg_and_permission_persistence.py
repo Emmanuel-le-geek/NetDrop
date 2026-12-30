@@ -198,5 +198,76 @@ class TestWebView2PermissionPersistence(unittest.TestCase):
             self.assertIn(needle, src)
 
 
+class TestYouTubeFirstLoadThumbnailRecovery(unittest.TestCase):
+    def test_zero_com_fast_path_and_init_order(self) -> None:
+        src = (ROOT / "browser_view.py").read_text(encoding="utf-8")
+        self.assertIn("is_youtube_media_whitelisted_url,", src)
+        self.assertIn("def _patched_web_resource_response(", src)
+        self.assertIn("ec.EdgeChrome.on_web_resource_response = _patched_web_resource_response", src)
+
+        # Vérifie que le fast-path return précède _orig_on_req et l'inspection Referer
+        req_fn_start = src.index("def _patched_web_resource_request(")
+        req_snippet = src[req_fn_start : req_fn_start + 1200]
+        self.assertIn("if is_youtube_media_whitelisted_url(req_uri):", req_snippet)
+        self.assertLess(req_snippet.index("is_youtube_media_whitelisted_url(req_uri)"), req_snippet.index("req_ref ="))
+
+        # Vérifie que le fast-path est aussi présent dans _on_resp_received
+        resp_fn_start = src.index("def _on_resp_received(")
+        resp_snippet = src[resp_fn_start : resp_fn_start + 450]
+        self.assertIn("is_youtube_media_whitelisted_url(req_uri)", resp_snippet)
+
+        # Vérifie que AddScriptToExecuteOnDocumentCreatedAsync précède pending_url dans _patched_on_webview_ready
+        ready_start = src.index("def _patched_on_webview_ready(")
+        ready_end = src.index("def _on_nav_start(", ready_start)
+        ready_body = src[ready_start:ready_end]
+        self.assertLess(
+            ready_body.index("AddScriptToExecuteOnDocumentCreatedAsync(shield_js)"),
+            ready_body.index("_patched_load_url(self_ec, pending_url)"),
+        )
+        self.assertLess(
+            ready_body.index("all_saved_init = perm_store.list_all()"),
+            ready_body.index("_patched_load_url(self_ec, pending_url)"),
+        )
+        self.assertLess(
+            ready_body.index("_patched_load_url(self_ec, pending_url)"),
+            ready_body.index("_ensure_ubol_loaded(cwv, self_ec)"),
+        )
+
+    def test_apply_page_lock_youtube_carveout_and_thumb_recovery_js(self) -> None:
+        ab_src = (ROOT / "browser_adblock.py").read_text(encoding="utf-8")
+        # Carve-out YouTube dans applyPageLock tout en conservant overflow-x: clip ailleurs
+        lock_start = ab_src.index("function applyPageLock()")
+        lock_end = ab_src.index("document.addEventListener(\"dragstart\"", lock_start)
+        lock_body = ab_src[lock_start:lock_end]
+        self.assertIn("if (isYouTubePage())", lock_body)
+        self.assertIn("overflow-x: clip !important;", lock_body)
+        self.assertIn("max-width: 100vw !important;", lock_body)
+
+        # Reprise auto des miniatures sans modifier sqp / rs
+        rec_start = ab_src.index("var _ytThumbWakeCount = 0;")
+        rec_end = ab_src.index("applyPageLock();", rec_start)
+        rec_body = ab_src[rec_start:rec_end]
+        for needle in (
+            "ytd-thumbnail img",
+            "yt-thumbnail-view-model img",
+            "ytm-shorts-lockup-view-model img",
+            "img.yt-core-image",
+            "img.ytCoreImageHost",
+            "retries >= 2",
+            "2200",
+            'img.loading = "eager"',
+            'targetImg.removeAttribute("src")',
+            'targetImg.setAttribute("src", keptSrc)',
+            "_wakeYouTubeLazyObserver()",
+            "_ytThumbWakeCount >= 2",
+            "document.hidden",
+            "yt-navigate-finish",
+        ):
+            self.assertIn(needle, rec_body)
+        # Vérifie que le script ne modifie jamais sqp ou rs
+        self.assertNotIn("replace(", rec_body)
+        self.assertNotIn("searchParams", rec_body)
+
+
 if __name__ == "__main__":
     unittest.main()

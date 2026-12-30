@@ -69,6 +69,7 @@ from security_shield import (
     is_safe_whitelisted_url,
     is_tracker_request,
     is_youtube_essential_url,
+    is_youtube_media_whitelisted_url,
     strip_tracking_params,
 )
 try:
@@ -3254,6 +3255,7 @@ def run_browser_worker(argv: list[str]) -> int:
             _orig_ec_init = ec.EdgeChrome.__init__
             _orig_on_new_window = ec.EdgeChrome.on_new_window_request
             _orig_on_req = ec.EdgeChrome.on_web_resource_request
+            _orig_on_resp = getattr(ec.EdgeChrome, "on_web_resource_response", None)
             _orig_on_ready = ec.EdgeChrome.on_webview_ready
             _orig_on_script_notify = getattr(ec.EdgeChrome, "on_script_notify", None)
 
@@ -3707,12 +3709,34 @@ def run_browser_worker(argv: list[str]) -> int:
                 except Exception:
                     logger.error("Callback _patched_new_window erreur :\n%s", traceback.format_exc())
 
+            def _patched_web_resource_response(self_ec: Any, sender: Any, args: Any) -> None:
+                try:
+                    req_uri = str(args.Request.Uri or "")
+                    if (
+                        not req_uri
+                        or is_youtube_media_whitelisted_url(req_uri)
+                        or is_image_or_proxy_url(req_uri)
+                        or IGNORE_SEGMENT_RE.search(req_uri)
+                    ):
+                        return
+                except Exception:
+                    return
+                if _orig_on_resp is not None:
+                    try:
+                        return _orig_on_resp(self_ec, sender, args)
+                    except Exception:
+                        logger.error("Callback _orig_on_resp erreur :\n%s", traceback.format_exc())
+                        return
+
             def _patched_web_resource_request(self_ec: Any, sender: Any, args: Any) -> None:
                 try:
+                    req_uri = str(args.Request.Uri or "")
+                    # Fast-path zéro-COM : ne jamais inspecter ni bloquer les miniatures/médias YouTube sur le thread UI
+                    if is_youtube_media_whitelisted_url(req_uri):
+                        return
                     tab = _get_tab_by_uid(getattr(getattr(self_ec, "pywebview_window", None), "uid", ""))
                     if tab is None or tab.get("closing") or tab.get("disposed"):
                         return
-                    req_uri = str(args.Request.Uri or "")
                     page_url = str(
                         tab["tracker"].page_url
                         or tab.get("pending_nav_url")
@@ -3819,11 +3843,6 @@ def run_browser_worker(argv: list[str]) -> int:
                     tab["ec"] = self_ec
                     _sync_worker_tab_bounds(tab, schedule_catchup=True)
                     _emit_ipc({"event": "webview_ready", "tab_id": tab["id"]})
-                    # Si un nouvel ordre de navigation est arrivé avant la fin d'init, l'honorer maintenant
-                    if pending_url:
-                        _patched_load_url(self_ec, pending_url)
-                    elif pending_html:
-                        _patched_load_html(self_ec, pending_html, "")
                     s_obj = getattr(cwv, "Settings", None)
                     if s_obj is not None:
                         try:
@@ -3881,7 +3900,6 @@ def run_browser_worker(argv: list[str]) -> int:
                                 cwv.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
                         except Exception:
                             pass
-                        _ensure_ubol_loaded(cwv, self_ec)
                     try:
                         shield_js = (
                             f"window.__netdropAdblock = {'true' if adblocker.is_enabled() else 'false'};\n"
@@ -3905,6 +3923,13 @@ def run_browser_worker(argv: list[str]) -> int:
                             )
                     except Exception as exc_pi:
                         logger.debug("Initialisation permissions WebView2 ignorée : %s", exc_pi)
+                    # Naviguer pending_url seulement APRÈS la config Settings / permissions / scripts document-start
+                    if pending_url:
+                        _patched_load_url(self_ec, pending_url)
+                    elif pending_html:
+                        _patched_load_html(self_ec, pending_html, "")
+                    if not is_priv_tab:
+                        _ensure_ubol_loaded(cwv, self_ec)
                 except Exception:
                     logger.error("Callback _patched_on_webview_ready erreur :\n%s", traceback.format_exc())
                     return
@@ -4687,7 +4712,7 @@ def run_browser_worker(argv: list[str]) -> int:
                             if tab.get("closing") or tab.get("disposed"):
                                 return
                             req_uri = str(r_args.Request.Uri or "")
-                            if not req_uri or IGNORE_SEGMENT_RE.search(req_uri):
+                            if not req_uri or is_youtube_media_whitelisted_url(req_uri) or IGNORE_SEGMENT_RE.search(req_uri):
                                 return
                             status_code = 0
                             try:
@@ -4921,6 +4946,8 @@ def run_browser_worker(argv: list[str]) -> int:
             ec.EdgeChrome.on_new_window_request = _patched_new_window
             ec.EdgeChrome.on_download_starting = lambda self_ec, sender, args: None
             ec.EdgeChrome.on_web_resource_request = _patched_web_resource_request
+            if _orig_on_resp is not None:
+                ec.EdgeChrome.on_web_resource_response = _patched_web_resource_response
             ec.EdgeChrome.on_webview_ready = _patched_on_webview_ready
             if _orig_on_script_notify is not None:
                 ec.EdgeChrome.on_script_notify = _patched_on_script_notify
